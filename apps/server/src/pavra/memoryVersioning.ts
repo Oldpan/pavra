@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Server-owned versioned memory store outside the agent home, using O_NOFOLLOW and atomic rename.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { IsoDateTime, NonNegativeInt, type ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -144,6 +145,7 @@ export const MemoryExclusionEntrySchema = Schema.Struct({
   scopeKey: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(120)),
   sourceHandleHash: Schema.optionalKey(hex64),
   contentHash: Schema.optionalKey(hex64),
+  normalizedV2: Schema.optionalKey(Schema.Literal(true)),
   createdAt: IsoDateTime,
 });
 export type MemoryExclusionEntry = typeof MemoryExclusionEntrySchema.Type;
@@ -304,6 +306,11 @@ const PendingDreamingTxSchema = Schema.Struct({
   synthesisLines: Schema.optionalKey(
     Schema.Array(Schema.String.check(Schema.isMaxLength(600))).check(Schema.isMaxLength(32)),
   ),
+  externalConflictPayloads: Schema.optionalKey(
+    Schema.Array(ExternalConflictPayloadSchema).check(
+      Schema.isMaxLength(PAVRA_MEMORY_CONFLICTS_MAX),
+    ),
+  ),
   rollback: Schema.optionalKey(PendingRollbackMetaSchema),
   conflictClaimRollback: Schema.optionalKey(
     Schema.Struct({
@@ -386,6 +393,12 @@ export function memoryStatePaths(stateDir: string, bindingId: string) {
         throw new AssistantFileError({ message: "Invalid rollback abort identifier." });
       }
       return NodePath.join(dir, `rollback-${txId}.abort`);
+    },
+    stagedFile: (txId: string, part: string) => {
+      if (!isUuid(txId) || !/^[a-z0-9-]+$/u.test(part)) {
+        throw new AssistantFileError({ message: "Invalid staged artifact identifier." });
+      }
+      return NodePath.join(dir, `staged-${txId}.${part}.stage`);
     },
     claimsFile: NodePath.join(dir, "claims.json"),
     claimMetaFile: NodePath.join(dir, "claim-meta.json"),
@@ -553,6 +566,7 @@ export function buildExclusionLookup(
   scopeThreadId?: string,
 ): ExclusionLookup {
   const contentHashes = new Set<string>();
+  const legacyContentHashes = new Set<string>();
   const sourceHandleHashes = new Set<string>();
   const bindingScope = `binding:${store.bindingId}`;
   const threadScope = scopeThreadId ? `thread:${scopeThreadId}` : null;
@@ -563,10 +577,15 @@ export function buildExclusionLookup(
     if (entry.scopeKey !== bindingScope && (!threadScope || entry.scopeKey !== threadScope)) {
       continue;
     }
-    if (entry.contentHash) contentHashes.add(entry.contentHash);
+    if (entry.contentHash) {
+      contentHashes.add(entry.contentHash);
+      if (entry.normalizedV2 !== true) {
+        legacyContentHashes.add(entry.contentHash);
+      }
+    }
     if (entry.sourceHandleHash) sourceHandleHashes.add(entry.sourceHandleHash);
   }
-  return { contentHashes, sourceHandleHashes };
+  return { contentHashes, legacyContentHashes, sourceHandleHashes };
 }
 
 export function filterExpiredClaimLines(
@@ -652,10 +671,20 @@ export function filterExpiredClaimLines(
 }
 
 export function isClaimExcluded(claim: PavraMemoryClaim, lookup: ExclusionLookup): boolean {
-  if (matchesExcludedContentHash(claim.text, lookup.contentHashes)) {
+  if (matchesExcludedContentHash(claim.text, lookup.contentHashes, lookup.legacyContentHashes)) {
     return true;
   }
-  if (claim.memoryLine && matchesExcludedContentHash(claim.memoryLine, lookup.contentHashes)) {
+  if (
+    claim.memoryLine &&
+    matchesExcludedContentHash(claim.memoryLine, lookup.contentHashes, lookup.legacyContentHashes)
+  ) {
+    return true;
+  }
+  if (
+    claim.quote &&
+    (matchesExcludedContentHash(claim.quote, lookup.contentHashes, lookup.legacyContentHashes) ||
+      filterExcludedMemoryLines(claim.quote, lookup).removedCount > 0)
+  ) {
     return true;
   }
   if (lookup.sourceHandleHashes.has(fingerprintSourceHandle(`claim:${claim.claimId}`))) return true;
@@ -675,13 +704,21 @@ export function isConflictExcluded(
 ): boolean {
   if (
     conflict.candidateText.trim() &&
-    matchesExcludedContentHash(conflict.candidateText, lookup.contentHashes)
+    matchesExcludedContentHash(
+      conflict.candidateText,
+      lookup.contentHashes,
+      lookup.legacyContentHashes,
+    )
   ) {
     return true;
   }
   if (
     conflict.currentText.trim() &&
-    matchesExcludedContentHash(conflict.currentText, lookup.contentHashes)
+    matchesExcludedContentHash(
+      conflict.currentText,
+      lookup.contentHashes,
+      lookup.legacyContentHashes,
+    )
   ) {
     return true;
   }
@@ -1061,16 +1098,56 @@ export function memoryVersionStore(stateDir: string) {
     }
   }
 
+  async function syncParentDirUnlocked(targetPath: string): Promise<void> {
+    if (process.getuid === undefined) return;
+    const dir = await NodeFSP.open(
+      NodePath.dirname(targetPath),
+      NodeFS.constants.O_RDONLY | NodeFS.constants.O_DIRECTORY,
+    );
+    try {
+      await dir.sync();
+    } finally {
+      await dir.close();
+    }
+  }
+
+  async function publishStagedFileUnlocked(
+    stagedPath: string,
+    targetPath: string,
+    fallbackContent: string,
+  ): Promise<void> {
+    try {
+      await NodeFSP.rename(stagedPath, targetPath);
+    } catch (cause) {
+      const code =
+        typeof cause === "object" && cause !== null && "code" in cause
+          ? String((cause as { code?: unknown }).code)
+          : "";
+      if (code === "EXDEV") {
+        await replacePrivateFile(targetPath, fallbackContent, { syncDir: true });
+        await NodeFSP.rm(stagedPath, { force: true }).catch(() => {});
+        return;
+      }
+      throw cause;
+    }
+    await syncParentDirUnlocked(targetPath);
+  }
+
   async function cleanupRollbackFilesUnlocked(
     paths: ReturnType<typeof memoryStatePaths>,
     txId?: string,
   ): Promise<void> {
     try {
       const entries = await NodeFSP.readdir(paths.dir, { withFileTypes: true });
-      const prefix = txId ? `rollback-${txId}.` : "rollback-";
+      const rollbackPrefix = txId ? `rollback-${txId}.` : "rollback-";
+      const stagedPrefix = txId ? `staged-${txId}.` : "staged-";
       for (const entry of entries) {
-        if (!entry.isFile() || !entry.name.startsWith(prefix)) continue;
-        if (!entry.name.endsWith(".bak") && !entry.name.endsWith(".abort")) continue;
+        if (!entry.isFile()) continue;
+        const isRollback =
+          entry.name.startsWith(rollbackPrefix) &&
+          (entry.name.endsWith(".bak") || entry.name.endsWith(".abort"));
+        const isStaged = entry.name.startsWith(stagedPrefix) && entry.name.endsWith(".stage");
+        if (!isRollback && !isStaged) continue;
         await NodeFSP.rm(NodePath.join(paths.dir, entry.name), { force: true });
       }
     } catch (cause) {
@@ -1388,6 +1465,33 @@ export function memoryVersionStore(stateDir: string) {
           );
         }
       }
+      if (tx.versionId && tx.memoryContent !== undefined) {
+        const existingVersion = await readVersionRaw(binding.id, tx.versionId);
+        if (!existingVersion) {
+          const versionSummary = tx.manifest.versions.find((v) => v.versionId === tx.versionId);
+          if (versionSummary) {
+            await writeVersionSnapshotUnlocked(binding.id, {
+              ...versionSummary,
+              content: tx.memoryContent,
+            });
+          }
+        }
+      }
+      if (tx.externalConflictPayloads && tx.externalConflictPayloads.length > 0) {
+        await ensureMemoryDirectoryChain(stateDir, binding.id, true, ["versions", "conflicts"]);
+        for (const payload of tx.externalConflictPayloads) {
+          const exists = await NodeFSP.lstat(paths.conflictFile(payload.conflictId))
+            .then(() => true)
+            .catch(() => false);
+          if (!exists) {
+            await replacePrivateFile(
+              paths.conflictFile(payload.conflictId),
+              encodeConflictPayload(payload) + "\n",
+              { syncDir: true },
+            );
+          }
+        }
+      }
       const encoded = encodeManifest(tx.manifest) + "\n";
       await replacePrivateFile(paths.manifestFile, encoded, { syncDir: true });
       const keptVersions = new Set(tx.manifest.versions.map((v) => v.versionId));
@@ -1464,6 +1568,24 @@ export function memoryVersionStore(stateDir: string) {
           rollback.memory,
           PAVRA_MEMORY_CHARS * 4 + 4096,
         );
+        if (
+          currentManifest !== null &&
+          currentManifest.versions.length > 0 &&
+          currentManifest.versions[0]!.actor === "import" &&
+          currentManifest.versions[0]!.revision === tx.manifest.currentRevision
+        ) {
+          const spurious = currentManifest.versions[0]!;
+          const cleanedVersions = currentManifest.versions.slice(1);
+          const restoredActiveVersionId =
+            cleanedVersions.find((v) => v.revision === tx.expectedBaseRevision)?.versionId ?? null;
+          await writeManifestUnlocked({
+            ...currentManifest,
+            activeVersionId: restoredActiveVersionId,
+            currentRevision: tx.expectedBaseRevision,
+            versions: cleanedVersions,
+          });
+          await NodeFSP.rm(paths.versionFile(spurious.versionId), { force: true }).catch(() => {});
+        }
       }
       if (tx.versionId) {
         const isReferenced =
@@ -1559,7 +1681,11 @@ export function memoryVersionStore(stateDir: string) {
     await recoverPendingTxUnlocked(binding);
     const disk = await readDiskMemory(binding);
     const existing = await readManifestRaw(binding.id);
-    if (existing && existing.currentRevision === disk.revision) {
+    if (
+      existing &&
+      existing.currentRevision === disk.revision &&
+      (existing.versions.length > 0 || disk.content.length === 0)
+    ) {
       return existing;
     }
     // Enforce exclusion tombstones and secret redaction on external disk edits BEFORE importing
@@ -1576,7 +1702,11 @@ export function memoryVersionStore(stateDir: string) {
       const memoryPath = NodePath.join(home.directory(binding), "MEMORY.md");
       await replacePrivateFile(memoryPath, effectiveContent, { syncDir: true });
       effectiveRevision = sha256Hex(effectiveContent);
-      if (existing && existing.currentRevision === effectiveRevision) {
+      if (
+        existing &&
+        existing.currentRevision === effectiveRevision &&
+        (existing.versions.length > 0 || effectiveContent.length === 0)
+      ) {
         return existing;
       }
     }
@@ -1605,7 +1735,10 @@ export function memoryVersionStore(stateDir: string) {
       await writeManifestUnlocked(manifest);
       return manifest;
     }
-    if (existing.currentRevision === effectiveRevision) {
+    if (
+      existing.currentRevision === effectiveRevision &&
+      (existing.versions.length > 0 || effectiveContent.length === 0)
+    ) {
       return existing;
     }
     // External edit (for example via agent file tools): capture it as an immutable version
@@ -1616,7 +1749,10 @@ export function memoryVersionStore(stateDir: string) {
       revision: effectiveRevision,
       createdAt: nowIso,
       actor: "import",
-      summary: "Captured external MEMORY.md edit",
+      summary:
+        existing.versions.length === 0
+          ? "Imported existing MEMORY.md"
+          : "Captured external MEMORY.md edit",
       lineCount: countMemoryLines(effectiveContent),
       charCount: effectiveContent.length,
     };
@@ -2548,7 +2684,7 @@ export function memoryVersionStore(stateDir: string) {
           excludedLinesRemoved: 0,
         };
       }
-      if (input.actor === "user") {
+      if (input.actor === "user" || input.actor === "rollback") {
         const [exclusionsStore, claimsStore, claimMetaEntries] = await Promise.all([
           readExclusions(input.binding.id),
           readClaims(input.binding.id),
@@ -2583,7 +2719,8 @@ export function memoryVersionStore(stateDir: string) {
           };
         }
       }
-      const needsInitialImport = loadedManifest === null && current.content.length > 0;
+      const needsInitialImport =
+        current.content.length > 0 && existingManifest.versions.length === 0;
       const manifest =
         !needsInitialImport && existingManifest.currentRevision === current.revision
           ? existingManifest
@@ -2687,12 +2824,18 @@ export function memoryVersionStore(stateDir: string) {
         manifest: compact,
       };
       const pendingRaw = encodePendingTx(pendingTx) + "\n";
+      const stagedMemoryPath = paths.stagedFile(txId, "memory");
+      const stagedMemoryPrevPath = paths.stagedFile(txId, "memory-prev");
+      const stagedManifestPath = paths.stagedFile(txId, "manifest");
       try {
         if (prevMemoryRaw !== null) {
           await replacePrivateFile(paths.rollbackFile(txId, "memory"), prevMemoryRaw, {
             syncDir: true,
           });
+          await replacePrivateFile(stagedMemoryPrevPath, prevMemoryRaw, { syncDir: true });
         }
+        await replacePrivateFile(stagedMemoryPath, finalContent, { syncDir: true });
+        await replacePrivateFile(stagedManifestPath, encoded, { syncDir: true });
         await replacePrivateFile(paths.pendingTxV2File, pendingRaw, { syncDir: true });
       } catch (cause) {
         const removedPending = await NodeFSP.rm(paths.pendingTxV2File, { force: true })
@@ -2705,12 +2848,12 @@ export function memoryVersionStore(stateDir: string) {
         throw cause;
       }
 
-      // 3. Apply MEMORY.md and manifest.json; retain recovery state on uncertain/failed rollback.
+      // 3. Publish pre-staged MEMORY.md and manifest.json via zero-block rename; roll back cleanly.
       let touchedMemory = false;
       try {
         touchedMemory = true;
-        await replacePrivateFile(memoryPath, finalContent, { syncDir: true });
-        await replacePrivateFile(paths.manifestFile, encoded, { syncDir: true });
+        await publishStagedFileUnlocked(stagedMemoryPath, memoryPath, finalContent);
+        await publishStagedFileUnlocked(stagedManifestPath, paths.manifestFile, encoded);
       } catch (cause) {
         const commitState = await classifyManifestCommit(paths.manifestFile, encoded);
         if (commitState === "committed") {
@@ -2729,12 +2872,20 @@ export function memoryVersionStore(stateDir: string) {
         if (touchedMemory) {
           try {
             if (prevMemoryRaw !== null) {
-              await replacePrivateFile(memoryPath, prevMemoryRaw, { syncDir: true });
+              await publishStagedFileUnlocked(stagedMemoryPrevPath, memoryPath, prevMemoryRaw);
             } else {
               await NodeFSP.rm(memoryPath, { force: true });
             }
           } catch {
-            rollbackOk = false;
+            try {
+              if (prevMemoryRaw !== null) {
+                await replacePrivateFile(memoryPath, prevMemoryRaw, { syncDir: true });
+              } else {
+                await NodeFSP.rm(memoryPath, { force: true });
+              }
+            } catch {
+              rollbackOk = false;
+            }
           }
         }
         if (rollbackOk) {
@@ -2749,11 +2900,18 @@ export function memoryVersionStore(stateDir: string) {
         throw cause;
       }
 
-      // 4. Clear pending transaction marker & prune obsolete snapshots AFTER manifest commit.
-      await NodeFSP.rm(paths.pendingTxV2File, { force: true });
-      await cleanupRollbackFilesUnlocked(paths, txId);
-      await pruneOldVersions(input.binding.id, new Set(versions.map((v) => v.versionId)));
-      await pruneOldConflicts(input.binding.id, keptConflictIds);
+      // 4. Clear pending marker & prune obsolete snapshots AFTER durable commit; cleanup errors
+      // must not report failure for an already-committed version.
+      const removedPending = await NodeFSP.rm(paths.pendingTxV2File, { force: true })
+        .then(() => true)
+        .catch(() => false);
+      if (removedPending) {
+        await cleanupRollbackFilesUnlocked(paths, txId).catch(() => {});
+        await pruneOldVersions(input.binding.id, new Set(versions.map((v) => v.versionId))).catch(
+          () => {},
+        );
+        await pruneOldConflicts(input.binding.id, keptConflictIds).catch(() => {});
+      }
 
       return {
         conflict: false,
@@ -2846,7 +3004,7 @@ export function memoryVersionStore(stateDir: string) {
         }
       }
 
-      const needsInitialImport = loadedManifest === null && disk.content.length > 0;
+      const needsInitialImport = disk.content.length > 0 && existingManifest.versions.length === 0;
       const manifest =
         input.memoryUpdate &&
         nowIso &&
@@ -3099,6 +3257,7 @@ export function memoryVersionStore(stateDir: string) {
           ? { reflectionLines: input.reflectionLines }
           : {}),
         ...(input.synthesisLines !== undefined ? { synthesisLines: input.synthesisLines } : {}),
+        ...(externalPayloads.length > 0 ? { externalConflictPayloads: externalPayloads } : {}),
         rollback: {
           ...(resolvedConflictId ? { resolvedConflictId } : {}),
           ...(dreamingLastRunAt ? { dreamingLastRunAt } : {}),
@@ -3133,12 +3292,32 @@ export function memoryVersionStore(stateDir: string) {
       if (Buffer.byteLength(pendingRaw, "utf8") > MAX_PENDING_TX_BYTES) {
         throw new AssistantFileError({ message: "Pending memory transaction exceeds size limit." });
       }
+      const stagedMemoryPath = paths.stagedFile(txId, "memory");
+      const stagedMemoryPrevPath = paths.stagedFile(txId, "memory-prev");
+      const stagedClaimsPrevPath = paths.stagedFile(txId, "claims-prev");
+      const stagedMetaPrevPath = paths.stagedFile(txId, "meta-prev");
+      const stagedManifestPath = paths.stagedFile(txId, "manifest");
       try {
         for (const backup of backupWrites) {
           await replacePrivateFile(paths.rollbackFile(txId, backup.part), backup.raw, {
             syncDir: true,
           });
         }
+        if (finalMemoryContent !== undefined) {
+          if (prevMemoryRaw !== null) {
+            await replacePrivateFile(stagedMemoryPrevPath, prevMemoryRaw, { syncDir: true });
+          }
+          await replacePrivateFile(stagedMemoryPath, finalMemoryContent, { syncDir: true });
+        }
+        if (boundedClaimsStore) {
+          if (prevClaimsRaw !== null) {
+            await replacePrivateFile(stagedClaimsPrevPath, prevClaimsRaw, { syncDir: true });
+          }
+          if (prevClaimMetaRaw !== null) {
+            await replacePrivateFile(stagedMetaPrevPath, prevClaimMetaRaw, { syncDir: true });
+          }
+        }
+        await replacePrivateFile(stagedManifestPath, encoded, { syncDir: true });
         await replacePrivateFile(paths.pendingTxV2File, pendingRaw, { syncDir: true });
       } catch (cause) {
         const removedPending = await NodeFSP.rm(paths.pendingTxV2File, { force: true })
@@ -3172,7 +3351,7 @@ export function memoryVersionStore(stateDir: string) {
       try {
         if (finalMemoryContent !== undefined) {
           touchedMemory = true;
-          await replacePrivateFile(memoryPath, finalMemoryContent, { syncDir: true });
+          await publishStagedFileUnlocked(stagedMemoryPath, memoryPath, finalMemoryContent);
         }
         const anchors = new Map<
           string,
@@ -3235,7 +3414,7 @@ export function memoryVersionStore(stateDir: string) {
             mergedRolledOffMeta.length > 0 ? { extraMetaEntries: mergedRolledOffMeta } : undefined,
           );
         }
-        await replacePrivateFile(paths.manifestFile, encoded, { syncDir: true });
+        await publishStagedFileUnlocked(stagedManifestPath, paths.manifestFile, encoded);
       } catch (cause) {
         const commitState = await classifyManifestCommit(paths.manifestFile, encoded);
         if (commitState === "committed") {
@@ -3251,7 +3430,19 @@ export function memoryVersionStore(stateDir: string) {
           throw cause;
         }
         let rollbackOk = true;
-        const restoreFile = async (filePath: string, prev: string | null) => {
+        const restoreFile = async (
+          filePath: string,
+          prev: string | null,
+          stagedPrevPath?: string,
+        ) => {
+          if (prev !== null && stagedPrevPath !== undefined) {
+            try {
+              await publishStagedFileUnlocked(stagedPrevPath, filePath, prev);
+              return;
+            } catch {
+              // Fall through to replacePrivateFile fallback.
+            }
+          }
           try {
             if (prev !== null) {
               await replacePrivateFile(filePath, prev, { syncDir: true });
@@ -3263,8 +3454,8 @@ export function memoryVersionStore(stateDir: string) {
           }
         };
         if (touchedClaims) {
-          await restoreFile(paths.claimsFile, prevClaimsRaw);
-          await restoreFile(paths.claimMetaFile, prevClaimMetaRaw);
+          await restoreFile(paths.claimsFile, prevClaimsRaw, stagedClaimsPrevPath);
+          await restoreFile(paths.claimMetaFile, prevClaimMetaRaw, stagedMetaPrevPath);
         }
         if (touchedSynthesis && synthesisPath !== null) {
           await restoreFile(synthesisPath, prevSynthesisRaw);
@@ -3278,7 +3469,7 @@ export function memoryVersionStore(stateDir: string) {
           }
         }
         if (touchedMemory) {
-          await restoreFile(memoryPath, prevMemoryRaw);
+          await restoreFile(memoryPath, prevMemoryRaw, stagedMemoryPrevPath);
         }
         if (rollbackOk) {
           const removedPending = await NodeFSP.rm(paths.pendingTxV2File, { force: true })
@@ -3304,14 +3495,19 @@ export function memoryVersionStore(stateDir: string) {
         throw cause;
       }
 
-      // 4. Clear pending transaction marker & prune obsolete snapshots.
-      await NodeFSP.rm(paths.pendingTxV2File, { force: true });
-      await cleanupRollbackFilesUnlocked(paths, txId);
-      await pruneOldVersions(
-        input.binding.id,
-        new Set(nextManifest.versions.map((v) => v.versionId)),
-      );
-      await pruneOldConflicts(input.binding.id, keptConflictIds);
+      // 4. Clear pending marker & prune obsolete snapshots AFTER durable commit; cleanup errors
+      // must not report failure for an already-committed transaction.
+      const removedPending = await NodeFSP.rm(paths.pendingTxV2File, { force: true })
+        .then(() => true)
+        .catch(() => false);
+      if (removedPending) {
+        await cleanupRollbackFilesUnlocked(paths, txId).catch(() => {});
+        await pruneOldVersions(
+          input.binding.id,
+          new Set(nextManifest.versions.map((v) => v.versionId)),
+        ).catch(() => {});
+        await pruneOldConflicts(input.binding.id, keptConflictIds).catch(() => {});
+      }
 
       return { conflict: false, manifest: nextManifest };
     });

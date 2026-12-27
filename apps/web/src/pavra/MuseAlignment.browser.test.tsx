@@ -2561,7 +2561,11 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       // Conflict alert + truncated read-only notice BOTH visible; unsaved draft preserved; Save hidden; textarea readOnly (selectable, not disabled!)
       await expect.element(page.getByRole("alert")).toBeVisible();
       await expect
-        .element(page.getByText("This file exceeds the safe edit limit and is opened read-only."))
+        .element(
+          page
+            .getByRole("dialog")
+            .getByText("This file exceeds the safe edit limit and is opened read-only."),
+        )
         .toBeVisible();
       await expect.element(textbox).toHaveValue("# My Precious Unsaved Draft");
       await expect.element(textbox).toHaveAttribute("readonly");
@@ -2832,7 +2836,11 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       await page.getByRole("button", { name: /Advanced/i }).click();
       await page.getByRole("button", { name: /Edit memory notes/i }).click();
       await expect
-        .element(page.getByText("This file exceeds the safe edit limit and is opened read-only."))
+        .element(
+          page
+            .getByRole("dialog")
+            .getByText("This file exceeds the safe edit limit and is opened read-only."),
+        )
         .toBeVisible();
       await expect.element(page.getByRole("button", { name: "Save" })).not.toBeInTheDocument();
       expect(saveIdentityCalls).toBe(0);
@@ -3004,6 +3012,165 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       await expect.element(page.getByRole("button", { name: "Save" })).not.toBeInTheDocument();
       await expect.element(page.getByText(/changed elsewhere/i)).not.toBeInTheDocument();
       await expect.element(page.getByRole("textbox")).toHaveValue("Unsaved Identity draft");
+    }
+
+    // Round 15 P2-4: History Restore uses activeVersionId (not idx > 0) and disables History
+    // Restore, Preview Restore, and Conflict Accept proposed with read-only guidance.
+    {
+      const v1 = "00000000-0000-4000-8000-000000000001";
+      const v2 = "00000000-0000-4000-8000-000000000002";
+      const c1 = "00000000-0000-4000-8000-0000000000c1";
+      const externalSnap: PavraMemorySnapshot = {
+        bindingId: "11111111-1111-4111-8111-111111111111",
+        threadId: MAIN_THREAD,
+        scope: "main",
+        paused: false,
+        revision: "3".repeat(64),
+        content: "- Externally edited clean note",
+        activeVersionId: null,
+        versions: [
+          {
+            versionId: v2,
+            revision: "2".repeat(64),
+            createdAt: ISO,
+            actor: "user",
+            summary: "Newest saved version",
+            lineCount: 1,
+            charCount: 24,
+          },
+          {
+            versionId: v1,
+            revision: "1".repeat(64),
+            createdAt: ISO,
+            actor: "import",
+            summary: "Older version",
+            lineCount: 1,
+            charCount: 16,
+          },
+        ],
+        claims: [],
+        conflicts: [
+          {
+            conflictId: c1,
+            reason: "contradiction",
+            createdAt: ISO,
+            baseRevision: "3".repeat(64),
+            currentText: "- Current preference",
+            candidateText: "- Proposed preference",
+            summary: "Preference update",
+            observedAt: ISO,
+            evidenceHandles: [{ sourceKind: "memory", observedAt: ISO }],
+            sourceFingerprint: "f".repeat(64),
+          },
+        ],
+        dreaming: { running: false, lastRunAt: null, lastRunSummary: null },
+        retrieval: {
+          embedding: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+          rerank: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+          activeMode: "lexical",
+          degradedToLexical: false,
+        },
+        exclusionCount: 0,
+      };
+      const readOnlySnap: PavraMemorySnapshot = {
+        ...externalSnap,
+        contentReadOnly: true,
+      };
+      const { registry } = createHarness({
+        initialMemory: externalSnap,
+        memoryHandler: (input) => {
+          if (input.action === "readVersion") {
+            return {
+              kind: "version",
+              version: {
+                versionId: input.versionId,
+                revision: "2".repeat(64),
+                createdAt: ISO,
+                actor: "user",
+                summary: "Newest saved version",
+                lineCount: 1,
+                charCount: 24,
+                content: "- Saved content v2",
+              },
+            };
+          }
+          return { kind: "state", snapshot: externalSnap };
+        },
+      });
+      await using _memPanelClean = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantMemoryPanel
+              session={makeSession()}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              initialExpanded
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: /Advanced/i }).click();
+      await page.getByRole("button", { name: /Version history/i }).click();
+      // Both newest (idx=0) AND older version expose enabled Restore when activeVersionId is null
+      const cleanRestores = Array.from(document.querySelectorAll("button")).filter((btn) =>
+        btn.textContent?.includes("Restore"),
+      );
+      expect(cleanRestores.length).toBe(2);
+      expect(cleanRestores.every((btn) => !btn.disabled)).toBe(true);
+
+      const { registry: roRegistry } = createHarness({
+        initialMemory: readOnlySnap,
+        memoryHandler: (input) => {
+          if (input.action === "readVersion") {
+            return {
+              kind: "version",
+              version: {
+                versionId: input.versionId,
+                revision: "2".repeat(64),
+                createdAt: ISO,
+                actor: "user",
+                summary: "Newest saved version",
+                lineCount: 1,
+                charCount: 24,
+                content: "- Saved content v2",
+              },
+            };
+          }
+          return { kind: "state", snapshot: readOnlySnap };
+        },
+      });
+      await using _memPanelRo = await render(
+        <RegistryContext value={roRegistry}>
+          <ToastProvider>
+            <AssistantMemoryPanel
+              session={makeSession()}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              initialExpanded
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      // Accept proposed is disabled and read-only guidance is shown
+      const acceptBtn = page.getByRole("button", { name: "Accept proposed" }).last();
+      await expect.element(acceptBtn).toBeDisabled();
+      await expect
+        .element(
+          page
+            .getByText("This file contains hidden or redacted content and is opened read-only.")
+            .first(),
+        )
+        .toBeVisible();
+      await page
+        .getByRole("button", { name: /Advanced/i })
+        .last()
+        .click();
+      await page
+        .getByRole("button", { name: /Version history/i })
+        .last()
+        .click();
+      const roPreviewBtn = page.getByRole("button", { name: "Preview" }).last();
+      await roPreviewBtn.click();
+      const dialogRestore = page.getByRole("dialog").getByRole("button", { name: "Restore" });
+      await expect.element(dialogRestore).toBeDisabled();
     }
   });
 });

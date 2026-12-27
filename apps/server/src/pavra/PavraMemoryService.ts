@@ -630,7 +630,11 @@ export const make = Effect.gen(function* () {
       const isExcludedMessage =
         exclusions !== undefined &&
         (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
-          matchesExcludedContentHash(item.text, exclusions.contentHashes) ||
+          matchesExcludedContentHash(
+            item.text,
+            exclusions.contentHashes,
+            exclusions.legacyContentHashes,
+          ) ||
           filterExcludedMemoryLines(item.text, exclusions).removedCount > 0);
 
       if (item.type === "user_message") {
@@ -767,7 +771,8 @@ export const make = Effect.gen(function* () {
         if (activeDreamJobs.has(binding.id)) {
           return { kind: "already_running" as const, binding };
         }
-        const manifest = yield* files(() => store.reconcileWithDisk(binding, nowIso));
+        yield* files(() => store.recoverPendingOnly(binding));
+        const manifest = yield* files(() => store.readManifestOrDefault(binding.id));
         if (manifest.memoryPaused) {
           return { kind: "paused" as const, binding };
         }
@@ -853,8 +858,9 @@ export const make = Effect.gen(function* () {
             return;
           }
           if (extracted.entries === null) {
-            // Model unavailable -> preserve cursor watermark without switching accounts.
-            const manifest = yield* files(() => store.reconcileWithDisk(binding, finishedIso));
+            // Model unavailable -> preserve cursor watermark without mutating external MEMORY.md.
+            yield* files(() => store.recoverPendingOnly(binding));
+            const manifest = yield* files(() => store.readManifestOrDefault(binding.id));
             if (!manifest.memoryPaused) {
               yield* files(() =>
                 store.writeManifest({
@@ -883,8 +889,9 @@ export const make = Effect.gen(function* () {
           }
 
           if (!validateDreamExtractionEntries(snapshot, extracted.entries)) {
-            // Malformed or incomplete model output -> preserve watermark cleanly without skipping.
-            const manifest = yield* files(() => store.reconcileWithDisk(binding, finishedIso));
+            // Malformed or incomplete model output -> preserve watermark without mutating MEMORY.md.
+            yield* files(() => store.recoverPendingOnly(binding));
+            const manifest = yield* files(() => store.readManifestOrDefault(binding.id));
             if (!manifest.memoryPaused) {
               yield* files(() =>
                 store.writeManifest({
@@ -1265,7 +1272,11 @@ export const make = Effect.gen(function* () {
         const msgHandle = `message:${snippet.threadId}:${snippet.messageId}`;
         if (
           originLookup.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
-          matchesExcludedContentHash(snippet.text, originLookup.contentHashes) ||
+          matchesExcludedContentHash(
+            snippet.text,
+            originLookup.contentHashes,
+            originLookup.legacyContentHashes,
+          ) ||
           filterExcludedMemoryLines(snippet.text, originLookup).removedCount > 0
         ) {
           return true;
@@ -1277,7 +1288,11 @@ export const make = Effect.gen(function* () {
         }
         for (const textVariant of snippet.pairedTextVariants ?? []) {
           if (
-            matchesExcludedContentHash(textVariant, originLookup.contentHashes) ||
+            matchesExcludedContentHash(
+              textVariant,
+              originLookup.contentHashes,
+              originLookup.legacyContentHashes,
+            ) ||
             filterExcludedMemoryLines(textVariant, originLookup).removedCount > 0
           ) {
             return true;
@@ -1462,6 +1477,38 @@ export const make = Effect.gen(function* () {
             return { kind: "version" as const, version: detail };
           }
           case "rollback": {
+            yield* files(() => store.recoverPendingOnly(binding));
+            const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
+              Promise.all([
+                store.readExclusions(binding.id),
+                store.readClaims(binding.id),
+                store.readClaimMetaEntries(binding.id),
+              ]),
+            );
+            const exclusions = buildExclusionLookup(exclusionsStore);
+            const currentDetail = yield* files(() =>
+              readStandingIdentityFile({
+                stateDir,
+                binding,
+                fileName: "MEMORY.md",
+                exclusions,
+                claims: claimsStore.claims,
+                claimMetaEntries,
+                nowMs,
+              }),
+            );
+            if (
+              input.baseRevision !== currentDetail.revision ||
+              currentDetail.truncated === true ||
+              currentDetail.readOnly === true
+            ) {
+              return {
+                kind: "rollback" as const,
+                conflict: true,
+                restoredVersionId: null,
+                snapshot: yield* buildSnapshot(input.threadId),
+              };
+            }
             const outcome = yield* files(() =>
               store.rollbackMemoryVersion({
                 binding,
@@ -1620,34 +1667,46 @@ export const make = Effect.gen(function* () {
                 }
                 const idHash = sha256Hex("pavra-conflict-claim:" + target.conflictId);
                 const acceptedClaimId = `${idHash.slice(0, 8)}-${idHash.slice(8, 12)}-4${idHash.slice(13, 16)}-8${idHash.slice(17, 20)}-${idHash.slice(20, 32)}`;
-                const allNextClaims: PavraMemoryClaim[] = [
-                  {
-                    claimId: acceptedClaimId,
-                    kind: target.claimKind ?? "preference",
-                    salience: "high",
-                    confidence: 0.9,
-                    speaker: "user",
-                    text: cleanCandidateText.slice(0, 500),
-                    memoryLine: bullet,
-                    evidenceHandles:
-                      target.evidenceHandles.length > 0
-                        ? target.evidenceHandles
-                        : [{ sourceKind: "memory", observedAt: target.observedAt }],
-                    status: "active",
-                    ...(target.existingClaimId
-                      ? { supersedesClaimId: target.existingClaimId }
-                      : {}),
-                    createdAt: nowIso,
-                    updatedAt: nowIso,
-                  },
-                  ...claimsStore.claims
-                    .filter((c) => c.claimId !== acceptedClaimId)
-                    .map((c) =>
-                      c.claimId === target.existingClaimId
-                        ? { ...c, status: "superseded" as const, updatedAt: nowIso }
-                        : c,
-                    ),
-                ];
+                const matchingActiveClaim =
+                  bulletKey.length > 0
+                    ? claimsStore.claims.find(
+                        (c) =>
+                          c.status === "active" &&
+                          c.claimId !== target.existingClaimId &&
+                          normalizeMemoryBulletKey(c.memoryLine ?? c.text) === bulletKey,
+                      )
+                    : undefined;
+                const updatedExistingClaims = claimsStore.claims
+                  .filter((c) => matchingActiveClaim !== undefined || c.claimId !== acceptedClaimId)
+                  .map((c) =>
+                    c.claimId === target.existingClaimId
+                      ? { ...c, status: "superseded" as const, updatedAt: nowIso }
+                      : c,
+                  );
+                const allNextClaims: PavraMemoryClaim[] = matchingActiveClaim
+                  ? updatedExistingClaims
+                  : [
+                      {
+                        claimId: acceptedClaimId,
+                        kind: target.claimKind ?? "preference",
+                        salience: "high",
+                        confidence: 0.9,
+                        speaker: "user",
+                        text: cleanCandidateText.slice(0, 500),
+                        memoryLine: bullet,
+                        evidenceHandles:
+                          target.evidenceHandles.length > 0
+                            ? target.evidenceHandles
+                            : [{ sourceKind: "memory", observedAt: target.observedAt }],
+                        status: "active",
+                        ...(target.existingClaimId
+                          ? { supersedesClaimId: target.existingClaimId }
+                          : {}),
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      },
+                      ...updatedExistingClaims,
+                    ];
                 const boundedClaims = allNextClaims.slice(0, PAVRA_MEMORY_CLAIMS_MAX);
                 const rolledOffClaims = allNextClaims.slice(
                   PAVRA_MEMORY_CLAIMS_MAX,
@@ -1687,14 +1746,18 @@ export const make = Effect.gen(function* () {
                       : {}),
                     claimsStore: { ...claimsStore, claims: boundedClaims },
                     ...(rolledOffMeta.length > 0 ? { rolledOffClaimMeta: rolledOffMeta } : {}),
-                    conflictClaimRollback: {
-                      resolvedConflictId: target.conflictId,
-                      addedClaimId: acceptedClaimId,
-                      ...(target.existingClaimId
-                        ? { supersededClaimId: target.existingClaimId }
-                        : {}),
-                      ...(rolledOffClaims.length > 0 ? { rolledOffClaims } : {}),
-                    },
+                    ...(matchingActiveClaim === undefined
+                      ? {
+                          conflictClaimRollback: {
+                            resolvedConflictId: target.conflictId,
+                            addedClaimId: acceptedClaimId,
+                            ...(target.existingClaimId
+                              ? { supersededClaimId: target.existingClaimId }
+                              : {}),
+                            ...(rolledOffClaims.length > 0 ? { rolledOffClaims } : {}),
+                          },
+                        }
+                      : {}),
                     buildNextManifest: (m) => ({
                       ...m,
                       pendingConflicts: m.pendingConflicts.filter(
@@ -2666,7 +2729,11 @@ export const make = Effect.gen(function* () {
             const liveLookup = buildExclusionLookup(liveExclStore, chat.threadId);
             if (
               liveLookup.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
-              matchesExcludedContentHash(snippet.text, liveLookup.contentHashes) ||
+              matchesExcludedContentHash(
+                snippet.text,
+                liveLookup.contentHashes,
+                liveLookup.legacyContentHashes,
+              ) ||
               filterExcludedMemoryLines(snippet.text, liveLookup).removedCount > 0
             ) {
               return false;

@@ -451,11 +451,14 @@ export async function buildForgetPlan(input: {
     isPavraSideChat(threadId) && threadId !== binding.threadId ? "side" : "main";
 
   const workspace = await assistantWorkspaceStore(stateDir).read(binding);
+  if (scope === "main") {
+    await store.recoverPendingOnly(binding);
+  }
   const [manifest, claimsStore, diskMemory, shared] =
     scope === "side"
       ? [null, null, { content: "", revision: sha256Hex("") }, { sequence: 0, shared: [] }]
       : await Promise.all([
-          store.reconcileWithDisk(binding, nowIso),
+          store.readManifestOrDefault(binding.id),
           store.readClaims(binding.id),
           store.readDiskMemory(binding),
           sharedFile(stateDir, binding).read(),
@@ -1308,6 +1311,7 @@ export async function executeForgetSweep(input: {
           id: NodeCrypto.randomUUID(),
           scopeKey: exclusionScopeKey,
           contentHash: hash,
+          normalizedV2: true,
           createdAt: nowIso,
         });
       };

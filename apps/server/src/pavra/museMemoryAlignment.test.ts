@@ -56,6 +56,7 @@ import {
 import {
   filterExcludedMemoryLines,
   fingerprintMemoryContent,
+  sha256Hex,
   stableSavedExcerptRef,
 } from "./memoryRedaction.ts";
 import {
@@ -6735,6 +6736,646 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
               expect(afterExtSnap.value.activeVersionId).toBeNull();
             }
           }).pipe(Effect.provide(layer));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "Astra R14 Backend + R15 UI: private-note/quote exclusions, per-field & legacy editorial privacy, non-mutating Dreaming & read-only rollback, metadata-only first-save import, unpaired directional grounding, conflict dedup, post-commit cleanup & downgrade recovery",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-muse-r14-r15-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launched = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launched));
+          const store = memoryVersionStore(stateDir);
+          const nowIso = "2026-12-27T02:30:00.000Z";
+
+          // 1. Per-field & legacy editorial privacy (briefing.ts + feedBriefStore.ts)
+          const convStore = conversationFile(stateDir, launched, launched.threadId);
+          const baseConv = yield* Effect.promise(() => convStore.read());
+          const topicIds = [
+            { id: NodeCrypto.randomUUID(), query: "Jane has migraines" },
+            { id: NodeCrypto.randomUUID(), query: "Jane has a peanut allergy" },
+            { id: NodeCrypto.randomUUID(), query: "Jane has a pacemaker" },
+          ];
+          const newsItems = topicIds.map((t, i) => ({
+            id: sha256Hex(`news-r14-${i}`),
+            title: "Daily summary",
+            detail: "Weather report",
+            reason: "topic" as const,
+            source: {
+              kind: "news" as const,
+              topicId: t.id,
+              url: `https://news.google.com/rss/articles/test-${i}`,
+              publisher: "Example News",
+              publishedAt: nowIso,
+            },
+            updatedAt: nowIso,
+          }));
+          yield* Effect.promise(() =>
+            convStore.write({
+              ...baseConv,
+              topics: topicIds.map((t) => ({
+                id: t.id,
+                query: t.query,
+                enabled: true,
+                lastCheckedAt: null,
+                failed: false,
+              })),
+              feed: newsItems,
+              briefing: {
+                focus: "",
+                read: [],
+                feedback: [],
+                signals: [
+                  {
+                    itemId: sha256Hex("legacy-kidney"),
+                    kind: "irrelevant",
+                    sourceKind: "message",
+                    reason: "topic",
+                    terms: ["jane", "kidney"],
+                    updatedAt: nowIso,
+                  },
+                  {
+                    itemId: sha256Hex("legacy-mail-addr"),
+                    kind: "irrelevant",
+                    sourceKind: "message",
+                    reason: "topic",
+                    terms: ["send", "mail", "jane", "maple", "street"],
+                    updatedAt: nowIso,
+                  },
+                  {
+                    itemId: sha256Hex("legacy-deliver-addr"),
+                    kind: "irrelevant",
+                    sourceKind: "message",
+                    reason: "topic",
+                    terms: ["deliver", "jane", "maple", "street"],
+                    updatedAt: nowIso,
+                  },
+                  {
+                    itemId: sha256Hex("legacy-zh-addr"),
+                    kind: "irrelevant",
+                    sourceKind: "message",
+                    reason: "topic",
+                    terms: ["发货", "货到", "到青", "青松", "松路"],
+                    updatedAt: nowIso,
+                  },
+                  {
+                    itemId: sha256Hex("benign-coffee"),
+                    kind: "irrelevant",
+                    sourceKind: "message",
+                    reason: "topic",
+                    terms: ["每天", "买2袋", "咖啡豆"],
+                    updatedAt: nowIso,
+                  },
+                ],
+              },
+            }),
+          );
+          const { applyBriefChange } = yield* Effect.promise(() => import("./briefing.ts"));
+          const { buildFeedGuidanceBlock } = yield* Effect.promise(
+            () => import("./feedBriefStore.ts"),
+          );
+          for (const item of newsItems) {
+            const local = yield* Effect.promise(() => convStore.read());
+            const updated = applyBriefChange(
+              local,
+              local,
+              {
+                action: "briefFeedback",
+                itemId: item.id,
+                kind: "irrelevant",
+              },
+              nowIso,
+            );
+            expect(updated).not.toBeNull();
+            expect(updated).not.toBe("unchanged");
+            if (updated && updated !== "unchanged") {
+              expect(updated.briefing?.signals?.find((s) => s.itemId === item.id)?.terms).toEqual(
+                [],
+              );
+              yield* Effect.promise(() => convStore.write(updated));
+            }
+          }
+          const afterConv = yield* Effect.promise(() => convStore.read());
+          const guidance = buildFeedGuidanceBlock({ briefing: afterConv.briefing }) ?? "";
+          for (const forbidden of [
+            "migraines",
+            "allergy",
+            "pacemaker",
+            "kidney",
+            "maple",
+            "青松",
+          ]) {
+            expect(guidance.toLowerCase()).not.toContain(forbidden);
+          }
+          expect(guidance).toContain("咖啡豆");
+
+          // 2. Private-note legacy exclusion + claim.quote exclusion
+          const legacyExclHash = fingerprintMemoryContent("• Prefer jasmine tea");
+          yield* Effect.promise(() =>
+            store.writeExclusions({
+              version: 1,
+              bindingId: launched.id,
+              exclusions: [
+                {
+                  id: NodeCrypto.randomUUID(),
+                  scopeKey: `binding:${launched.id}`,
+                  contentHash: legacyExclHash,
+                  createdAt: nowIso,
+                },
+              ],
+            }),
+          );
+          const convBeforeNote = yield* Effect.promise(() => convStore.read());
+          yield* Effect.promise(() =>
+            convStore.write({
+              ...convBeforeNote,
+              notes: [
+                {
+                  id: sha256Hex("note-jasmine"),
+                  summary: "Prefer jasmine tea",
+                  source: {
+                    kind: "message",
+                    threadId: launched.threadId,
+                    messageId: "m-jasmine",
+                  },
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+          const { buildDreamingSnapshot, parseDreamCandidates, consolidateDreamCandidates } =
+            yield* Effect.promise(() => import("./memoryDreaming.ts"));
+          const dreamSnap = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir,
+              binding: launched,
+              mainThreadId: launched.threadId,
+              exchanges: [],
+              nowIso,
+            }),
+          );
+          expect(dreamSnap).toBeNull();
+          const { buildExclusionLookup, isClaimExcluded } = yield* Effect.promise(
+            () => import("./memoryVersioning.ts"),
+          );
+          const exclLookup = buildExclusionLookup(
+            yield* Effect.promise(() => store.readExclusions(launched.id)),
+            launched.threadId,
+          );
+          expect(
+            isClaimExcluded(
+              {
+                claimId: NodeCrypto.randomUUID(),
+                kind: "preference",
+                salience: "high",
+                confidence: 0.9,
+                speaker: "observed",
+                text: "Prefer tea",
+                quote: "Prefer jasmine tea",
+                evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                status: "active",
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              },
+              exclLookup,
+            ),
+          ).toBe(true);
+
+          // 3. Unpaired directional reversal & `early yesterday` boundary in Dreaming grounding
+          const runSnap = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir,
+              binding: launched,
+              mainThreadId: launched.threadId,
+              exchanges: [
+                {
+                  request: {
+                    threadId: launched.threadId,
+                    messageId: MessageId.make("m-dir-1"),
+                    text: "I ran to Berlin yesterday.",
+                    updatedAt: nowIso,
+                  },
+                  answer: {
+                    threadId: launched.threadId,
+                    messageId: MessageId.make("a-dir-1"),
+                    text: "Nice run!",
+                    updatedAt: nowIso,
+                  },
+                },
+                {
+                  request: {
+                    threadId: launched.threadId,
+                    messageId: MessageId.make("m-dir-2"),
+                    text: "I ran from Paris to Berlin early yesterday.",
+                    updatedAt: nowIso,
+                  },
+                  answer: {
+                    threadId: launched.threadId,
+                    messageId: MessageId.make("a-dir-2"),
+                    text: "Great trip!",
+                    updatedAt: nowIso,
+                  },
+                },
+              ],
+              nowIso,
+            }),
+          );
+          expect(runSnap).not.toBeNull();
+          const dirCandidates = parseDreamCandidates(runSnap!, [
+            {
+              index: runSnap!.signals[0]!.index,
+              headline: "fact|high|0.9|user",
+              note: "I ran from Berlin yesterday",
+              reason: "I ran to Berlin yesterday.",
+              idea: "",
+              update: "- I ran from Berlin yesterday",
+            },
+            {
+              index: runSnap!.signals[1]!.index,
+              headline: "fact|high|0.9|user",
+              note: "I ran to Paris early yesterday",
+              reason: "I ran from Paris to Berlin early yesterday.",
+              idea: "",
+              update: "- I ran to Paris early yesterday",
+            },
+          ]);
+          expect(dirCandidates).toHaveLength(2);
+          expect(dirCandidates.every((c) => c.requiresHumanReview === true)).toBe(true);
+
+          // Duplicate human-review proposals across signals deduped in consolidateDreamCandidates
+          const dupCandidates = parseDreamCandidates(runSnap!, [
+            {
+              index: runSnap!.signals[0]!.index,
+              headline: "fact|high|0.9|user",
+              note: "I ran from Berlin yesterday",
+              reason: "I ran to Berlin yesterday.",
+              idea: "",
+              update: "- I ran from Berlin yesterday",
+            },
+            {
+              index: runSnap!.signals[1]!.index,
+              headline: "fact|high|0.9|user",
+              note: "I ran from Berlin yesterday",
+              reason: "I ran from Paris to Berlin early yesterday.",
+              idea: "",
+              update: "• I ran from Berlin yesterday",
+            },
+          ]);
+          expect(dupCandidates).toHaveLength(2);
+          const dupPlan = consolidateDreamCandidates(runSnap!, dupCandidates, nowIso);
+          expect(dupPlan.conflicts).toHaveLength(1);
+
+          // 4. First-save import after metadata-only Dreaming + post-commit cleanup EBUSY + downgrade recovery
+          const metaDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-muse-r14-meta-" });
+          const metaHome = assistantHome(metaDir, "personal");
+          const metaBinding = { ...(yield* Effect.promise(metaHome.initialize)), launched: true };
+          yield* Effect.promise(() => metaHome.storeBinding(metaBinding));
+          const metaStore = memoryVersionStore(metaDir);
+          const metaMemPath = NodePath.join(metaHome.directory(metaBinding), "MEMORY.md");
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(metaMemPath, "- Original pre-dreaming line\n", { mode: 0o600 }),
+          );
+          const origDisk = yield* Effect.promise(() => metaStore.readDiskMemory(metaBinding));
+          // Metadata-only Dreaming tx creates manifest.json with versions: [] and currentRevision === origDisk.revision
+          yield* Effect.promise(() =>
+            metaStore.commitDreamingTransaction({
+              binding: metaBinding,
+              expectedBaseRevision: origDisk.revision,
+              nowIso,
+              buildNextManifest: (base) => ({
+                ...base,
+                dreaming: { ...base.dreaming, lastRunAt: nowIso },
+              }),
+            }),
+          );
+          const afterMetaManifest = yield* Effect.promise(() =>
+            metaStore.readManifestRaw(metaBinding.id),
+          );
+          expect(afterMetaManifest?.versions).toHaveLength(0);
+          // First manual save MUST still import "- Original pre-dreaming line" as version 1!
+          const afterMetaSave = yield* Effect.promise(() =>
+            metaStore.commitMemoryWrite({
+              binding: metaBinding,
+              baseRevision: origDisk.revision,
+              content: "- Original pre-dreaming line\n- Added by user",
+              actor: "user",
+              summary: "User save after metadata-only Dreaming",
+              nowIso,
+            }),
+          );
+          expect(afterMetaSave.conflict).toBe(false);
+          expect(afterMetaSave.manifest.versions).toHaveLength(2);
+          expect(afterMetaSave.manifest.versions[1]?.actor).toBe("import");
+
+          // Leftover post-commit pending-tx-v2 + staged/rollback files recover idempotently
+          const savedRev = afterMetaSave.revision;
+          const cleanupRes = yield* Effect.promise(() =>
+            metaStore.commitMemoryWrite({
+              binding: metaBinding,
+              baseRevision: savedRev,
+              content: "- Original pre-dreaming line\n- Added by user\n- Third line",
+              actor: "user",
+              summary: "Save with staged publish",
+              nowIso,
+            }),
+          );
+          expect(cleanupRes.conflict).toBe(false);
+          expect(cleanupRes.versionId).not.toBeNull();
+          const metaPaths = memoryStatePaths(metaDir, metaBinding.id);
+          const postSaveFiles = yield* Effect.promise(() => NodeFSP.readdir(metaPaths.dir));
+          expect(
+            postSaveFiles.some((f) => f.startsWith("staged-") || f.startsWith("rollback-")),
+          ).toBe(false);
+          // Re-plant a leftover pending-tx-v2.json pointing to the already-committed versionId
+          const committedRaw = yield* Effect.promise(() =>
+            NodeFSP.readFile(metaPaths.manifestFile, "utf8"),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              metaPaths.pendingTxV2File,
+              JSON.stringify({
+                version: 2,
+                txId: NodeCrypto.randomUUID(),
+                bindingId: metaBinding.id,
+                expectedBaseRevision: savedRev,
+                policy: "rollback_unless_committed",
+                manifestHash: sha256Hex(committedRaw),
+                nowIso,
+                memoryContent: cleanupRes.content,
+                versionId: cleanupRes.versionId,
+                manifest: JSON.parse(committedRaw),
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() => metaStore.recoverPendingOnly(metaBinding));
+          expect(yield* Effect.promise(() => metaStore.hasPendingTx(metaBinding.id))).toBe(false);
+
+          // Roll-forward reconstructs v2.16.0-pruned staged version file cleanly!
+          const preAutoDisk = yield* Effect.promise(() => metaStore.readDiskMemory(metaBinding));
+          let stagedVerId = "";
+          yield* Effect.promise(() =>
+            metaStore
+              .commitDreamingTransaction({
+                binding: metaBinding,
+                expectedBaseRevision: preAutoDisk.revision,
+                rollForwardOnCrash: true,
+                nowIso,
+                memoryUpdate: {
+                  content: `${preAutoDisk.content}\n- Auto dreamed bullet`,
+                  summary: "Auto dreaming",
+                  nowIso,
+                },
+                buildNextManifest: (b) => b,
+                simulateCrashAfterStage: async () => {
+                  const paths = memoryStatePaths(metaDir, metaBinding.id);
+                  const rawTx = JSON.parse(
+                    await NodeFSP.readFile(paths.pendingTxV2File, "utf8"),
+                  ) as { versionId?: string };
+                  stagedVerId = rawTx.versionId ?? "";
+                  throw new Error("simulated crash");
+                },
+              })
+              .catch(() => null),
+          );
+          expect(stagedVerId).not.toBe("");
+          // Simulate v2.16.0 pruning the staged version snapshot file during downgrade
+          yield* Effect.promise(() =>
+            NodeFSP.rm(memoryStatePaths(metaDir, metaBinding.id).versionFile(stagedVerId), {
+              force: true,
+            }),
+          );
+          yield* Effect.promise(() => metaStore.recoverPendingOnly(metaBinding));
+          const reconstructed = yield* Effect.promise(() =>
+            metaStore.readVersion(metaBinding.id, stagedVerId),
+          );
+          expect(reconstructed).not.toBeNull();
+          expect(reconstructed?.content).toContain("- Auto dreamed bullet");
+
+          // Spurious v2.16.0 import of a rejected write is stripped cleanly on v2.17 rollback recovery!
+          const preRejDisk = yield* Effect.promise(() => metaStore.readDiskMemory(metaBinding));
+          const preRejManifest = yield* Effect.promise(() =>
+            metaStore.readManifestOrDefault(metaBinding.id),
+          );
+          const rejTxId = NodeCrypto.randomUUID();
+          const rejVerId = NodeCrypto.randomUUID();
+          const rejectedContent = `${preRejDisk.content}\n- Rejected ENOSPC line`;
+          const rejectedRev = sha256Hex(rejectedContent);
+          const pathsMeta = memoryStatePaths(metaDir, metaBinding.id);
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(pathsMeta.rollbackFile(rejTxId, "memory"), preRejDisk.content, {
+              mode: 0o600,
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              pathsMeta.pendingTxV2File,
+              JSON.stringify({
+                version: 2,
+                txId: rejTxId,
+                bindingId: metaBinding.id,
+                expectedBaseRevision: preRejDisk.revision,
+                policy: "rollback_unless_committed",
+                nowIso,
+                memoryContent: rejectedContent,
+                versionId: rejVerId,
+                rollback: { memory: { state: "file", backupPart: "memory" } },
+                manifest: {
+                  ...preRejManifest,
+                  activeVersionId: rejVerId,
+                  currentRevision: rejectedRev,
+                },
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(metaMemPath, rejectedContent, { mode: 0o600 }),
+          );
+          const spuriousVerId = NodeCrypto.randomUUID();
+          const spuriousSummary = {
+            versionId: spuriousVerId,
+            revision: rejectedRev,
+            createdAt: nowIso,
+            actor: "import" as const,
+            summary: "Captured external MEMORY.md edit",
+            lineCount: 5,
+            charCount: rejectedContent.length,
+          };
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              pathsMeta.versionFile(spuriousVerId),
+              JSON.stringify({ ...spuriousSummary, content: rejectedContent }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() =>
+            metaStore.writeManifest({
+              ...preRejManifest,
+              activeVersionId: spuriousVerId,
+              currentRevision: rejectedRev,
+              versions: [spuriousSummary, ...preRejManifest.versions],
+            }),
+          );
+          // v2.17 recovery restores MEMORY.md AND strips the spurious v2.16.0 import version!
+          yield* Effect.promise(() => metaStore.recoverPendingOnly(metaBinding));
+          const restoredDisk = yield* Effect.promise(() => metaStore.readDiskMemory(metaBinding));
+          const restoredManifest = yield* Effect.promise(() =>
+            metaStore.readManifestOrDefault(metaBinding.id),
+          );
+          expect(restoredDisk.revision).toBe(preRejDisk.revision);
+          expect(restoredManifest.currentRevision).toBe(preRejDisk.revision);
+          expect(restoredManifest.activeVersionId).toBe(preRejManifest.activeVersionId);
+          expect(restoredManifest.versions.some((v) => v.versionId === spuriousVerId)).toBe(false);
+
+          // Rollback on read-only external MEMORY.md (secret/excluded line) is rejected non-destructively!
+          const beforeRoVersions = (yield* Effect.promise(() =>
+            metaStore.readManifestOrDefault(metaBinding.id),
+          )).versions;
+          const roDiskContent = "- Keep line\n- api_key=sk-ant-1234567890abcdef\n";
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(metaMemPath, roDiskContent, { mode: 0o600 }),
+          );
+          const roDisk = yield* Effect.promise(() => metaStore.readDiskMemory(metaBinding));
+          const roRollback = yield* Effect.promise(() =>
+            metaStore.rollbackMemoryVersion({
+              binding: metaBinding,
+              versionId: beforeRoVersions[0]!.versionId,
+              baseRevision: roDisk.revision,
+              nowIso,
+            }),
+          );
+          expect(roRollback.conflict).toBe(true);
+          expect(yield* Effect.promise(() => NodeFSP.readFile(metaMemPath, "utf8"))).toBe(
+            roDiskContent,
+          );
+
+          // 5. Equivalent accepted conflicts (`- Prefer green tea` & `• Prefer green tea`) produce 1 active claim
+          const dedupDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-muse-r14-dedup-" });
+          const dedupHome = assistantHome(dedupDir, "personal");
+          const dedupBinding = {
+            ...(yield* Effect.promise(dedupHome.initialize)),
+            launched: true,
+          };
+          yield* Effect.promise(() => dedupHome.storeBinding(dedupBinding));
+          const dedupStore = memoryVersionStore(dedupDir);
+          const dedupMemPath = NodePath.join(dedupHome.directory(dedupBinding), "MEMORY.md");
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(dedupMemPath, "- Existing baseline\n", { mode: 0o600 }),
+          );
+          const dedupDisk = yield* Effect.promise(() => dedupStore.readDiskMemory(dedupBinding));
+          const c1 = NodeCrypto.randomUUID();
+          const c2 = NodeCrypto.randomUUID();
+          const dedupBaseManifest = yield* Effect.promise(() =>
+            dedupStore.readManifestOrDefault(dedupBinding.id),
+          );
+          yield* Effect.promise(() =>
+            dedupStore.writeManifest({
+              ...dedupBaseManifest,
+              currentRevision: dedupDisk.revision,
+              pendingConflicts: [
+                {
+                  conflictId: c1,
+                  reason: "contradiction",
+                  createdAt: nowIso,
+                  baseRevision: dedupDisk.revision,
+                  currentText: "",
+                  candidateText: "- Prefer green tea",
+                  summary: "Proposal 1",
+                  observedAt: nowIso,
+                  evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                  claimKind: "preference",
+                  speaker: "user",
+                  sourceFingerprint: sha256Hex("fp-c1"),
+                },
+                {
+                  conflictId: c2,
+                  reason: "contradiction",
+                  createdAt: nowIso,
+                  baseRevision: dedupDisk.revision,
+                  currentText: "",
+                  candidateText: "• Prefer green tea",
+                  summary: "Proposal 2",
+                  observedAt: nowIso,
+                  evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                  claimKind: "preference",
+                  speaker: "user",
+                  sourceFingerprint: sha256Hex("fp-c2"),
+                },
+              ],
+            }),
+          );
+          const dedupSvcLayer = Layer.effect(
+            PavraMemoryService.PavraMemoryService,
+            PavraMemoryService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir: dedupDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(dedupBinding),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: dedupBinding,
+                    projectId: dedupBinding.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getTimelinePage: () =>
+                  Effect.succeed({ items: [], hasMore: false, hasEarlier: false }),
+                getThreadShell: () =>
+                  Effect.succeed({
+                    id: dedupBinding.threadId,
+                    archivedAt: null,
+                    deletedAt: null,
+                    activeRunId: null,
+                    latestRunCompletedAt: null,
+                    latestUserMessageAt: null,
+                  }),
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () => Effect.succeed(null),
+              } as unknown as JournalWriter.JournalWriter["Service"]),
+            ),
+          );
+          yield* Effect.gen(function* () {
+            const memSvc = yield* PavraMemoryService.PavraMemoryService;
+            yield* memSvc.command({
+              action: "resolveConflict",
+              threadId: dedupBinding.threadId,
+              conflictId: c1,
+              decision: "accept_candidate",
+            });
+            yield* memSvc.command({
+              action: "resolveConflict",
+              threadId: dedupBinding.threadId,
+              conflictId: c2,
+              decision: "accept_candidate",
+            });
+            const finalClaims = yield* Effect.promise(() => dedupStore.readClaims(dedupBinding.id));
+            const activeGreenTea = finalClaims.claims.filter(
+              (c) => c.status === "active" && c.text.toLowerCase().includes("green tea"),
+            );
+            expect(activeGreenTea).toHaveLength(1);
+            const memAfter = yield* Effect.promise(() => NodeFSP.readFile(dedupMemPath, "utf8"));
+            expect(memAfter.match(/green tea/giu)).toHaveLength(1);
+          }).pipe(Effect.provide(dedupSvcLayer));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

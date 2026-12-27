@@ -148,9 +148,10 @@ export function buildFeedGuidanceBlock(input: {
     }
     return acc;
   };
-  const LEGACY_TOKENIZED_ADDRESS_RE = /(?:寄给|寄到|送到|快递到|收货|住址|号楼|单元|门牌|栋楼)/u;
+  const LEGACY_TOKENIZED_ADDRESS_RE =
+    /(?:寄给|寄到|送到|快递到|发货到|发货给|收货|住址|号楼|单元|门牌|栋楼)|(?:发货|寄件|快递|配送|送货).{0,16}(?:路|街|大道|巷|弄|胡同|号|楼|室|小区|花园|大厦|公寓|新村)/u;
   const LEGACY_TOKENIZED_EN_ADDRESS_RE =
-    /\b(?:lives?|resides?|address|home|mailing|shipping)\b.*\b(?:street|st|avenue|ave|road|rd|lane|ln|drive|dr|boulevard|blvd|court|ct|way|place|pl|terrace|ter|parkway|pkwy|circle|cir|apt|apartment|suite|unit)\b|\b(?:street|avenue|road|lane|drive|boulevard|court|terrace|parkway|apt|apartment)\b.*\b(?:lives?|resides?|address)\b/iu;
+    /\b(?:lives?|resides?|address|home|mailing|shipping|send|mail|deliver|delivery|ship|parcel|package)\b.*\b(?:street|st|avenue|ave|road|rd|lane|ln|drive|dr|boulevard|blvd|court|ct|way|place|pl|terrace|ter|parkway|pkwy|circle|cir|apt|apartment|suite|unit)\b|\b(?:street|avenue|road|lane|drive|boulevard|court|terrace|parkway|apt|apartment)\b.*\b(?:lives?|resides?|address|send|mail|deliver|delivery|ship|parcel|package)\b/iu;
   const SENSITIVE_TERM_PAIRS: readonly (readonly [string, string])[] = [
     ["multiple", "sclerosis"],
     ["cystic", "fibrosis"],
@@ -177,9 +178,20 @@ export function buildFeedGuidanceBlock(input: {
     const joined = signal.terms.join(" ");
     const stitchedHan = reconstructOverlappingHan(signal.terms);
     const termSet = new Set(signal.terms.map((t) => t.trim().toLowerCase()).filter(Boolean));
+    const hasStopwordStrippedMedicalTerm =
+      ((termSet.has("kidney") || termSet.has("renal")) &&
+        !termSet.has("bean") &&
+        !termSet.has("beans") &&
+        !termSet.has("recipe") &&
+        !termSet.has("recipes")) ||
+      termSet.has("cardiac") ||
+      termSet.has("pulmonary") ||
+      termSet.has("hepatic") ||
+      termSet.has("coronary");
     if (
       isSensitivePersonalClause(joined) ||
       LEGACY_TOKENIZED_EN_ADDRESS_RE.test(joined) ||
+      hasStopwordStrippedMedicalTerm ||
       SENSITIVE_TERM_PAIRS.some(([a, b]) => termSet.has(a) && termSet.has(b)) ||
       (stitchedHan.length > 0 &&
         (isSensitivePersonalClause(stitchedHan) ||

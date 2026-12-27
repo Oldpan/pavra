@@ -220,7 +220,7 @@ export function formatCanonicalMemoryBullet(text: string): string {
 }
 
 export function sha256Hex(value: string): string {
-  return NodeCrypto.createHash("sha256").update(value, "utf8").digest("hex");
+  return NodeCrypto.hash("sha256", value, "hex");
 }
 
 /** Opaque SHA-256 fingerprint of normalized memory text; never stores forgotten plaintext. */
@@ -238,24 +238,72 @@ export function fingerprintMemoryContentCandidates(text: string): readonly strin
   return bulletCore === legacy ? [legacy] : [legacy, bulletCore];
 }
 
+const legacyHashMatchCache = new WeakMap<ReadonlySet<string>, Map<string, boolean>>();
+const legacyHashByKeyCache = new Map<string, Map<string, boolean>>();
+const MAX_LEGACY_SET_CACHES = 16;
+const MAX_LEGACY_CACHE_ENTRIES = 4_096;
+
+function getLegacyMatchCache(legacySet: ReadonlySet<string>): Map<string, boolean> {
+  const existing = legacyHashMatchCache.get(legacySet);
+  if (existing) return existing;
+  let cache: Map<string, boolean> | undefined;
+  if (legacySet.size <= 64) {
+    const key = Array.from(legacySet).sort().join(",");
+    cache = legacyHashByKeyCache.get(key);
+    if (!cache) {
+      if (legacyHashByKeyCache.size >= MAX_LEGACY_SET_CACHES) {
+        const oldestKey = legacyHashByKeyCache.keys().next().value;
+        if (oldestKey !== undefined) legacyHashByKeyCache.delete(oldestKey);
+      }
+      cache = new Map<string, boolean>();
+      legacyHashByKeyCache.set(key, cache);
+    }
+  } else {
+    cache = new Map<string, boolean>();
+  }
+  legacyHashMatchCache.set(legacySet, cache);
+  return cache;
+}
+
 /**
- * Checks whether `text` matches any persisted exclusion hash, including legacy v2.16.0 hashes
- * recorded for `• <text>` or `<n>) <text>` lines when the candidate arrives without that marker.
+ * Checks whether `text` matches any persisted exclusion hash, expanding legacy v2.16.0
+ * `• <text>` / `0)..200) <text>` hashes only against un-normalized legacy entries with caching.
  */
 export function matchesExcludedContentHash(
   text: string,
   contentHashes: ReadonlySet<string>,
+  legacyContentHashes?: ReadonlySet<string>,
 ): boolean {
   if (contentHashes.size === 0) return false;
-  if (contentHashes.has(fingerprintMemoryContent(text))) return true;
+  const legacyNorm = normalizeMemoryMatchText(text);
+  if (legacyNorm && contentHashes.has(sha256Hex("pavra-memory-content:" + legacyNorm))) {
+    return true;
+  }
   const core = normalizeMemoryBulletKey(text);
   if (!core) return false;
-  if (contentHashes.has(sha256Hex("pavra-memory-content:" + core))) return true;
-  if (contentHashes.has(sha256Hex("pavra-memory-content:• " + core))) return true;
-  for (let n = 0; n <= 200; n += 1) {
-    if (contentHashes.has(sha256Hex(`pavra-memory-content:${n}) ${core}`))) return true;
+  if (core !== legacyNorm && contentHashes.has(sha256Hex("pavra-memory-content:" + core))) {
+    return true;
   }
-  return false;
+  const legacySet = legacyContentHashes ?? contentHashes;
+  if (legacySet.size === 0) return false;
+  const cache = getLegacyMatchCache(legacySet);
+  const cached = cache.get(core);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let matched = legacySet.has(sha256Hex("pavra-memory-content:• " + core));
+  if (!matched) {
+    for (let n = 0; n <= 200; n += 1) {
+      if (legacySet.has(sha256Hex(`pavra-memory-content:${n}) ${core}`))) {
+        matched = true;
+        break;
+      }
+    }
+  }
+  if (cache.size < MAX_LEGACY_CACHE_ENTRIES) {
+    cache.set(core, matched);
+  }
+  return matched;
 }
 
 export function stableSavedExcerptRef(
@@ -295,6 +343,7 @@ export function fingerprintSourceHandle(rawHandle: string): string {
 
 export interface ExclusionLookup {
   readonly contentHashes: ReadonlySet<string>;
+  readonly legacyContentHashes?: ReadonlySet<string>;
   readonly sourceHandleHashes: ReadonlySet<string>;
 }
 
@@ -330,20 +379,34 @@ export function filterExcludedMemoryLines(
     if (trimmed.length === 0) continue;
     let excluded = false;
     if (exclusions.contentHashes.size > 0) {
-      const withoutComment = trimmed.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
+      const withoutComment = trimmed.includes("<!--")
+        ? trimmed.replace(/\s*<!--[^>]*-->\s*$/u, "").trim()
+        : trimmed;
       const strippedBullet = withoutComment.replace(/^(?:[-*+•]\s+|\d+[.)]\s+)/u, "").trim();
-      const reflectionBody = strippedBullet.replace(/^\([^)]+\)\s+/u, "").trim();
-      const dailyBody = strippedBullet.replace(/^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u, "").trim();
-      const dailyCores = extractDailyCoreCandidates(dailyBody);
-      for (const cand of [
-        trimmed,
-        withoutComment,
-        strippedBullet,
-        reflectionBody,
-        dailyBody,
-        ...dailyCores,
-      ]) {
-        if (cand.length > 0 && matchesExcludedContentHash(cand, exclusions.contentHashes)) {
+      const reflectionBody = strippedBullet.startsWith("(")
+        ? strippedBullet.replace(/^\([^)]+\)\s+/u, "").trim()
+        : strippedBullet;
+      const dailyBody = strippedBullet.startsWith("[")
+        ? strippedBullet.replace(/^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u, "").trim()
+        : strippedBullet;
+      const dailyCores = dailyBody.endsWith('"') ? extractDailyCoreCandidates(dailyBody) : [];
+      const candidates =
+        dailyCores.length > 0
+          ? [trimmed, withoutComment, strippedBullet, reflectionBody, dailyBody, ...dailyCores]
+          : [trimmed, withoutComment, strippedBullet, reflectionBody, dailyBody];
+      let lastRaw = "";
+      const seenKeys = new Set<string>();
+      for (const cand of candidates) {
+        if (!cand || cand === lastRaw) continue;
+        lastRaw = cand;
+        const legacyKey = normalizeMemoryMatchText(cand);
+        const coreKey = normalizeMemoryBulletKey(cand);
+        const dedupeKey = `${legacyKey}\0${coreKey}`;
+        if (seenKeys.has(dedupeKey)) continue;
+        seenKeys.add(dedupeKey);
+        if (
+          matchesExcludedContentHash(cand, exclusions.contentHashes, exclusions.legacyContentHashes)
+        ) {
           excluded = true;
           break;
         }

@@ -228,11 +228,27 @@ export async function buildDreamingSnapshot(input: {
       const sanitizedAssistant = stripSensitiveInput(pair.answer.text);
       if (!sanitizedUser || sanitizedUser.length < 4) continue;
       if (
-        exclusions.contentHashes.has(fingerprintMemoryContent(pair.request.text)) ||
-        exclusions.contentHashes.has(fingerprintMemoryContent(sanitizedUser)) ||
-        exclusions.contentHashes.has(fingerprintMemoryContent(pair.answer.text)) ||
+        matchesExcludedContentHash(
+          pair.request.text,
+          exclusions.contentHashes,
+          exclusions.legacyContentHashes,
+        ) ||
+        matchesExcludedContentHash(
+          sanitizedUser,
+          exclusions.contentHashes,
+          exclusions.legacyContentHashes,
+        ) ||
+        matchesExcludedContentHash(
+          pair.answer.text,
+          exclusions.contentHashes,
+          exclusions.legacyContentHashes,
+        ) ||
         (sanitizedAssistant &&
-          exclusions.contentHashes.has(fingerprintMemoryContent(sanitizedAssistant))) ||
+          matchesExcludedContentHash(
+            sanitizedAssistant,
+            exclusions.contentHashes,
+            exclusions.legacyContentHashes,
+          )) ||
         filterExcludedMemoryLines(pair.request.text, exclusions).removedCount > 0 ||
         filterExcludedMemoryLines(pair.answer.text, exclusions).removedCount > 0
       ) {
@@ -274,7 +290,23 @@ export async function buildDreamingSnapshot(input: {
       if (exclusions.sourceHandleHashes.has(originHash)) continue;
     }
     const sanitized = stripSensitiveInput(note.summary);
-    if (!sanitized || exclusions.contentHashes.has(fingerprintMemoryContent(sanitized))) continue;
+    if (
+      !sanitized ||
+      matchesExcludedContentHash(
+        note.summary,
+        exclusions.contentHashes,
+        exclusions.legacyContentHashes,
+      ) ||
+      matchesExcludedContentHash(
+        sanitized,
+        exclusions.contentHashes,
+        exclusions.legacyContentHashes,
+      ) ||
+      filterExcludedMemoryLines(note.summary, exclusions).removedCount > 0 ||
+      filterExcludedMemoryLines(sanitized, exclusions).removedCount > 0
+    ) {
+      continue;
+    }
     rawSignals.push({
       signalId,
       seqMs,
@@ -647,7 +679,7 @@ const COMPARATIVE_PREF_RE =
 const SIMPLE_PREF_RE =
   /\b(?:prefer|prefers|preferred|choose|chooses|chose|favor|favors|favored|like|likes)\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,36}?)(?=$|[.,;!?]|\s+(?:over|to|rather\s+than|instead\s+of|more\s+than|and|but|while|for|in|on|at|every|during|when)\b)/giu;
 const DIRECTION_TAIL_BOUNDARY =
-  "(?:and|but|yesterday|today|tomorrow|tonight|now|recently|earlier|later|again|already|once|twice|daily|weekly|monthly|ago|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|night|next|this|last|on|in|at|for|with|by|during|before|after|since|until|every|(?:\\d+|one|two|three|four|five|six|seven|eight|nine|ten|a|an|several|few|many|couple)\\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?))";
+  "(?:and|but|early|late|just|around|about|roughly|nearly|almost|shortly|right|yesterday|today|tomorrow|tonight|now|recently|earlier|later|again|already|once|twice|daily|weekly|monthly|ago|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|night|next|this|last|on|in|at|for|with|by|during|before|after|since|until|every|(?:\\d+|one|two|three|four|five|six|seven|eight|nine|ten|a|an|several|few|many|couple)\\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?))";
 const FROM_TO_DIRECTION_RE = new RegExp(
   `\\bfrom\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s-]{0,24}?)\\s+to\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s-]{0,24}?)(?=$|[.,;!?]|\\s+${DIRECTION_TAIL_BOUNDARY}\\b)`,
   "giu",
@@ -755,29 +787,46 @@ function simplePrefsRespectComparativeSource(
   return true;
 }
 
+function extractSingleDirections(text: string, regex: RegExp): readonly Set<string>[] {
+  const out: Set<string>[] = [];
+  for (const match of text.matchAll(regex)) {
+    const toks = tokenSet(match[1] ?? "");
+    if (toks.size > 0) out.push(toks);
+  }
+  return out;
+}
+
 function simpleMovesRespectDirectionSource(
   claimText: string,
   sourceMoves: readonly { readonly left: Set<string>; readonly right: Set<string> }[],
+  effectiveSource: string,
 ): boolean {
-  if (sourceMoves.length === 0) return true;
-  for (const match of claimText.matchAll(SIMPLE_TO_DEST_RE)) {
-    const destTokens = tokenSet(match[1] ?? "");
-    if (destTokens.size === 0) continue;
-    const onlyOrigin = sourceMoves.some(
+  const sourceSimpleTo = extractSingleDirections(effectiveSource, SIMPLE_TO_DEST_RE);
+  const sourceSimpleFrom = extractSingleDirections(effectiveSource, SIMPLE_FROM_ORIGIN_RE);
+  const claimSimpleTo = extractSingleDirections(claimText, SIMPLE_TO_DEST_RE);
+  const claimSimpleFrom = extractSingleDirections(claimText, SIMPLE_FROM_ORIGIN_RE);
+  for (const destTokens of claimSimpleTo) {
+    const onlyOriginPaired = sourceMoves.some(
       (sm) =>
         setSupportedByStemmed(destTokens, sm.left) && !setSupportedByStemmed(destTokens, sm.right),
     );
-    if (onlyOrigin) return false;
+    const onlyOriginUnpaired =
+      sourceSimpleFrom.some((sf) => setSupportedByStemmed(destTokens, sf)) &&
+      !sourceSimpleTo.some((st) => setSupportedByStemmed(destTokens, st)) &&
+      !sourceMoves.some((sm) => setSupportedByStemmed(destTokens, sm.right));
+    if (onlyOriginPaired || onlyOriginUnpaired) return false;
   }
-  for (const match of claimText.matchAll(SIMPLE_FROM_ORIGIN_RE)) {
-    const originTokens = tokenSet(match[1] ?? "");
-    if (originTokens.size === 0) continue;
-    const onlyDest = sourceMoves.some(
+  for (const originTokens of claimSimpleFrom) {
+    const onlyDestPaired = sourceMoves.some(
       (sm) =>
         setSupportedByStemmed(originTokens, sm.right) &&
         !setSupportedByStemmed(originTokens, sm.left),
     );
-    if (onlyDest) return false;
+    const onlyDestUnpaired =
+      sourceSimpleTo.some((st) => setSupportedByStemmed(originTokens, st)) &&
+      !sourceSimpleFrom.some((sf) => setSupportedByStemmed(originTokens, sf)) &&
+      !sourceMoves.some((sm) => setSupportedByStemmed(originTokens, sm.left));
+    if (onlyDestPaired || onlyDestUnpaired) return false;
   }
   return true;
 }
@@ -851,8 +900,8 @@ function overlapsSource(
     const claimMoves = extractDirectedMovePairs(claimText);
     if (claimMoves.length > 0) {
       if (!directedPairsSupported(claimMoves, sourceMoves)) return false;
-    } else if (sourceMoves.length > 0) {
-      if (!simpleMovesRespectDirectionSource(claimText, sourceMoves)) return false;
+    } else if (!simpleMovesRespectDirectionSource(claimText, sourceMoves, effectiveSource)) {
+      return false;
     }
     if (!numericClausesSupported(claimText, effectiveSource)) return false;
   }
@@ -952,7 +1001,16 @@ export function parseDreamCandidates(
     const normQuote = rawQuote ? normalizeMemoryMatchText(rawQuote) : "";
     const quoteInUser = Boolean(normQuote && normUser.includes(normQuote));
     const quoteInAssistant = Boolean(normQuote && normAssistant.includes(normQuote));
-    const verifiedQuote = quoteInUser || quoteInAssistant ? rawQuote : undefined;
+    const quoteExcluded =
+      rawQuote !== undefined &&
+      (matchesExcludedContentHash(
+        rawQuote,
+        snapshot.exclusions.contentHashes,
+        snapshot.exclusions.legacyContentHashes,
+      ) ||
+        filterExcludedMemoryLines(rawQuote, snapshot.exclusions).removedCount > 0);
+    const verifiedQuote =
+      !quoteExcluded && (quoteInUser || quoteInAssistant) ? rawQuote : undefined;
     // Always verify the claim text itself overlaps the source text (a verbatim unrelated quote
     // in `reason` must NEVER ground a hallucinated `note`!).
     const isPersonalDurableKind =
@@ -1090,9 +1148,23 @@ export function consolidateDreamCandidates(
     .filter(Boolean);
   const existingMemoryKeys = new Set(existingMemoryLines.map(normalizeMemoryBulletKey));
 
+  const seenConflictKeys = new Set<string>();
   for (const candidate of candidates) {
     if (snapshot.rejectedFingerprints.has(candidate.sourceFingerprint)) continue;
-    if (matchesExcludedContentHash(candidate.text, snapshot.exclusions.contentHashes)) {
+    if (
+      matchesExcludedContentHash(
+        candidate.text,
+        snapshot.exclusions.contentHashes,
+        snapshot.exclusions.legacyContentHashes,
+      ) ||
+      (candidate.quote !== undefined &&
+        (matchesExcludedContentHash(
+          candidate.quote,
+          snapshot.exclusions.contentHashes,
+          snapshot.exclusions.legacyContentHashes,
+        ) ||
+          filterExcludedMemoryLines(candidate.quote, snapshot.exclusions).removedCount > 0))
+    ) {
       continue;
     }
     if (
@@ -1106,13 +1178,17 @@ export function consolidateDreamCandidates(
     // Strict server-side gate: behavioral, identity, permission, tool, or authority proposals
     // are NEVER auto-committed into MEMORY.md or active claims — route to human conflict review.
     if (candidate.requiresHumanReview) {
+      const candidateText = candidate.memoryLine ?? candidate.text;
+      const conflictKey = normalizeMemoryBulletKey(candidateText);
+      if (conflictKey && seenConflictKeys.has(conflictKey)) continue;
+      if (conflictKey) seenConflictKeys.add(conflictKey);
       conflicts.push({
         conflictId: NodeCrypto.randomUUID(),
         reason: "contradiction",
         createdAt: nowIso,
         baseRevision: snapshot.baseRevision,
         currentText: "",
-        candidateText: candidate.memoryLine ?? candidate.text,
+        candidateText,
         summary: "Proposed behavior or permission rule requires your review",
         observedAt: candidate.evidenceHandle.observedAt,
         evidenceHandles: [candidate.evidenceHandle],
@@ -1209,6 +1285,9 @@ export function consolidateDreamCandidates(
         existingByNorm.set(norm, created);
       } else {
         // Contradicts an existing user preference/claim -> queue conflict for human decision!
+        const conflictKey = normalizeMemoryBulletKey(candidate.text);
+        if (conflictKey && seenConflictKeys.has(conflictKey)) continue;
+        if (conflictKey) seenConflictKeys.add(conflictKey);
         conflicts.push({
           conflictId: NodeCrypto.randomUUID(),
           reason: "contradiction",
@@ -1237,6 +1316,9 @@ export function consolidateDreamCandidates(
             )
           : undefined;
       if (conflictingMemoryLine) {
+        const conflictKey = normalizeMemoryBulletKey(candidate.memoryLine!);
+        if (conflictKey && seenConflictKeys.has(conflictKey)) continue;
+        if (conflictKey) seenConflictKeys.add(conflictKey);
         conflicts.push({
           conflictId: NodeCrypto.randomUUID(),
           reason: "contradiction",
@@ -1256,7 +1338,11 @@ export function consolidateDreamCandidates(
 
       const formattedMemoryLine =
         candidate.memoryLine &&
-        !matchesExcludedContentHash(candidate.memoryLine, snapshot.exclusions.contentHashes)
+        !matchesExcludedContentHash(
+          candidate.memoryLine,
+          snapshot.exclusions.contentHashes,
+          snapshot.exclusions.legacyContentHashes,
+        )
           ? formatCanonicalMemoryBullet(candidate.memoryLine)
           : undefined;
       const created: PavraMemoryClaim = {
@@ -1282,7 +1368,11 @@ export function consolidateDreamCandidates(
 
     if (
       candidate.memoryLine &&
-      !matchesExcludedContentHash(candidate.memoryLine, snapshot.exclusions.contentHashes)
+      !matchesExcludedContentHash(
+        candidate.memoryLine,
+        snapshot.exclusions.contentHashes,
+        snapshot.exclusions.legacyContentHashes,
+      )
     ) {
       const formatted = formatCanonicalMemoryBullet(candidate.memoryLine);
       const bulletKey = normalizeMemoryBulletKey(formatted);

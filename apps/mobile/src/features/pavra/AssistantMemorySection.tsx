@@ -328,6 +328,12 @@ function AuthorizedMobileMemorySection({
     conflict: PavraMemoryConflict,
     decision: "keep_current" | "accept_candidate" | "dismiss",
   ) => {
+    if (
+      decision === "accept_candidate" &&
+      (snapshot?.contentTruncated === true || snapshot?.contentReadOnly === true)
+    ) {
+      return;
+    }
     await send({
       action: "resolveConflict",
       threadId: session.threadRef.threadId,
@@ -366,7 +372,9 @@ function AuthorizedMobileMemorySection({
   };
 
   const confirmRollback = (versionId: string) => {
-    if (!snapshot) return;
+    if (!snapshot || snapshot.contentTruncated === true || snapshot.contentReadOnly === true) {
+      return;
+    }
     void Dialog.confirm({
       title: copy.rollbackConfirmTitle,
       message: copy.rollbackConfirmHint,
@@ -536,6 +544,21 @@ function AuthorizedMobileMemorySection({
                       <Text className="font-t3-semibold text-xs text-warning-foreground">
                         {copy.conflictsTitle} ({snapshot.conflicts.length})
                       </Text>
+                      {snapshot.contentTruncated || snapshot.contentReadOnly ? (
+                        <View
+                          className="rounded-xl border p-2.5"
+                          style={{
+                            backgroundColor: theme.controlFill,
+                            borderColor: theme.controlBorder,
+                          }}
+                        >
+                          <Text className="text-xs text-warning-foreground">
+                            {snapshot.contentTruncated
+                              ? pcopy.identityTruncatedReadOnly
+                              : pcopy.identityFilteredReadOnly}
+                          </Text>
+                        </View>
+                      ) : null}
                       {snapshot.conflicts.map((conflict) => (
                         <View
                           key={conflict.conflictId}
@@ -565,7 +588,11 @@ function AuthorizedMobileMemorySection({
                             <Button
                               tone="primary"
                               size="compact"
-                              disabled={busy || snapshot.contentTruncated === true}
+                              disabled={
+                                busy ||
+                                snapshot.contentTruncated === true ||
+                                snapshot.contentReadOnly === true
+                              }
                               label={copy.acceptCandidate}
                               onPress={() =>
                                 void handleResolveConflict(conflict, "accept_candidate")
@@ -692,10 +719,25 @@ function AuthorizedMobileMemorySection({
                   </Pressable>
                   {versionsOpen ? (
                     <View className="gap-2.5 pb-2">
+                      {snapshot.contentTruncated || snapshot.contentReadOnly ? (
+                        <View
+                          className="rounded-xl border p-2.5"
+                          style={{
+                            backgroundColor: theme.controlFill,
+                            borderColor: theme.controlBorder,
+                          }}
+                        >
+                          <Text className="text-xs text-warning-foreground">
+                            {snapshot.contentTruncated
+                              ? pcopy.identityTruncatedReadOnly
+                              : pcopy.identityFilteredReadOnly}
+                          </Text>
+                        </View>
+                      ) : null}
                       {snapshot.versions.length === 0 ? (
                         <Text className="text-xs text-foreground-muted">{copy.noVersions}</Text>
                       ) : (
-                        snapshot.versions.map((ver, idx) => (
+                        snapshot.versions.map((ver) => (
                           <View
                             key={ver.versionId}
                             className="gap-1 border-t pt-2 first:border-t-0 first:pt-0"
@@ -722,11 +764,15 @@ function AuthorizedMobileMemorySection({
                                   })
                                 }
                               />
-                              {idx > 0 ? (
+                              {ver.versionId !== snapshot.activeVersionId ? (
                                 <Button
                                   tone="secondary"
                                   size="compact"
-                                  disabled={busy}
+                                  disabled={
+                                    busy ||
+                                    snapshot.contentTruncated === true ||
+                                    snapshot.contentReadOnly === true
+                                  }
                                   label={copy.rollbackAction}
                                   onPress={() => confirmRollback(ver.versionId)}
                                 />
@@ -1121,6 +1167,18 @@ function AuthorizedMobileMemorySection({
         >
           <SheetScrollView className="px-4 pb-6">
             <View className="gap-3">
+              {snapshot && (snapshot.contentTruncated || snapshot.contentReadOnly) ? (
+                <View
+                  className="rounded-xl border p-3"
+                  style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+                >
+                  <Text className="text-xs text-warning-foreground">
+                    {snapshot.contentTruncated
+                      ? pcopy.identityTruncatedReadOnly
+                      : pcopy.identityFilteredReadOnly}
+                  </Text>
+                </View>
+              ) : null}
               <Text className="text-xs text-foreground-muted">{versionPreview.summary}</Text>
               <Text className="text-sm leading-relaxed">
                 {versionPreview.content || gt`Empty memory`}
@@ -1128,7 +1186,9 @@ function AuthorizedMobileMemorySection({
               {snapshot && versionPreview.versionId !== snapshot.activeVersionId ? (
                 <Button
                   tone="primary"
-                  disabled={busy}
+                  disabled={
+                    busy || snapshot.contentTruncated === true || snapshot.contentReadOnly === true
+                  }
                   label={copy.rollbackAction}
                   onPress={() => confirmRollback(versionPreview.versionId)}
                 />

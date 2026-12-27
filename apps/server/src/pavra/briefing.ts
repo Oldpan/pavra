@@ -278,9 +278,15 @@ export function applyBriefChange(
       const rawSignal = isNegativeSignal
         ? buildBriefSignal(item, change.kind, now, topicQuery)
         : null;
+      const signalSources = [
+        item.title,
+        item.detail,
+        topicQuery ?? "",
+        [item.title, item.detail, topicQuery ?? ""].join(" "),
+      ];
       const safeSignal =
         rawSignal &&
-        isSensitivePersonalClause([item.title, item.detail, topicQuery ?? ""].join(" "))
+        signalSources.some((part) => part.trim().length > 0 && isSensitivePersonalClause(part))
           ? { ...rawSignal, terms: [] }
           : rawSignal;
       const nextSignals = safeSignal

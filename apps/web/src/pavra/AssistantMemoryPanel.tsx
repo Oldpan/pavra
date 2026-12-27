@@ -249,6 +249,12 @@ function AuthorizedMemoryPanel({
     decision: "keep_current" | "accept_candidate" | "dismiss",
   ) => {
     if (!isMainChat) return;
+    if (
+      decision === "accept_candidate" &&
+      (snapshot?.contentTruncated === true || snapshot?.contentReadOnly === true)
+    ) {
+      return;
+    }
     await send({
       action: "resolveConflict",
       threadId: session.threadRef.threadId,
@@ -297,7 +303,14 @@ function AuthorizedMemoryPanel({
   };
 
   const handleConfirmRollback = async () => {
-    if (!snapshot || !rollbackTarget) return;
+    if (
+      !snapshot ||
+      !rollbackTarget ||
+      snapshot.contentTruncated === true ||
+      snapshot.contentReadOnly === true
+    ) {
+      return;
+    }
     const res = await send({
       action: "rollback",
       threadId: session.threadRef.threadId,
@@ -644,6 +657,16 @@ function AuthorizedMemoryPanel({
                         {copy.conflictsTitle} ({snapshot.conflicts.length})
                       </div>
                       <p className="mt-0.5 text-xs text-muted-foreground">{copy.conflictsHint}</p>
+                      {(snapshot.contentTruncated || snapshot.contentReadOnly) && (
+                        <div
+                          role="status"
+                          className="mt-2 rounded-lg border border-warning/35 bg-warning/8 px-2.5 py-1.5 text-xs text-warning-foreground"
+                        >
+                          {snapshot.contentTruncated
+                            ? pcopy.identityTruncatedReadOnly
+                            : pcopy.identityFilteredReadOnly}
+                        </div>
+                      )}
                       <ul className="mt-2 m-0 flex list-none flex-col gap-2 p-0">
                         {snapshot.conflicts.map((conflict) => (
                           <li
@@ -697,7 +720,11 @@ function AuthorizedMemoryPanel({
                               </Button>
                               <Button
                                 size="xs"
-                                disabled={busy || snapshot.contentTruncated === true}
+                                disabled={
+                                  busy ||
+                                  snapshot.contentTruncated === true ||
+                                  snapshot.contentReadOnly === true
+                                }
                                 onClick={() =>
                                   void handleResolveConflict(conflict, "accept_candidate")
                                 }
@@ -854,15 +881,32 @@ function AuthorizedMemoryPanel({
                   </button>
                   {versionsOpen && (
                     <div className="px-1.5 pt-1 pb-2">
+                      {(snapshot.contentTruncated || snapshot.contentReadOnly) && (
+                        <div
+                          role="status"
+                          className="mb-2 rounded-lg border border-warning/35 bg-warning/8 px-2.5 py-1.5 text-xs text-warning-foreground"
+                        >
+                          {snapshot.contentTruncated
+                            ? pcopy.identityTruncatedReadOnly
+                            : pcopy.identityFilteredReadOnly}
+                        </div>
+                      )}
                       {snapshot.versions.length === 0 ? (
                         <p className="text-xs text-muted-foreground">{copy.noVersions}</p>
                       ) : (
                         <ul className="m-0 list-none divide-y divide-border/60 p-0">
-                          {snapshot.versions.map((ver, idx) => (
+                          {snapshot.versions.map((ver) => (
                             <li key={ver.versionId} className="py-2 first:pt-0 last:pb-0 text-xs">
                               <div className="flex flex-wrap items-center justify-between gap-1.5">
                                 <div className="flex flex-wrap items-center gap-1.5">
-                                  <Badge size="sm" variant={idx === 0 ? "info" : "secondary"}>
+                                  <Badge
+                                    size="sm"
+                                    variant={
+                                      ver.versionId === snapshot.activeVersionId
+                                        ? "info"
+                                        : "secondary"
+                                    }
+                                  >
                                     {memoryActorLabel(ver.actor, copy)}
                                   </Badge>
                                   <TimelineRowTimestamp
@@ -886,11 +930,15 @@ function AuthorizedMemoryPanel({
                                   <EyeIcon aria-hidden />
                                   {copy.previewVersion}
                                 </Button>
-                                {idx > 0 && (
+                                {ver.versionId !== snapshot.activeVersionId && (
                                   <Button
                                     size="xs"
                                     variant="outline"
-                                    disabled={busy}
+                                    disabled={
+                                      busy ||
+                                      snapshot.contentTruncated === true ||
+                                      snapshot.contentReadOnly === true
+                                    }
                                     onClick={() => setRollbackTarget(ver.versionId)}
                                   >
                                     <RotateCcwIcon aria-hidden />
@@ -1348,6 +1396,16 @@ function AuthorizedMemoryPanel({
               </DialogTitle>
             </DialogHeader>
             <DialogPanel>
+              {snapshot && (snapshot.contentTruncated || snapshot.contentReadOnly) && (
+                <div
+                  role="status"
+                  className="mb-3 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
+                >
+                  {snapshot.contentTruncated
+                    ? pcopy.identityTruncatedReadOnly
+                    : pcopy.identityFilteredReadOnly}
+                </div>
+              )}
               <pre className="max-h-72 overflow-auto rounded-lg bg-muted p-3 text-xs whitespace-pre-wrap wrap-anywhere">
                 {versionPreview.content || gt`Empty memory`}
               </pre>
@@ -1357,7 +1415,12 @@ function AuthorizedMemoryPanel({
                 {wcopy.close}
               </Button>
               {snapshot && versionPreview.versionId !== snapshot.activeVersionId && (
-                <Button disabled={busy} onClick={() => setRollbackTarget(versionPreview.versionId)}>
+                <Button
+                  disabled={
+                    busy || snapshot.contentTruncated === true || snapshot.contentReadOnly === true
+                  }
+                  onClick={() => setRollbackTarget(versionPreview.versionId)}
+                >
                   {copy.rollbackAction}
                 </Button>
               )}
@@ -1374,11 +1437,28 @@ function AuthorizedMemoryPanel({
               <DialogTitle>{copy.rollbackConfirmTitle}</DialogTitle>
               <DialogDescription>{copy.rollbackConfirmHint}</DialogDescription>
             </DialogHeader>
+            {snapshot && (snapshot.contentTruncated || snapshot.contentReadOnly) && (
+              <DialogPanel>
+                <div
+                  role="status"
+                  className="rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
+                >
+                  {snapshot.contentTruncated
+                    ? pcopy.identityTruncatedReadOnly
+                    : pcopy.identityFilteredReadOnly}
+                </div>
+              </DialogPanel>
+            )}
             <DialogFooter>
               <Button variant="outline" disabled={busy} onClick={() => setRollbackTarget(null)}>
                 {wcopy.cancel}
               </Button>
-              <Button disabled={busy} onClick={() => void handleConfirmRollback()}>
+              <Button
+                disabled={
+                  busy || snapshot?.contentTruncated === true || snapshot?.contentReadOnly === true
+                }
+                onClick={() => void handleConfirmRollback()}
+              >
                 {copy.rollbackAction}
               </Button>
             </DialogFooter>

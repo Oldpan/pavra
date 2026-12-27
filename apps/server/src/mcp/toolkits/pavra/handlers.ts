@@ -109,6 +109,7 @@ const handlers = {
           ? {}
           : { expectedRevision: input.expectedRevision }),
         ...(input.handoffMode === undefined ? {} : { handoffMode: input.handoffMode }),
+        ...(input.scope === undefined ? {} : { scope: input.scope }),
       });
     }),
   ),

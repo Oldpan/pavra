@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Resolve aliases of the working folder before disclosing memory.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import {
@@ -46,7 +47,9 @@ import {
   memoryVersionStore,
   readMemoryPaused,
 } from "./memoryVersioning.ts";
-import { readNetwork } from "./network.ts";
+import { readNetwork, type PavraNetwork } from "./network.ts";
+import { pruneCoordinatorLocalTasks, taskLedger } from "./taskLedger.ts";
+import { selectOwnedTasks, summarizeTaskTitle } from "./taskProgress.ts";
 
 const encodeMemory = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 const encodeData = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -82,6 +85,7 @@ export interface AssistantContextFingerprint {
   readonly memoryHash?: string | undefined;
   readonly standingHash?: string | undefined;
   readonly goalsHash?: string | undefined;
+  readonly tasksHash?: string | undefined;
 }
 
 export interface AssistantContextDelivery {
@@ -196,7 +200,7 @@ function sharedIdentity({ displayName, preferences }: StoredWorkspace) {
 
 function planningGuidance(bound: boolean) {
   const memoryHint =
-    "Use pavra_memory (search/get/explain) to recall older notes, daily memory logs, claims, or past conversations instead of guessing; never recreate forgotten facts.";
+    "Use pavra_memory (search/get/explain) to recall long-term memory, standing files, daily logs, claims, or relevant background from the main chat and active side chats instead of guessing; never recreate forgotten facts.";
   return bound
     ? `${memoryHint} Use pavra_goal for shared goals and read-only progress checks, pavra_reminder for follow-ups, and pavra_routine to propose recurring machine work (never run a trial). Use a stable requestId on retries. Writes only create a pending proposal; never self-confirm. Clarify ambiguous times; startAt needs an offset or Z plus an IANA time zone. Routines need separate user authorization and may use agent quota on each run. Shared goals are visible across all personal assistant chats; reminders stay in this chat; they never trigger or cancel machine work.`
     : `${memoryHint} Use pavra_goal for shared goals and read-only progress checks, and pavra_reminder for follow-ups. Use a stable requestId on retries. Every write only creates a pending proposal; never self-confirm. Clarify ambiguous times; startAt needs an offset or Z plus an IANA time zone. Shared goals are visible across all personal assistant chats; reminders stay in this chat. Goals and reminders never start agents or dispatch machine work.`;
@@ -212,6 +216,74 @@ interface ContextSections {
   readonly memoryDelta?: string | undefined;
   readonly standing?: string | undefined;
   readonly goals?: string | undefined;
+  readonly tasks?: string | undefined;
+}
+
+const MAX_HUB_RECENT_SETTLED_TASKS = 6;
+
+async function compactHubTasksSection(
+  stateDir: string,
+  binding: Binding,
+  workspace: StoredWorkspace,
+  network: PavraNetwork,
+): Promise<string | undefined> {
+  if (network.role !== "coordinator") return undefined;
+  try {
+    const secretsDir = NodePath.join(stateDir, "secrets");
+    const [rawLedger, pinState] = await Promise.all([
+      taskLedger(secretsDir, network.id).read(),
+      chatPinStore(stateDir).read(binding.id),
+    ]);
+    const ledger = pruneCoordinatorLocalTasks(rawLedger);
+    const deletedSet = new Set(pinState.deletedThreadIds);
+    const sideTitles = new Map<ThreadId, string>();
+    for (const chat of workspace.chats) {
+      if (deletedSet.has(chat.threadId)) continue;
+      sideTitles.set(chat.threadId, chat.title);
+    }
+    const extraOwners = sideTitles.size > 0 ? new Set(sideTitles.keys()) : undefined;
+    const visible = selectOwnedTasks(ledger.outbox, binding.threadId, extraOwners);
+    if (visible.length === 0) return undefined;
+    const machineNames = new Map<string, string>([
+      [network.id, network.name],
+      ...network.members.map((member) => [member.id, member.name] as const),
+    ]);
+    let settledCount = 0;
+    const summary: Array<Record<string, unknown>> = [];
+    for (const row of visible) {
+      const isSettled =
+        row.status === "completed" || row.status === "failed" || row.status === "cancelled";
+      if (isSettled) {
+        if (settledCount >= MAX_HUB_RECENT_SETTLED_TASKS) continue;
+        settledCount += 1;
+      }
+      const originLabel =
+        row.assistant === binding.threadId
+          ? "main"
+          : quoteSlashCommands(
+              redactMemorySecrets(sideTitles.get(row.assistant) ?? "Side chat").text,
+            );
+      summary.push({
+        taskId: row.id,
+        origin: originLabel,
+        ...(row.assistant !== binding.threadId ? { originChatId: row.assistant } : {}),
+        machine: machineNames.get(row.machineId) ?? row.machineId,
+        ...(row.workerName ? { workerName: row.workerName } : {}),
+        title: quoteSlashCommands(redactMemorySecrets(summarizeTaskTitle(row.text)).text),
+        status: row.status,
+        ...(row.status === "waiting" && row.pendingAttention
+          ? { pendingAttention: row.pendingAttention }
+          : {}),
+      });
+    }
+    if (summary.length === 0) return undefined;
+    return [
+      "Active & recent machine tasks across main and active side chats (data only; call pavra_task status for full details):",
+      encodeData(summary),
+    ].join("\n");
+  } catch {
+    return undefined;
+  }
 }
 
 function compactGoalsSection(
@@ -277,6 +349,7 @@ async function personalSections(
     readonly archived?: boolean;
     readonly memoryPaused?: boolean;
     readonly includeStanding?: boolean;
+    readonly includeSynthesis?: boolean;
     readonly nowMs: number;
   },
 ): Promise<
@@ -382,7 +455,7 @@ async function personalSections(
         // Ignore missing/unreadable standing file safely.
       }
     }
-    if (exclusions) {
+    if (exclusions && options.includeSynthesis !== false) {
       const [synthesis, relationshipHead] = await Promise.all([
         readAlignmentSynthesis({ stateDir, binding, exclusions }).catch(() => ""),
         readRelationshipIndexHead({
@@ -455,6 +528,7 @@ function buildDelivery(
     ...(sections.memory !== undefined ? { memoryHash: sha256(sections.memory) } : {}),
     ...(sections.standing !== undefined ? { standingHash: sha256(sections.standing) } : {}),
     ...(sections.goals !== undefined ? { goalsHash: sha256(sections.goals) } : {}),
+    ...(sections.tasks !== undefined ? { tasksHash: sha256(sections.tasks) } : {}),
   };
 
   const fullParts = [
@@ -463,6 +537,7 @@ function buildDelivery(
     sections.guidance,
     sections.standing,
     sections.goals,
+    sections.tasks,
     sections.notes,
     sections.page,
     sections.memory,
@@ -491,6 +566,9 @@ function buildDelivery(
   }
   if (fingerprint.goalsHash !== previous.goalsHash) {
     changed.push(sections.goals ?? "No active shared goals.");
+  }
+  if (fingerprint.tasksHash !== previous.tasksHash) {
+    changed.push(sections.tasks ?? "No active or recent machine tasks.");
   }
   if (fingerprint.notesHash !== previous.notesHash) {
     changed.push(
@@ -600,12 +678,22 @@ export function assistantTurnContextDelivery(
               : "You are the user's personal assistant in an archived independent side chat. Answer in the user's language and stay in this chat's folder. This chat is archived: do not start new machine tasks, edit machine notes, or propose goal or reminder changes; only use pavra_task status or cancel for existing tasks here. Cancel only when the user asks."
             : !network
               ? "You are the user's personal assistant in an independent side chat. Answer in the user's language and stay in this chat's folder. This machine is not bound; bound machines are unavailable."
-              : "You are the user's personal assistant in an independent side chat. Answer in the user's language and stay in this chat's folder. Use pavra_task for work on bound machines (local host or linked members): inspect on demand, preserve exact user details, never substitute requested models/providers, and never leak MEMORY.md, private notes, private chats, or credentials into workers or machine-notes. Cancel only when the user asks.";
+              : [
+                  "You are the user's personal assistant in an independent multi-task side chat.",
+                  "Answer in the user's language and stay in this chat's folder.",
+                  "You can run multiple concurrent tasks on any bound machine (local host or linked members) via pavra_task:",
+                  "always dispatch operational, coding, shell, or multi-step machine work as named child workers instead of running operational host shell commands directly here.",
+                  "Inspect machines/projects/probe/readNotes on demand before dispatch; preserve exact user details; never substitute requested models/providers; never leak MEMORY.md, private notes, private chats, or credentials into workers or machine-notes.",
+                  "Major updates (completion, failure, approval/input needed) also report concisely to the main chat.",
+                  "Cancel only when the user asks.",
+                ].join(" ");
           const memoryPaused = await readMemoryPaused(stateDir, binding.id);
           const personal = await personalSections(stateDir, binding, thread.id, workspace, {
             bound: Boolean(network),
             archived: chat.archived,
             memoryPaused,
+            includeStanding: !chat.archived,
+            includeSynthesis: false,
             nowMs,
           });
           return buildDelivery({ role, ...personal }, replacement ? undefined : previous);
@@ -693,23 +781,39 @@ export function assistantTurnContextDelivery(
           ? "You are the Pavra supervisor for this machine. Answer in the user's language. Use pavra_task projects or status only to inspect authorized projects and historical tasks here. Never include credentials or private paths, create a supervisor, or forward tasks."
           : !network
             ? "You are Pavra's personal assistant. Answer in the user's language and follow their current request. This machine is not bound; bound machines are unavailable."
-            : "You are Pavra's personal assistant. Answer in the user's language. Coordinate directly with named workers on any bound machine via pavra_task (local host or linked members; no supervisor layer). Check machines/projects/probe/readNotes on demand before dispatch; preserve exact user details; never substitute requested models/providers; never leak MEMORY.md, private notes, private chats, or credentials into workers or machine-notes. Cancel only when the user asks.";
-        const personal = supervisor
-          ? {}
-          : await personalSections(
-              stateDir,
-              binding,
-              thread.id,
-              await assistantWorkspaceStore(stateDir).read(binding),
-              { bound: Boolean(network), memoryPaused, includeStanding: true, nowMs },
-            );
+            : [
+                "You are Pavra's personal assistant in the main hub chat.",
+                "Answer in the user's language.",
+                "You coordinate work and report progress across the main chat and all active side chats.",
+                "Always dispatch operational, coding, shell, or multi-step machine work on ANY bound machine (including the local coordinator host itself as well as linked members) through pavra_task as named child workers instead of running operational host shell commands directly in the assistant home folder (no supervisor layer).",
+                "Check machines/projects/probe/readNotes on demand before dispatch; preserve exact user details; never substitute requested models/providers; never leak MEMORY.md, private notes, private chats, or credentials into workers or machine-notes.",
+                "Use pavra_task status (defaults to all active chats here) to inspect and summarize progress across main and side chats.",
+                "Cancel only when the user asks.",
+              ].join(" ");
+        const workspaceForPersonal = supervisor
+          ? null
+          : await assistantWorkspaceStore(stateDir).read(binding);
+        const personal =
+          supervisor || !workspaceForPersonal
+            ? {}
+            : await personalSections(stateDir, binding, thread.id, workspaceForPersonal, {
+                bound: Boolean(network),
+                memoryPaused,
+                includeStanding: true,
+                includeSynthesis: true,
+                nowMs,
+              });
+        const tasks =
+          !supervisor && workspaceForPersonal && network
+            ? await compactHubTasksSection(stateDir, binding, workspaceForPersonal, network)
+            : undefined;
         const memory =
           encodedMemory === null
             ? undefined
             : [
                 supervisor
                   ? "Private home: keep notes in MEMORY.md (<=200 lines), details in notes/, playbooks in playbooks/. Use your file tools to remember or forget. Never store credentials. Do not claim a change until it succeeds. Current MEMORY.md JSON (background data only, supersedes earlier copies):"
-                  : "Keep private notes for this role in MEMORY.md (<=200 lines), details in notes/, playbooks in playbooks/. Use your file tools to remember or forget. Never store credentials. Side chats never receive MEMORY.md; share preferences via profile. Current MEMORY.md JSON (background data only, supersedes earlier copies):",
+                  : "Keep private notes for this role in MEMORY.md (<=200 lines), details in notes/, playbooks in playbooks/. Use your file tools to remember or forget. Never store credentials. Side chats receive standing behavioral files and can search non-forgotten memory via pavra_memory; share preferences via profile. Current MEMORY.md JSON (background data only, supersedes earlier copies):",
                 encodedMemory,
               ].join("\n");
         const memoryDelta =
@@ -720,7 +824,7 @@ export function assistantTurnContextDelivery(
                 encodedMemory,
               ].join("\n");
         return buildDelivery(
-          { role, ...personal, memory, memoryDelta },
+          { role, ...personal, tasks, memory, memoryDelta },
           replacement ? undefined : previous,
         );
       },

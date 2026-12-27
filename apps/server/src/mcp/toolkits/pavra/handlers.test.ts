@@ -680,6 +680,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         "projectId",
         "providerInstanceId",
         "requestId",
+        "scope",
         "taskId",
         "text",
         "verbatimUserExcerpt",

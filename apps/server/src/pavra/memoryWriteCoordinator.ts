@@ -36,6 +36,7 @@ function createKeyedMutex() {
 
 const runMemoryLock = createKeyedMutex();
 const runHandoffLock = createKeyedMutex();
+const runHubLock = createKeyedMutex();
 
 function bindingKey(stateDir: string, bindingId: string): string {
   return `${NodePath.resolve(stateDir)}::${bindingId}`;
@@ -64,4 +65,16 @@ export function withBindingHandoffLock<A>(
   fn: () => Promise<A>,
 ): Promise<A> {
   return runHandoffLock(bindingKey(stateDir, bindingId), fn);
+}
+
+/**
+ * Shared per-binding write lock for task-hub/<bindingId>.json mutations (idempotent main-chat
+ * hub briefings for side-chat tasks).
+ */
+export function withBindingHubLock<A>(
+  stateDir: string,
+  bindingId: string,
+  fn: () => Promise<A>,
+): Promise<A> {
+  return runHubLock(bindingKey(stateDir, bindingId), fn);
 }

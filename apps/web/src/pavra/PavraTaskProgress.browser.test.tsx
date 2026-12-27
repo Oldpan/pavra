@@ -1012,4 +1012,60 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
       registry.dispose();
     }
   });
+
+  it.each([
+    {
+      locale: "en" as const,
+      openSideLabel: "Open side chat",
+      manageNotice: "Started in a side chat. Open that chat to cancel or follow up.",
+    },
+    {
+      locale: "zh" as const,
+      openSideLabel: "打开侧聊",
+      manageNotice: "此任务由侧聊发起。请打开该侧聊以取消或继续跟进。",
+    },
+  ])(
+    "renders Main Chat hub side-chat origin badge, 1-click Open side chat, and hides cancel for side-chat tasks ($locale)",
+    async ({ locale, openSideLabel, manageNotice }) => {
+      await page.viewport(VIEWPORT.width, VIEWPORT.height);
+      const sourceRef = scopeThreadRef(HOST_ENV, MAIN_THREAD);
+      const sideOriginTask: PavraTaskSummary = {
+        ...makeTaskSummary(),
+        status: "working",
+        originChatId: SIDE_THREAD,
+        originChatTitle: "Mac build chat",
+      };
+      const onOpenThread = vi.fn();
+      using seeded = seedRegistry({
+        sourceRef,
+        task: sideOriginTask,
+      });
+      await using screen = await render(
+        <RegistryContext value={seeded.registry}>
+          <div className="p-4 space-y-4">
+            <PavraTaskMetadata
+              task={sideOriginTask}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+            />
+            <PavraTaskBody
+              threadRef={sourceRef}
+              task={sideOriginTask}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              onOpenThread={onOpenThread}
+            />
+          </div>
+        </RegistryContext>,
+        { locale },
+      );
+
+      await expect.element(screen.getByText("Mac build chat").first()).toBeVisible();
+      await expect.element(screen.getByText(manageNotice)).toBeVisible();
+      // Cancel is hidden in Main Chat for side-chat tasks.
+      expect(screen.container.textContent).not.toContain("Cancel task");
+      expect(screen.container.textContent).not.toContain("取消任务");
+
+      await screen.getByRole("button", { name: openSideLabel }).click();
+      expect(onOpenThread).toHaveBeenCalledWith(SIDE_THREAD, HOST_ENV);
+    },
+  );
 });

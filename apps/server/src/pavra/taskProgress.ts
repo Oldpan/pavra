@@ -64,11 +64,15 @@ export function hasPersonalReport(row: Outbox): boolean {
 export function selectOwnedTasks<T extends Inbox | Outbox>(
   rows: readonly T[],
   caller: ThreadId,
+  extraOwners?: ReadonlySet<ThreadId>,
 ): readonly T[] {
   // The ledger is append-only by task. Reverse before the stable sort to break ties
   // and keep v1 rows with no timestamp newest first.
   const owned = rows
-    .filter((row) => ("assistant" in row ? row.assistant : row.supervisor) === caller)
+    .filter((row) => {
+      const owner = "assistant" in row ? row.assistant : row.supervisor;
+      return owner === caller || (extraOwners !== undefined && extraOwners.has(owner));
+    })
     .reverse();
   const active: T[] = [];
   const finished: T[] = [];
@@ -108,6 +112,7 @@ export function projectPersonalSummary(
   machineNames: ReadonlyMap<string, string>,
   unreachable: ReadonlySet<string>,
   handoffMode?: PavraWorkerHandoffMode,
+  originChat?: { readonly id: ThreadId; readonly title: string },
 ): PavraTaskSummary {
   const history = projectTaskHistory(row.history);
   const deliveryCount = row.deliveries?.length;
@@ -131,6 +136,12 @@ export function projectPersonalSummary(
       ? { pendingAttention: row.pendingAttention }
       : {}),
     ...(handoffMode !== undefined ? { handoffMode } : {}),
+    ...(originChat !== undefined
+      ? {
+          originChatId: originChat.id,
+          originChatTitle: summarizeTaskTitle(originChat.title),
+        }
+      : {}),
   };
 }
 
@@ -143,21 +154,31 @@ export function projectPersonalSummaries(
     readonly defaultMode?: PavraWorkerHandoffMode;
     readonly perTask?: ReadonlyMap<string, PavraWorkerHandoffMode>;
   },
+  sideChatTitles?: ReadonlyMap<ThreadId, string>,
 ): readonly PavraTaskSummary[] {
-  const selected = selectOwnedTasks(rows, caller);
+  const extraOwners =
+    sideChatTitles && sideChatTitles.size > 0 ? new Set(sideChatTitles.keys()) : undefined;
+  const selected = selectOwnedTasks(rows, caller, extraOwners);
   // Compare the original text within the recent window, never the truncated
   // title. Scheduled runs must not generate recommendations about themselves.
   const seen = new Set<string>();
-  const settled = selected.filter((row) => row.status === "completed" && !!row.updatedAt);
+  const settled = selected.filter(
+    (row) => row.assistant === caller && row.status === "completed" && !!row.updatedAt,
+  );
   return selected.map((row) => {
     const effectiveHandoff = handoffOptions?.perTask?.get(row.id) ?? handoffOptions?.defaultMode;
+    const originTitle = row.assistant !== caller ? sideChatTitles?.get(row.assistant) : undefined;
     const summary = projectPersonalSummary(
       row,
       machineNames,
       unreachable,
       effectiveHandoff && effectiveHandoff !== "immediate" ? effectiveHandoff : undefined,
+      row.assistant !== caller
+        ? { id: row.assistant, title: originTitle ?? "Side chat" }
+        : undefined,
     );
     if (
+      row.assistant !== caller ||
       !row.updatedAt ||
       row.status !== "completed" ||
       row.routine ||
@@ -169,7 +190,8 @@ export function projectPersonalSummaries(
     const key = row.machineId + "\u0000" + row.text;
     if (seen.has(key)) return summary;
     seen.add(key);
-    const matches = (other: Outbox) => other.machineId === row.machineId && other.text === row.text;
+    const matches = (other: Outbox) =>
+      other.assistant === caller && other.machineId === row.machineId && other.text === row.text;
     if (
       selected.some((other) => other.routine && matches(other)) ||
       settled.filter(matches).length < 3
@@ -205,6 +227,7 @@ export function projectPersonalDetails(
   task: Outbox,
   machineNames: ReadonlyMap<string, string>,
   localMachineId?: string,
+  originChat?: { readonly id: ThreadId; readonly title: string },
 ): PavraTaskDetails {
   const history = projectTaskHistory(task.history);
   const deliveries = projectTaskDeliveries(task.deliveries);
@@ -239,6 +262,12 @@ export function projectPersonalDetails(
     ...(task.workerKind !== undefined ? { workerKind: task.workerKind } : {}),
     ...(task.pendingAttention !== undefined && task.status === "waiting"
       ? { pendingAttention: task.pendingAttention }
+      : {}),
+    ...(originChat !== undefined
+      ? {
+          originChatId: originChat.id,
+          originChatTitle: summarizeTaskTitle(originChat.title),
+        }
       : {}),
   };
 }

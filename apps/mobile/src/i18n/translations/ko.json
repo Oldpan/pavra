@@ -7712,6 +7712,8 @@
   "e2c145d54ad3df58": "병합 시 에이전트 크레딧 제거",
   "e2d0451ba6d5d4b9": ["테마의 \"", ["name"], "\"은(는) 리터럴 CSS 색이어야 합니다."],
   "e2d822a16278d7de": "Open worker",
+  "318dd11ac35246e4": "Open side chat",
+  "361a96b27b6e9107": "Started in a side chat. Open that chat to cancel or follow up.",
   "e2dd1df33d37f171": "ChatGPT 사용량 한도에 도달함",
   "e2e8254c030c566c": "에이전트에게 숨김",
   "e2e8d16bb34d30c9": "매우 높음",

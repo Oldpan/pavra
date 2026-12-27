@@ -61,7 +61,7 @@ const PavraTaskIdField = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
 
 const PavraTaskTool = Tool.make(PAVRA_TASK_TOOL_NAME, {
   description:
-    "Direct multi-machine worker gateway. Actions: `machines` (list bound hosts), `projects` (`machineId`), `probe` (`machineId`), `readNotes` (`machineId`), `writeNotes` (`machineId`, `content`, `expectedRevision` required when non-empty), `dispatch` (`machineId`, `requestId`, `workerName`, `text`, optional `projectId` or omit for sandbox, optional `verbatimUserExcerpt`/`constraints`/`acceptance`, optional explicit `providerInstanceId`/`model`), `send` (`taskId`, `requestId`, `text`: follow up/resume worker), `notify` (legacy), `status` (optional `taskId`), `cancel` (`taskId`). Reuse `requestId` only on identical retries.",
+    "Multi-machine worker gateway for ALL host/coding/shell tasks on local coordinator (`isLocal: true`) and remote members. Actions: `machines`, `projects` (`machineId`), `probe` (`machineId`), `readNotes`/`writeNotes`, `dispatch` (`machineId`, `requestId`, `workerName`, `text`, optional `projectId`/sandbox, `verbatimUserExcerpt`/`constraints`/`acceptance`, explicit `providerInstanceId`/`model`, `handoffMode`), `send`, `notify`, `status` (optional `taskId`, `scope`: `'all'` default in main chat or `'this_chat'`), `cancel`.",
   parameters: Schema.Struct({
     action: PavraTaskAction,
     machineId: Schema.optional(
@@ -136,6 +136,11 @@ const PavraTaskTool = Tool.make(PAVRA_TASK_TOOL_NAME, {
     handoffMode: Schema.optional(
       PavraWorkerHandoffMode.annotate({
         description: "Optional completion handoff for `dispatch`: immediate, batch, or silent.",
+      }),
+    ),
+    scope: Schema.optional(
+      Schema.Literals(["all", "this_chat"]).annotate({
+        description: "`status` scope in main chat: `'all'` (default) or `'this_chat'`.",
       }),
     ),
   }),
@@ -307,7 +312,7 @@ const PavraMemorySourceKind = Schema.Literals([
 
 const PavraMemoryTool = Tool.make(PAVRA_MEMORY_TOOL_NAME, {
   description:
-    "Read-only scoped memory lookup. `search` (`query`, optional `limit` 1-10, `kinds`); `get` (`ref`, optional `startLine`/`endLine`, <=4k chars); `explain` (`claimId` or `query` for provenance). Main chat searches MEMORY.md, standing files, daily logs, claims, notes, goals, and authorized chat history; side chats see only their own notes/logs/results/history plus shared summaries/goals/excerpts.",
+    "Scoped memory lookup: `search` (`query`, `limit` 1-10, `kinds`), `get` (`ref`, `startLine`/`endLine`, <=4k), `explain` (`claimId`/`query`). Main and active side chats can search non-forgotten, non-expired MEMORY.md, standing files, daily logs, claims, notes, shared summaries, goals, and active personal chat history.",
   parameters: Schema.Struct({
     action: PavraMemoryAction,
     query: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),

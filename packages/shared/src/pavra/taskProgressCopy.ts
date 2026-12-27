@@ -41,6 +41,11 @@ export function pavraTaskCopy(resolve: M = mSource) {
     waitingInput: resolve(msg("Waiting for input")),
     sandbox: resolve(msg("Sandbox")),
     openWorker: resolve(msg("Open worker")),
+    fromSideChat: resolve(msg("Side chat")),
+    openSideChat: resolve(msg("Open side chat")),
+    manageInSideChat: resolve(
+      msg("Started in a side chat. Open that chat to cancel or follow up."),
+    ),
     retry: resolve(msg("Try again")),
   };
 }

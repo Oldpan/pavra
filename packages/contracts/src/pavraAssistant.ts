@@ -183,6 +183,9 @@ export const PavraTaskSummary = Schema.Struct({
   workerKind: Schema.optionalKey(PavraWorkerKind),
   pendingAttention: Schema.optionalKey(PavraTaskPendingAttention),
   handoffMode: Schema.optionalKey(PavraWorkerHandoffMode),
+  // Populated when main chat views a task originated by an active side chat.
+  originChatId: Schema.optionalKey(ThreadId),
+  originChatTitle: Schema.optionalKey(taskTitle),
 });
 export type PavraTaskSummary = typeof PavraTaskSummary.Type;
 
@@ -206,6 +209,8 @@ export const PavraTaskDetails = Schema.Struct({
   workerKind: Schema.optionalKey(PavraWorkerKind),
   pendingAttention: Schema.optionalKey(PavraTaskPendingAttention),
   handoffMode: Schema.optionalKey(PavraWorkerHandoffMode),
+  originChatId: Schema.optionalKey(ThreadId),
+  originChatTitle: Schema.optionalKey(taskTitle),
 });
 export type PavraTaskDetails = typeof PavraTaskDetails.Type;
 

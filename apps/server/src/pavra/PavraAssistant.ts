@@ -123,6 +123,7 @@ import { buildExclusionLookup, memoryVersionStore } from "./memoryVersioning.ts"
 import { readNetwork, type PavraNetwork } from "./network.ts";
 import { proactiveEditionsStore } from "./proactiveEditions.ts";
 import { taskHandoffStore } from "./taskHandoffStore.ts";
+import { taskHubStore } from "./taskHubStore.ts";
 
 export class PavraAssistant extends Context.Service<
   PavraAssistant,
@@ -148,6 +149,10 @@ export class PavraAssistant extends Context.Service<
     readonly retiredTaskOrigins: (
       candidates: ReadonlySet<ThreadId>,
     ) => Effect.Effect<ReadonlySet<ThreadId>, OrchestrationDispatchCommandError>;
+    readonly activeSideChats?: () => Effect.Effect<
+      ReadonlyMap<ThreadId, { readonly title: string; readonly archived: boolean }>,
+      OrchestrationDispatchCommandError
+    >;
     readonly resolvePersonalConversation: (threadId: ThreadId) => Effect.Effect<
       {
         readonly binding: Binding;
@@ -696,6 +701,9 @@ export const make = Effect.gen(function* () {
           originThreadId: targetThreadId,
         }),
       ).pipe(Effect.asVoid, Effect.result),
+      files(() =>
+        taskHubStore(config.stateDir).pruneRetiredOrigins(binding.id, new Set([targetThreadId])),
+      ).pipe(Effect.asVoid, Effect.result),
     ]);
     for (const step of cleanupSteps) {
       if (Result.isFailure(step)) allSucceeded = false;
@@ -765,6 +773,45 @@ export const make = Effect.gen(function* () {
       if (shell && shell.deletedAt === null) retired.delete(chat.threadId);
     }
     return retired;
+  }, Effect.mapError(toDispatchError));
+
+  // Read-only lock-free lookup of registered non-deleted side chats with titles and archived flags,
+  // used by Main Chat hub visibility & proactive briefings without acquiring `serial`.
+  const activeSideChats = Effect.fn("PavraAssistant.activeSideChats")(function* () {
+    const binding = yield* resolve("personal");
+    const [stored, pinState] = yield* Effect.all([
+      files(() => workspaceStore.read(binding)),
+      files(() => pinStore.read(binding.id)),
+    ]);
+    const result = new Map<ThreadId, { readonly title: string; readonly archived: boolean }>();
+    const candidateIds = stored.chats
+      .map((chat) => chat.threadId)
+      .filter((tid) => isValidSideChatId(tid) && !isDeletedSideChat(pinState, tid));
+    if (candidateIds.length === 0) return result;
+    const shells = yield* threads.getShellSnapshot({ threadIds: candidateIds });
+    const shellById = new Map<ThreadId, OrchestrationV2ThreadShell>();
+    for (const shell of [...shells.threads, ...shells.archivedThreads]) {
+      if (isValidSideChatShell(binding, shell)) {
+        shellById.set(shell.id, shell);
+      }
+    }
+    for (const chat of stored.chats) {
+      if (isDeletedSideChat(pinState, chat.threadId)) continue;
+      const shell = shellById.get(chat.threadId);
+      if (!shell) continue;
+      const sideProject = yield* projects.getById(shell.projectId);
+      if (Option.isNone(sideProject) || sideProject.value.deletedAt !== null) continue;
+      const allowedRoots = yield* files(() =>
+        sideChatAllowedRoots(config.stateDir, binding, chat.threadId),
+      );
+      if (!allowedRoots.includes(sideProject.value.workspaceRoot)) continue;
+      result.set(chat.threadId, {
+        title: chat.title,
+        archived:
+          chat.archived || shell.archivedAt !== null || sideProject.value.archivedAt !== null,
+      });
+    }
+    return result;
   }, Effect.mapError(toDispatchError));
 
   // Runs without taking `serial` (same as `resolve`) so callers holding another lock or
@@ -2287,6 +2334,7 @@ export const make = Effect.gen(function* () {
     resolve,
     resolvePersonalConversation,
     retiredTaskOrigins,
+    activeSideChats,
     subscribeWorkspace,
     updateWorkspace,
     commitPage,

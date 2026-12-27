@@ -32,6 +32,7 @@ interface MachineContactTracker {
   readonly snapshot: (
     threadId: ThreadId,
     network: WorkMachineDirectory,
+    extraThreadIds?: ReadonlySet<ThreadId>,
   ) => readonly PavraWorkMachine[];
 }
 
@@ -67,8 +68,11 @@ export function createMachineContactTracker(): MachineContactTracker {
         byConversation.delete(threadId);
       }
     },
-    snapshot(threadId, network) {
-      const observed = byConversation.get(threadId);
+    snapshot(threadId, network, extraThreadIds) {
+      const candidateThreads: ThreadId[] = [
+        threadId,
+        ...(extraThreadIds ? [...extraThreadIds].filter((id) => id !== threadId) : []),
+      ];
       const local: PavraWorkMachine[] =
         network.id !== undefined && network.name !== undefined
           ? [
@@ -83,12 +87,25 @@ export function createMachineContactTracker(): MachineContactTracker {
       const remote = network.members
         .filter((member) => member.id !== network.id)
         .map((member): PavraWorkMachine => {
-          const record = observed?.get(member.id);
+          let best: MachineContactRecord | undefined;
+          for (const tid of candidateThreads) {
+            const record = byConversation.get(tid)?.get(member.id);
+            if (!record) continue;
+            if (!best) {
+              best = record;
+              continue;
+            }
+            const bestMs = best.lastContactAt ? Date.parse(best.lastContactAt) : -1;
+            const recMs = record.lastContactAt ? Date.parse(record.lastContactAt) : -1;
+            if (recMs > bestMs || (recMs === bestMs && record.state === "contacted")) {
+              best = record;
+            }
+          }
           return {
             id: member.id,
             name: member.name,
-            state: record?.state ?? "unknown",
-            lastContactAt: record?.lastContactAt ?? null,
+            state: best?.state ?? "unknown",
+            lastContactAt: best?.lastContactAt ?? null,
           };
         });
       return [...local, ...remote];
@@ -109,11 +126,17 @@ export function projectPersonalReportPage(
   machineNames: ReadonlyMap<string, string>,
   beforeTaskId?: string,
   pageSize: number = PAVRA_WORK_REPORTS_PAGE_SIZE,
+  sideChatTitles?: ReadonlyMap<ThreadId, string>,
 ): PersonalReportPage | null {
   // Reverse before stable sort so equal or missing timestamps keep later-appended rows first,
   // matching selectOwnedTasks without inventing timestamps for v1 ledger entries.
   const ordered = rows
-    .filter((row) => row.assistant === caller && hasPersonalReport(row))
+    .filter(
+      (row) =>
+        (row.assistant === caller ||
+          (sideChatTitles !== undefined && sideChatTitles.has(row.assistant))) &&
+        hasPersonalReport(row),
+    )
     .reverse()
     .sort(compareTaskUpdatedAtNewestFirst);
 
@@ -128,7 +151,17 @@ export function projectPersonalReportPage(
   const nextBeforeTaskId =
     start + slice.length < ordered.length ? (slice.at(-1)?.id ?? null) : null;
   return {
-    reports: slice.map((row) => projectPersonalSummary(row, machineNames, emptyUnreachable)),
+    reports: slice.map((row) =>
+      projectPersonalSummary(
+        row,
+        machineNames,
+        emptyUnreachable,
+        undefined,
+        row.assistant !== caller
+          ? { id: row.assistant, title: sideChatTitles?.get(row.assistant) ?? "Side chat" }
+          : undefined,
+      ),
+    ),
     nextBeforeTaskId,
   };
 }

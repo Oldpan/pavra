@@ -346,6 +346,13 @@ function TaskList({ threadRef, review }: TaskListProps) {
               <View
                 className={cn("h-1.5 w-1.5 shrink-0 rounded-full", STATUS_DOT_CLASS[latestTone])}
               />
+              {latest.originChatId ? (
+                <View className="max-w-[30%] shrink rounded bg-primary/15 px-1.5 py-0.5">
+                  <Text numberOfLines={1} className="font-t3-medium text-2xs text-primary-text">
+                    {latest.originChatTitle ?? copy.fromSideChat}
+                  </Text>
+                </View>
+              ) : null}
               {latest.workerName ? (
                 <Text
                   numberOfLines={1}
@@ -490,6 +497,13 @@ function TaskList({ threadRef, review }: TaskListProps) {
           <SymbolView name="chevron.right" size={11} tintColorClassName="accent-primary-text" />
         </View>
         <View className="flex-row flex-wrap items-center gap-1.5">
+          {task.originChatId ? (
+            <View className="max-w-[40%] rounded bg-primary/15 px-1.5 py-0.5">
+              <Text numberOfLines={1} className="font-t3-medium text-2xs text-primary-text">
+                {task.originChatTitle ?? copy.fromSideChat}
+              </Text>
+            </View>
+          ) : null}
           {task.workerName ? (
             <View className="rounded bg-subtle px-1.5 py-0.5">
               <Text numberOfLines={1} className="font-t3-medium text-2xs text-foreground">
@@ -673,7 +687,10 @@ export function PavraTaskSheet({
     };
   }, []);
 
+  const originChatId = task?.originChatId ?? details?.originChatId;
+  const originChatTitle = task?.originChatTitle ?? details?.originChatTitle;
   const session =
+    !originChatId &&
     details &&
     assistant &&
     assistant.tasksSupported &&
@@ -712,7 +729,8 @@ export function PavraTaskSheet({
       });
   };
 
-  const cancellable = task !== null && canCancel && canCancelPavraTask(task.status);
+  const cancellable =
+    !originChatId && task !== null && canCancel && canCancelPavraTask(task.status);
   const requestCancellation = () => {
     if (submitting || !cancellable) return;
     Dialog.confirm({
@@ -778,6 +796,17 @@ export function PavraTaskSheet({
       >
         {snapshot.hasMachineName || snapshot.status !== null || formattedTime ? (
           <View className="flex-row flex-wrap items-center gap-2">
+            {originChatId ? (
+              <View className="max-w-[50%] rounded bg-primary/15 px-1.5 py-0.5">
+                <Text
+                  textRole="footnote"
+                  numberOfLines={1}
+                  className="font-t3-medium text-primary-text"
+                >
+                  {originChatTitle ?? copy.fromSideChat}
+                </Text>
+              </View>
+            ) : null}
             {(task?.workerName ?? details?.workerName) ? (
               <View className="rounded bg-subtle px-1.5 py-0.5">
                 <Text textRole="footnote" className="font-t3-medium text-foreground">
@@ -825,6 +854,30 @@ export function PavraTaskSheet({
           <Text textRole="footnote" className="text-foreground-secondary">
             {activityCopy.taskHint}
           </Text>
+        ) : null}
+        {originChatId ? (
+          <ListSection title={copy.fromSideChat}>
+            <View className="gap-2 px-4 py-3">
+              <Text textRole="footnote" className="text-foreground-secondary">
+                {copy.manageInSideChat}
+              </Text>
+              <Button
+                size="compact"
+                tone="secondary"
+                icon="bubble.left"
+                label={
+                  originChatTitle ? `${copy.openSideChat} · ${originChatTitle}` : copy.openSideChat
+                }
+                onPress={() => {
+                  onClose("open-worker");
+                  openThread({
+                    environmentId: threadRef.environmentId,
+                    threadId: originChatId,
+                  });
+                }}
+              />
+            </View>
+          </ListSection>
         ) : null}
         {workers.length > 0 ? (
           <ListSection title={copy.workers}>

@@ -6,6 +6,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { PAVRA_MEMORY_VERSIONS_MAX, type PavraMemoryClaim } from "@t3tools/contracts/pavraMemory";
+import { noisePublicKey } from "@t3tools/shared/pavra/noise";
+import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -15,7 +17,7 @@ import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 import * as ServerConfig from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
-import { assistantHome, sideChatHome } from "./assistantHome.ts";
+import { assistantHome, sideChatHome, sideChatProjectId } from "./assistantHome.ts";
 import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
 import * as JournalWriter from "./JournalWriter.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
@@ -31,10 +33,12 @@ import {
 } from "./memoryDreaming.ts";
 import { buildForgetPlan, executeForgetSweep } from "./memoryForget.ts";
 import {
+  fingerprintMemoryContent,
   isForbiddenDreamMutation,
   redactMemorySecrets,
   stripSensitiveInput,
 } from "./memoryRedaction.ts";
+import { taskLedger } from "./taskLedger.ts";
 import {
   explainScopedClaims,
   getScopedMemoryRef,
@@ -382,8 +386,11 @@ describe("Pavra Phase 3 Memory System", () => {
           expect(mainSearch.retrievalMode).toBe("lexical");
           expect(mainSearch.results.some((r) => r.sourceKind === "memory")).toBe(true);
 
-          // Side chat search NEVER returns MEMORY.md or main-chat notes, ONLY its own notes & shared data!
-          const sideMemoryLeak = yield* Effect.promise(() =>
+          // Side chat bidirectional personal memory (Muse alignment): active side chats CAN search,
+          // get, and explain non-forgotten MEMORY.md and claims on demand via pavra_memory, while
+          // still NEVER injecting MEMORY.md inline into turnContext and keeping other chats'
+          // private notes strictly isolated.
+          const sideMemorySearch = yield* Effect.promise(() =>
             searchScopedMemory({
               stateDir,
               binding: launchedBinding,
@@ -391,7 +398,7 @@ describe("Pavra Phase 3 Memory System", () => {
               query: "深色主题",
             }),
           );
-          expect(sideMemoryLeak.results).toEqual([]);
+          expect(sideMemorySearch.results.some((r) => r.sourceKind === "memory")).toBe(true);
 
           const sideDirectGet = yield* Effect.promise(() =>
             getScopedMemoryRef({
@@ -401,7 +408,7 @@ describe("Pavra Phase 3 Memory System", () => {
               ref: "memory:L1",
             }),
           );
-          expect(sideDirectGet.found).toBe(false);
+          expect(sideDirectGet.found).toBe(true);
 
           const sideOwnSearch = yield* Effect.promise(() =>
             searchScopedMemory({
@@ -414,6 +421,32 @@ describe("Pavra Phase 3 Memory System", () => {
           expect(sideOwnSearch.results.length).toBe(1);
           expect(sideOwnSearch.results[0]?.sourceKind).toBe("private_note");
 
+          // Seed a claim so explainScopedClaims verifies active side-chat access to non-forgotten claims.
+          yield* Effect.promise(() =>
+            store.writeClaims({
+              version: 1,
+              bindingId: launchedBinding.id,
+              claims: [
+                {
+                  claimId: NodeCrypto.randomUUID(),
+                  kind: "preference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Prefer dark mode and concise replies",
+                  status: "active",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "memory",
+                      observedAt: "2026-12-25T00:00:00.000Z",
+                    },
+                  ],
+                  createdAt: "2026-12-25T00:00:00.000Z",
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                },
+              ],
+            }),
+          );
           const sideExplain = yield* Effect.promise(() =>
             explainScopedClaims({
               stateDir,
@@ -422,7 +455,40 @@ describe("Pavra Phase 3 Memory System", () => {
               query: "dark mode",
             }),
           );
-          expect(sideExplain.claims).toEqual([]);
+          expect(sideExplain.claims.length).toBeGreaterThanOrEqual(1);
+
+          // Main chat private notes remain strictly isolated from side chat search.
+          const mainJournal = yield* Effect.promise(() =>
+            conversationFile(stateDir, launchedBinding, launchedBinding.threadId).read(),
+          );
+          yield* Effect.promise(() =>
+            conversationFile(stateDir, launchedBinding, launchedBinding.threadId).write({
+              ...mainJournal,
+              sequence: mainJournal.sequence + 1,
+              notes: [
+                ...mainJournal.notes,
+                {
+                  id: "c".repeat(64),
+                  summary: "Main-only private dentist appointment note",
+                  source: {
+                    kind: "message",
+                    threadId: launchedBinding.threadId,
+                    messageId: "m-priv",
+                  },
+                  updatedAt: "2026-12-25T00:01:30.000Z",
+                },
+              ],
+            }),
+          );
+          const sidePrivateLeak = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding: launchedBinding,
+              threadId: sideThread,
+              query: "dentist appointment",
+            }),
+          );
+          expect(sidePrivateLeak.results).toEqual([]);
 
           // Pause memory -> turnContext clears MEMORY.md and notes via tracker delta & pavra_memory returns paused.
           const turnInput = {
@@ -2217,6 +2283,392 @@ describe("Pavra Phase 3 Memory System", () => {
           );
           expect(capErr).toContain("storage limit");
           expect(journalMutated).toBe(false);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "aligns bidirectional personal memory across main and active side chats while enforcing dual Forget, expiry, archived/deleted isolation, and turnContext standing/hub/dispatch rules",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-muse-bidir-" });
+          const home = assistantHome(stateDir, "personal");
+          const rawBinding = yield* Effect.promise(home.initialize);
+          const binding = { ...rawBinding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(binding));
+
+          const sideA = sideChatThreadId(NodeCrypto.randomUUID());
+          const sideB = sideChatThreadId(NodeCrypto.randomUUID());
+          const sideArchived = sideChatThreadId(NodeCrypto.randomUUID());
+          const sideDeleted = sideChatThreadId(NodeCrypto.randomUUID());
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const ws = yield* Effect.promise(() => wsStore.read(binding));
+          yield* Effect.promise(() =>
+            wsStore.write(binding, {
+              ...ws,
+              revision: 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side A",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                },
+                {
+                  threadId: sideB,
+                  title: "Side B",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                },
+                {
+                  threadId: sideArchived,
+                  title: "Archived Side",
+                  spaceId: null,
+                  archived: true,
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                },
+              ],
+            }),
+          );
+          const sideAHome = yield* Effect.promise(() =>
+            sideChatHome(stateDir, binding, sideA, true),
+          );
+          yield* Effect.promise(() => sideChatHome(stateDir, binding, sideB, true));
+
+          yield* Effect.promise(async () => {
+            await NodeFSP.mkdir(NodePath.join(home.directory(binding), "memory"), {
+              recursive: true,
+              mode: 0o700,
+            });
+            await NodeFSP.writeFile(
+              NodePath.join(home.directory(binding), "SOUL.md"),
+              "Always be concise and verify builds before claiming success.\n",
+              { mode: 0o600 },
+            );
+            await NodeFSP.writeFile(
+              NodePath.join(home.directory(binding), "MEMORY.md"),
+              "# Memory\n\n- Prefers TypeScript strict mode across all repos\n- Secret forgotten preference zebra-99\n",
+              { mode: 0o600 },
+            );
+            const store = memoryVersionStore(stateDir);
+            await store.writeClaims({
+              version: 1,
+              bindingId: binding.id,
+              claims: [
+                {
+                  claimId: NodeCrypto.randomUUID(),
+                  kind: "preference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Uses pnpm and vp in monorepos",
+                  status: "active",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "memory",
+                      observedAt: "2026-12-25T00:00:00.000Z",
+                    },
+                  ],
+                  createdAt: "2026-12-25T00:00:00.000Z",
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                },
+                {
+                  claimId: NodeCrypto.randomUUID(),
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Temporary travel passcode sunset-77",
+                  status: "active",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "memory",
+                      observedAt: "2026-12-20T00:00:00.000Z",
+                    },
+                  ],
+                  createdAt: "2026-12-20T00:00:00.000Z",
+                  updatedAt: "2026-12-20T00:00:00.000Z",
+                  validUntil: "2026-12-24T00:00:00.000Z",
+                },
+              ],
+            });
+            await store.writeExclusions({
+              version: 1,
+              bindingId: binding.id,
+              exclusions: [
+                {
+                  id: NodeCrypto.randomUUID(),
+                  scopeKey: `binding:${binding.id}`,
+                  contentHash: fingerprintMemoryContent("Secret forgotten preference zebra-99"),
+                  createdAt: "2026-12-25T00:00:00.000Z",
+                },
+                {
+                  id: NodeCrypto.randomUUID(),
+                  scopeKey: `thread:${sideA}`,
+                  contentHash: fingerprintMemoryContent("Side A forgotten item cobalt-42"),
+                  createdAt: "2026-12-25T00:00:00.000Z",
+                },
+              ],
+            });
+            await NodeFSP.writeFile(
+              NodePath.join(home.directory(binding), "memory", "2026-12-25.md"),
+              "- Shared daily log about Spark GPU benchmark\n",
+              { mode: 0o600 },
+            );
+            await NodeFSP.mkdir(NodePath.join(sideAHome, "memory"), {
+              recursive: true,
+              mode: 0o700,
+            });
+            await NodeFSP.writeFile(
+              NodePath.join(sideAHome, "memory", "2026-12-25.md"),
+              "- Side A forgotten item cobalt-42\n",
+              { mode: 0o600 },
+            );
+          });
+
+          const chatHistory = [
+            {
+              threadId: binding.threadId,
+              messageId: "m1",
+              role: "user" as const,
+              text: "Remember our Mac Studio benchmark baseline is 420 tok/s",
+              observedAt: "2026-12-25T01:00:00.000Z",
+            },
+            {
+              threadId: sideA,
+              messageId: "a1",
+              role: "assistant" as const,
+              text: "Side A confirmed Rust crate release checklist",
+              observedAt: "2026-12-25T01:05:00.000Z",
+            },
+            {
+              threadId: sideA,
+              messageId: "a2",
+              role: "user" as const,
+              text: "Side A forgotten item cobalt-42",
+              observedAt: "2026-12-25T01:06:00.000Z",
+            },
+            {
+              threadId: sideArchived,
+              messageId: "arch1",
+              role: "user" as const,
+              text: "Archived side secret orchid-88",
+              observedAt: "2026-12-25T01:10:00.000Z",
+            },
+            {
+              threadId: sideDeleted,
+              messageId: "del1",
+              role: "user" as const,
+              text: "Deleted side secret amber-55",
+              observedAt: "2026-12-25T01:12:00.000Z",
+            },
+          ];
+          const isSideThreadLive = async (tid: ThreadId) => tid === sideA || tid === sideB;
+
+          const allCandidateSides = [sideA, sideB, sideArchived, sideDeleted];
+          // 1. Active sideB can search Main chat history, active sideA history, standing files, MEMORY.md, and daily notes.
+          const sideBMainHit = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideB,
+              query: "420 tok/s",
+              authorizedSideThreadIds: allCandidateSides,
+              chatHistory,
+              isSideThreadLive,
+              nowMs: Date.parse("2026-12-25T02:00:00.000Z"),
+            }),
+          );
+          expect(sideBMainHit.results.some((r) => r.sourceKind === "chat_history")).toBe(true);
+
+          const sideBSiblingHit = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideB,
+              query: "Rust crate release checklist",
+              authorizedSideThreadIds: allCandidateSides,
+              chatHistory,
+              isSideThreadLive,
+              nowMs: Date.parse("2026-12-25T02:00:00.000Z"),
+            }),
+          );
+          expect(sideBSiblingHit.results.some((r) => r.sourceKind === "chat_history")).toBe(true);
+
+          const sideBStandingHit = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideB,
+              query: "verify builds before claiming success",
+              authorizedSideThreadIds: allCandidateSides,
+              chatHistory,
+              isSideThreadLive,
+              nowMs: Date.parse("2026-12-25T02:00:00.000Z"),
+            }),
+          );
+          expect(sideBStandingHit.results.some((r) => r.ref === "standing:SOUL.md")).toBe(true);
+
+          // 2. Dual exclusion & expiry: global Forget, sideA-origin Forget, expired claims, archived sibling, and deleted sibling are all strictly blocked!
+          for (const blockedQuery of [
+            "zebra-99",
+            "cobalt-42",
+            "sunset-77",
+            "orchid-88",
+            "amber-55",
+          ]) {
+            const sideBBlocked = yield* Effect.promise(() =>
+              searchScopedMemory({
+                stateDir,
+                binding,
+                threadId: sideB,
+                query: blockedQuery,
+                authorizedSideThreadIds: allCandidateSides,
+                chatHistory,
+                isSideThreadLive,
+                nowMs: Date.parse("2026-12-25T02:00:00.000Z"),
+              }),
+            );
+            expect(sideBBlocked.results).toEqual([]);
+          }
+          // Main chat also honors sideA's origin exclusion on sideA's history without leaking cobalt-42.
+          const mainBlockedSideForget = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "cobalt-42",
+              authorizedSideThreadIds: allCandidateSides,
+              chatHistory,
+              isSideThreadLive,
+              nowMs: Date.parse("2026-12-25T02:00:00.000Z"),
+            }),
+          );
+          expect(
+            mainBlockedSideForget.results.some(
+              (r) => r.sourceKind === "chat_history" && r.excerpt.includes("cobalt-42"),
+            ),
+          ).toBe(false);
+
+          // 3. turnContext: active side chat receives SOUL.md standing file and unified dispatch rules,
+          //    NEVER receives MEMORY.md inline; Main Chat receives compact Hub tasks delta (0 bytes when unchanged).
+          const coordSecret = "11".repeat(32);
+          const macSecret = "22".repeat(32);
+          const relayUrl = "wss://relay.example";
+          const coordPub = noisePublicKey(Uint8Array.from(Buffer.from(coordSecret, "hex")));
+          const macPub = noisePublicKey(Uint8Array.from(Buffer.from(macSecret, "hex")));
+          const coordId = pavraHostId(coordPub);
+          const macId = pavraHostId(macPub);
+          const macOrigin = pavraRelayOrigin(relayUrl, macPub);
+          yield* Effect.promise(async () => {
+            const secretsDir = NodePath.join(stateDir, "secrets");
+            await NodeFSP.mkdir(secretsDir, { recursive: true, mode: 0o700 });
+            await NodeFSP.writeFile(
+              NodePath.join(secretsDir, "pavra-network.json"),
+              JSON.stringify({
+                version: 1,
+                role: "coordinator",
+                name: "Spark",
+                relayUrl,
+                secretKey: coordSecret,
+                registrationKey: "0".repeat(64),
+                projects: ["*"],
+                members: [
+                  {
+                    name: "Mac",
+                    origin: macOrigin,
+                    token: "a".repeat(64),
+                  },
+                ],
+              }),
+              { mode: 0o600 },
+            );
+            await taskLedger(secretsDir, coordId).write({
+              version: 1,
+              machineId: coordId,
+              inbox: [],
+              outbox: [
+                {
+                  id: "1".repeat(64),
+                  text: "Run Swift unit tests",
+                  machineId: macId,
+                  status: "working",
+                  assistant: sideA,
+                  attempted: true,
+                  returned: false,
+                  updatedAt: "2026-12-25T02:00:00.000Z",
+                },
+              ],
+            });
+          });
+
+          const tracker = new AssistantContextDeliveryTracker();
+          const sideSession = {
+            threadId: sideA,
+            sessionKey: "s-side",
+            compactionCount: 0,
+            driver: "codex",
+          };
+          const sideTurn = yield* assistantTurnContextDelivery(
+            {
+              stateDir,
+              cwd: sideAHome,
+              thread: {
+                id: sideA,
+                projectId: sideChatProjectId(binding, sideA),
+                worktreePath: null,
+              },
+            },
+            { previous: tracker.previousFor(sideSession) },
+          );
+          expect(sideTurn.text).toContain(
+            "Always be concise and verify builds before claiming success.",
+          );
+          expect(sideTurn.text).not.toContain("Prefers TypeScript strict mode across all repos");
+          expect(sideTurn.text).toContain(
+            "always dispatch operational, coding, shell, or multi-step machine work",
+          );
+          expect(sideTurn.text).toContain("pavra_memory (search/get/explain)");
+
+          const mainSession = {
+            threadId: binding.threadId,
+            sessionKey: "s-main",
+            compactionCount: 0,
+            driver: "codex",
+          };
+          const mainTurn1 = yield* assistantTurnContextDelivery(
+            {
+              stateDir,
+              cwd: home.directory(binding),
+              thread: { id: binding.threadId, projectId: binding.projectId, worktreePath: null },
+            },
+            { previous: tracker.previousFor(mainSession) },
+          );
+          expect(mainTurn1.text).toContain(
+            "Active & recent machine tasks across main and active side chats",
+          );
+          expect(mainTurn1.text).toContain("Side A");
+          expect(mainTurn1.text).toContain("Run Swift unit tests");
+          expect(mainTurn1.text).toContain(
+            "Always dispatch operational, coding, shell, or multi-step machine work",
+          );
+          tracker.record({ ...mainSession, isFull: true, fingerprint: mainTurn1.fingerprint! });
+
+          // Second turn with identical hub task list omits the hub task block (0-byte delta!).
+          const mainTurn2 = yield* assistantTurnContextDelivery(
+            {
+              stateDir,
+              cwd: home.directory(binding),
+              thread: { id: binding.threadId, projectId: binding.projectId, worktreePath: null },
+            },
+            { previous: tracker.previousFor(mainSession) },
+          );
+          expect(mainTurn2.kind).toBe("empty");
+          expect(mainTurn2.text).toBe("");
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );

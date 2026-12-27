@@ -2046,18 +2046,45 @@ it.effect(
         });
         const sideARemoteId = taskKey(coordinatorNetwork.id, personal.id, sideA, "side-a-remote");
 
-        // Each subscriber sees strictly its own tasks.
-        expect((yield* mainSub.take).map((item) => item.id)).toEqual([mainTaskId]);
+        // Main chat acts as the personal task hub across main + active side chats; side chats stay
+        // strictly scoped to their own tasks.
+        let mainSnap: readonly PavraTaskSummary[] = [];
+        for (let i = 0; i < 10 && mainSnap.length < 4; i += 1) {
+          mainSnap = yield* mainSub.take;
+        }
+        expect(new Set(mainSnap.map((item) => item.id))).toEqual(
+          new Set([mainTaskId, sideATaskId, sideARemoteId, sideBTaskId]),
+        );
+        expect(mainSnap.find((item) => item.id === mainTaskId)?.originChatId).toBeUndefined();
+        expect(mainSnap.find((item) => item.id === sideATaskId)?.originChatId).toBe(sideA);
+        expect(mainSnap.find((item) => item.id === sideBTaskId)?.originChatId).toBe(sideB);
         expect((yield* sideASub.take).map((item) => item.id)).toEqual([sideATaskId]);
         expect((yield* sideASub.take).map((item) => item.id)).toEqual([sideARemoteId, sideATaskId]);
         expect((yield* sideBSub.take).map((item) => item.id)).toEqual([sideBTaskId]);
-        expect(yield* mainSub.pending).toBe(0);
         expect(yield* sideBSub.pending).toBe(0);
 
-        // Main chat and sideB cannot view status, details, or cancel sideA's tasks; sideA cannot access theirs or use supervisor actions.
+        // Main chat CAN read status/details of active side-chat tasks (with originChatId), but CANNOT
+        // cancel them. Side chats STILL cannot inspect or cancel each other's or main chat's tasks.
+        for (const sideTask of [sideATaskId, sideARemoteId] as const) {
+          const hubStatus = decodeJson(
+            (yield* coordinator.engine.run(personal.threadId, {
+              action: "status",
+              taskId: sideTask,
+            })).message,
+          ) as { readonly taskId: string; readonly originChatId?: string };
+          expect(hubStatus.taskId).toBe(sideTask);
+          expect(hubStatus.originChatId).toBe(sideA);
+          const hubDetails = decodeDetails(
+            yield* coordinator.engine.details(personal.threadId, sideTask),
+          );
+          expect(hubDetails.originChatId).toBe(sideA);
+          expect(
+            yield* Effect.isFailure(
+              coordinator.engine.run(personal.threadId, { action: "cancel", taskId: sideTask }),
+            ),
+          ).toBe(true);
+        }
         for (const [caller, foreignTask] of [
-          [personal.threadId, sideATaskId],
-          [personal.threadId, sideARemoteId],
           [sideB, sideATaskId],
           [sideB, mainTaskId],
           [sideA, mainTaskId],
@@ -2132,7 +2159,8 @@ it.effect(
         yield* coordinator.engine.tick;
         yield* coordinator.engine.tick;
 
-        // Reports for sideA's tasks go ONLY to sideA with sideA's projectId; main chat receives neither.
+        // Full result reports for sideA's tasks go ONLY to sideA with sideA's projectId;
+        // Main chat receives concise hub briefings (never raw side-chat result deliveries), and sideB receives neither.
         const sideAReports = coordinator.sentMessages.filter(
           (msg) =>
             msg.messageId === MessageId.make("pavra-message-result-" + sideATaskId) ||
@@ -2141,9 +2169,17 @@ it.effect(
         expect(sideAReports).toHaveLength(2);
         expect(sideAReports.every((msg) => msg.threadId === sideA)).toBe(true);
         expect(sideAReports.every((msg) => msg.projectId === sideAProject)).toBe(true);
-        expect(coordinator.sentMessages.some((msg) => msg.threadId === personal.threadId)).toBe(
-          false,
+        const mainHubBriefings = coordinator.sentMessages.filter(
+          (msg) => msg.threadId === personal.threadId,
         );
+        expect(mainHubBriefings).toHaveLength(2);
+        expect(
+          mainHubBriefings.every(
+            (msg) =>
+              String(msg.messageId).startsWith("pavra-message-hub-") &&
+              msg.text.includes("Pavra main-chat hub update"),
+          ),
+        ).toBe(true);
         expect(
           coordinator.sentMessages.some(
             (msg) =>
@@ -2297,7 +2333,9 @@ it.effect(
           yield* Effect.isFailure(harness.engine.details(personal.threadId, deletedTaskId)),
         ).toBe(true);
 
-        // Restoring archivedSide recovers pending report delivery to archivedSide (with its projectId) and re-enables notify.
+        // Restoring archivedSide recovers pending report delivery to archivedSide (with its projectId)
+        // and sends a concise hub briefing to main chat for archivedReportId, while deletedSide gets zero
+        // deliveries and main chat gets zero deliveries for deletedTaskId.
         archivedEntry.archived = false;
         yield* harness.engine.tick;
         const delivered = harness.sentMessages.filter(
@@ -2306,8 +2344,13 @@ it.effect(
         expect(delivered).toHaveLength(1);
         expect(delivered[0]?.threadId).toBe(archivedSide);
         expect(delivered[0]?.projectId).toBe(archivedSideProject);
-        // Main chat and deletedSide still received zero deliveries.
-        expect(harness.sentMessages.some((msg) => msg.threadId === personal.threadId)).toBe(false);
+        const mainHubNotices = harness.sentMessages.filter(
+          (msg) => msg.threadId === personal.threadId,
+        );
+        expect(mainHubNotices).toHaveLength(1);
+        expect(String(mainHubNotices[0]?.messageId).startsWith("pavra-message-hub-")).toBe(true);
+        expect(mainHubNotices[0]?.text).toContain(archivedReportId);
+        expect(mainHubNotices[0]?.text).not.toContain(deletedTaskId);
         expect(harness.sentMessages.some((msg) => msg.threadId === deletedSide)).toBe(false);
 
         const resumedNotify = yield* harness.engine.run(archivedSide, {
@@ -2642,9 +2685,12 @@ it.effect(
         expect(evictedDetails.result).toBe("Report 0");
         expect(evictedDetails.workers).toEqual([]);
 
-        // Unauthorized callers (main chat, other side chat, supervisor, impostor) cannot read evicted task details.
+        // Main chat hub can inspect evicted sideA details with originChatId; unauthorized callers cannot.
+        const mainEvictedDetails = decodeDetails(
+          yield* restarted.details(personal.threadId, evictedId),
+        );
+        expect(mainEvictedDetails.originChatId).toBe(sideA);
         for (const unauthorized of [
-          personal.threadId,
           sideB,
           ThreadId.make("pavra-supervisor-current"),
           ThreadId.make("pavra-assistant-impostor"),
@@ -3238,13 +3284,17 @@ it.effect(
         expect(oldest.reportPreview).toBe("Legacy summary 0");
         expect(JSON.stringify(page3)).not.toContain("Full private output 0");
 
-        // Owner can still fetch full details of an evicted page-3 v1 report on demand; others cannot.
+        // Owner and Main Chat Hub can fetch full details of an evicted page-3 v1 report on demand; other callers cannot.
         const oldestDetails = decodeDetails(yield* harness.engine.details(sideA, oldest.id));
         expect(oldestDetails.machineId).toBe(unlinkedMachineId);
         expect(oldestDetails.machineName).toBeNull();
         expect(oldestDetails.result).toBe("Legacy summary 0\nFull private output 0");
         expect(oldestDetails.workers).toEqual([]);
-        for (const foreignCaller of [personal.threadId, sideB, spoofedSupervisor]) {
+        const mainOldestDetails = decodeDetails(
+          yield* harness.engine.details(personal.threadId, oldest.id),
+        );
+        expect(mainOldestDetails.originChatId).toBe(sideA);
+        for (const foreignCaller of [sideB, spoofedSupervisor]) {
           expect(yield* Effect.isFailure(harness.engine.details(foreignCaller, oldest.id))).toBe(
             true,
           );
@@ -3252,7 +3302,7 @@ it.effect(
 
         // Cross-chat, legacy-chat, non-report, unknown, and empty cursors are all rejected with invalid_request.
         for (const badQuery of [
-          { threadId: personal.threadId, beforeTaskId: page1.nextBeforeTaskId! },
+          { threadId: personal.threadId, beforeTaskId: legacyMainReport.id },
           { threadId: sideA, beforeTaskId: sideBReport.id },
           { threadId: sideA, beforeTaskId: mainReport.id },
           { threadId: sideA, beforeTaskId: legacyMainReport.id },
@@ -3285,7 +3335,10 @@ it.effect(
         const newMainOverview = decodeOverview(
           yield* harness.engine.overview({ threadId: replacedMainThread }),
         );
-        expect(newMainOverview.reports).toEqual([]);
+        // Replaced main chat never inherits the old main thread's reports, while still acting as
+        // hub for active side chats belonging to the same binding.
+        expect(newMainOverview.reports.some((item) => item.id === mainReport.id)).toBe(false);
+        expect(newMainOverview.reports.every((item) => item.originChatId !== undefined)).toBe(true);
         const oldCursorOnNewMain = yield* Effect.result(
           harness.engine.overview({ threadId: replacedMainThread, beforeTaskId: mainReport.id }),
         );
@@ -4127,8 +4180,13 @@ it.effect(
             member.supervisorBinding!.threadId,
           ]);
           expect((yield* restarted.details(threadId, id)).text).toBe(proposal.text);
+          // Main chat hub can inspect active side-chat routine details (with originChatId), but cannot cancel it.
+          const mainRoutineDetails = yield* restarted.details(host.personalBinding!.threadId, id);
+          expect(mainRoutineDetails.originChatId).toBe(threadId);
           expect(
-            yield* Effect.isFailure(restarted.details(host.personalBinding!.threadId, id)),
+            yield* Effect.isFailure(
+              restarted.run(host.personalBinding!.threadId, { action: "cancel", taskId: id }),
+            ),
           ).toBe(true);
 
           // A new slot cannot dispatch while the original task is still active.
@@ -4438,14 +4496,15 @@ it.effect(
           expect(flipToRoutine.failure.code).toBe("invalid_request");
         }
 
-        // Routine task stays strictly owned by sideChat (main chat cannot inspect or cancel it).
+        // Routine task stays owned by sideChat: main chat hub can inspect status/details (with originChatId),
+        // cannot cancel it, and receives ZERO proactive hub briefings for routine tasks.
         expect(
-          yield* Effect.isFailure(coordinator.engine.details(personal.threadId, routineTaskId)),
-        ).toBe(true);
+          (yield* coordinator.engine.details(personal.threadId, routineTaskId)).originChatId,
+        ).toBe(sideChat);
         expect(
           yield* Effect.isFailure(
             coordinator.engine.run(personal.threadId, {
-              action: "status",
+              action: "cancel",
               taskId: routineTaskId,
             }),
           ),
@@ -4516,11 +4575,23 @@ it.effect(
           taskId: routineTaskId,
           deliveryId: routineDetails.deliveries![0]!.id,
         };
-        expect(
-          yield* Effect.isFailure(hostDirect.authorize({ ...grant, threadId: personal.threadId })),
-        ).toBe(true);
         const ticket = yield* hostDirect.authorize(grant);
         expect((yield* memberDirect.readMember({ ticket, offset: 0 })).data).toBe(
+          encodeBase64(routineFile.bytes),
+        );
+        // Main chat hub can also authorize direct delivery while sideChat is active, whereas a foreign side chat cannot.
+        const otherSide = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}99999999-aaaa-4aaa-8aaa-aaaaaaaaaaaa`,
+        );
+        coordinator.registerSideChat(
+          otherSide,
+          ProjectId.make(`pavra-home-side-${personal.id}-99999999`),
+        );
+        expect(
+          yield* Effect.isFailure(hostDirect.authorize({ ...grant, threadId: otherSide })),
+        ).toBe(true);
+        const hubTicket = yield* hostDirect.authorize({ ...grant, threadId: personal.threadId });
+        expect((yield* memberDirect.readMember({ ticket: hubTicket, offset: 0 })).data).toBe(
           encodeBase64(routineFile.bytes),
         );
         member.projects.get(projId)!.archivedAt = "2026-12-14T00:00:00.000Z";
@@ -4571,8 +4642,15 @@ it.effect(
         );
         expect(cancelledDetails.status).toBe("cancelled");
 
-        // Still ZERO native.tell calls to sideChat across completed, failed, and cancelled routine tasks!
+        // Still ZERO native.tell calls to sideChat AND zero hub briefings to main chat for routine tasks!
         expect(coordinator.sentMessages.filter((m) => m.threadId === sideChat)).toEqual([]);
+        expect(
+          coordinator.sentMessages.filter(
+            (m) =>
+              m.threadId === personal.threadId &&
+              String(m.messageId).startsWith("pavra-message-hub-"),
+          ),
+        ).toEqual([]);
       }),
     ),
 );
@@ -4782,7 +4860,9 @@ it.effect(
         expect(personalSnap.map((item) => item.id)).toEqual([
           memberActive.id,
           legacySelfPending.id,
+          memberCompleted.id,
           unlinkedMemberCompleted.id,
+          legacySelfCompleted.id,
         ]);
         const preservedMemberDetails = decodeDetails(
           yield* restartedClean.details(sideChat, memberCompleted.id),
@@ -11224,6 +11304,285 @@ it.effect(
           (yield* Effect.promise(() => NodeFSP.stat(coordFencingStore.path))).size,
         ).toBeLessThan(1024);
         void boundaryEngine1;
+      }),
+    ),
+);
+
+it.effect(
+  "operates Main Chat as a multi-machine Hub with scope controls, idempotent waiting/completion briefings, silent/archive/delete isolation, and owner-only mutations",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkProj = ProjectId.make("proj-spark-hub");
+        const macProj = ProjectId.make("proj-mac-hub");
+        const macSecret = "91".repeat(32);
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          projects: [sparkProj],
+          coordinatorGrantsV2: true,
+          members: [{ name: "Mac", secretHex: macSecret }],
+        });
+        const mac = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
+          projects: [macProj],
+          coordinatorDigest: coordinatorNetwork.id,
+        });
+        const wsRoot = yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-hub-ws-"))),
+          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          supervisorBinding: null,
+          projects: [
+            {
+              id: macProj,
+              title: "Mac App",
+              workspaceRoot: wsRoot,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [
+            {
+              id: sparkProj,
+              title: "Spark Backend",
+              workspaceRoot: wsRoot,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+          peerSender: (_peer, body) => member.engine.receive(body),
+        });
+        const personal = coordinator.personalBinding!;
+        const sideLocal = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}11111111-aaaa-4aaa-8aaa-111111111111`,
+        );
+        const sideRemote = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}22222222-bbbb-4bbb-8bbb-222222222222`,
+        );
+        const sideLocalEntry = coordinator.registerSideChat(
+          sideLocal,
+          ProjectId.make(`pavra-home-side-${personal.id}-11111111`),
+        );
+        const sideRemoteEntry = coordinator.registerSideChat(
+          sideRemote,
+          ProjectId.make(`pavra-home-side-${personal.id}-22222222`),
+        );
+
+        // 1. Dispatch tasks from Main, sideLocal (local Spark direct worker), and sideRemote (remote Mac direct worker).
+        const mainDispatch = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "spark-audit",
+            requestId: "hub-main-1",
+            text: "Audit Spark config",
+          })).message,
+        ) as { readonly taskId: string };
+        const sideLocalDispatch = decodeJson(
+          (yield* coordinator.engine.run(sideLocal, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "spark-migrate",
+            requestId: "hub-side-local-1",
+            text: "Run Spark migrations",
+          })).message,
+        ) as { readonly taskId: string };
+        const sideRemoteDispatch = decodeJson(
+          (yield* coordinator.engine.run(sideRemote, {
+            action: "dispatch",
+            machineId: mac.id,
+            projectId: macProj,
+            workerName: "mac-release",
+            requestId: "hub-side-remote-1",
+            text: "Build Mac release",
+          })).message,
+        ) as { readonly taskId: string };
+        const silentRemoteDispatch = decodeJson(
+          (yield* coordinator.engine.run(sideRemote, {
+            action: "dispatch",
+            machineId: mac.id,
+            projectId: macProj,
+            workerName: "mac-silent",
+            requestId: "hub-side-silent-1",
+            text: "Silent telemetry check",
+            handoffMode: "silent",
+          })).message,
+        ) as { readonly taskId: string };
+
+        // 2. Scope controls: Main Chat defaults to scope:"all" (seeing main + active side chats with originChatId),
+        //    scope:"this_chat" restricts to main only, and side chats are denied scope:"all".
+        const mainAllStatus = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, { action: "status" })).message,
+        ) as ReadonlyArray<{ readonly taskId: string; readonly originChatId?: string }>;
+        expect(new Set(mainAllStatus.map((t) => t.taskId))).toEqual(
+          new Set([
+            mainDispatch.taskId,
+            sideLocalDispatch.taskId,
+            sideRemoteDispatch.taskId,
+            silentRemoteDispatch.taskId,
+          ]),
+        );
+        expect(mainAllStatus.find((t) => t.taskId === sideLocalDispatch.taskId)?.originChatId).toBe(
+          sideLocal,
+        );
+        expect(
+          mainAllStatus.find((t) => t.taskId === sideRemoteDispatch.taskId)?.originChatId,
+        ).toBe(sideRemote);
+
+        const mainOnlyStatus = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "status",
+            scope: "this_chat",
+          })).message,
+        ) as ReadonlyArray<{ readonly taskId: string }>;
+        expect(mainOnlyStatus.map((t) => t.taskId)).toEqual([mainDispatch.taskId]);
+
+        const sideAllDenied = yield* Effect.result(
+          coordinator.engine.run(sideLocal, { action: "status", scope: "all" }),
+        );
+        expect(Result.isFailure(sideAllDenied)).toBe(true);
+
+        // Main Chat cannot cancel or send follow-up instructions to a side-chat task.
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.run(personal.threadId, {
+              action: "cancel",
+              taskId: sideLocalDispatch.taskId,
+            }),
+          ),
+        ).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.run(personal.threadId, {
+              action: "send",
+              taskId: sideLocalDispatch.taskId,
+              requestId: "main-hijack",
+              text: "Hijack side worker",
+            }),
+          ),
+        ).toBe(true);
+
+        // 3. Waiting approval on remote side-chat task pushes an idempotent hub briefing to Main Chat.
+        yield* coordinator.engine.tick;
+        const remoteWorkerThread = ThreadId.make("pavra-worker-" + sideRemoteDispatch.taskId);
+        const remoteWorkerKey = taskKey("direct-start", sideRemoteDispatch.taskId);
+        const remoteThreadState = member.threads.get(remoteWorkerThread)!;
+        remoteThreadState.runs[0] = { ...remoteThreadState.runs[0]!, status: "waiting" };
+        remoteThreadState.pendingRuntimeRequest = {
+          id: RuntimeRequestId.make("req-hub-approval-1"),
+          kind: "permission",
+          createdAt: DateTime.makeUnsafe("2026-12-20T00:01:00.000Z"),
+        };
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        const waitingBriefings = coordinator.sentMessages.filter(
+          (m) =>
+            m.threadId === personal.threadId &&
+            String(m.messageId).startsWith("pavra-message-hub-") &&
+            m.text.includes("waiting_approval"),
+        );
+        expect(waitingBriefings).toHaveLength(1);
+        expect(waitingBriefings[0]?.text).toContain(sideRemoteDispatch.taskId);
+
+        // Repeated ticks and coordinator restart MUST NOT duplicate the waiting_approval briefing.
+        yield* coordinator.engine.tick;
+        const restarted = yield* coordinator.recreateEngine();
+        yield* restarted.tick;
+        const waitingAfterRestart = coordinator.sentMessages.filter(
+          (m) =>
+            m.threadId === personal.threadId &&
+            String(m.messageId).startsWith("pavra-message-hub-") &&
+            m.text.includes("waiting_approval"),
+        );
+        expect(waitingAfterRestart).toHaveLength(1);
+
+        // 4. Complete remote task (with secret in output + delivery file) & silent task; fail local Spark task.
+        const outDir = NodePath.join(wsRoot, PAVRA_OUTPUT_DIR_NAME, sideRemoteDispatch.taskId);
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(outDir, { recursive: true });
+          await NodeFSP.writeFile(NodePath.join(outDir, "build.txt"), "MAC RELEASE OK");
+        });
+        member.setRunStatus(
+          remoteWorkerThread,
+          remoteWorkerKey,
+          "completed",
+          "Build OK with key sk-ant-api03-1234567890abcdefghijklmnop",
+        );
+        const silentWorkerThread = ThreadId.make("pavra-worker-" + silentRemoteDispatch.taskId);
+        const silentWorkerKey = taskKey("direct-start", silentRemoteDispatch.taskId);
+        member.setRunStatus(silentWorkerThread, silentWorkerKey, "completed", "Silent done");
+        yield* member.engine.tick;
+
+        const localWorkerThread = ThreadId.make("pavra-worker-" + sideLocalDispatch.taskId);
+        const localWorkerKey = taskKey("direct-start", sideLocalDispatch.taskId);
+        coordinator.setRunStatus(localWorkerThread, localWorkerKey, "failed", "Migration failed");
+        yield* restarted.tick;
+        yield* restarted.tick;
+
+        const hubMessages = coordinator.sentMessages.filter(
+          (m) =>
+            m.threadId === personal.threadId &&
+            String(m.messageId).startsWith("pavra-message-hub-"),
+        );
+        // Exactly 3 briefings: waiting_approval (remote), completed (remote), failed (local). ZERO for silent task!
+        expect(hubMessages).toHaveLength(3);
+        const completedHub = hubMessages.find((m) => m.text.includes('"event":"completed"'));
+        expect(completedHub?.text).toContain(sideRemoteDispatch.taskId);
+        expect(completedHub?.text).not.toContain("sk-ant-api03-1234567890abcdefghijklmnop");
+        expect(hubMessages.some((m) => m.text.includes(silentRemoteDispatch.taskId))).toBe(false);
+        expect(
+          hubMessages.some(
+            (m) => m.text.includes(sideLocalDispatch.taskId) && m.text.includes('"event":"failed"'),
+          ),
+        ).toBe(true);
+
+        // Main Chat Hub can read delivery files from active sideRemote task.
+        const remoteDetails = decodeDetails(
+          yield* restarted.details(personal.threadId, sideRemoteDispatch.taskId),
+        );
+        expect(remoteDetails.deliveries).toHaveLength(1);
+        const deliveryRead = yield* readAllDelivery(
+          restarted,
+          personal.threadId,
+          sideRemoteDispatch.taskId,
+          remoteDetails.deliveries![0]!.id,
+        );
+        expect(Buffer.from(deliveryRead.bytes).toString("utf8")).toBe("MAC RELEASE OK");
+
+        // 5. Deleting sideRemote immediately revokes Main Chat visibility, details, and delivery reads.
+        sideRemoteEntry.deleted = true;
+        yield* restarted.tick;
+        const afterDeleteStatus = decodeJson(
+          (yield* restarted.run(personal.threadId, { action: "status" })).message,
+        ) as ReadonlyArray<{ readonly taskId: string }>;
+        expect(afterDeleteStatus.some((t) => t.taskId === sideRemoteDispatch.taskId)).toBe(false);
+        expect(
+          yield* Effect.isFailure(restarted.details(personal.threadId, sideRemoteDispatch.taskId)),
+        ).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            restarted.readDelivery(
+              personal.threadId,
+              sideRemoteDispatch.taskId,
+              remoteDetails.deliveries![0]!.id,
+              0,
+            ),
+          ),
+        ).toBe(true);
+
+        void sideLocalEntry;
       }),
     ),
 );

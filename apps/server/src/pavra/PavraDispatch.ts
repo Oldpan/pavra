@@ -30,6 +30,8 @@ export interface PavraTaskInput {
   readonly content?: string | undefined;
   readonly expectedRevision?: string | undefined;
   readonly handoffMode?: PavraWorkerHandoffMode | undefined;
+  /** Optional filter for `status` in main chat: `"all"` (default in main chat: main + active side chats) or `"this_chat"`. */
+  readonly scope?: "all" | "this_chat" | undefined;
   /** Internal only, supplied by coordinator scheduling services. Never pass from model input. */
   readonly routine?: true | undefined;
 }

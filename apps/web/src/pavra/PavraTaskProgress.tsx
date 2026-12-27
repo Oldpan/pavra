@@ -144,6 +144,8 @@ export function PavraTaskMetadata({
     | "workerKind"
     | "pendingAttention"
     | "handoffMode"
+    | "originChatId"
+    | "originChatTitle"
   >;
   readonly timestampFormat: TimestampFormat;
   readonly className?: string;
@@ -154,6 +156,7 @@ export function PavraTaskMetadata({
   const copy = pavraTaskCopy(m);
   const pcopy = pavraProactiveCopy(m);
   const machineName = task.machineName ?? copy.unknownMachine;
+  const originLabel = task.originChatId ? (task.originChatTitle ?? copy.fromSideChat) : null;
   const handoffLabel =
     task.handoffMode === "batch"
       ? pcopy.handoffBadgeBatch
@@ -167,6 +170,19 @@ export function PavraTaskMetadata({
         className,
       )}
     >
+      {originLabel && (
+        <SharedTooltipTrigger
+          render={
+            <span
+              dir="auto"
+              className="max-w-36 truncate rounded bg-primary/10 px-1.5 py-px text-2xs font-medium text-primary"
+            />
+          }
+          label={`${copy.fromSideChat}: ${originLabel}`}
+        >
+          {originLabel}
+        </SharedTooltipTrigger>
+      )}
       {task.workerName && (
         <span
           dir="auto"
@@ -299,6 +315,17 @@ function SettledSummaryRow({
       <div className="flex min-w-0 items-center gap-2">
         <PavraTaskIcon unreachable={task.unreachable} />
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1 gap-y-0.5 text-xs text-muted-foreground *:data-[slot=composer-banner-separator]:mx-0 @min-[28rem]:flex-nowrap">
+          {task.originChatId && (
+            <>
+              <span
+                dir="auto"
+                className="max-w-32 shrink-0 truncate rounded bg-primary/10 px-1.5 py-px text-2xs font-medium text-primary"
+              >
+                {task.originChatTitle ?? copy.fromSideChat}
+              </span>
+              <ComposerBanner.Separator />
+            </>
+          )}
           {task.workerName && (
             <>
               <span
@@ -431,6 +458,12 @@ export function PavraTaskBody({
     text: details.text,
     machineId,
   });
+  const originChatId =
+    typeof task === "string" ? details.originChatId : (task.originChatId ?? details.originChatId);
+  const originChatTitle =
+    typeof task === "string"
+      ? details.originChatTitle
+      : (task.originChatTitle ?? details.originChatTitle);
   const showSourceMeta =
     typeof task === "string" && (snapshot.status || snapshot.hasMachineName || snapshot.updatedAt);
   const openWorker = (worker: PavraTaskWorkerLink) => {
@@ -458,6 +491,8 @@ export function PavraTaskBody({
               ...(details.pendingAttention !== undefined
                 ? { pendingAttention: details.pendingAttention }
                 : {}),
+              ...(originChatId !== undefined ? { originChatId } : {}),
+              ...(originChatTitle !== undefined ? { originChatTitle } : {}),
             }}
             timestampFormat={resolvedTimestampFormat}
             truncateMachine={false}
@@ -484,6 +519,24 @@ export function PavraTaskBody({
         ))}
       {typeof task === "string" && snapshot.waitingForMachine && (
         <p className="text-sm text-muted-foreground">{acopy.taskHint}</p>
+      )}
+      {originChatId && (
+        <section className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 bg-muted/35 px-3 py-2">
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-medium text-foreground">
+              {copy.fromSideChat}: <bdi>{originChatTitle ?? copy.fromSideChat}</bdi>
+            </p>
+            <p className="text-xs text-muted-foreground">{copy.manageInSideChat}</p>
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => onOpenThread(originChatId, threadRef.environmentId)}
+          >
+            <ExternalLinkIcon aria-hidden />
+            <span>{copy.openSideChat}</span>
+          </Button>
+        </section>
       )}
       {workers.length > 0 && (
         <section>
@@ -531,7 +584,7 @@ export function PavraTaskBody({
           {details.text}
         </p>
       </section>
-      {matchingSession && (
+      {matchingSession && !originChatId && (
         <GoalTaskLinkMenu
           session={matchingSession}
           taskId={taskId}
@@ -594,7 +647,7 @@ export function PavraTaskDialog({
   const cancel = useAtomCommand(projectEnvironment.pavraCancelTask, { reportFailure: false });
   const [submitting, setSubmitting] = useState(false);
   const [failed, setFailed] = useState(false);
-  const allowed = canCancel && canCancelPavraTask(task.status);
+  const allowed = !task.originChatId && canCancel && canCancelPavraTask(task.status);
   const confirming = allowed && selection.confirm;
   const requestCancellation = async () => {
     if (submitting || !confirming) return;
@@ -667,6 +720,18 @@ export function PavraTaskDialog({
           <Button variant="outline" onClick={() => select(null)}>
             {confirming && !submitting ? copy.keepRunning : gt`Close`}
           </Button>
+          {task.originChatId && !confirming && (
+            <Button
+              variant="secondary"
+              onClick={() => {
+                const target = task.originChatId!;
+                select(null);
+                onOpenThread(target, threadRef.environmentId);
+              }}
+            >
+              {copy.openSideChat}
+            </Button>
+          )}
           {allowed && (
             <Button
               variant={confirming ? "destructive" : "ghost-destructive"}

@@ -345,6 +345,33 @@ function AuthorizedMobileMemorySection({
           ...(snapshot.contentReadOnly || snapshot.contentTruncated ? { readOnly: true } : {}),
         });
       }
+    } else if (
+      snapshot.revision === editingIndex.baseRevision &&
+      ((snapshot.contentReadOnly === true &&
+        editingIndex.readOnly !== true &&
+        editingIndex.truncated !== true) ||
+        (snapshot.contentTruncated === true && editingIndex.truncated !== true) ||
+        (snapshot.contentReadOnly === true && snapshot.content !== editingIndex.initialContent))
+    ) {
+      if (editingIndex.draft === editingIndex.initialContent) {
+        setEditingIndex(null);
+        dismissedPrivateOverlay = true;
+      } else if (
+        editingIndex.conflict !== true ||
+        editingIndex.readOnly !== true ||
+        editingIndex.latestContent !== snapshot.content
+      ) {
+        setEditingIndex({
+          ...editingIndex,
+          conflict: true,
+          conflictSnapshotRev: snapshot.revision,
+          latestRevision: snapshot.revision,
+          latestContent: snapshot.content,
+          latestExclusionCount: snapshot.exclusionCount,
+          ...(snapshot.contentTruncated ? { truncated: true } : {}),
+          ...(snapshot.contentReadOnly || snapshot.contentTruncated ? { readOnly: true } : {}),
+        });
+      }
     }
   }
   if (
@@ -396,6 +423,8 @@ function AuthorizedMobileMemorySection({
     const snapshotAdvancedAfterConflict =
       snapshot !== null &&
       (editingIndex.latestRevision === undefined ||
+        (editingIndex.latestExclusionCount !== undefined &&
+          snapshot.exclusionCount > editingIndex.latestExclusionCount) ||
         (editingIndex.conflictSnapshotRev !== undefined &&
           snapshot.revision !== editingIndex.conflictSnapshotRev &&
           snapshot.revision !== editingIndex.baseRevision));
@@ -1662,6 +1691,9 @@ function AuthorizedMobileMemorySection({
                     if (editingIndex.truncated || editingIndex.readOnly) return;
                     const submittedBaseRevision = editingIndex.baseRevision;
                     const submittedDraft = editingIndex.draft;
+                    const saveEpoch = overlayEpochRef.current;
+                    const saveBindingId = editingIndex.bindingId;
+                    const saveExclusionCount = editingIndex.exclusionCount;
                     void send({
                       action: "saveMemory",
                       threadId: session.threadRef.threadId,
@@ -1669,10 +1701,20 @@ function AuthorizedMobileMemorySection({
                       content: submittedDraft,
                     }).then((res) => {
                       if (res?.kind !== "save") return;
+                      const liveSnap = latestSnapshotRef.current;
+                      if (
+                        saveEpoch !== overlayEpochRef.current ||
+                        liveSnap === null ||
+                        liveSnap.bindingId !== saveBindingId ||
+                        liveSnap.exclusionCount !== saveExclusionCount ||
+                        res.snapshot.exclusionCount < liveSnap.exclusionCount
+                      ) {
+                        return;
+                      }
                       setEditingIndex((current) => {
                         if (!current) return null;
                         if (res.conflict) {
-                          const seenSnapRev = latestSnapshotRef.current?.revision ?? null;
+                          const seenSnapRev = liveSnap.revision;
                           return {
                             ...current,
                             conflict: true,

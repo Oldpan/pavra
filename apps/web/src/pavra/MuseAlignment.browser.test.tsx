@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { RegistryContext } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
   EnvironmentRegistry,
   EnvironmentSupervisor,
@@ -4450,6 +4450,385 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       await vi.waitFor(() => {
         expect(submittedRevs).toEqual([revA, revC]);
       });
+    }
+  });
+
+  it("closes Round 23 UI review findings (late conflict discard, pre-hydration SOUL revalidation, conflict Cancel close, in-flight Save draft preservation, same-revision expiry close, 2nd expiry Identity open, and 201-line Library MEMORY preview)", async () => {
+    const revA = "1".repeat(64);
+    const revB = "2".repeat(64);
+    const revC = "3".repeat(64);
+    const revD = "4".repeat(64);
+    const baseSnap: PavraMemorySnapshot = {
+      bindingId: "11111111-1111-4111-8111-111111111111",
+      threadId: MAIN_THREAD,
+      scope: "main",
+      paused: false,
+      revision: revA,
+      content: "- Rev A line",
+      activeVersionId: "v-a",
+      versions: [
+        {
+          versionId: "v-a",
+          revision: revA,
+          createdAt: ISO,
+          actor: "user",
+          summary: "Rev A",
+          lineCount: 1,
+          charCount: 12,
+        },
+      ],
+      claims: [],
+      conflicts: [],
+      dreaming: { running: false, lastRunAt: null, lastRunSummary: null },
+      retrieval: {
+        embedding: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+        rerank: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+        activeMode: "lexical",
+        degradedToLexical: false,
+      },
+      exclusionCount: 0,
+    };
+
+    // 1. UI #2 + #6: Late saveMemory conflict C after Forget D is discarded (Reload latest shows D),
+    //    and untouched Advanced memory editor closes on same-revision expiry!
+    {
+      let resolveSave!: (value: PavraMemoryCommandResult) => void;
+      const snapB: PavraMemorySnapshot = { ...baseSnap, revision: revB, content: "- Rev B" };
+      const snapC: PavraMemorySnapshot = {
+        ...baseSnap,
+        revision: revC,
+        content: "- Forgotten C",
+        exclusionCount: 0,
+      };
+      const snapD: PavraMemorySnapshot = {
+        ...baseSnap,
+        revision: revD,
+        content: "- Clean D after Forget",
+        exclusionCount: 1,
+      };
+      const { registry, pushMemory } = createHarness({
+        initialMemory: baseSnap,
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "saveMemory") {
+            return new Promise<PavraMemoryCommandResult>((resolve) => {
+              resolveSave = resolve;
+            });
+          }
+          return { kind: "state", snapshot: snapD };
+        },
+      });
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantMemoryPanel
+              session={makeSession()}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              initialExpanded
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: /Advanced/i }).click();
+      await page.getByRole("button", { name: "Edit memory notes" }).click();
+      pushMemory(snapB);
+      await page.getByRole("textbox").fill("- Local draft on A");
+      await page.getByRole("button", { name: "Save" }).click();
+      // Forget snapshot D arrives BEFORE saveMemory conflict C resolves!
+      pushMemory(snapD);
+      resolveSave({
+        kind: "save",
+        conflict: true,
+        snapshot: snapC,
+      });
+      await expect.element(page.getByRole("button", { name: "Reload latest" })).toBeVisible();
+      await page.getByRole("button", { name: "Reload latest" }).click();
+      // Must show Clean D (NEVER Forgotten C)!
+      await expect.element(page.getByRole("textbox")).toHaveValue("- Clean D after Forget");
+      // Same-revision expiry on untouched editor closes immediately!
+      pushMemory({
+        ...snapD,
+        content: "- Only surviving line",
+        contentReadOnly: true,
+      });
+      await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+    }
+
+    // 2. UI #3 + #5 + #6 + #7: Pre-hydration SOUL revalidation, in-flight Save draft preservation
+    //    on same-binding Forget, same-revision expiry close, and fresh 2nd-expiry Identity read!
+    {
+      let resolveFirstSoul!: (value: PavraMemoryCommandResult) => void;
+      let resolveSaveSoul!: (value: PavraMemoryCommandResult) => void;
+      let soulReads = 0;
+      let memReadContent = "- Surviving line 1\n- Expiring line 2";
+      let memReadOnly = false;
+      const { registry, pushMemory } = createHarness({
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "listIdentityFiles") {
+            return {
+              kind: "identityFiles",
+              files: [
+                { fileName: "SOUL.md", exists: true, lineCount: 1, charCount: 20, updatedAt: ISO },
+                {
+                  fileName: "MEMORY.md",
+                  exists: true,
+                  lineCount: 2,
+                  charCount: 35,
+                  updatedAt: ISO,
+                },
+              ],
+            };
+          }
+          if (input.action === "readIdentityFile" && input.fileName === "SOUL.md") {
+            soulReads += 1;
+            if (soulReads === 1) {
+              return new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolveFirstSoul = resolve;
+              });
+            }
+            return {
+              kind: "identityFile",
+              file: {
+                fileName: "SOUL.md",
+                exists: true,
+                content: "- Fresh post-Forget SOUL",
+                revision: revB,
+                lineCount: 1,
+                charCount: 24,
+                updatedAt: ISO,
+              },
+            };
+          }
+          if (input.action === "readIdentityFile" && input.fileName === "MEMORY.md") {
+            return {
+              kind: "identityFile",
+              file: {
+                fileName: "MEMORY.md",
+                exists: true,
+                content: memReadContent,
+                revision: revA,
+                lineCount: 1,
+                charCount: memReadContent.length,
+                updatedAt: ISO,
+                ...(memReadOnly ? { readOnly: true } : {}),
+              },
+            };
+          }
+          if (input.action === "saveIdentityFile") {
+            return new Promise<PavraMemoryCommandResult>((resolve) => {
+              resolveSaveSoul = resolve;
+            });
+          }
+          return { kind: "state", snapshot: baseSnap };
+        },
+      });
+      function SnapExclProbe() {
+        const progress = useAtomValue(projectEnvironment.pavraMemoryAtom(makeSession().threadRef));
+        const excl =
+          progress._tag === "Success" && progress.value ? progress.value.exclusionCount : -1;
+        return <output data-testid="r23-snap-excl">{excl}</output>;
+      }
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <SnapExclProbe />
+            <AssistantIdentityView
+              session={makeSession({ museSupported: true, memorySupported: true })}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              displayName="Pavra"
+              sideChatTitle={null}
+              identityLabel="Identity"
+              onEditIdentity={() => {}}
+              onCloseDialog={() => {}}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      // UI #3: Start SOUL read pre-hydration, deliver first snapshot with excl=1, resolve old read
+      await page.getByRole("button", { name: /SOUL/ }).click();
+      pushMemory({
+        ...baseSnap,
+        content: "- Surviving line 1\n- Expiring line 2",
+        exclusionCount: 1,
+      });
+      await expect.element(page.getByTestId("r23-snap-excl")).toHaveTextContent("1");
+      resolveFirstSoul({
+        kind: "identityFile",
+        file: {
+          fileName: "SOUL.md",
+          exists: true,
+          content: "- Stale pre-Forget SOUL",
+          revision: revA,
+          lineCount: 1,
+          charCount: 23,
+          updatedAt: ISO,
+        },
+      });
+      // Revalidated automatically -> displays fresh post-Forget SOUL!
+      await expect
+        .element(page.getByRole("textbox", { name: "SOUL.md" }))
+        .toHaveValue("- Fresh post-Forget SOUL");
+
+      // UI #5: Edit SOUL, start Save, receive Forget, resolve earlier Save -> draft MUST survive!
+      await page.getByRole("textbox", { name: "SOUL.md" }).fill("- My preserved SOUL draft");
+      await page.getByRole("button", { name: "Save" }).click();
+      pushMemory({
+        ...baseSnap,
+        content: "- Surviving line 1\n- Expiring line 2",
+        exclusionCount: 2,
+      });
+      resolveSaveSoul({
+        kind: "identityFileSaved",
+        conflict: true,
+        file: {
+          fileName: "SOUL.md",
+          exists: true,
+          content: "- Stale conflict SOUL",
+          revision: revC,
+          lineCount: 1,
+          charCount: 21,
+          updatedAt: ISO,
+        },
+      });
+      await expect
+        .element(page.getByRole("textbox", { name: "SOUL.md" }))
+        .toHaveValue("- My preserved SOUL draft");
+      await page.getByRole("button", { name: "Cancel" }).click();
+
+      // UI #6: Open untouched MEMORY.md, deliver same-revision expiry -> closes immediately!
+      await page.getByRole("button", { name: /MEMORY/ }).click();
+      await expect.element(page.getByRole("textbox", { name: "MEMORY.md" })).toBeVisible();
+      pushMemory({
+        ...baseSnap,
+        content: "- Surviving line 1\n- Still visible 2",
+        contentReadOnly: true,
+        exclusionCount: 2,
+      });
+      await expect
+        .element(page.getByRole("textbox", { name: "MEMORY.md" }))
+        .not.toBeInTheDocument();
+
+      // UI #7: 2nd expiry on server (readOnly, 1 line vs snapshot's 2 lines) opens cleanly!
+      memReadContent = "- Surviving line 1";
+      memReadOnly = true;
+      await page.getByRole("button", { name: /MEMORY/ }).click();
+      await expect
+        .element(page.getByRole("textbox", { name: "MEMORY.md" }))
+        .toHaveValue("- Surviving line 1");
+    }
+
+    // 3. UI #4 + #5 + #8: Library Cancel after Forget closes preview, delayed Save keeps draft,
+    //    and 201-line MEMORY.md (readOnly: true, truncated: false) opens cleanly!
+    {
+      let resolveLibSave!: (value: PavraMemoryCommandResult) => void;
+      const lines201 = Array.from({ length: 201 }, (_, i) => `- L${i + 1}`).join("\n");
+      const lines200 = Array.from({ length: 200 }, (_, i) => `- L${i + 1}`).join("\n");
+      const { registry, pushMemory } = createHarness({
+        initialMemory: {
+          ...baseSnap,
+          revision: revA,
+          content: lines200,
+          contentTruncated: true,
+          contentReadOnly: true,
+          exclusionCount: 0,
+        },
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "listLibraryFiles") {
+            return {
+              kind: "libraryFiles",
+              dir: "",
+              total: 2,
+              truncated: false,
+              entries: [
+                {
+                  name: "note.md",
+                  path: "note.md",
+                  kind: "file",
+                  sizeBytes: 18,
+                  updatedAt: ISO,
+                },
+                {
+                  name: "MEMORY.md",
+                  path: "MEMORY.md",
+                  kind: "file",
+                  sizeBytes: lines201.length,
+                  updatedAt: ISO,
+                  readOnly: true,
+                },
+              ],
+            };
+          }
+          if (input.action === "readLibraryFile" && input.path === "MEMORY.md") {
+            return {
+              kind: "libraryFileContent",
+              path: "MEMORY.md",
+              content: lines201,
+              revision: revA,
+              sizeBytes: lines201.length,
+              updatedAt: ISO,
+              truncated: false,
+              readOnly: true,
+            };
+          }
+          if (input.action === "readLibraryFile" && input.path === "note.md") {
+            return {
+              kind: "libraryFileContent",
+              path: "note.md",
+              content: "- Forgotten note original",
+              revision: revA,
+              sizeBytes: 25,
+              updatedAt: ISO,
+              truncated: false,
+            };
+          }
+          if (input.action === "writeLibraryFile") {
+            return new Promise<PavraMemoryCommandResult>((resolve) => {
+              resolveLibSave = resolve;
+            });
+          }
+          return { kind: "state", snapshot: baseSnap };
+        },
+      });
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantLibraryBrowser
+              session={makeSession({ museSupported: true, memorySupported: true })}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      // UI #8: Valid 201-line MEMORY.md opens cleanly in Library!
+      await page.getByRole("button", { name: /MEMORY\.md/ }).click();
+      await expect.element(page.getByText(/- L201/)).toBeVisible();
+      await page.getByRole("button", { name: "Close" }).last().click();
+
+      // UI #5 + #4: Edit note.md, start Save, Forget arrives, late Save resolves (draft survives!),
+      // then Cancel closes invalidated preview instead of restoring forgotten original!
+      await page.getByRole("button", { name: /^note\.md/ }).click();
+      await page.getByRole("button", { name: "Edit" }).click();
+      await page.getByRole("textbox").fill("- Preserved library note draft");
+      await page.getByRole("button", { name: "Save" }).click();
+      pushMemory({
+        ...baseSnap,
+        revision: revA,
+        content: lines200,
+        contentTruncated: true,
+        contentReadOnly: true,
+        exclusionCount: 1,
+      });
+      resolveLibSave({
+        kind: "libraryFileSaved",
+        path: "note.md",
+        revision: revB,
+        conflict: true,
+      });
+      await expect.element(page.getByRole("textbox")).toHaveValue("- Preserved library note draft");
+      await page.getByRole("button", { name: "Cancel" }).click();
+      await expect.element(page.getByText("- Forgotten note original")).not.toBeInTheDocument();
     }
   });
 });

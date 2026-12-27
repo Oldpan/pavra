@@ -452,27 +452,82 @@ const SENSITIVE_PERSONAL_CLAUSE_RE =
 const ZH_CONSUMER_STAND_PREFIX_RE =
   /(?:手机|平板|电脑|笔记本|显示器|屏幕|相机|摄影|拍摄|直播|麦克风|话筒|耳机|车载|汽车|桌面|办公|折叠|落地|电视|投影|散热|音箱|音响|乐谱|吉他|自行车|单车|电动|摩托|雨伞|晾衣|晾晒|花盆|花架|书立|书架|阅读|头戴|游戏|手柄|显卡|水杯|厨房|置物|收纳|储物|碗碟|锅盖|调味|调料|卫生间|浴室|毛巾|衣架|鞋架|货架|展示|展架|陈列|壁挂|墙面|挂钩|家用|家具|厨具|餐具|电风扇|空调|外机|路由器|机顶盒|微波炉|烤箱|咖啡机|净水器|帐篷|遮阳|太阳伞|阳台|窗帘|灯具|台灯|补光灯|云台|稳定器|磁吸|懒人|便携|伸缩|旋转|升降|悬臂|万向|多角度|三脚|独脚|铝合金|不锈钢|碳钢|铁艺|金属桌面|木质|实木|竹制|塑料|亚克力|硅胶|ipad|iphone|macbook|laptop|phone|tablet|camera|monitor|desk|mic|kitchen|shelf|rack|stand|holder|mount)/iu;
 
-const ZH_MEDICAL_STENT_ALWAYS_RE =
-  /(?:支架\s*(?:手术|植入|置入|安装术|成形术?|术后|术)|(?:心脏|血管|冠脉|冠状动脉|动脉|静脉|食管|胆管|输尿管|气管|体内|药物|涂药|涂层|裸金属|生物可降解|可降解|可吸收|覆膜|球囊(?:扩张)?|冠心病)[\p{Script=Han}A-Za-z0-9._×x/*+\-\s]{0,20}支架|(?:植入|置入)(?:了|过|着)?[\p{Script=Han}A-Za-z0-9._×x/*+\-\s]{0,20}支架)/u;
+const ZH_STENT_POST_MEDICAL_RE = /^\s*(?:手术|植入|置入|安装术|成形术?|术后|术)/u;
 
-const ZH_STENT_ACTION_RE =
-  /(?:放|下|装|做|接受|安放)(?:了|过|着)?[\p{Script=Han}A-Za-z0-9._×x/*+\-\s]{0,20}支架/gu;
+const ZH_STENT_PRE_MEDICAL_RE =
+  /(?:心脏|血管|冠脉|冠状动脉|动脉|静脉|食管|胆管|输尿管|气管|体内|药物|涂药|涂层|裸金属|生物可降解|可降解|可吸收|覆膜|球囊(?:扩张)?|冠心病|植入|置入)(?:了|过|着)?[\p{Script=Han}A-Za-z0-9._×x/*+\-()[\]\s]{0,24}$/iu;
+
+const ZH_STENT_PRE_ACTION_RE =
+  /(?:放|下|装|做|接受|安放)(?:了|过|着)?([\p{Script=Han}A-Za-z0-9._×x/*+\-()[\]\s]{0,24})$/iu;
+
+const ZH_LEGACY_MEDICAL_STENT_TERM_RE =
+  /(?:植入|置入|心脏|血管|冠脉|冠状动脉|动脉|静脉|食管|胆管|输尿管|气管|体内|药物|涂药|涂层|裸金属|可降解|可吸收|覆膜|球囊|冠心病|手术|术后|\bdes\b)/iu;
+
+const ZH_LEGACY_ACTION_STENT_TERM_RE = /(?:放|下|装|做|接受|安放)(?:了|过|着)?/u;
 
 /**
- * Classifies Chinese medical stent disclosures (including NFKC full-width digits, Latin
- * abbreviations such as `DES`, decimal measurements such as `2.5mm`, arbitrary modifiers/spacing,
- * and procedural suffixes such as `支架置入术`) while keeping consumer/household stands such as
- * `手机支架`, `安放手机支架`, and `安装了厨房置物支架` eligible.
+ * Evaluates every `支架` occurrence independently within its local clause window (since any
+ * preceding `支架` or clause punctuation), handling NFKC full-width digits, Latin abbreviations
+ * (`DES`), parenthesized modifiers (`（DES）`), and decimal sizes (`2.5mm`) while keeping consumer
+ * stands (`手机支架`, `安放手机支架`, `安装了厨房置物支架`) eligible.
  */
 export function containsSensitiveChineseStent(text: string): boolean {
   const normalized = text.normalize("NFKC");
-  if (!normalized.includes("支架")) return false;
-  if (ZH_MEDICAL_STENT_ALWAYS_RE.test(normalized)) return true;
-  for (const match of normalized.matchAll(ZH_STENT_ACTION_RE)) {
-    const beforeStent = match[0].slice(0, -2);
-    if (!ZH_CONSUMER_STAND_PREFIX_RE.test(beforeStent)) {
+  let searchFrom = 0;
+  let lastStentEnd = 0;
+  while (searchFrom < normalized.length) {
+    const idx = normalized.indexOf("支架", searchFrom);
+    if (idx < 0) break;
+    const after = normalized.slice(idx + 2, idx + 12);
+    if (ZH_STENT_POST_MEDICAL_RE.test(after)) {
       return true;
     }
+    const rawBefore = normalized.slice(Math.max(lastStentEnd, idx - 32), idx);
+    const clauseParts = rawBefore.split(/[，,。；;！!？?\r\n]/u);
+    const localBefore = clauseParts[clauseParts.length - 1] ?? "";
+    if (ZH_STENT_PRE_MEDICAL_RE.test(localBefore)) {
+      return true;
+    }
+    const actionMatch = ZH_STENT_PRE_ACTION_RE.exec(localBefore);
+    if (actionMatch && !ZH_CONSUMER_STAND_PREFIX_RE.test(actionMatch[1] ?? "")) {
+      return true;
+    }
+    lastStentEnd = idx + 2;
+    searchFrom = idx + 2;
+  }
+  return false;
+}
+
+/**
+ * Order-independent Chinese stent classifier for pre-v2.17 tokenized legacy signals where ASCII
+ * tokens and standalone Han chunks (`支架`) can appear before bigrams (`植入`, `装了`).
+ */
+export function containsLegacyUnorderedChineseStent(
+  terms: readonly string[],
+  joined: string,
+  stitchedHan: string,
+): boolean {
+  const normJoined = joined.normalize("NFKC");
+  const normStitched = stitchedHan.normalize("NFKC");
+  if (!normJoined.includes("支架") && !normStitched.includes("支架")) {
+    return false;
+  }
+  if (
+    ZH_LEGACY_MEDICAL_STENT_TERM_RE.test(normJoined) ||
+    ZH_LEGACY_MEDICAL_STENT_TERM_RE.test(normStitched) ||
+    terms.some((t) => ZH_LEGACY_MEDICAL_STENT_TERM_RE.test(t.normalize("NFKC")))
+  ) {
+    return true;
+  }
+  const hasAction =
+    ZH_LEGACY_ACTION_STENT_TERM_RE.test(normJoined) ||
+    ZH_LEGACY_ACTION_STENT_TERM_RE.test(normStitched);
+  if (
+    hasAction &&
+    !ZH_CONSUMER_STAND_PREFIX_RE.test(normJoined) &&
+    !ZH_CONSUMER_STAND_PREFIX_RE.test(normStitched)
+  ) {
+    return true;
   }
   return false;
 }

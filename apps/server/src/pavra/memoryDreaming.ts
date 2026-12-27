@@ -1268,6 +1268,15 @@ export function consolidateDreamCandidates(
         if (overlapping.memoryLine) {
           supersededExactNorms.add(normalizeMemoryBulletKey(overlapping.memoryLine));
         }
+        const formattedCorrectionMemoryLine =
+          candidate.memoryLine &&
+          !matchesExcludedContentHash(
+            candidate.memoryLine,
+            snapshot.exclusions.contentHashes,
+            snapshot.exclusions.legacyContentHashes,
+          )
+            ? formatCanonicalMemoryBullet(candidate.memoryLine)
+            : undefined;
         const created: PavraMemoryClaim = {
           claimId: NodeCrypto.randomUUID(),
           kind: candidate.kind,
@@ -1276,6 +1285,7 @@ export function consolidateDreamCandidates(
           speaker: candidate.speaker,
           text: candidate.text,
           ...(candidate.quote ? { quote: candidate.quote } : {}),
+          ...(formattedCorrectionMemoryLine ? { memoryLine: formattedCorrectionMemoryLine } : {}),
           evidenceHandles: [candidate.evidenceHandle],
           status: "active",
           supersedesClaimId: overlapping.claimId,

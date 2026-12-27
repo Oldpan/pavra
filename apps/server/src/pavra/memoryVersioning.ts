@@ -410,6 +410,7 @@ export function memoryStatePaths(stateDir: string, bindingId: string) {
     claimsFile: NodePath.join(dir, "claims.json"),
     claimMetaFile: NodePath.join(dir, "claim-meta.json"),
     exclusionsFile: NodePath.join(dir, "exclusions.json"),
+    exclusionsOverflowFile: NodePath.join(dir, "exclusions-overflow.json"),
     sideExclusionsFile: NodePath.join(dir, "side-exclusions.json"),
     retrievalConfigFile: NodePath.join(dir, "retrieval-config.json"),
     retrievalHealthFile: NodePath.join(dir, "retrieval-health.json"),
@@ -1628,15 +1629,25 @@ export function memoryVersionStore(stateDir: string) {
               allProtectedContentHashes.add(e.contentHash);
             }
           }
-          const { mainEncoded } = await prepareExclusionsPayloadsUnlocked(
+          const { mainEncoded, overflowEncoded } = await prepareExclusionsPayloadsUnlocked(
             {
               version: 1,
               bindingId: binding.id,
-              exclusions: [...toAppend, ...existingAllExcl.exclusions],
+              exclusions: [...existingAllExcl.exclusions, ...toAppend],
             },
-            { extraProtectedContentHashes: allProtectedContentHashes },
+            {
+              extraProtectedContentHashes: allProtectedContentHashes,
+              allowRecoveryOverflow: true,
+            },
           );
           await replacePrivateFile(paths.exclusionsFile, mainEncoded, { syncDir: true });
+          if (overflowEncoded !== null) {
+            await replacePrivateFile(paths.exclusionsOverflowFile, overflowEncoded, {
+              syncDir: true,
+            });
+          } else {
+            await NodeFSP.rm(paths.exclusionsOverflowFile, { force: true }).catch(() => {});
+          }
         }
       }
 
@@ -1705,6 +1716,72 @@ export function memoryVersionStore(stateDir: string) {
             backupMetaEntries,
           });
         if (hasAnyLiveExclusions) {
+          const homeDir = home.directory(binding);
+          let scrubbedLiveMemoryRev: string | undefined;
+          let preScrubDiskRev: string | undefined;
+          try {
+            const liveDisk = await readDiskMemory(binding);
+            const isOwnedDiskMemory =
+              liveDisk.revision === tx.manifest.currentRevision ||
+              liveDisk.revision === tx.expectedBaseRevision ||
+              (currentManifest !== null && liveDisk.revision === currentManifest.currentRevision);
+            const filteredLive = isOwnedDiskMemory
+              ? filterExcludedMemoryLines(liveDisk.content, effectiveRollbackExcl)
+              : { content: liveDisk.content, removedCount: 0 };
+            if (filteredLive.removedCount > 0) {
+              preScrubDiskRev = liveDisk.revision;
+              for (const line of liveDisk.content.split(/\r\n?|\n/u)) {
+                if (
+                  line.trim() &&
+                  filterExcludedMemoryLines(line, effectiveRollbackExcl).removedCount > 0
+                ) {
+                  addTermVariants(scrubSummaryTerms, line);
+                }
+              }
+              await replacePrivateFile(NodePath.join(homeDir, "MEMORY.md"), filteredLive.content, {
+                syncDir: true,
+              });
+              scrubbedLiveMemoryRev = sha256Hex(filteredLive.content);
+            }
+          } catch (cause) {
+            if (!(isAssistantFileError(cause) && (await isOversizedRegularMemoryFile(binding)))) {
+              throw cause;
+            }
+          }
+          for (const fileSpec of tx.rollback?.derivedFiles ?? []) {
+            const targetPath = NodePath.join(
+              homeDir,
+              ...fileSpec.relPath.split("/").filter(Boolean),
+            );
+            const rawDerived = await readPrivateFile(targetPath, { maxBytes: 512 * 1024 }).catch(
+              (cause) => (isMissingFileError(cause) ? null : Promise.reject(cause)),
+            );
+            if (rawDerived !== null) {
+              const filteredDerived = filterExcludedMemoryLines(rawDerived, effectiveRollbackExcl);
+              if (filteredDerived.removedCount > 0) {
+                await replacePrivateFile(targetPath, filteredDerived.content, { syncDir: true });
+              }
+            }
+          }
+          // Finish historical snapshot & summary scrubbing BEFORE deleting claims/claim-meta so
+          // a transient I/O failure during detail/manifest writes preserves plaintext terms on retry.
+          const latestForScrub = await readManifestRaw(binding.id);
+          if (latestForScrub) {
+            const liveRevOverride =
+              scrubbedLiveMemoryRev !== undefined &&
+              preScrubDiskRev !== undefined &&
+              latestForScrub.currentRevision === preScrubDiskRev
+                ? scrubbedLiveMemoryRev
+                : undefined;
+            await scrubHistoricalVersionsUnlocked({
+              bindingId: binding.id,
+              binding,
+              manifest: latestForScrub,
+              exclusions: effectiveRollbackExcl,
+              scrubSummaryTerms: Array.from(scrubSummaryTerms),
+              ...(liveRevOverride !== undefined ? { liveMemoryRevision: liveRevOverride } : {}),
+            });
+          }
           if (
             preClaims !== null &&
             preClaims.bindingId === binding.id &&
@@ -1753,68 +1830,6 @@ export function memoryVersionStore(stateDir: string) {
                 );
               }
             }
-          }
-          const homeDir = home.directory(binding);
-          let scrubbedLiveMemoryRev: string | undefined;
-          let preScrubDiskRev: string | undefined;
-          try {
-            const liveDisk = await readDiskMemory(binding);
-            const isOwnedDiskMemory =
-              liveDisk.revision === tx.manifest.currentRevision ||
-              liveDisk.revision === tx.expectedBaseRevision;
-            const filteredLive = isOwnedDiskMemory
-              ? filterExcludedMemoryLines(liveDisk.content, effectiveRollbackExcl)
-              : { content: liveDisk.content, removedCount: 0 };
-            if (filteredLive.removedCount > 0) {
-              preScrubDiskRev = liveDisk.revision;
-              for (const line of liveDisk.content.split(/\r\n?|\n/u)) {
-                if (
-                  line.trim() &&
-                  filterExcludedMemoryLines(line, effectiveRollbackExcl).removedCount > 0
-                ) {
-                  addTermVariants(scrubSummaryTerms, line);
-                }
-              }
-              await replacePrivateFile(NodePath.join(homeDir, "MEMORY.md"), filteredLive.content, {
-                syncDir: true,
-              });
-              scrubbedLiveMemoryRev = sha256Hex(filteredLive.content);
-            }
-          } catch (cause) {
-            if (!(isAssistantFileError(cause) && (await isOversizedRegularMemoryFile(binding)))) {
-              throw cause;
-            }
-          }
-          for (const fileSpec of tx.rollback?.derivedFiles ?? []) {
-            const targetPath = NodePath.join(
-              homeDir,
-              ...fileSpec.relPath.split("/").filter(Boolean),
-            );
-            const rawDerived = await readPrivateFile(targetPath, { maxBytes: 512 * 1024 }).catch(
-              (cause) => (isMissingFileError(cause) ? null : Promise.reject(cause)),
-            );
-            if (rawDerived !== null) {
-              const filteredDerived = filterExcludedMemoryLines(rawDerived, effectiveRollbackExcl);
-              if (filteredDerived.removedCount > 0) {
-                await replacePrivateFile(targetPath, filteredDerived.content, { syncDir: true });
-              }
-            }
-          }
-          const latestForScrub = await readManifestRaw(binding.id);
-          if (latestForScrub) {
-            const liveRevOverride =
-              scrubbedLiveMemoryRev !== undefined &&
-              preScrubDiskRev !== undefined &&
-              latestForScrub.currentRevision === preScrubDiskRev
-                ? scrubbedLiveMemoryRev
-                : undefined;
-            await scrubHistoricalVersionsUnlocked({
-              bindingId: binding.id,
-              manifest: latestForScrub,
-              exclusions: effectiveRollbackExcl,
-              scrubSummaryTerms: Array.from(scrubSummaryTerms),
-              ...(liveRevOverride !== undefined ? { liveMemoryRevision: liveRevOverride } : {}),
-            });
           }
         }
       }
@@ -2505,6 +2520,7 @@ export function memoryVersionStore(stateDir: string) {
               : undefined;
           await scrubHistoricalVersionsUnlocked({
             bindingId: binding.id,
+            binding,
             manifest: latestForScrub,
             exclusions: effectiveRollbackExcl,
             scrubSummaryTerms: Array.from(scrubSummaryTerms),
@@ -2715,16 +2731,72 @@ export function memoryVersionStore(stateDir: string) {
             allProtectedContentHashes.add(e.contentHash);
           }
         }
-        const { mainEncoded } = await prepareExclusionsPayloadsUnlocked(
+        const { mainEncoded, overflowEncoded } = await prepareExclusionsPayloadsUnlocked(
           {
             version: 1,
             bindingId: binding.id,
-            exclusions: [...toAppend, ...existingExclStore.exclusions],
+            exclusions: [...existingExclStore.exclusions, ...toAppend],
           },
-          { extraProtectedContentHashes: allProtectedContentHashes },
+          {
+            extraProtectedContentHashes: allProtectedContentHashes,
+            allowRecoveryOverflow: true,
+          },
         );
         await replacePrivateFile(paths.exclusionsFile, mainEncoded, { syncDir: true });
+        if (overflowEncoded !== null) {
+          await replacePrivateFile(paths.exclusionsOverflowFile, overflowEncoded, {
+            syncDir: true,
+          });
+        } else {
+          await NodeFSP.rm(paths.exclusionsOverflowFile, { force: true }).catch(() => {});
+        }
       }
+    }
+
+    const latestManifest = await readManifestRaw(binding.id);
+    let preScrubDiskRev: string | undefined;
+    let scrubbedLiveDiskRev: string | undefined;
+    if (latestManifest !== null) {
+      try {
+        const disk = await readDiskMemory(binding);
+        if (disk.revision === latestManifest.currentRevision) {
+          const filteredLive = filterExcludedMemoryLines(disk.content, effectiveExcl);
+          if (filteredLive.removedCount > 0) {
+            preScrubDiskRev = disk.revision;
+            for (const line of disk.content.split(/\r\n?|\n/u)) {
+              if (line.trim() && filterExcludedMemoryLines(line, effectiveExcl).removedCount > 0) {
+                addTermVariants(scrubSummaryTerms, line);
+              }
+            }
+            const memoryPath = NodePath.join(home.directory(binding), "MEMORY.md");
+            await replacePrivateFile(memoryPath, filteredLive.content, { syncDir: true });
+            scrubbedLiveDiskRev = sha256Hex(filteredLive.content);
+          }
+        }
+      } catch (cause) {
+        if (!(isAssistantFileError(cause) && (await isOversizedRegularMemoryFile(binding)))) {
+          throw cause;
+        }
+      }
+    }
+
+    // Complete historical snapshot & summary scrubbing BEFORE removing claims/claim-meta so
+    // an interrupted detail/manifest write retains plaintext associations on retry.
+    if (latestManifest) {
+      const liveRevOverride =
+        scrubbedLiveDiskRev !== undefined &&
+        preScrubDiskRev !== undefined &&
+        latestManifest.currentRevision === preScrubDiskRev
+          ? scrubbedLiveDiskRev
+          : undefined;
+      await scrubHistoricalVersionsUnlocked({
+        bindingId: binding.id,
+        binding,
+        manifest: latestManifest,
+        exclusions: effectiveExcl,
+        scrubSummaryTerms: Array.from(scrubSummaryTerms),
+        ...(liveRevOverride !== undefined ? { liveMemoryRevision: liveRevOverride } : {}),
+      });
     }
 
     if (
@@ -2768,49 +2840,6 @@ export function memoryVersionStore(stateDir: string) {
         }
       }
     }
-
-    const latestManifest = await readManifestRaw(binding.id);
-    let preScrubDiskRev: string | undefined;
-    let scrubbedLiveDiskRev: string | undefined;
-    if (latestManifest !== null) {
-      try {
-        const disk = await readDiskMemory(binding);
-        if (disk.revision === latestManifest.currentRevision) {
-          const filteredLive = filterExcludedMemoryLines(disk.content, effectiveExcl);
-          if (filteredLive.removedCount > 0) {
-            preScrubDiskRev = disk.revision;
-            for (const line of disk.content.split(/\r\n?|\n/u)) {
-              if (line.trim() && filterExcludedMemoryLines(line, effectiveExcl).removedCount > 0) {
-                addTermVariants(scrubSummaryTerms, line);
-              }
-            }
-            const memoryPath = NodePath.join(home.directory(binding), "MEMORY.md");
-            await replacePrivateFile(memoryPath, filteredLive.content, { syncDir: true });
-            scrubbedLiveDiskRev = sha256Hex(filteredLive.content);
-          }
-        }
-      } catch (cause) {
-        if (!(isAssistantFileError(cause) && (await isOversizedRegularMemoryFile(binding)))) {
-          throw cause;
-        }
-      }
-    }
-
-    if (latestManifest) {
-      const liveRevOverride =
-        scrubbedLiveDiskRev !== undefined &&
-        preScrubDiskRev !== undefined &&
-        latestManifest.currentRevision === preScrubDiskRev
-          ? scrubbedLiveDiskRev
-          : undefined;
-      await scrubHistoricalVersionsUnlocked({
-        bindingId: binding.id,
-        manifest: latestManifest,
-        exclusions: effectiveExcl,
-        scrubSummaryTerms: Array.from(scrubSummaryTerms),
-        ...(liveRevOverride !== undefined ? { liveMemoryRevision: liveRevOverride } : {}),
-      });
-    }
   }
 
   async function recoverPendingOnly(binding: Binding): Promise<void> {
@@ -2829,6 +2858,11 @@ export function memoryVersionStore(stateDir: string) {
         await syncDriftedVersionSummariesUnlocked(binding, existingAfterPending);
       }
       await reconcileLiveExclusionsUnlocked(binding);
+      const manifestForPrune = await readManifestRaw(binding.id);
+      const keptConflictIds = new Set(
+        (manifestForPrune?.pendingConflicts ?? []).map((c) => c.conflictId),
+      );
+      await pruneOldConflicts(binding.id, keptConflictIds);
     });
   }
 
@@ -2954,6 +2988,11 @@ export function memoryVersionStore(stateDir: string) {
       await syncDriftedVersionSummariesUnlocked(binding, preSyncManifest);
     }
     await reconcileLiveExclusionsUnlocked(binding);
+    const manifestForPrune = await readManifestRaw(binding.id);
+    const keptConflictIds = new Set(
+      (manifestForPrune?.pendingConflicts ?? []).map((c) => c.conflictId),
+    );
+    await pruneOldConflicts(binding.id, keptConflictIds);
     const disk = await readDiskMemory(binding);
     const existing = await readManifestRaw(binding.id);
     const exclusionsStore = await readExclusions(binding.id);
@@ -3491,15 +3530,36 @@ export function memoryVersionStore(stateDir: string) {
     return entry?.epoch ?? 0;
   }
 
+  async function readMainExclusionsOverflowRaw(bindingId: string): Promise<MemoryExclusionsStore> {
+    try {
+      const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
+      const raw = await readPrivateFile(paths.exclusionsOverflowFile, {
+        maxBytes: MAX_EXCLUSIONS_BYTES,
+        privateMode: true,
+      });
+      const parsed = decodeExclusions(raw);
+      if (parsed.bindingId !== bindingId) {
+        throw new AssistantFileError({
+          message: "Overflow memory exclusions belong to another binding.",
+        });
+      }
+      return parsed;
+    } catch (cause) {
+      if (isMissingFileError(cause)) return { version: 1, bindingId, exclusions: [] };
+      throw cause;
+    }
+  }
+
   async function readExclusions(bindingId: string): Promise<MemoryExclusionsStore> {
-    const [main, side] = await Promise.all([
+    const [main, overflow, side] = await Promise.all([
       readMainExclusionsRaw(bindingId),
+      readMainExclusionsOverflowRaw(bindingId),
       readSideExclusionsRaw(bindingId),
     ]);
     return {
       version: 1,
       bindingId,
-      exclusions: [...main.exclusions, ...side.exclusions],
+      exclusions: [...main.exclusions, ...overflow.exclusions, ...side.exclusions],
     };
   }
 
@@ -3533,10 +3593,15 @@ export function memoryVersionStore(stateDir: string) {
 
   async function prepareExclusionsPayloadsUnlocked(
     store: MemoryExclusionsStore,
-    options?: { readonly extraProtectedContentHashes?: ReadonlySet<string> },
+    options?: {
+      readonly extraProtectedContentHashes?: ReadonlySet<string>;
+      readonly allowRecoveryOverflow?: boolean;
+      readonly sideOnly?: boolean;
+    },
   ): Promise<{
     readonly mainPayload: MemoryExclusionsStore;
     readonly mainEncoded: string;
+    readonly overflowEncoded: string | null;
     readonly sidePayload: SideMemoryExclusionsStore;
     readonly sideEncoded: string;
     readonly hasSideData: boolean;
@@ -3552,8 +3617,9 @@ export function memoryVersionStore(stateDir: string) {
       }
     }
 
-    let finalMain = dedupeScopedExclusions(mainRaw);
-    if (finalMain.length > MAX_EXCLUSIONS) {
+    let finalMain = options?.sideOnly === true ? [] : dedupeScopedExclusions(mainRaw);
+    let finalOverflow: MemoryExclusionEntry[] = [];
+    if (options?.sideOnly !== true && finalMain.length > MAX_EXCLUSIONS) {
       // Compute ALL matching hashes present in retained versions (including bullet/numbered/legacy
       // variants, reflection bodies, daily quotes, and version summaries) plus any explicit
       // recovery-discovered linked hashes so compaction NEVER drops rollback protection!
@@ -3631,14 +3697,24 @@ export function memoryVersionStore(stateDir: string) {
         }
       }
       if (protectedEntries.length > MAX_EXCLUSIONS) {
-        throw new AssistantFileError({
-          message: "Exclusion tombstone storage limit reached while retaining rollback protection.",
-        });
+        if (
+          options?.allowRecoveryOverflow === true &&
+          protectedEntries.length <= MAX_EXCLUSIONS * 2
+        ) {
+          finalMain = protectedEntries.slice(0, MAX_EXCLUSIONS);
+          finalOverflow = protectedEntries.slice(MAX_EXCLUSIONS);
+        } else {
+          throw new AssistantFileError({
+            message:
+              "Exclusion tombstone storage limit reached while retaining rollback protection.",
+          });
+        }
+      } else {
+        finalMain = [
+          ...protectedEntries,
+          ...optionalEntries.slice(0, MAX_EXCLUSIONS - protectedEntries.length),
+        ];
       }
-      finalMain = [
-        ...protectedEntries,
-        ...optionalEntries.slice(0, MAX_EXCLUSIONS - protectedEntries.length),
-      ];
     }
 
     let finalSide = dedupeScopedExclusions(sideRaw);
@@ -3662,11 +3738,28 @@ export function memoryVersionStore(stateDir: string) {
       bindingId: store.bindingId,
       exclusions: finalMain,
     };
-    const mainEncoded = encodeExclusions(mainPayload) + "\n";
-    if (Buffer.byteLength(mainEncoded, "utf8") > MAX_EXCLUSIONS_BYTES) {
+    const mainEncoded = options?.sideOnly === true ? "" : encodeExclusions(mainPayload) + "\n";
+    if (
+      options?.sideOnly !== true &&
+      Buffer.byteLength(mainEncoded, "utf8") > MAX_EXCLUSIONS_BYTES
+    ) {
       throw new AssistantFileError({
         message: "Exclusion tombstone file exceeds maximum safe size.",
       });
+    }
+    let overflowEncoded: string | null = null;
+    if (options?.sideOnly !== true && finalOverflow.length > 0) {
+      const overflowPayload: MemoryExclusionsStore = {
+        version: 1,
+        bindingId: store.bindingId,
+        exclusions: finalOverflow,
+      };
+      overflowEncoded = encodeExclusions(overflowPayload) + "\n";
+      if (Buffer.byteLength(overflowEncoded, "utf8") > MAX_EXCLUSIONS_BYTES) {
+        throw new AssistantFileError({
+          message: "Overflow exclusion tombstone file exceeds maximum safe size.",
+        });
+      }
     }
 
     const sidePayload: SideMemoryExclusionsStore = {
@@ -3686,15 +3779,18 @@ export function memoryVersionStore(stateDir: string) {
     const hasSideData =
       finalSide.length > 0 ||
       (existingSide.sideEpochs !== undefined && existingSide.sideEpochs.length > 0);
-    return { mainPayload, mainEncoded, sidePayload, sideEncoded, hasSideData };
+    return { mainPayload, mainEncoded, overflowEncoded, sidePayload, sideEncoded, hasSideData };
   }
 
   /**
    * Pre-validates exclusion capacity under the binding lock before multi-store forget mutations.
    */
-  async function validateExclusionsCapacity(store: MemoryExclusionsStore): Promise<void> {
+  async function validateExclusionsCapacity(
+    store: MemoryExclusionsStore,
+    options?: { readonly sideOnly?: boolean },
+  ): Promise<void> {
     await withBindingMemoryLock(stateDir, store.bindingId, async () => {
-      await prepareExclusionsPayloadsUnlocked(store);
+      await prepareExclusionsPayloadsUnlocked(store, options);
     });
   }
 
@@ -3703,12 +3799,24 @@ export function memoryVersionStore(stateDir: string) {
    * exclusions ONLY to `exclusions.json` (2.16.0 rollback-safe!) and side-chat exclusions ONLY to
    * `side-exclusions.json`. Fails closed if capacity would be exceeded.
    */
-  async function writeExclusions(store: MemoryExclusionsStore): Promise<void> {
+  async function writeExclusions(
+    store: MemoryExclusionsStore,
+    options?: { readonly sideOnly?: boolean },
+  ): Promise<void> {
     return withBindingMemoryLock(stateDir, store.bindingId, async () => {
       const paths = await ensureMemoryDirectoryChain(stateDir, store.bindingId, true, ["versions"]);
-      const { mainEncoded, sideEncoded, hasSideData } =
-        await prepareExclusionsPayloadsUnlocked(store);
-      await replacePrivateFile(paths.exclusionsFile, mainEncoded, { syncDir: true });
+      const { mainEncoded, overflowEncoded, sideEncoded, hasSideData } =
+        await prepareExclusionsPayloadsUnlocked(store, options);
+      if (options?.sideOnly !== true) {
+        await replacePrivateFile(paths.exclusionsFile, mainEncoded, { syncDir: true });
+        if (overflowEncoded !== null) {
+          await replacePrivateFile(paths.exclusionsOverflowFile, overflowEncoded, {
+            syncDir: true,
+          });
+        } else {
+          await NodeFSP.rm(paths.exclusionsOverflowFile, { force: true }).catch(() => {});
+        }
+      }
       if (hasSideData) {
         await replacePrivateFile(paths.sideExclusionsFile, sideEncoded, { syncDir: true });
       }
@@ -3883,6 +3991,7 @@ export function memoryVersionStore(stateDir: string) {
    */
   async function scrubHistoricalVersionsUnlocked(input: {
     readonly bindingId: string;
+    readonly binding?: Binding;
     readonly manifest: MemoryManifest;
     readonly exclusions: ExclusionLookup;
     readonly scrubSummaryTerms?: readonly string[];
@@ -4076,7 +4185,11 @@ export function memoryVersionStore(stateDir: string) {
       input.liveMemoryRevision !== undefined
         ? input.liveMemoryRevision
         : input.manifest.currentRevision;
-    if (input.liveMemoryRevision === undefined && input.manifest.activeVersionId !== null) {
+    if (
+      input.liveMemoryRevision === undefined &&
+      input.manifest.activeVersionId !== null &&
+      input.binding !== undefined
+    ) {
       const oldActive = input.manifest.versions.find(
         (v) => v.versionId === input.manifest.activeVersionId,
       );
@@ -4087,7 +4200,14 @@ export function memoryVersionStore(stateDir: string) {
         oldActive.revision !== newActive.revision &&
         input.manifest.currentRevision === oldActive.revision
       ) {
-        nextCurrentRevision = newActive.revision;
+        // Only advance `currentRevision` when live MEMORY.md on disk ACTUALLY matches the
+        // sanitized active version, so we never sever manifest ownership of an unscrubbed file!
+        const liveDiskRev = await readDiskMemory(input.binding)
+          .then((d) => d.revision)
+          .catch(() => null);
+        if (liveDiskRev === newActive.revision) {
+          nextCurrentRevision = newActive.revision;
+        }
       }
     }
     if (nextCurrentRevision !== input.manifest.currentRevision) {
@@ -5286,6 +5406,7 @@ export function memoryVersionStore(stateDir: string) {
     readClaims,
     writeClaims,
     readExclusions,
+    readSideExclusions: readSideExclusionsRaw,
     readSideExclusionIndicator,
     validateExclusionsCapacity,
     writeExclusions,

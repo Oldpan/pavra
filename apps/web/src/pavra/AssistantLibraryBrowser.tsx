@@ -81,6 +81,8 @@ interface OpenedLibraryFile {
   readonly conflict: boolean;
   readonly bindingId: string | null;
   readonly exclusionCount: number | null;
+  readonly baselineSnapContent: string | null;
+  readonly baselineSnapReadOnly: boolean;
 }
 
 export interface LibraryRevealTarget {
@@ -180,21 +182,22 @@ function AuthorizedLibraryBrowser({
     if (!previewLive) {
       setOpenedFile(null);
     } else if (liveMemorySnapshot !== null) {
+      const isMemoryFile =
+        openedFile.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
       if (openedFile.bindingId === null) {
-        const isMemoryFile =
-          openedFile.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
         const sameRevDiverged =
           isMemoryFile &&
           liveMemorySnapshot.revision === openedFile.revision &&
-          (liveMemorySnapshot.content !== openedFile.content ||
-            (liveMemorySnapshot.contentReadOnly === true && !openedFile.readOnly) ||
-            (liveMemorySnapshot.contentTruncated === true && !openedFile.truncated));
+          ((liveMemorySnapshot.contentReadOnly === true && !openedFile.readOnly) ||
+            (liveMemorySnapshot.content !== openedFile.content &&
+              !(liveMemorySnapshot.contentTruncated === true && openedFile.readOnly)));
         const memoryDiverged =
           isMemoryFile &&
           (sameRevDiverged ||
             (liveMemorySnapshot.revision !== openedFile.revision &&
               liveMemorySnapshot.exclusionCount > 0));
-        if (memoryDiverged) {
+        const otherNeedsRevalidation = !isMemoryFile && liveMemorySnapshot.exclusionCount > 0;
+        if (memoryDiverged || otherNeedsRevalidation) {
           if (!openedFile.editing || openedFile.draft === openedFile.content) {
             setOpenedFile(null);
           } else {
@@ -202,6 +205,8 @@ function AuthorizedLibraryBrowser({
               ...openedFile,
               bindingId: liveMemorySnapshot.bindingId,
               exclusionCount: liveMemorySnapshot.exclusionCount,
+              baselineSnapContent: liveMemorySnapshot.content,
+              baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
               conflict: true,
             });
           }
@@ -210,6 +215,8 @@ function AuthorizedLibraryBrowser({
             ...openedFile,
             bindingId: liveMemorySnapshot.bindingId,
             exclusionCount: liveMemorySnapshot.exclusionCount,
+            baselineSnapContent: liveMemorySnapshot.content,
+            baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
           });
         }
       } else if (liveMemorySnapshot.bindingId !== openedFile.bindingId) {
@@ -224,8 +231,38 @@ function AuthorizedLibraryBrowser({
           setOpenedFile({
             ...openedFile,
             exclusionCount: liveMemorySnapshot.exclusionCount,
+            baselineSnapContent: liveMemorySnapshot.content,
+            baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
             conflict: true,
           });
+        }
+      } else if (
+        isMemoryFile &&
+        liveMemorySnapshot.revision === openedFile.revision &&
+        (liveMemorySnapshot.content !== openedFile.baselineSnapContent ||
+          (liveMemorySnapshot.contentReadOnly === true) !== openedFile.baselineSnapReadOnly)
+      ) {
+        if (
+          liveMemorySnapshot.contentReadOnly === true &&
+          (!openedFile.baselineSnapReadOnly ||
+            liveMemorySnapshot.content !== openedFile.baselineSnapContent)
+        ) {
+          if (liveMemorySnapshot.content === openedFile.content && openedFile.readOnly) {
+            setOpenedFile({
+              ...openedFile,
+              baselineSnapContent: liveMemorySnapshot.content,
+              baselineSnapReadOnly: true,
+            });
+          } else if (!openedFile.editing || openedFile.draft === openedFile.content) {
+            setOpenedFile(null);
+          } else {
+            setOpenedFile({
+              ...openedFile,
+              baselineSnapContent: liveMemorySnapshot.content,
+              baselineSnapReadOnly: true,
+              conflict: true,
+            });
+          }
         }
       }
     }
@@ -339,76 +376,101 @@ function AuthorizedLibraryBrowser({
       return;
     }
     setDir(parentLibraryDir(clean));
-    const seq = ++openFileSeqRef.current;
-    const privGen = privacyGenRef.current;
-    const openBindingId = liveMemorySnapshotRef.current?.bindingId ?? null;
-    const openExclusionCount = liveMemorySnapshotRef.current?.exclusionCount ?? null;
-    void runCommand({
-      environmentId: session.threadRef.environmentId,
-      input: {
-        action: "readLibraryFile",
-        threadId: session.threadRef.threadId,
-        path: clean,
-      },
-    }).then((outcome) => {
-      const currentSnap = liveMemorySnapshotRef.current;
-      if (
-        openFileSeqRef.current !== seq ||
-        privacyGenRef.current !== privGen ||
-        !previewLiveRef.current ||
-        (openBindingId !== null &&
-          currentSnap !== null &&
-          currentSnap.bindingId !== openBindingId) ||
-        (openExclusionCount !== null &&
-          currentSnap !== null &&
-          currentSnap.exclusionCount !== openExclusionCount)
-      ) {
-        return;
-      }
-      if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
-        const isMemoryFile =
-          outcome.value.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
-        if (isMemoryFile && currentSnap !== null) {
-          const isStaleMemoryRead =
-            currentSnap.revision === outcome.value.revision
-              ? (currentSnap.contentReadOnly === true &&
-                  outcome.value.readOnly !== true &&
-                  !outcome.value.truncated) ||
-                (currentSnap.contentTruncated === true && !outcome.value.truncated) ||
-                (currentSnap.contentReadOnly === true &&
-                  currentSnap.content !== outcome.value.content) ||
-                (openExclusionCount === null &&
-                  currentSnap.exclusionCount > 0 &&
-                  currentSnap.content !== outcome.value.content)
-              : openExclusionCount === null && currentSnap.exclusionCount > 0;
-          if (isStaleMemoryRead) {
+    const runReveal = (revalidated: boolean) => {
+      const seq = ++openFileSeqRef.current;
+      const privGen = privacyGenRef.current;
+      const openSnap = liveMemorySnapshotRef.current;
+      const openBindingId = openSnap?.bindingId ?? null;
+      const openExclusionCount = openSnap?.exclusionCount ?? null;
+      const openSnapContent = openSnap?.content ?? null;
+      const openSnapReadOnly = openSnap?.contentReadOnly === true;
+      void runCommand({
+        environmentId: session.threadRef.environmentId,
+        input: {
+          action: "readLibraryFile",
+          threadId: session.threadRef.threadId,
+          path: clean,
+        },
+      }).then((outcome) => {
+        const currentSnap = liveMemorySnapshotRef.current;
+        if (
+          openFileSeqRef.current !== seq ||
+          privacyGenRef.current !== privGen ||
+          !previewLiveRef.current ||
+          (openBindingId !== null &&
+            currentSnap !== null &&
+            currentSnap.bindingId !== openBindingId) ||
+          (openExclusionCount !== null &&
+            currentSnap !== null &&
+            currentSnap.exclusionCount !== openExclusionCount)
+        ) {
+          return;
+        }
+        if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
+          const isMemoryFile =
+            outcome.value.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
+          if (
+            !isMemoryFile &&
+            openExclusionCount === null &&
+            currentSnap !== null &&
+            currentSnap.exclusionCount > 0
+          ) {
+            if (!revalidated) {
+              runReveal(true);
+            }
             return;
           }
-        }
-        setOpenedFile({
-          path: outcome.value.path,
-          content: outcome.value.content,
-          draft: outcome.value.content,
-          revision: outcome.value.revision,
-          sizeBytes: outcome.value.sizeBytes,
-          ...(outcome.value.binary !== undefined ? { binary: outcome.value.binary } : {}),
-          readOnly:
+          const effectiveReadOnly =
             target.readOnly === true ||
             outcome.value.readOnly === true ||
             isReservedStandingLibraryPath(outcome.value.path) ||
-            outcome.value.truncated,
-          truncated: outcome.value.truncated,
-          editing: false,
-          conflict: false,
-          bindingId: currentSnap?.bindingId ?? null,
-          exclusionCount: currentSnap?.exclusionCount ?? null,
-        });
-      } else if (target.kind === undefined) {
-        setDir(clean);
-      } else {
-        toastManager.add({ type: "error", title: copy.loadError });
-      }
-    });
+            outcome.value.truncated;
+          if (isMemoryFile && currentSnap !== null) {
+            const snapChangedInFlight =
+              openSnap === null ||
+              openSnap.revision !== currentSnap.revision ||
+              openSnapContent !== currentSnap.content ||
+              openSnapReadOnly !== (currentSnap.contentReadOnly === true);
+            const isStaleMemoryRead =
+              currentSnap.revision === outcome.value.revision
+                ? (currentSnap.contentReadOnly === true && !effectiveReadOnly) ||
+                  (snapChangedInFlight &&
+                    currentSnap.contentReadOnly === true &&
+                    currentSnap.content !== outcome.value.content &&
+                    !(currentSnap.contentTruncated === true && effectiveReadOnly)) ||
+                  (openExclusionCount === null &&
+                    currentSnap.exclusionCount > 0 &&
+                    currentSnap.content !== outcome.value.content &&
+                    !(currentSnap.contentTruncated === true && effectiveReadOnly))
+                : openExclusionCount === null && currentSnap.exclusionCount > 0;
+            if (isStaleMemoryRead) {
+              return;
+            }
+          }
+          setOpenedFile({
+            path: outcome.value.path,
+            content: outcome.value.content,
+            draft: outcome.value.content,
+            revision: outcome.value.revision,
+            sizeBytes: outcome.value.sizeBytes,
+            ...(outcome.value.binary !== undefined ? { binary: outcome.value.binary } : {}),
+            readOnly: effectiveReadOnly,
+            truncated: outcome.value.truncated,
+            editing: false,
+            conflict: false,
+            bindingId: currentSnap?.bindingId ?? null,
+            exclusionCount: currentSnap?.exclusionCount ?? null,
+            baselineSnapContent: currentSnap?.content ?? null,
+            baselineSnapReadOnly: currentSnap?.contentReadOnly === true,
+          });
+        } else if (target.kind === undefined) {
+          setDir(clean);
+        } else {
+          toastManager.add({ type: "error", title: copy.loadError });
+        }
+      });
+    };
+    runReveal(false);
   });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Navigate to and open a library path requested from Quick Search.
@@ -421,17 +483,20 @@ function AuthorizedLibraryBrowser({
 
   const refresh = () => setReloadTick((n) => n + 1);
 
-  const openEntry = async (entry: PavraLibraryFileEntry) => {
-    if (busy || !previewLiveRef.current) return;
+  const openEntry = async (entry: PavraLibraryFileEntry, revalidated = false) => {
+    if ((!revalidated && busy) || !previewLiveRef.current) return;
     if (entry.kind === "directory") {
       setDir(entry.path);
       return;
     }
     const seq = ++openFileSeqRef.current;
     const privGen = privacyGenRef.current;
-    const openBindingId = liveMemorySnapshotRef.current?.bindingId ?? null;
-    const openExclusionCount = liveMemorySnapshotRef.current?.exclusionCount ?? null;
-    setBusy(true);
+    const openSnap = liveMemorySnapshotRef.current;
+    const openBindingId = openSnap?.bindingId ?? null;
+    const openExclusionCount = openSnap?.exclusionCount ?? null;
+    const openSnapContent = openSnap?.content ?? null;
+    const openSnapReadOnly = openSnap?.contentReadOnly === true;
+    if (!revalidated) setBusy(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
       input: {
@@ -440,7 +505,6 @@ function AuthorizedLibraryBrowser({
         path: entry.path,
       },
     });
-    setBusy(false);
     const currentSnap = liveMemorySnapshotRef.current;
     if (
       openFileSeqRef.current !== seq ||
@@ -451,28 +515,53 @@ function AuthorizedLibraryBrowser({
         currentSnap !== null &&
         currentSnap.exclusionCount !== openExclusionCount)
     ) {
+      if (!revalidated) setBusy(false);
       return;
     }
     if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
       const isMemoryFile =
         outcome.value.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
+      if (
+        !isMemoryFile &&
+        openExclusionCount === null &&
+        currentSnap !== null &&
+        currentSnap.exclusionCount > 0
+      ) {
+        if (!revalidated) {
+          await openEntry(entry, true);
+          setBusy(false);
+        }
+        return;
+      }
+      const effectiveReadOnly =
+        entry.readOnly === true ||
+        outcome.value.readOnly === true ||
+        isReservedStandingLibraryPath(outcome.value.path) ||
+        outcome.value.truncated;
       if (isMemoryFile && currentSnap !== null) {
+        const snapChangedInFlight =
+          openSnap === null ||
+          openSnap.revision !== currentSnap.revision ||
+          openSnapContent !== currentSnap.content ||
+          openSnapReadOnly !== (currentSnap.contentReadOnly === true);
         const isStaleMemoryRead =
           currentSnap.revision === outcome.value.revision
-            ? (currentSnap.contentReadOnly === true &&
-                outcome.value.readOnly !== true &&
-                !outcome.value.truncated) ||
-              (currentSnap.contentTruncated === true && !outcome.value.truncated) ||
-              (currentSnap.contentReadOnly === true &&
-                currentSnap.content !== outcome.value.content) ||
+            ? (currentSnap.contentReadOnly === true && !effectiveReadOnly) ||
+              (snapChangedInFlight &&
+                currentSnap.contentReadOnly === true &&
+                currentSnap.content !== outcome.value.content &&
+                !(currentSnap.contentTruncated === true && effectiveReadOnly)) ||
               (openExclusionCount === null &&
                 currentSnap.exclusionCount > 0 &&
-                currentSnap.content !== outcome.value.content)
+                currentSnap.content !== outcome.value.content &&
+                !(currentSnap.contentTruncated === true && effectiveReadOnly))
             : openExclusionCount === null && currentSnap.exclusionCount > 0;
         if (isStaleMemoryRead) {
+          if (!revalidated) setBusy(false);
           return;
         }
       }
+      if (!revalidated) setBusy(false);
       setOpenedFile({
         path: outcome.value.path,
         content: outcome.value.content,
@@ -480,15 +569,17 @@ function AuthorizedLibraryBrowser({
         revision: outcome.value.revision,
         sizeBytes: outcome.value.sizeBytes,
         ...(outcome.value.binary !== undefined ? { binary: outcome.value.binary } : {}),
-        readOnly:
-          entry.readOnly === true || outcome.value.readOnly === true || outcome.value.truncated,
+        readOnly: effectiveReadOnly,
         truncated: outcome.value.truncated,
         editing: false,
         conflict: false,
         bindingId: currentSnap?.bindingId ?? null,
         exclusionCount: currentSnap?.exclusionCount ?? null,
+        baselineSnapContent: currentSnap?.content ?? null,
+        baselineSnapReadOnly: currentSnap?.contentReadOnly === true,
       });
     } else {
+      if (!revalidated) setBusy(false);
       toastManager.add({ type: "error", title: copy.loadError });
     }
   };
@@ -496,6 +587,7 @@ function AuthorizedLibraryBrowser({
   const handleSaveOpenedFile = async () => {
     if (!openedFile || busy || openedFile.readOnly || !previewLiveRef.current) return;
     const privGen = privacyGenRef.current;
+    const saveBindingId = openedFile.bindingId ?? liveMemorySnapshotRef.current?.bindingId ?? null;
     setBusy(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
@@ -508,8 +600,14 @@ function AuthorizedLibraryBrowser({
       },
     });
     setBusy(false);
-    if (privacyGenRef.current !== privGen || !previewLiveRef.current) {
+    const liveSnap = liveMemorySnapshotRef.current;
+    const bindingReplaced =
+      saveBindingId !== null && liveSnap !== null && liveSnap.bindingId !== saveBindingId;
+    if (!previewLiveRef.current || bindingReplaced) {
       setOpenedFile(null);
+      return;
+    }
+    if (privacyGenRef.current !== privGen) {
       return;
     }
     if (outcome._tag === "Success" && outcome.value.kind === "libraryFileSaved") {
@@ -531,13 +629,16 @@ function AuthorizedLibraryBrowser({
     }
   };
 
-  const handleReloadOpenedFile = async () => {
-    if (!openedFile || busy || !previewLiveRef.current) return;
+  const handleReloadOpenedFile = async (revalidated = false) => {
+    if (!openedFile || (!revalidated && busy) || !previewLiveRef.current) return;
     const seq = ++openFileSeqRef.current;
     const privGen = privacyGenRef.current;
-    const openBindingId = liveMemorySnapshotRef.current?.bindingId ?? null;
-    const openExclusionCount = liveMemorySnapshotRef.current?.exclusionCount ?? null;
-    setBusy(true);
+    const openSnap = liveMemorySnapshotRef.current;
+    const openBindingId = openSnap?.bindingId ?? null;
+    const openExclusionCount = openSnap?.exclusionCount ?? null;
+    const openSnapContent = openSnap?.content ?? null;
+    const openSnapReadOnly = openSnap?.contentReadOnly === true;
+    if (!revalidated) setBusy(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
       input: {
@@ -546,7 +647,6 @@ function AuthorizedLibraryBrowser({
         path: openedFile.path,
       },
     });
-    setBusy(false);
     const currentSnap = liveMemorySnapshotRef.current;
     if (
       openFileSeqRef.current !== seq ||
@@ -557,30 +657,53 @@ function AuthorizedLibraryBrowser({
         currentSnap !== null &&
         currentSnap.exclusionCount !== openExclusionCount)
     ) {
+      if (!revalidated) setBusy(false);
       return;
     }
     if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
       const isMemoryFile =
         outcome.value.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
+      if (
+        !isMemoryFile &&
+        openExclusionCount === null &&
+        currentSnap !== null &&
+        currentSnap.exclusionCount > 0
+      ) {
+        if (!revalidated) {
+          await handleReloadOpenedFile(true);
+          setBusy(false);
+        }
+        return;
+      }
+      const nextReadOnly =
+        openedFile.readOnly ||
+        outcome.value.readOnly === true ||
+        isReservedStandingLibraryPath(outcome.value.path) ||
+        outcome.value.truncated;
       if (isMemoryFile && currentSnap !== null) {
+        const snapChangedInFlight =
+          openSnap === null ||
+          openSnap.revision !== currentSnap.revision ||
+          openSnapContent !== currentSnap.content ||
+          openSnapReadOnly !== (currentSnap.contentReadOnly === true);
         const isStaleMemoryRead =
           currentSnap.revision === outcome.value.revision
-            ? (currentSnap.contentReadOnly === true &&
-                outcome.value.readOnly !== true &&
-                !outcome.value.truncated) ||
-              (currentSnap.contentTruncated === true && !outcome.value.truncated) ||
-              (currentSnap.contentReadOnly === true &&
-                currentSnap.content !== outcome.value.content) ||
+            ? (currentSnap.contentReadOnly === true && !nextReadOnly) ||
+              (snapChangedInFlight &&
+                currentSnap.contentReadOnly === true &&
+                currentSnap.content !== outcome.value.content &&
+                !(currentSnap.contentTruncated === true && nextReadOnly)) ||
               (openExclusionCount === null &&
                 currentSnap.exclusionCount > 0 &&
-                currentSnap.content !== outcome.value.content)
+                currentSnap.content !== outcome.value.content &&
+                !(currentSnap.contentTruncated === true && nextReadOnly))
             : openExclusionCount === null && currentSnap.exclusionCount > 0;
         if (isStaleMemoryRead) {
+          if (!revalidated) setBusy(false);
           return;
         }
       }
-      const nextReadOnly =
-        openedFile.readOnly || outcome.value.readOnly === true || outcome.value.truncated;
+      if (!revalidated) setBusy(false);
       setOpenedFile({
         ...openedFile,
         content: outcome.value.content,
@@ -594,8 +717,11 @@ function AuthorizedLibraryBrowser({
         conflict: false,
         bindingId: currentSnap?.bindingId ?? openedFile.bindingId,
         exclusionCount: currentSnap?.exclusionCount ?? openedFile.exclusionCount,
+        baselineSnapContent: currentSnap?.content ?? null,
+        baselineSnapReadOnly: currentSnap?.contentReadOnly === true,
       });
     } else {
+      if (!revalidated) setBusy(false);
       toastManager.add({ type: "error", title: copy.loadError });
     }
   };
@@ -929,12 +1055,14 @@ function AuthorizedLibraryBrowser({
                     variant="outline"
                     disabled={busy}
                     onClick={() =>
-                      setOpenedFile({
-                        ...openedFile,
-                        draft: openedFile.content,
-                        editing: false,
-                        conflict: false,
-                      })
+                      openedFile.conflict
+                        ? setOpenedFile(null)
+                        : setOpenedFile({
+                            ...openedFile,
+                            draft: openedFile.content,
+                            editing: false,
+                            conflict: false,
+                          })
                     }
                   >
                     {copy.cancel}

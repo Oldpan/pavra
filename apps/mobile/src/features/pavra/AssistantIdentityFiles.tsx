@@ -38,6 +38,9 @@ interface IdentityEditorState {
   readonly initialContent: string;
   readonly bindingId: string | null;
   readonly exclusionCount: number | null;
+  readonly baselineSnapContent: string | null;
+  readonly baselineSnapReadOnly: boolean;
+  readonly baselineSnapTruncated: boolean;
   readonly conflict: boolean;
   readonly needsServerReload?: boolean;
 }
@@ -121,6 +124,12 @@ export function AssistantIdentityFilesPanel({
   }
   if (editing !== null && liveMemorySnapshot !== null) {
     if (editing.bindingId === null) {
+      const fileFresherExpiry =
+        editing.file.fileName === MEMORY_FILENAME &&
+        liveMemorySnapshot.revision === editing.file.revision &&
+        editing.file.readOnly === true &&
+        liveMemorySnapshot.contentReadOnly === true &&
+        editing.file.content.length < liveMemorySnapshot.content.length;
       const becameTruncated =
         liveMemorySnapshot.contentTruncated === true && editing.file.truncated !== true;
       const becameReadOnly =
@@ -128,6 +137,7 @@ export function AssistantIdentityFilesPanel({
         editing.file.readOnly !== true &&
         editing.file.truncated !== true;
       const sameRevDiverged =
+        !fileFresherExpiry &&
         liveMemorySnapshot.revision === editing.file.revision &&
         (liveMemorySnapshot.content !== editing.initialContent ||
           becameTruncated ||
@@ -137,6 +147,8 @@ export function AssistantIdentityFilesPanel({
         (sameRevDiverged ||
           (liveMemorySnapshot.revision !== editing.file.revision &&
             liveMemorySnapshot.exclusionCount > 0));
+      const standingNeedsRevalidation =
+        editing.file.fileName !== MEMORY_FILENAME && liveMemorySnapshot.exclusionCount > 0;
       if (memoryDiverged) {
         if (editing.draft === editing.initialContent) {
           setEditing(null);
@@ -145,6 +157,9 @@ export function AssistantIdentityFilesPanel({
             ...editing,
             bindingId: liveMemorySnapshot.bindingId,
             exclusionCount: liveMemorySnapshot.exclusionCount,
+            baselineSnapContent: liveMemorySnapshot.content,
+            baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
+            baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
             conflict: true,
             file: {
               ...editing.file,
@@ -157,11 +172,29 @@ export function AssistantIdentityFilesPanel({
             },
           });
         }
+      } else if (standingNeedsRevalidation) {
+        if (editing.draft === editing.initialContent) {
+          setEditing(null);
+        } else {
+          setEditing({
+            ...editing,
+            bindingId: liveMemorySnapshot.bindingId,
+            exclusionCount: liveMemorySnapshot.exclusionCount,
+            baselineSnapContent: liveMemorySnapshot.content,
+            baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
+            baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
+            conflict: true,
+            needsServerReload: true,
+          });
+        }
       } else {
         setEditing({
           ...editing,
           bindingId: liveMemorySnapshot.bindingId,
           exclusionCount: liveMemorySnapshot.exclusionCount,
+          baselineSnapContent: liveMemorySnapshot.content,
+          baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
+          baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
         });
       }
     } else if (liveMemorySnapshot.bindingId !== editing.bindingId) {
@@ -176,6 +209,9 @@ export function AssistantIdentityFilesPanel({
         setEditing({
           ...editing,
           exclusionCount: liveMemorySnapshot.exclusionCount,
+          baselineSnapContent: liveMemorySnapshot.content,
+          baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
+          baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
           conflict: true,
           file: {
             ...editing.file,
@@ -191,9 +227,61 @@ export function AssistantIdentityFilesPanel({
         setEditing({
           ...editing,
           exclusionCount: liveMemorySnapshot.exclusionCount,
+          baselineSnapContent: liveMemorySnapshot.content,
+          baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
+          baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
           conflict: true,
           needsServerReload: true,
         });
+      }
+    } else if (
+      editing.file.fileName === MEMORY_FILENAME &&
+      liveMemorySnapshot.revision === editing.file.revision &&
+      (liveMemorySnapshot.content !== editing.baselineSnapContent ||
+        (liveMemorySnapshot.contentReadOnly === true) !== editing.baselineSnapReadOnly ||
+        (liveMemorySnapshot.contentTruncated === true) !== editing.baselineSnapTruncated)
+    ) {
+      const snapMatchesCurrentFile =
+        liveMemorySnapshot.content === editing.file.content &&
+        (!liveMemorySnapshot.contentReadOnly ||
+          editing.file.readOnly === true ||
+          editing.file.truncated === true) &&
+        (!liveMemorySnapshot.contentTruncated || editing.file.truncated === true);
+      if (snapMatchesCurrentFile) {
+        setEditing({
+          ...editing,
+          baselineSnapContent: liveMemorySnapshot.content,
+          baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
+          baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
+        });
+      } else if (
+        (liveMemorySnapshot.contentReadOnly === true &&
+          editing.file.readOnly !== true &&
+          editing.file.truncated !== true) ||
+        (liveMemorySnapshot.contentTruncated === true && editing.file.truncated !== true) ||
+        (liveMemorySnapshot.contentReadOnly === true &&
+          liveMemorySnapshot.content !== editing.file.content)
+      ) {
+        if (editing.draft === editing.initialContent) {
+          setEditing(null);
+        } else {
+          setEditing({
+            ...editing,
+            baselineSnapContent: liveMemorySnapshot.content,
+            baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
+            baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
+            conflict: true,
+            file: {
+              ...editing.file,
+              content: liveMemorySnapshot.content,
+              revision: liveMemorySnapshot.revision,
+              ...(liveMemorySnapshot.contentTruncated ? { truncated: true } : {}),
+              ...(liveMemorySnapshot.contentReadOnly || liveMemorySnapshot.contentTruncated
+                ? { readOnly: true }
+                : {}),
+            },
+          });
+        }
       }
     }
   }
@@ -304,12 +392,16 @@ export function AssistantIdentityFilesPanel({
     };
   }, [canInspectIdentityFiles, fetchKey]);
 
-  const openIdentityFile = async (fileName: PavraIdentityFileName) => {
-    if (!canInspectIdentityFiles || !isIdentityInspectLive() || busy) return;
+  const openIdentityFile = async (fileName: PavraIdentityFileName, revalidated = false) => {
+    if (!canInspectIdentityFiles || !isIdentityInspectLive() || (!revalidated && busy)) return;
     const gen = capabilityGenRef.current;
-    const openBindingId = liveMemorySnapshotRef.current?.bindingId ?? null;
-    const openExclusionCount = liveMemorySnapshotRef.current?.exclusionCount ?? null;
-    setBusy(true);
+    const openSnap = liveMemorySnapshotRef.current;
+    const openBindingId = openSnap?.bindingId ?? null;
+    const openExclusionCount = openSnap?.exclusionCount ?? null;
+    const openSnapContent = openSnap?.content ?? null;
+    const openSnapReadOnly = openSnap?.contentReadOnly === true;
+    const openSnapTruncated = openSnap?.contentTruncated === true;
+    if (!revalidated) setBusy(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
       input: {
@@ -318,7 +410,6 @@ export function AssistantIdentityFilesPanel({
         fileName,
       },
     });
-    setBusy(false);
     const currentSnap = liveMemorySnapshotRef.current;
     if (
       gen !== capabilityGenRef.current ||
@@ -328,32 +419,57 @@ export function AssistantIdentityFilesPanel({
         currentSnap !== null &&
         currentSnap.exclusionCount !== openExclusionCount)
     ) {
+      if (!revalidated) setBusy(false);
       return;
     }
     if (outcome._tag === "Success" && outcome.value.kind === "identityFile") {
+      if (
+        fileName !== MEMORY_FILENAME &&
+        openExclusionCount === null &&
+        currentSnap !== null &&
+        currentSnap.exclusionCount > 0
+      ) {
+        if (!revalidated) {
+          await openIdentityFile(fileName, true);
+          setBusy(false);
+        }
+        return;
+      }
       if (fileName === MEMORY_FILENAME && currentSnap !== null) {
+        const snapChangedInFlight =
+          openSnap === null ||
+          openSnap.revision !== currentSnap.revision ||
+          openSnapContent !== currentSnap.content ||
+          openSnapReadOnly !== (currentSnap.contentReadOnly === true) ||
+          openSnapTruncated !== (currentSnap.contentTruncated === true);
         const isStaleMemoryRead =
           currentSnap.revision === outcome.value.file.revision
             ? (currentSnap.contentReadOnly === true &&
                 outcome.value.file.readOnly !== true &&
                 outcome.value.file.truncated !== true) ||
               (currentSnap.contentTruncated === true && outcome.value.file.truncated !== true) ||
-              (currentSnap.contentReadOnly === true &&
+              (snapChangedInFlight &&
+                currentSnap.contentReadOnly === true &&
                 currentSnap.content !== outcome.value.file.content) ||
               (openExclusionCount === null &&
                 currentSnap.exclusionCount > 0 &&
                 currentSnap.content !== outcome.value.file.content)
             : openExclusionCount === null && currentSnap.exclusionCount > 0;
         if (isStaleMemoryRead) {
+          if (!revalidated) setBusy(false);
           return;
         }
         if (
           currentSnap.revision !== outcome.value.file.revision ||
-          (outcome.value.file.readOnly === true && currentSnap.contentReadOnly !== true)
+          (outcome.value.file.readOnly === true && currentSnap.contentReadOnly !== true) ||
+          (outcome.value.file.readOnly === true &&
+            currentSnap.contentReadOnly === true &&
+            currentSnap.content !== outcome.value.file.content)
         ) {
           retryMemory();
         }
       }
+      if (!revalidated) setBusy(false);
       setStatusNotice(null);
       setEditing({
         file: outcome.value.file,
@@ -361,9 +477,13 @@ export function AssistantIdentityFilesPanel({
         initialContent: outcome.value.file.content,
         bindingId: currentSnap?.bindingId ?? null,
         exclusionCount: currentSnap?.exclusionCount ?? null,
+        baselineSnapContent: currentSnap?.content ?? null,
+        baselineSnapReadOnly: currentSnap?.contentReadOnly === true,
+        baselineSnapTruncated: currentSnap?.contentTruncated === true,
         conflict: false,
       });
     } else {
+      if (!revalidated) setBusy(false);
       Dialog.alert(copy.loadError);
     }
   };
@@ -380,6 +500,7 @@ export function AssistantIdentityFilesPanel({
       return;
     }
     const gen = capabilityGenRef.current;
+    const saveBindingId = editing.bindingId ?? liveMemorySnapshotRef.current?.bindingId ?? null;
     setBusy(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
@@ -392,8 +513,14 @@ export function AssistantIdentityFilesPanel({
       },
     });
     setBusy(false);
-    if (gen !== capabilityGenRef.current || !isIdentityInspectLive()) {
+    const liveSnap = liveMemorySnapshotRef.current;
+    const bindingReplaced =
+      saveBindingId !== null && liveSnap !== null && liveSnap.bindingId !== saveBindingId;
+    if (!isIdentityInspectLive() || bindingReplaced) {
       setEditing(null);
+      return;
+    }
+    if (gen !== capabilityGenRef.current) {
       return;
     }
     if (outcome._tag === "Success" && outcome.value.kind === "identityFileSaved") {
@@ -664,6 +791,9 @@ export function AssistantIdentityFilesPanel({
                         bindingId: liveMemorySnapshot?.bindingId ?? editing.bindingId,
                         exclusionCount:
                           liveMemorySnapshot?.exclusionCount ?? editing.exclusionCount,
+                        baselineSnapContent: liveMemorySnapshot?.content ?? null,
+                        baselineSnapReadOnly: liveMemorySnapshot?.contentReadOnly === true,
+                        baselineSnapTruncated: liveMemorySnapshot?.contentTruncated === true,
                         conflict: false,
                       });
                     }}
@@ -699,6 +829,9 @@ export function AssistantIdentityFilesPanel({
                       initialContent: editing.file.content,
                       bindingId: liveMemorySnapshot?.bindingId ?? editing.bindingId,
                       exclusionCount: liveMemorySnapshot?.exclusionCount ?? editing.exclusionCount,
+                      baselineSnapContent: liveMemorySnapshot?.content ?? null,
+                      baselineSnapReadOnly: liveMemorySnapshot?.contentReadOnly === true,
+                      baselineSnapTruncated: liveMemorySnapshot?.contentTruncated === true,
                       conflict: false,
                     });
                   }}

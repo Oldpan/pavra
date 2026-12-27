@@ -33,10 +33,12 @@ import {
   canonicalEvidenceHandleKey,
   expandPemBlockLineIndices,
   extractDailyQuoteCandidates,
+  filterExcludedMemoryLines,
   fingerprintDailyQuotePrefix,
   fingerprintMemoryContent,
   fingerprintMemoryContentCandidates,
   fingerprintSourceHandle,
+  matchesExcludedContentHash,
   redactMemorySecrets,
   redactMemorySecretsPreservingLines,
   sha256Hex,
@@ -56,6 +58,7 @@ import { routineGoalLinksStore } from "./routinesStore.ts";
 import {
   buildExclusionLookup,
   isClaimEffective,
+  isClaimExcluded,
   isConflictExcluded,
   memoryVersionStore,
   type MemoryExclusionEntry,
@@ -1308,6 +1311,9 @@ export async function executeForgetSweep(input: {
   const buildProposedExclusions = (
     exclusionsStore: Awaited<ReturnType<ReturnType<typeof memoryVersionStore>["readExclusions"]>>,
     claimsStore: Awaited<ReturnType<ReturnType<typeof memoryVersionStore>["readClaims"]>>,
+    claimMetaEntries: Awaited<
+      ReturnType<ReturnType<typeof memoryVersionStore>["readClaimMetaEntries"]>
+    >,
     exclusionScopeKey: string,
   ): MemoryExclusionEntry[] => {
     const newExclusions: MemoryExclusionEntry[] = [];
@@ -1321,6 +1327,77 @@ export async function executeForgetSweep(input: {
         .filter((e) => e.sourceHandleHash && e.scopeKey === exclusionScopeKey)
         .map((e) => e.sourceHandleHash!),
     );
+    const legacyHashes = new Set(
+      exclusionsStore.exclusions
+        .filter((e) => e.contentHash && e.normalizedV2 !== true && e.scopeKey === exclusionScopeKey)
+        .map((e) => e.contentHash!),
+    );
+    const addContentHash = (hash: string) => {
+      if (seenContent.has(hash)) return false;
+      seenContent.add(hash);
+      newExclusions.push({
+        id: NodeCrypto.randomUUID(),
+        scopeKey: exclusionScopeKey,
+        contentHash: hash,
+        normalizedV2: true,
+        createdAt: nowIso,
+      });
+      return true;
+    };
+    const addHandleHash = (hash: string) => {
+      if (seenHandles.has(hash)) return false;
+      seenHandles.add(hash);
+      newExclusions.push({
+        id: NodeCrypto.randomUUID(),
+        scopeKey: exclusionScopeKey,
+        sourceHandleHash: hash,
+        createdAt: nowIso,
+      });
+      return true;
+    };
+    const addQuoteVariants = (rawQuote: string) => {
+      let added = false;
+      const trimmed = rawQuote.trim();
+      if (!trimmed) return false;
+      for (const h of fingerprintMemoryContentCandidates(trimmed)) {
+        if (addContentHash(h)) added = true;
+      }
+      const singleLine = trimmed.replace(/\r?\n/gu, " ").trim();
+      for (const limit of [200, 240]) {
+        if (singleLine.length > limit) {
+          const prefix = singleLine.slice(0, limit).trim();
+          if (prefix && addContentHash(fingerprintDailyQuotePrefix(prefix))) {
+            added = true;
+          }
+        }
+      }
+      return added;
+    };
+    const addContentVariants = (
+      raw: string,
+      opts?: { readonly allowDailyQuotePrefix?: boolean },
+    ) => {
+      let added = false;
+      const trimmed = raw.trim();
+      if (!trimmed) return false;
+      for (const h of fingerprintMemoryContentCandidates(trimmed)) {
+        if (addContentHash(h)) added = true;
+      }
+      if (opts?.allowDailyQuotePrefix) {
+        const stripped = trimmed
+          .replace(/\s*<!--[^>]*-->\s*$/u, "")
+          .replace(/^(?:[-*+•]\s+|\d+[.)]\s+)/u, "")
+          .trim();
+        const dailyMatch = /^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+(.+)$/u.exec(stripped);
+        const dailyBody = dailyMatch?.[1]?.trim() ?? "";
+        if (dailyBody.endsWith('"')) {
+          for (const q of extractDailyQuoteCandidates(dailyBody)) {
+            if (addQuoteVariants(q)) added = true;
+          }
+        }
+      }
+      return added;
+    };
     for (const target of selected) {
       const handles = new Set<string>();
       if (target.sourceHandle && !/^memory:L\d+$/u.test(target.sourceHandle)) {
@@ -1329,61 +1406,6 @@ export async function executeForgetSweep(input: {
       for (const h of target.extraSourceHandles ?? []) {
         if (!/^memory:L\d+$/u.test(h)) handles.add(h);
       }
-      const addContentHash = (hash: string) => {
-        if (seenContent.has(hash)) return;
-        seenContent.add(hash);
-        newExclusions.push({
-          id: NodeCrypto.randomUUID(),
-          scopeKey: exclusionScopeKey,
-          contentHash: hash,
-          normalizedV2: true,
-          createdAt: nowIso,
-        });
-      };
-      const addQuoteVariants = (rawQuote: string) => {
-        const trimmed = rawQuote.trim();
-        if (!trimmed) return;
-        for (const h of fingerprintMemoryContentCandidates(trimmed)) {
-          addContentHash(h);
-        }
-        // Fingerprint 200- and 240-char quote truncation boundaries using a domain-separated
-        // daily-quote prefix hash so legacy 200-char daily logs are excluded without EVER
-        // matching unselected MEMORY.md lines.
-        const singleLine = trimmed.replace(/\r?\n/gu, " ").trim();
-        for (const limit of [200, 240]) {
-          if (singleLine.length > limit) {
-            const prefix = singleLine.slice(0, limit).trim();
-            if (prefix) {
-              addContentHash(fingerprintDailyQuotePrefix(prefix));
-            }
-          }
-        }
-      };
-      const addContentVariants = (
-        raw: string,
-        opts?: { readonly allowDailyQuotePrefix?: boolean },
-      ) => {
-        const trimmed = raw.trim();
-        if (!trimmed) return;
-        for (const h of fingerprintMemoryContentCandidates(trimmed)) {
-          addContentHash(h);
-        }
-        // Only treat timestamped daily entries (`[HH:MM:SS] (kind) ... "quote"`) as daily quotes —
-        // NEVER interpret arbitrary quoted MEMORY.md lines as daily-quote prefixes!
-        if (opts?.allowDailyQuotePrefix) {
-          const stripped = trimmed
-            .replace(/\s*<!--[^>]*-->\s*$/u, "")
-            .replace(/^(?:[-*+•]\s+|\d+[.)]\s+)/u, "")
-            .trim();
-          const dailyMatch = /^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+(.+)$/u.exec(stripped);
-          const dailyBody = dailyMatch?.[1]?.trim() ?? "";
-          if (dailyBody.endsWith('"')) {
-            for (const q of extractDailyQuoteCandidates(dailyBody)) {
-              addQuoteVariants(q);
-            }
-          }
-        }
-      };
       addContentHash(target.contentHash);
       for (const extraHash of target.extraContentHashes ?? []) {
         addContentHash(extraHash);
@@ -1399,10 +1421,8 @@ export async function executeForgetSweep(input: {
       if (target.expectedSharedSummary) {
         addContentVariants(target.expectedSharedSummary);
       }
-      // Never fingerprint truncated display excerpts (`target.excerpt`): every target already
-      // hashes its full source text via `contentHash` / `extraContentHashes` / full-text fields,
-      // so omitting `target.excerpt` guarantees a >400-char line never hides 400-char siblings!
       if (target.claimId) {
+        addHandleHash(fingerprintSourceHandle(`claim:${target.claimId}`));
         const matchedClaim = claimsStore.claims.find((c) => c.claimId === target.claimId);
         if (matchedClaim) {
           addContentVariants(matchedClaim.text);
@@ -1416,15 +1436,51 @@ export async function executeForgetSweep(input: {
         }
       }
       for (const rawHandle of handles) {
-        const hash = fingerprintSourceHandle(rawHandle);
-        if (seenHandles.has(hash)) continue;
-        seenHandles.add(hash);
-        newExclusions.push({
-          id: NodeCrypto.randomUUID(),
-          scopeKey: exclusionScopeKey,
-          sourceHandleHash: hash,
-          createdAt: nowIso,
-        });
+        addHandleHash(fingerprintSourceHandle(rawHandle));
+      }
+    }
+    // Expand the full forward + reverse linked exclusion closure across claims & claim-meta BEFORE
+    // capacity validation so a near-full store never partially mutates before recovery expands!
+    if (
+      storedPlan.scope === "main" &&
+      (claimsStore.claims.length > 0 || claimMetaEntries.length > 0)
+    ) {
+      let grew = true;
+      while (grew) {
+        grew = false;
+        const currentLookup = {
+          contentHashes: seenContent,
+          ...(legacyHashes.size > 0 ? { legacyContentHashes: legacyHashes } : {}),
+          sourceHandleHashes: seenHandles,
+        };
+        for (const claim of claimsStore.claims) {
+          if (!isClaimExcluded(claim, currentLookup)) continue;
+          if (addHandleHash(fingerprintSourceHandle(`claim:${claim.claimId}`))) grew = true;
+          if (addContentVariants(claim.text)) grew = true;
+          if (claim.memoryLine && addContentVariants(claim.memoryLine)) grew = true;
+          if (claim.quote) {
+            if (addQuoteVariants(claim.quote)) grew = true;
+            if (addContentVariants(`${claim.text} (${claim.quote})`)) grew = true;
+          }
+        }
+        for (const entry of claimMetaEntries) {
+          const claimHandleHash = fingerprintSourceHandle(`claim:${entry.claimId}`);
+          const matched =
+            seenHandles.has(claimHandleHash) ||
+            (entry.textHash !== undefined && seenContent.has(entry.textHash)) ||
+            (entry.bulletTextHash !== undefined && seenContent.has(entry.bulletTextHash)) ||
+            (entry.memoryLine !== undefined &&
+              matchesExcludedContentHash(
+                entry.memoryLine,
+                seenContent,
+                legacyHashes.size > 0 ? legacyHashes : undefined,
+              ));
+          if (!matched) continue;
+          if (addHandleHash(claimHandleHash)) grew = true;
+          if (entry.textHash && addContentHash(entry.textHash)) grew = true;
+          if (entry.bulletTextHash && addContentHash(entry.bulletTextHash)) grew = true;
+          if (entry.memoryLine && addContentVariants(entry.memoryLine)) grew = true;
+        }
       }
     }
     return newExclusions;
@@ -1437,23 +1493,59 @@ export async function executeForgetSweep(input: {
   if (hasWorkspaceTargets) {
     await withBindingMemoryLock(stateDir, binding.id, async () => {
       const store = memoryVersionStore(stateDir);
-      await store.recoverPendingOnly(binding);
-      const disk = memoryLineTargets.length > 0 ? await store.readDiskMemory(binding) : null;
-      const manifest = await store.readManifestOrDefault(binding.id);
-      const claimsStore = await store.readClaims(binding.id);
-      const exclusionsStore = await store.readExclusions(binding.id);
+      const isMainScope = storedPlan.scope === "main";
+      if (isMainScope) {
+        await store.recoverPendingOnly(binding);
+      }
+      const disk =
+        isMainScope && memoryLineTargets.length > 0 ? await store.readDiskMemory(binding) : null;
+      const manifest = isMainScope
+        ? await store.readManifestOrDefault(binding.id)
+        : {
+            version: 1 as const,
+            bindingId: binding.id,
+            memoryPaused: false,
+            currentRevision: "",
+            activeVersionId: null,
+            versions: [],
+            pendingConflicts: [],
+            dreaming: {
+              cursorAt: null,
+              cursorSeq: 0,
+              lastRunAt: null,
+              lastRunSummary: null,
+              dailyRunDate: null,
+              dailyRunCount: 0,
+              rejectedCandidates: [],
+            },
+          };
+      const claimsStore = isMainScope
+        ? await store.readClaims(binding.id)
+        : { version: 1 as const, bindingId: binding.id, claims: [] };
+      const claimMetaEntries = isMainScope ? await store.readClaimMetaEntries(binding.id) : [];
+      const exclusionsStore = isMainScope
+        ? await store.readExclusions(binding.id)
+        : {
+            version: 1 as const,
+            bindingId: binding.id,
+            exclusions: (await store.readSideExclusions(binding.id)).exclusions,
+          };
       const exclusionScopeKey =
         storedPlan.scope === "side" ? `thread:${storedPlan.threadId}` : `binding:${binding.id}`;
       const proposedExclusions = buildProposedExclusions(
         exclusionsStore,
         claimsStore,
+        claimMetaEntries,
         exclusionScopeKey,
       );
       if (proposedExclusions.length > 0) {
-        await store.validateExclusionsCapacity({
-          ...exclusionsStore,
-          exclusions: [...proposedExclusions, ...exclusionsStore.exclusions],
-        });
+        await store.validateExclusionsCapacity(
+          {
+            ...exclusionsStore,
+            exclusions: [...proposedExclusions, ...exclusionsStore.exclusions],
+          },
+          { sideOnly: !isMainScope },
+        );
       }
       if (memoryLineTargets.length > 0 && disk !== null) {
         if (disk.revision !== storedPlan.memoryBaseRevision) {
@@ -1740,12 +1832,38 @@ export async function executeForgetSweep(input: {
       const store = memoryVersionStore(stateDir);
 
       // 0. Revalidate EVERY selected target under the shared write lock BEFORE writing exclusions
-      // or mutating ANY file (using recoverPendingOnly so side Forget & stale previews NEVER
-      // destructively rewrite unrelated main MEMORY.md!).
-      await store.recoverPendingOnly(binding);
-      const disk = memoryLineTargets.length > 0 ? await store.readDiskMemory(binding) : null;
-      const manifest = await store.readManifestOrDefault(binding.id);
-      const claimsStore = await store.readClaims(binding.id);
+      // or mutating ANY file. Scope main-history recovery & main-store reads strictly to main-chat
+      // Forget so a corrupted main historical file never blocks side-chat Forget!
+      const isMainScope = storedPlan.scope === "main";
+      if (isMainScope) {
+        await store.recoverPendingOnly(binding);
+      }
+      const disk =
+        isMainScope && memoryLineTargets.length > 0 ? await store.readDiskMemory(binding) : null;
+      const manifest = isMainScope
+        ? await store.readManifestOrDefault(binding.id)
+        : {
+            version: 1 as const,
+            bindingId: binding.id,
+            memoryPaused: false,
+            currentRevision: "",
+            activeVersionId: null,
+            versions: [],
+            pendingConflicts: [],
+            dreaming: {
+              cursorAt: null,
+              cursorSeq: 0,
+              lastRunAt: null,
+              lastRunSummary: null,
+              dailyRunDate: null,
+              dailyRunCount: 0,
+              rejectedCandidates: [],
+            },
+          };
+      const claimsStore = isMainScope
+        ? await store.readClaims(binding.id)
+        : { version: 1 as const, bindingId: binding.id, claims: [] };
+      const claimMetaEntries = isMainScope ? await store.readClaimMetaEntries(binding.id) : [];
 
       if (memoryLineTargets.length > 0 && disk !== null) {
         if (disk.revision !== storedPlan.memoryBaseRevision) {
@@ -1962,18 +2080,28 @@ export async function executeForgetSweep(input: {
       // alters main memory; main Forget uses binding-wide tombstones (`binding:<id>`).
       const exclusionScopeKey =
         storedPlan.scope === "side" ? `thread:${storedPlan.threadId}` : `binding:${binding.id}`;
-      const exclusionsStore = await store.readExclusions(binding.id);
+      const exclusionsStore = isMainScope
+        ? await store.readExclusions(binding.id)
+        : {
+            version: 1 as const,
+            bindingId: binding.id,
+            exclusions: (await store.readSideExclusions(binding.id)).exclusions,
+          };
       const newExclusions = buildProposedExclusions(
         exclusionsStore,
         claimsStore,
+        claimMetaEntries,
         exclusionScopeKey,
       );
 
       if (newExclusions.length > 0) {
-        await store.validateExclusionsCapacity({
-          ...exclusionsStore,
-          exclusions: [...newExclusions, ...exclusionsStore.exclusions],
-        });
+        await store.validateExclusionsCapacity(
+          {
+            ...exclusionsStore,
+            exclusions: [...newExclusions, ...exclusionsStore.exclusions],
+          },
+          { sideOnly: !isMainScope },
+        );
       }
 
       const updatedExclusionsStore =
@@ -2308,7 +2436,7 @@ export async function executeForgetSweep(input: {
       // 3. Persist opaque exclusion tombstones & bump epoch when MEMORY.md was not already updated.
       memoryMutationsStarted = true;
       if (newExclusions.length > 0) {
-        await store.writeExclusions(updatedExclusionsStore);
+        await store.writeExclusions(updatedExclusionsStore, { sideOnly: !isMainScope });
       }
 
       if (committedForgetMemory) {
@@ -2365,17 +2493,58 @@ export async function executeForgetSweep(input: {
         }
       }
 
-      // 3b. Physically scrub ALL retained historical MEMORY.md version snapshots & manifest summaries
-      // so neither current readers nor 2.16.0 downgrade readers can recover forgotten plaintext!
+      // 3b. Scrub any Pavra-owned live MEMORY.md lines linked to forgotten claims (without ever
+      // overwriting externally edited MEMORY.md!) and physically scrub ALL retained historical
+      // MEMORY.md version snapshots & manifest summaries BEFORE deleting claims so retry preserves terms.
       if (storedPlan.scope === "main" && selected.length > 0) {
+        const scrubTerms = new Set<string>([
+          ...(storedPlan.plan.query ? [storedPlan.plan.query] : []),
+          ...historicalVersionTargets.map((t) => t.excerpt.slice(0, 60)),
+        ]);
+        for (const claim of claimsStore.claims) {
+          if (
+            claimTargets.some((t) => t.claimId === claim.claimId) ||
+            isClaimExcluded(claim, updatedExclLookup)
+          ) {
+            scrubTerms.add(claim.text);
+            if (claim.memoryLine) scrubTerms.add(claim.memoryLine);
+            if (claim.quote) scrubTerms.add(claim.quote);
+          }
+        }
+        let scrubbedLiveMemoryRevision: string | undefined;
+        try {
+          const currentDisk = await store.readDiskMemory(binding);
+          if (currentDisk.revision === latestManifest.currentRevision) {
+            const filteredLive = filterExcludedMemoryLines(currentDisk.content, updatedExclLookup);
+            if (filteredLive.removedCount > 0) {
+              for (const line of currentDisk.content.split(/\r\n?|\n/u)) {
+                if (
+                  line.trim() &&
+                  filterExcludedMemoryLines(line, updatedExclLookup).removedCount > 0
+                ) {
+                  scrubTerms.add(line.trim());
+                }
+              }
+              const homeDir = assistantHome(stateDir, "personal").directory(binding);
+              await replacePrivateFile(NodePath.join(homeDir, "MEMORY.md"), filteredLive.content, {
+                syncDir: true,
+              });
+              scrubbedLiveMemoryRevision = sha256Hex(filteredLive.content);
+              removedMemoryLines += filteredLive.removedCount;
+            }
+          }
+        } catch {
+          // Leave oversized/unreadable external MEMORY.md untouched on disk (filtered in-memory).
+        }
         const scrubRes = await store.scrubHistoricalVersionsUnlocked({
           bindingId: binding.id,
+          binding,
           manifest: latestManifest,
-          exclusions: buildExclusionLookup(updatedExclusionsStore),
-          scrubSummaryTerms: [
-            ...(storedPlan.plan.query ? [storedPlan.plan.query] : []),
-            ...historicalVersionTargets.map((t) => t.excerpt.slice(0, 60)),
-          ],
+          exclusions: updatedExclLookup,
+          scrubSummaryTerms: Array.from(scrubTerms),
+          ...(scrubbedLiveMemoryRevision !== undefined
+            ? { liveMemoryRevision: scrubbedLiveMemoryRevision }
+            : {}),
         });
         latestManifest = scrubRes.manifest;
         if (historicalVersionTargets.length > 0 && removedMemoryLines === 0) {
@@ -2383,9 +2552,16 @@ export async function executeForgetSweep(input: {
         }
       }
 
-      // 4. Remove forgotten claims completely (zero forgotten plaintext remains in claims.json)
+      // 4. Remove forgotten claims (both explicitly targeted and linked via exclusions) completely
       // and rebuild ALIGNMENT_SYNTHESIS.md from remaining effective durable claims.
       const claimIds = new Set(claimTargets.map((t) => t.claimId!));
+      if (storedPlan.scope === "main") {
+        for (const claim of claimsStore.claims) {
+          if (isClaimExcluded(claim, updatedExclLookup)) {
+            claimIds.add(claim.claimId);
+          }
+        }
+      }
       let removedClaims = 0;
       if (claimIds.size > 0) {
         const kept = claimsStore.claims.filter((c) => !claimIds.has(c.claimId));

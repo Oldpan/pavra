@@ -88,6 +88,7 @@ import {
   renameAssistantLibraryFile,
   readStandingIdentityFile,
   saveStandingIdentityFile,
+  sideChatDailyMemoryDir,
   writeAssistantLibraryFile,
   writeDreamReflectionFiles,
 } from "./memoryStandingFiles.ts";
@@ -10570,6 +10571,385 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
             expect(sdHealed.versions).toHaveLength(1);
             expect(sdHealed.currentRevision).toBe(sha256Hex(sdClean));
             expect(sdHealed.versions[0]!.summary).toBe("Memory snapshot (redacted after forget)");
+
+            // (9) Round 22 Backend regressions (P1-1..P1-6, P2-1..P2-2):
+            //   - P1-5 & P1-6: Parenthesized Chinese stents, multi-occurrence stent clauses, and
+            //     unordered v2.16.0 legacy signals blocked while consumer stands remain eligible.
+            for (const sensitive of [
+              "王芳心脏植入了（DES）支架",
+              "王芳植入了心脏（DES）支架",
+              "王芳上周植入了两枚冠脉（DES）支架",
+              "王芳植入了两枚药物洗脱（DES）支架",
+              "王芳装了两个支架后换了手机支架",
+            ]) {
+              expect(sanitizeSavedExcerptForEditorial(sensitive)).toBeNull();
+            }
+            for (const legacyTerms of [
+              ["des", "支架", "王芳", "芳植", "植入"],
+              ["2.5mm", "支架", "王芳", "芳植", "植入", "入了"],
+            ]) {
+              expect(
+                buildFeedGuidanceBlock({
+                  briefing: {
+                    focus: "",
+                    read: [],
+                    feedback: [],
+                    updatedAt: r20Now,
+                    signals: [
+                      {
+                        itemId: `sig-r22-${legacyTerms[0]}`,
+                        kind: "irrelevant",
+                        sourceKind: "message",
+                        reason: "conversation",
+                        terms: legacyTerms,
+                        updatedAt: r20Now,
+                      },
+                    ],
+                  },
+                }),
+              ).toBeNull();
+            }
+
+            //   - P1-1: Claim-only Forget scrubs Pavra-owned live MEMORY.md & keeps currentRevision aligned!
+            const p11Dir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r22-p11-" });
+            const p11Mgr = assistantHome(p11Dir, "personal");
+            const p11Bind = yield* Effect.promise(() => p11Mgr.initialize());
+            const p11Store = memoryVersionStore(p11Dir);
+            const p11Home = p11Mgr.directory(p11Bind);
+            const p11Bullet = "- Books pinewood mountain retreats";
+            const p11ClaimId = NodeCrypto.randomUUID();
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(p11Home, "MEMORY.md"),
+                `${p11Bullet}\n- Keeps matcha whisk\n`,
+                { mode: 0o600 },
+              ),
+            );
+            yield* Effect.promise(() => p11Store.reconcileWithDisk(p11Bind, r20Now));
+            yield* Effect.promise(() =>
+              p11Store.writeClaims({
+                version: 1,
+                bindingId: p11Bind.id,
+                claims: [
+                  {
+                    claimId: p11ClaimId,
+                    kind: "preference",
+                    salience: "high",
+                    confidence: 0.9 as const,
+                    speaker: "user",
+                    text: "Prefers quiet forest lodges",
+                    memoryLine: p11Bullet,
+                    evidenceHandles: [
+                      {
+                        sourceKind: "message",
+                        threadId: p11Bind.threadId,
+                        messageId: MessageId.make("m-p11"),
+                        observedAt: r20Now,
+                      },
+                    ],
+                    status: "active",
+                    createdAt: r20Now,
+                    updatedAt: r20Now,
+                  },
+                ],
+              }),
+            );
+            const p11Plan = yield* Effect.promise(() =>
+              buildForgetPlan({
+                stateDir: p11Dir,
+                binding: p11Bind,
+                threadId: p11Bind.threadId,
+                query: "forest",
+                nowIso: r20Now,
+              }),
+            );
+            expect(p11Plan.plan.targets.every((t) => t.locationKind === "claim")).toBe(true);
+            yield* Effect.promise(() =>
+              executeForgetSweep({
+                stateDir: p11Dir,
+                binding: p11Bind,
+                storedPlan: p11Plan,
+                targetIds: p11Plan.plan.targets.map((t) => t.targetId),
+                nowIso: r20Now,
+              }),
+            );
+            const p11DiskAfter = yield* Effect.promise(() => p11Store.readDiskMemory(p11Bind));
+            const p11ManifestAfter = yield* Effect.promise(() =>
+              p11Store.readManifestOrDefault(p11Bind.id),
+            );
+            expect(p11DiskAfter.content).not.toContain("pinewood mountain retreats");
+            expect(p11DiskAfter.content).toContain("Keeps matcha whisk");
+            expect(p11ManifestAfter.currentRevision).toBe(p11DiskAfter.revision);
+
+            //   - P1-2: Dreaming correction persists memoryLine on the superseding claim!
+            const p12Dir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r22-p12-" });
+            const p12Mgr = assistantHome(p12Dir, "personal");
+            const p12Bind = yield* Effect.promise(() => p12Mgr.initialize());
+            const p12Store = memoryVersionStore(p12Dir);
+            const p12Home = p12Mgr.directory(p12Bind);
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(p12Home, "MEMORY.md"),
+                "- Prefers coffee for breakfast\n",
+                {
+                  mode: 0o600,
+                },
+              ),
+            );
+            yield* Effect.promise(() => p12Store.reconcileWithDisk(p12Bind, r20Now));
+            const obsCoffeeId = NodeCrypto.randomUUID();
+            yield* Effect.promise(() =>
+              p12Store.writeClaims({
+                version: 1,
+                bindingId: p12Bind.id,
+                claims: [
+                  {
+                    claimId: obsCoffeeId,
+                    kind: "preference",
+                    salience: "medium",
+                    confidence: 0.7 as const,
+                    speaker: "observed",
+                    text: "Prefers coffee for breakfast",
+                    memoryLine: "- Prefers coffee for breakfast",
+                    evidenceHandles: [
+                      {
+                        sourceKind: "message",
+                        threadId: p12Bind.threadId,
+                        messageId: MessageId.make("m-p12-old"),
+                        observedAt: t1,
+                      },
+                    ],
+                    status: "active",
+                    createdAt: t1,
+                    updatedAt: t1,
+                  },
+                ],
+              }),
+            );
+            const p12Snap = yield* Effect.promise(() =>
+              buildDreamingSnapshot({
+                stateDir: p12Dir,
+                binding: p12Bind,
+                mainThreadId: p12Bind.threadId,
+                exchanges: [
+                  {
+                    request: {
+                      threadId: p12Bind.threadId,
+                      messageId: "m-p12-new",
+                      text: "Actually I prefer jasmine tea for breakfast, please serve jasmine tea with breakfast instead of coffee.",
+                      updatedAt: r20Now,
+                    },
+                    answer: {
+                      threadId: p12Bind.threadId,
+                      messageId: "a-p12-new",
+                      text: "Got it, I will serve jasmine tea with breakfast.",
+                      updatedAt: r20Now,
+                    },
+                  },
+                ],
+                nowIso: r20Now,
+              }),
+            );
+            expect(p12Snap).not.toBeNull();
+            const p12Candidates = parseDreamCandidates(p12Snap!, [
+              {
+                index: 0,
+                note: "I prefer jasmine tea for breakfast",
+                headline: "correction|high|0.9|user",
+                update: "Serve jasmine tea with breakfast",
+                idea: "supersedes:coffee",
+                reason: "prefer jasmine tea for breakfast",
+              },
+            ]);
+            const p12Plan = consolidateDreamCandidates(p12Snap!, p12Candidates, r20Now);
+            expect(p12Plan.newClaims.length).toBeGreaterThanOrEqual(1);
+            yield* Effect.promise(() =>
+              commitDreamingPlan({
+                stateDir: p12Dir,
+                binding: p12Bind,
+                snapshot: p12Snap!,
+                plan: p12Plan,
+                startedAt: r20Now,
+                nowIso: r20Now,
+                nowDate: "2026-12-27",
+              }),
+            );
+            const p12Claims = yield* Effect.promise(() => p12Store.readClaims(p12Bind.id));
+            const p12NewClaim = p12Claims.claims.find(
+              (c) => c.status === "active" && c.text.includes("jasmine tea"),
+            );
+            expect(p12NewClaim?.memoryLine).toBe("- Serve jasmine tea with breakfast");
+
+            //   - P1-3: Already-full 16,384 legacy exclusions store recovers via overflow sidecar
+            //     without bricking main memory while preserving all 16,384 original tombstones!
+            const p13Dir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r22-p13-" });
+            const p13Mgr = assistantHome(p13Dir, "personal");
+            const p13Bind = yield* Effect.promise(() => p13Mgr.initialize());
+            const p13Store = memoryVersionStore(p13Dir);
+            const p13Home = p13Mgr.directory(p13Bind);
+            const p13MemDir = memoryStatePaths(p13Dir, p13Bind.id).dir;
+            const p13Bullet = "- Books cedar ridge cabin";
+            const p13ClaimId = NodeCrypto.randomUUID();
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(NodePath.join(p13Home, "MEMORY.md"), `${p13Bullet}\n- Keep oak\n`, {
+                mode: 0o600,
+              }),
+            );
+            yield* Effect.promise(() => p13Store.reconcileWithDisk(p13Bind, r20Now));
+            yield* Effect.promise(() =>
+              p13Store.writeClaims({
+                version: 1,
+                bindingId: p13Bind.id,
+                claims: [
+                  {
+                    claimId: p13ClaimId,
+                    kind: "preference",
+                    salience: "high",
+                    confidence: 0.9 as const,
+                    speaker: "user",
+                    text: "Loves cedar ridge retreats",
+                    quote: "Book cedar ridge every fall",
+                    memoryLine: p13Bullet,
+                    evidenceHandles: [
+                      {
+                        sourceKind: "message",
+                        threadId: p13Bind.threadId,
+                        messageId: MessageId.make("m-p13"),
+                        observedAt: r20Now,
+                      },
+                    ],
+                    status: "active",
+                    createdAt: r20Now,
+                    updatedAt: r20Now,
+                  },
+                ],
+              }),
+            );
+            const fullLegacyExcl = [
+              {
+                id: "00000000-0000-4000-8000-000000000001",
+                scopeKey: `binding:${p13Bind.id}`,
+                contentHash: fingerprintMemoryContent(p13Bullet),
+                createdAt: r20Now,
+              },
+              ...Array.from({ length: 16_383 }, (_, idx) => ({
+                id: `00000000-0000-4000-8000-${String(idx + 2).padStart(12, "0")}`,
+                scopeKey: `binding:${p13Bind.id}`,
+                sourceHandleHash: fingerprintSourceHandle(`message:full:${idx}`),
+                createdAt: r20Now,
+              })),
+            ];
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(p13MemDir, "exclusions.json"),
+                JSON.stringify({
+                  version: 1,
+                  bindingId: p13Bind.id,
+                  exclusions: fullLegacyExcl,
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            // Must succeed twice in a row, scrub claim & bullet, preserve 16,384 primary entries!
+            yield* Effect.promise(() => p13Store.recoverPendingOnly(p13Bind));
+            yield* Effect.promise(() => p13Store.recoverPendingOnly(p13Bind));
+            const p13Primary = JSON.parse(
+              yield* Effect.promise(() =>
+                NodeFSP.readFile(NodePath.join(p13MemDir, "exclusions.json"), "utf8"),
+              ),
+            );
+            expect(p13Primary.exclusions).toHaveLength(16_384);
+            expect(
+              (yield* Effect.promise(() => p13Store.readClaims(p13Bind.id))).claims,
+            ).toHaveLength(0);
+            const p13AllExcl = yield* Effect.promise(() => p13Store.readExclusions(p13Bind.id));
+            expect(
+              p13AllExcl.exclusions.some(
+                (e) => e.contentHash === fingerprintMemoryContent("Loves cedar ridge retreats"),
+              ),
+            ).toBe(true);
+
+            //   - P2-1 & P2-2: Corrupted main historical version does NOT block side-chat Forget,
+            //     and orphaned conflicts/<id>.json files are pruned on recoverPendingOnly!
+            const p21Dir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r22-p21-" });
+            const p21Mgr = assistantHome(p21Dir, "personal");
+            const p21Bind = yield* Effect.promise(() => p21Mgr.initialize());
+            const p21Store = memoryVersionStore(p21Dir);
+            const p21Home = p21Mgr.directory(p21Bind);
+            const p21MemDir = memoryStatePaths(p21Dir, p21Bind.id).dir;
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(NodePath.join(p21Home, "MEMORY.md"), "- Main note\n", {
+                mode: 0o600,
+              }),
+            );
+            const p21M0 = yield* Effect.promise(() => p21Store.reconcileWithDisk(p21Bind, r20Now));
+            // Seed an orphaned external conflict payload and verify recoverPendingOnly deletes it!
+            const orphanCid = NodeCrypto.randomUUID();
+            yield* Effect.promise(() =>
+              NodeFSP.mkdir(NodePath.join(p21MemDir, "conflicts"), {
+                recursive: true,
+                mode: 0o700,
+              }),
+            );
+            const orphanPath = NodePath.join(p21MemDir, "conflicts", `${orphanCid}.json`);
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                orphanPath,
+                JSON.stringify({
+                  version: 1,
+                  conflictId: orphanCid,
+                  currentText: "- Orphan forgotten text",
+                  candidateText: "- Orphan candidate",
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            yield* Effect.promise(() => p21Store.recoverPendingOnly(p21Bind));
+            expect(
+              yield* Effect.promise(() =>
+                NodeFSP.lstat(orphanPath)
+                  .then(() => true)
+                  .catch(() => false),
+              ),
+            ).toBe(false);
+            // Now corrupt main historical version file and verify side-chat Forget still succeeds!
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(p21MemDir, "versions", `${p21M0.versions[0]!.versionId}.json`),
+                "{not-valid-json",
+                { mode: 0o600 },
+              ),
+            );
+            const sideTid21 = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}${NodeCrypto.randomUUID()}`);
+            const p21SideDailyDir = yield* Effect.promise(() =>
+              sideChatDailyMemoryDir(p21Dir, p21Bind, sideTid21, true),
+            );
+            const p21SideDaily = NodePath.join(p21SideDailyDir, "2026-12-27.md");
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(p21SideDaily, "- [10:00:00] (fact) Side-chat ephemeral note\n", {
+                mode: 0o600,
+              }),
+            );
+            const sidePlan21 = yield* Effect.promise(() =>
+              buildForgetPlan({
+                stateDir: p21Dir,
+                binding: p21Bind,
+                threadId: sideTid21,
+                query: "ephemeral",
+                nowIso: r20Now,
+              }),
+            );
+            expect(sidePlan21.plan.targets.length).toBeGreaterThanOrEqual(1);
+            const sideSweep21 = yield* Effect.promise(() =>
+              executeForgetSweep({
+                stateDir: p21Dir,
+                binding: p21Bind,
+                storedPlan: sidePlan21,
+                targetIds: sidePlan21.plan.targets.map((t) => t.targetId),
+                nowIso: r20Now,
+              }),
+            );
+            expect(sideSweep21.removedHomeNotes).toBe(1);
           }
         }),
       ).pipe(Effect.provide(NodeServices.layer)),

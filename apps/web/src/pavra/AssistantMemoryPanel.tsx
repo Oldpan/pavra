@@ -359,6 +359,33 @@ function AuthorizedMemoryPanel({
           ...(snapshot.contentReadOnly || snapshot.contentTruncated ? { readOnly: true } : {}),
         });
       }
+    } else if (
+      snapshot.revision === editingIndex.baseRevision &&
+      ((snapshot.contentReadOnly === true &&
+        editingIndex.readOnly !== true &&
+        editingIndex.truncated !== true) ||
+        (snapshot.contentTruncated === true && editingIndex.truncated !== true) ||
+        (snapshot.contentReadOnly === true && snapshot.content !== editingIndex.initialContent))
+    ) {
+      if (editingIndex.draft === editingIndex.initialContent) {
+        setEditingIndex(null);
+        dismissedPrivateOverlay = true;
+      } else if (
+        editingIndex.conflict !== true ||
+        editingIndex.readOnly !== true ||
+        editingIndex.latestContent !== snapshot.content
+      ) {
+        setEditingIndex({
+          ...editingIndex,
+          conflict: true,
+          conflictSnapshotRev: snapshot.revision,
+          latestRevision: snapshot.revision,
+          latestContent: snapshot.content,
+          latestExclusionCount: snapshot.exclusionCount,
+          ...(snapshot.contentTruncated ? { truncated: true } : {}),
+          ...(snapshot.contentReadOnly || snapshot.contentTruncated ? { readOnly: true } : {}),
+        });
+      }
     }
   }
   if (
@@ -603,6 +630,9 @@ function AuthorizedMemoryPanel({
     }
     const submittedBaseRevision = editingIndex.baseRevision;
     const submittedDraft = editingIndex.draft;
+    const saveEpoch = overlayEpochRef.current;
+    const saveBindingId = editingIndex.bindingId;
+    const saveExclusionCount = editingIndex.exclusionCount;
     const res = await send({
       action: "saveMemory",
       threadId: session.threadRef.threadId,
@@ -610,8 +640,20 @@ function AuthorizedMemoryPanel({
       content: submittedDraft,
     });
     if (res?.kind === "save") {
+      const liveSnap = latestSnapshotRef.current;
+      if (
+        saveEpoch !== overlayEpochRef.current ||
+        liveSnap === null ||
+        liveSnap.bindingId !== saveBindingId ||
+        liveSnap.exclusionCount !== saveExclusionCount ||
+        res.snapshot.exclusionCount < liveSnap.exclusionCount
+      ) {
+        // Discard obsolete save responses from an earlier privacy/binding generation so a late
+        // conflict payload never overwrites newer Forget state or restores forgotten text.
+        return;
+      }
       if (res.conflict) {
-        const seenSnapRev = latestSnapshotRef.current?.revision ?? null;
+        const seenSnapRev = liveSnap.revision;
         setEditingIndex((current) =>
           current
             ? {
@@ -656,6 +698,8 @@ function AuthorizedMemoryPanel({
     const snapshotAdvancedAfterConflict =
       snapshot !== null &&
       (editingIndex.latestRevision === undefined ||
+        (editingIndex.latestExclusionCount !== undefined &&
+          snapshot.exclusionCount > editingIndex.latestExclusionCount) ||
         (editingIndex.conflictSnapshotRev !== undefined &&
           snapshot.revision !== editingIndex.conflictSnapshotRev &&
           snapshot.revision !== editingIndex.baseRevision));

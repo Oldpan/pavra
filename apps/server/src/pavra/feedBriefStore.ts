@@ -20,6 +20,7 @@ import {
 } from "./assistantHome.ts";
 import { stripSensitiveInput } from "./memoryRedaction.ts";
 import {
+  containsLegacyUnorderedChineseStent,
   containsSensitiveChineseStent,
   isSensitivePersonalClause,
   sanitizeSavedExcerptForEditorial,
@@ -395,7 +396,8 @@ export function buildFeedGuidanceBlock(input: {
         ) ||
         (stitchedHan.length > 0 &&
           (LEGACY_ZH_AMBIGUOUS_RE.test(stitchedHan) ||
-            containsSensitiveChineseStent(stitchedHan))));
+            containsSensitiveChineseStent(stitchedHan))) ||
+        containsLegacyUnorderedChineseStent(signal.terms, joined, stitchedHan));
     if (
       isAmbiguousLegacySignal ||
       isSensitivePersonalClause(joined) ||

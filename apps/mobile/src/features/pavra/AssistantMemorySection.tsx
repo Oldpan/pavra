@@ -471,10 +471,31 @@ function AuthorizedMobileMemorySection({
     setOverlayEpoch((epoch) => epoch + 1);
   }
   const latestSnapshotRef = useRef<PavraMemorySnapshot | null>(snapshot);
+  const seenRevBindingRef = useRef<string | null>(null);
+  const seenRevOrderRef = useRef<Map<string, number>>(new Map());
+  const seenRevSeqRef = useRef(0);
+  const lastSeenRevRef = useRef<string | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronously mirror snapshot and overlay invalidation epoch into refs before pending RPC microtasks settle.
   useLayoutEffect(() => {
     overlayEpochRef.current = overlayEpoch;
     latestSnapshotRef.current = snapshot;
+    if (snapshot) {
+      if (seenRevBindingRef.current !== snapshot.bindingId) {
+        seenRevBindingRef.current = snapshot.bindingId;
+        seenRevOrderRef.current = new Map();
+        seenRevSeqRef.current = 0;
+        lastSeenRevRef.current = null;
+      }
+      if (lastSeenRevRef.current !== snapshot.revision) {
+        lastSeenRevRef.current = snapshot.revision;
+        seenRevSeqRef.current += 1;
+        seenRevOrderRef.current.set(snapshot.revision, seenRevSeqRef.current);
+        if (seenRevOrderRef.current.size > 128) {
+          const oldest = seenRevOrderRef.current.keys().next().value;
+          if (oldest !== undefined) seenRevOrderRef.current.delete(oldest);
+        }
+      }
+    }
   }, [overlayEpoch, snapshot]);
 
   const send = async (input: PavraMemoryCommandInput) => {
@@ -1827,12 +1848,20 @@ function AuthorizedMobileMemorySection({
                         if (!current || current.bindingId !== saveBindingId) return current;
                         if (res.conflict) {
                           const seenSnapRev = liveSnap.revision;
+                          const conflictRevOrder = seenRevOrderRef.current.get(
+                            res.snapshot.revision,
+                          );
+                          const liveRevOrder = seenRevOrderRef.current.get(liveSnap.revision);
                           const conflictBehindLive =
-                            saveStartSnapRev !== null &&
-                            liveSnap.revision !== saveStartSnapRev &&
                             res.snapshot.exclusionCount === liveSnap.exclusionCount &&
-                            (res.snapshot.revision === saveStartSnapRev ||
-                              res.snapshot.revision === submittedBaseRevision);
+                            res.snapshot.revision !== liveSnap.revision &&
+                            ((conflictRevOrder !== undefined &&
+                              liveRevOrder !== undefined &&
+                              conflictRevOrder < liveRevOrder) ||
+                              (saveStartSnapRev !== null &&
+                                liveSnap.revision !== saveStartSnapRev &&
+                                (res.snapshot.revision === saveStartSnapRev ||
+                                  res.snapshot.revision === submittedBaseRevision)));
                           const winningSnap = conflictBehindLive ? liveSnap : res.snapshot;
                           if (
                             current.latestExclusionCount !== undefined &&

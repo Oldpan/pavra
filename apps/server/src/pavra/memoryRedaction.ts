@@ -346,6 +346,20 @@ export function fingerprintSourceHandle(rawHandle: string): string {
 }
 
 /**
+ * Returns deduplicated source-handle hashes for a claim UUID across exact, lowercase, and
+ * uppercase casings so claim-handle exclusions match regardless of UUID casing.
+ */
+export function claimIdHandleHashes(claimId: string): readonly string[] {
+  const exact = `claim:${claimId}`;
+  const lower = `claim:${claimId.toLowerCase()}`;
+  const upper = `claim:${claimId.toUpperCase()}`;
+  const out = [fingerprintSourceHandle(exact)];
+  if (lower !== exact) out.push(fingerprintSourceHandle(lower));
+  if (upper !== exact && upper !== lower) out.push(fingerprintSourceHandle(upper));
+  return out;
+}
+
+/**
  * Domain-separated fingerprint for 200-char legacy daily quote prefixes so forgetting a 201–240-char
  * claim quote excludes legacy 200-char daily logs WITHOUT ever matching unselected MEMORY.md lines.
  */

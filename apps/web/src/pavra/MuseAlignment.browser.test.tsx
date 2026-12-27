@@ -66,6 +66,7 @@ import { AssistantGoals } from "./AssistantGoals";
 import { AssistantJournalFeedPage } from "./AssistantJournal";
 import { AssistantLibraryBrowser } from "./AssistantLibraryBrowser";
 import { AssistantMemoryPanel } from "./AssistantMemoryPanel";
+import { AssistantQuickSearchDialog } from "./AssistantQuickSearchDialog";
 import { AssistantSpacePageBoundary } from "./AssistantSpacePage";
 import { AssistantChatBody, AssistantWorkspace } from "./AssistantWorkspace";
 
@@ -6901,6 +6902,258 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
         await page.getByRole("button", { name: "Reload latest" }).click();
         await expect.element(page.getByRole("textbox")).toHaveValue("- Newer conflict C0");
         await expect.element(page.getByRole("button", { name: "Save" })).toBeEnabled();
+      }
+    }
+
+    // 5. Round 30 UI regressions: Quick Search drops delayed pre-Forget hits when exclusionCount
+    //    advances mid-flight, AND Identity + Advanced Memory Reload keep C when A -> B -> C arrives
+    //    while Save is pending and delayed conflict returns B (equal exclusionCount).
+    {
+      const snapB0: PavraMemorySnapshot = {
+        ...snapA,
+        revision: revB,
+        content: "- Intermediate sub B0",
+        exclusionCount: 0,
+      };
+      const snapC0: PavraMemorySnapshot = {
+        ...snapA,
+        revision: revC,
+        content: "- Latest sub C0",
+        claims: [newClaim],
+        exclusionCount: 0,
+      };
+      const snapForgot1: PavraMemorySnapshot = {
+        ...snapA,
+        exclusionCount: 1,
+      };
+
+      // (a) Quick Search: search "deep", searchChats resolves with forgotten excerpt while
+      //     listLibraryFiles is held, Forget increments exclusionCount 0 -> 1, then release files
+      //     lookup -> forgotten excerpt NEVER renders!
+      {
+        let releaseFiles!: (res: PavraMemoryCommandResult) => void;
+        let searchCallCount = 0;
+        const { registry: qsReg, pushMemory: pushQsMem } = createHarness({
+          initialMemory: snapA,
+          liveMemory: true,
+          memoryHandler: (input) => {
+            if (input.action === "searchChats") {
+              searchCallCount += 1;
+              if (searchCallCount === 1) {
+                return {
+                  kind: "chatSearch",
+                  query: input.query,
+                  hits: [
+                    {
+                      threadId: MAIN_THREAD,
+                      threadTitle: "Pavra",
+                      isMain: true,
+                      archived: false,
+                      messageId: "m-forgotten-deep",
+                      role: "assistant" as const,
+                      excerpt: "Forgotten deep secret excerpt",
+                      updatedAt: ISO,
+                    },
+                  ],
+                  hasMore: false,
+                  nextCursor: null,
+                };
+              }
+              return {
+                kind: "chatSearch",
+                query: input.query,
+                hits: [],
+                hasMore: false,
+                nextCursor: null,
+              };
+            }
+            if (input.action === "listLibraryFiles") {
+              if (searchCallCount === 1) {
+                return new Promise<PavraMemoryCommandResult>((resolve) => {
+                  releaseFiles = resolve;
+                });
+              }
+              return { kind: "libraryFiles", dir: "", entries: [], total: 0, truncated: false };
+            }
+            return { kind: "state", snapshot: snapA };
+          },
+        });
+        function QsExclProbe30() {
+          const progress = useAtomValue(
+            projectEnvironment.pavraMemoryAtom(makeSession().threadRef),
+          );
+          const count =
+            progress._tag === "Success" && progress.value ? progress.value.exclusionCount : -1;
+          return <output data-testid="r30-qs-excl">{count}</output>;
+        }
+        await using _qsScreen = await render(
+          <RegistryContext value={qsReg}>
+            <ToastProvider>
+              <QsExclProbe30 />
+              <AssistantQuickSearchDialog
+                session={makeSession({ museSupported: true, memorySupported: true })}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                onClose={() => {}}
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await page.getByRole("searchbox").fill("deep");
+        await vi.waitFor(() => {
+          expect(releaseFiles).toBeTypeOf("function");
+        });
+        pushQsMem(snapForgot1);
+        await expect.element(page.getByTestId("r30-qs-excl")).toHaveTextContent("1");
+        releaseFiles({ kind: "libraryFiles", dir: "", entries: [], total: 0, truncated: false });
+        await vi.waitFor(() => {
+          expect(searchCallCount).toBeGreaterThanOrEqual(2);
+        });
+        await expect
+          .element(page.getByText(/Forgotten deep secret excerpt/))
+          .not.toBeInTheDocument();
+      }
+
+      // (b) Identity: open A -> edit -> start Save -> publish B then C while pending -> resolve
+      //     Save with conflict B (equal exclusionCount) -> Reload displays C!
+      {
+        let resolveIdSave30!: (res: PavraMemoryCommandResult) => void;
+        const { registry: idReg30, pushMemory: pushId30 } = createHarness({
+          initialMemory: snapA,
+          liveMemory: true,
+          memoryHandler: (input) => {
+            if (input.action === "listIdentityFiles") {
+              return {
+                kind: "identityFiles",
+                files: [
+                  {
+                    fileName: "MEMORY.md" as const,
+                    exists: true,
+                    charCount: 16,
+                    lineCount: 1,
+                    updatedAt: ISO,
+                  },
+                ],
+              };
+            }
+            if (input.action === "readIdentityFile" && input.fileName === "MEMORY.md") {
+              return {
+                kind: "identityFile",
+                file: {
+                  fileName: "MEMORY.md",
+                  content: "- Rev A baseline",
+                  revision: revA,
+                  exists: true,
+                  lineCount: 1,
+                  charCount: 16,
+                  updatedAt: ISO,
+                },
+              };
+            }
+            if (input.action === "saveIdentityFile") {
+              return new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolveIdSave30 = resolve;
+              });
+            }
+            return { kind: "state", snapshot: snapC0 };
+          },
+        });
+        function IdRevProbe30() {
+          const progress = useAtomValue(
+            projectEnvironment.pavraMemoryAtom(makeSession().threadRef),
+          );
+          const rev = progress._tag === "Success" && progress.value ? progress.value.revision : "";
+          return <output data-testid="r30-id-rev">{rev}</output>;
+        }
+        await using _idScreen30 = await render(
+          <RegistryContext value={idReg30}>
+            <ToastProvider>
+              <IdRevProbe30 />
+              <AssistantIdentityView
+                session={makeSession({ museSupported: true, memorySupported: true })}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                displayName="Pavra"
+                sideChatTitle={null}
+                identityLabel="Identity"
+                onEditIdentity={() => {}}
+                onCloseDialog={() => {}}
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await page.getByRole("button", { name: /MEMORY/ }).click();
+        await page.getByRole("textbox", { name: "MEMORY.md" }).fill("- Identity edited draft 30");
+        await page.getByRole("button", { name: "Save" }).click();
+        pushId30(snapB0);
+        await expect.element(page.getByTestId("r30-id-rev")).toHaveTextContent(revB);
+        pushId30(snapC0);
+        await expect.element(page.getByTestId("r30-id-rev")).toHaveTextContent(revC);
+        resolveIdSave30({
+          kind: "identityFileSaved",
+          conflict: true,
+          file: {
+            fileName: "MEMORY.md",
+            content: "- Intermediate sub B0",
+            revision: revB,
+            exists: true,
+            lineCount: 1,
+            charCount: 21,
+            updatedAt: ISO,
+          },
+        });
+        await expect.element(page.getByRole("button", { name: "Reload" })).toBeVisible();
+        await page.getByRole("button", { name: "Reload" }).click();
+        await expect
+          .element(page.getByRole("textbox", { name: "MEMORY.md" }))
+          .toHaveValue("- Latest sub C0");
+      }
+
+      // (c) Advanced Memory: open A -> edit -> start Save -> publish B then C while pending ->
+      //     resolve Save with conflict B (equal exclusionCount) -> Reload latest displays C!
+      {
+        let resolveMemSave30!: (res: PavraMemoryCommandResult) => void;
+        const { registry: memReg30, pushMemory: pushMem30 } = createHarness({
+          initialMemory: snapA,
+          liveMemory: true,
+          memoryHandler: (input) => {
+            if (input.action === "saveMemory") {
+              return new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolveMemSave30 = resolve;
+              });
+            }
+            return { kind: "state", snapshot: snapC0 };
+          },
+        });
+        function MemRevProbe30() {
+          const progress = useAtomValue(
+            projectEnvironment.pavraMemoryAtom(makeSession().threadRef),
+          );
+          const rev = progress._tag === "Success" && progress.value ? progress.value.revision : "";
+          return <output data-testid="r30-mem-rev">{rev}</output>;
+        }
+        await using _memScreen30 = await render(
+          <RegistryContext value={memReg30}>
+            <ToastProvider>
+              <MemRevProbe30 />
+              <AssistantMemoryPanel
+                session={makeSession({ museSupported: true, memorySupported: true })}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                initialExpanded
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await page.getByRole("button", { name: /Advanced/i }).click();
+        await page.getByRole("button", { name: "Edit memory notes" }).click();
+        await page.getByRole("textbox").fill("- Advanced edited draft 30");
+        await page.getByRole("button", { name: "Save" }).click();
+        pushMem30(snapB0);
+        await expect.element(page.getByTestId("r30-mem-rev")).toHaveTextContent(revB);
+        pushMem30(snapC0);
+        await expect.element(page.getByTestId("r30-mem-rev")).toHaveTextContent(revC);
+        resolveMemSave30({ kind: "save", conflict: true, snapshot: snapB0 });
+        await expect.element(page.getByRole("button", { name: "Reload latest" })).toBeVisible();
+        await page.getByRole("button", { name: "Reload latest" }).click();
+        await expect.element(page.getByRole("textbox")).toHaveValue("- Latest sub C0");
       }
     }
   });

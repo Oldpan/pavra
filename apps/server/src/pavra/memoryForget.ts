@@ -32,6 +32,7 @@ import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
 import { proactiveEditionsStore } from "./proactiveEditions.ts";
 import {
   canonicalEvidenceHandleKey,
+  claimIdHandleHashes,
   expandPemBlockLineIndices,
   extractDailyQuoteCandidates,
   filterExcludedMemoryLines,
@@ -487,7 +488,16 @@ export async function buildForgetPlan(input: {
 
   const targetClaim =
     scope === "main" && input.claimId && claimsStore
-      ? claimsStore.claims.find((c) => c.claimId === input.claimId && c.status !== "forgotten")
+      ? claimsStore.claims.find(
+          (c) =>
+            c.claimId.toLowerCase() === input.claimId!.toLowerCase() && c.status !== "forgotten",
+        )
+      : undefined;
+  const targetRolledOffMeta =
+    scope === "main" && input.claimId && !targetClaim
+      ? (await store.readClaimMetaEntries(binding.id)).find(
+          (entry) => entry.claimId.toLowerCase() === input.claimId!.toLowerCase(),
+        )
       : undefined;
   const effectiveQuery = input.query?.trim() || targetClaim?.text || "";
   const authorizedThreads = new Set<string>([
@@ -552,9 +562,14 @@ export async function buildForgetPlan(input: {
   }
   if (targetClaim) {
     effectiveHandles.add(`claim:${targetClaim.claimId}`);
+    effectiveHandles.add(`claim:${targetClaim.claimId.toLowerCase()}`);
     for (const h of targetClaim.evidenceHandles) {
       effectiveHandles.add(canonicalEvidenceHandleKey(h));
     }
+  }
+  if (input.claimId) {
+    effectiveHandles.add(`claim:${input.claimId}`);
+    effectiveHandles.add(`claim:${input.claimId.toLowerCase()}`);
   }
 
   const targets: InternalForgetTarget[] = [];
@@ -585,6 +600,11 @@ export async function buildForgetPlan(input: {
         }
       }
     }
+    if (targetRolledOffMeta?.memoryLine) {
+      for (const h of fingerprintMemoryContentCandidates(targetRolledOffMeta.memoryLine)) {
+        targetClaimHashes.add(h);
+      }
+    }
     const extraBulletHashes = (text: string): readonly string[] => {
       const all = fingerprintMemoryContentCandidates(text);
       return all.length > 1 ? all.slice(1) : [];
@@ -607,7 +627,7 @@ export async function buildForgetPlan(input: {
       const hit =
         effectiveHandles.has(lineHandle) ||
         (effectiveQuery && matchesQuery(line, effectiveQuery)) ||
-        (targetClaim !== undefined && lineHashes.some((h) => targetClaimHashes.has(h)));
+        (targetClaimHashes.size > 0 && lineHashes.some((h) => targetClaimHashes.has(h)));
       if (hit) {
         push({
           targetId: `memory_line:${i + 1}`,
@@ -644,7 +664,7 @@ export async function buildForgetPlan(input: {
         if (seenVersionHashes.has(hash)) continue;
         const hit =
           (effectiveQuery && matchesQuery(line, effectiveQuery)) ||
-          (targetClaim !== undefined && vHashes.some((h) => targetClaimHashes.has(h)));
+          (targetClaimHashes.size > 0 && vHashes.some((h) => targetClaimHashes.has(h)));
         if (hit) {
           seenVersionHashes.add(hash);
           push({
@@ -744,6 +764,15 @@ export async function buildForgetPlan(input: {
     // PROACTIVE_PREFERENCES.md, HEARTBEAT.md), root relationship files (people.md,
     // relationships.md), and recursive notes/, memory/, dreams/ (including memory/people/INDEX.md,
     // memory/groups/INDEX.md, and dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md).
+    const liveClaimIdsLower = new Set<string>(
+      claimsStore.claims
+        .filter((c) => c.status !== "forgotten")
+        .map((c) => c.claimId.toLowerCase()),
+    );
+    const claimHandleVariants = (rawId: string): readonly string[] =>
+      Array.from(
+        new Set([`claim:${rawId}`, `claim:${rawId.toLowerCase()}`, `claim:${rawId.toUpperCase()}`]),
+      );
     const homeDir = assistantHome(stateDir, "personal").directory(binding);
     const rootFilesToScan: readonly string[] = [
       ...STANDING_IDENTITY_FILES,
@@ -765,17 +794,31 @@ export async function buildForgetPlan(input: {
           const handleA = `standing:${standingName}:L${i + 1}`;
           const handleB = `standing:${standingName}`;
           const handleRel = `relationship:${standingName}`;
-          const lineClaimIds = Array.from(line.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu), (m) =>
-            m[1]!.toLowerCase(),
+          const rawLineClaimIds = Array.from(
+            line.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu),
+            (m) => m[1]!,
           );
-          const hit =
+          const matchedLineClaimIds = rawLineClaimIds.filter((id) =>
+            matchedClaimIdsLower.has(id.toLowerCase()),
+          );
+          const directHit =
             effectiveHandles.has(handleA) ||
             effectiveHandles.has(handleB) ||
             effectiveHandles.has(handleRel) ||
-            lineClaimIds.some((id) => matchedClaimIdsLower.has(id)) ||
-            (effectiveQuery && matchesQuery(line, effectiveQuery));
+            Boolean(effectiveQuery && matchesQuery(line, effectiveQuery));
+          const hit = directHit || matchedLineClaimIds.length > 0;
           if (hit) {
             homeNoteRevisions[revKey] = fileHash;
+            const extraHandles = Array.from(
+              new Set([
+                ...matchedLineClaimIds.flatMap(claimHandleVariants),
+                ...(directHit
+                  ? rawLineClaimIds
+                      .filter((id) => !liveClaimIdsLower.has(id.toLowerCase()))
+                      .flatMap(claimHandleVariants)
+                  : []),
+              ]),
+            );
             push({
               targetId: `standing:${standingName}:${i + 1}`,
               locationKind: "home_note",
@@ -788,9 +831,7 @@ export async function buildForgetPlan(input: {
               homeNoteRelPath: standingName,
               homeNoteLineIndex: i,
               expectedLineText: rawLine,
-              ...(lineClaimIds.length > 0
-                ? { extraSourceHandles: lineClaimIds.map((id) => `claim:${id}`) }
-                : {}),
+              ...(extraHandles.length > 0 ? { extraSourceHandles: extraHandles } : {}),
             });
           }
         }
@@ -831,27 +872,40 @@ export async function buildForgetPlan(input: {
                   ? `daily_note:${binding.threadId}:${relPath}:${entryId}`
                   : `dream:${relPath}:L${i + 1}`;
             const handleB = subdir === "notes" ? `home_note:${relPath}` : `${subdir}/${relPath}`;
-            const lineClaimIds = Array.from(line.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu), (m) =>
-              m[1]!.toLowerCase(),
+            const rawLineClaimIds = Array.from(
+              line.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu),
+              (m) => m[1]!,
             );
-            const hit =
+            const matchedLineClaimIds = rawLineClaimIds.filter((id) =>
+              matchedClaimIdsLower.has(id.toLowerCase()),
+            );
+            const metaClaimMatched =
+              meta.claimId !== undefined && matchedClaimIdsLower.has(meta.claimId.toLowerCase());
+            const directHit =
               effectiveHandles.has(handleA) ||
               effectiveHandles.has(handleB) ||
-              (meta.claimId !== undefined &&
-                matchedClaimIdsLower.has(meta.claimId.toLowerCase())) ||
-              lineClaimIds.some((id) => matchedClaimIdsLower.has(id)) ||
               (meta.handleKey !== undefined && effectiveHandles.has(meta.handleKey)) ||
-              (effectiveQuery &&
-                (matchesQuery(line, effectiveQuery) || matchesQuery(cleaned, effectiveQuery)));
+              Boolean(
+                effectiveQuery &&
+                (matchesQuery(line, effectiveQuery) || matchesQuery(cleaned, effectiveQuery)),
+              );
+            const hit = directHit || metaClaimMatched || matchedLineClaimIds.length > 0;
             if (hit) {
               homeNoteRevisions[revKey] = fileHash;
               const extraHandles = Array.from(
                 new Set([
                   ...(meta.handleKey ? [meta.handleKey] : []),
-                  ...(meta.claimId
-                    ? [`claim:${meta.claimId}`, `claim:${meta.claimId.toLowerCase()}`]
+                  ...(meta.claimId &&
+                  (metaClaimMatched ||
+                    (directHit && !liveClaimIdsLower.has(meta.claimId.toLowerCase())))
+                    ? claimHandleVariants(meta.claimId)
                     : []),
-                  ...lineClaimIds.map((id) => `claim:${id}`),
+                  ...matchedLineClaimIds.flatMap(claimHandleVariants),
+                  ...(directHit
+                    ? rawLineClaimIds
+                        .filter((id) => !liveClaimIdsLower.has(id.toLowerCase()))
+                        .flatMap(claimHandleVariants)
+                    : []),
                 ]),
               );
               push({
@@ -1487,7 +1541,9 @@ export async function executeForgetSweep(input: {
         };
         for (const claim of claimsStore.claims) {
           if (!isClaimExcluded(claim, currentLookup)) continue;
-          if (addHandleHash(fingerprintSourceHandle(`claim:${claim.claimId}`))) grew = true;
+          for (const ch of claimIdHandleHashes(claim.claimId)) {
+            if (addHandleHash(ch)) grew = true;
+          }
           if (addContentVariants(claim.text)) grew = true;
           if (claim.memoryLine && addContentVariants(claim.memoryLine)) grew = true;
           if (claim.quote) {
@@ -1496,9 +1552,9 @@ export async function executeForgetSweep(input: {
           }
         }
         for (const entry of claimMetaEntries) {
-          const claimHandleHash = fingerprintSourceHandle(`claim:${entry.claimId}`);
+          const claimHandleHashes = claimIdHandleHashes(entry.claimId);
           const matched =
-            seenHandles.has(claimHandleHash) ||
+            claimHandleHashes.some((h) => seenHandles.has(h)) ||
             (entry.textHash !== undefined && seenContent.has(entry.textHash)) ||
             (entry.bulletTextHash !== undefined && seenContent.has(entry.bulletTextHash)) ||
             (entry.memoryLine !== undefined &&
@@ -1508,7 +1564,9 @@ export async function executeForgetSweep(input: {
                 legacyHashes.size > 0 ? legacyHashes : undefined,
               ));
           if (!matched) continue;
-          if (addHandleHash(claimHandleHash)) grew = true;
+          for (const ch of claimHandleHashes) {
+            if (addHandleHash(ch)) grew = true;
+          }
           if (entry.textHash && addContentHash(entry.textHash)) grew = true;
           if (entry.bulletTextHash && addContentHash(entry.bulletTextHash)) grew = true;
           if (entry.memoryLine && addContentVariants(entry.memoryLine)) grew = true;
@@ -2636,41 +2694,63 @@ export async function executeForgetSweep(input: {
         }
       }
 
-      // 4. Remove forgotten claims (both explicitly targeted and linked via exclusions) completely
-      // and rebuild ALIGNMENT_SYNTHESIS.md from remaining effective durable claims.
+      // 4. Remove forgotten claims (both explicitly targeted and linked via exclusions) completely,
+      // purge any excluded rolled-off claim-meta entries, and rebuild ALIGNMENT_SYNTHESIS.md.
       const claimIds = new Set(claimTargets.map((t) => t.claimId!));
+      const purgeMetaIds = new Set<string>(claimIds);
       if (storedPlan.scope === "main") {
         for (const claim of claimsStore.claims) {
           if (isClaimExcluded(claim, updatedExclLookup)) {
             claimIds.add(claim.claimId);
+            purgeMetaIds.add(claim.claimId);
+          }
+        }
+        for (const entry of claimMetaEntries) {
+          const metaExcluded =
+            claimIdHandleHashes(entry.claimId).some((h) =>
+              updatedExclLookup.sourceHandleHashes.has(h),
+            ) ||
+            (entry.textHash !== undefined && updatedExclLookup.contentHashes.has(entry.textHash)) ||
+            (entry.bulletTextHash !== undefined &&
+              updatedExclLookup.contentHashes.has(entry.bulletTextHash)) ||
+            (entry.memoryLine !== undefined &&
+              matchesExcludedContentHash(
+                entry.memoryLine,
+                updatedExclLookup.contentHashes,
+                updatedExclLookup.legacyContentHashes,
+              ));
+          if (metaExcluded) {
+            purgeMetaIds.add(entry.claimId);
           }
         }
       }
       let removedClaims = 0;
-      if (claimIds.size > 0) {
+      if (claimIds.size > 0 || purgeMetaIds.size > 0) {
         const kept = claimsStore.claims.filter((c) => !claimIds.has(c.claimId));
         removedClaims = claimsStore.claims.length - kept.length;
-        if (removedClaims > 0) {
+        if (removedClaims > 0 || purgeMetaIds.size > 0) {
           await store.writeClaims(
             { ...claimsStore, claims: kept },
-            { purgeClaimMetaIds: claimIds },
+            { purgeClaimMetaIds: purgeMetaIds },
           );
-          const nowMs = Date.parse(nowIso);
-          const fallbackNowMs = DateTime.toEpochMillis(DateTime.nowUnsafe());
-          const durableLines = kept
-            .filter(
-              (c) =>
-                isClaimEffective(c, Number.isFinite(nowMs) ? nowMs : fallbackNowMs) &&
-                (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
-            )
-            .slice(0, 24)
-            .map((c) => `- ${c.text}`);
-          await rebuildAlignmentSynthesis({
-            stateDir,
-            binding,
-            nowIso,
-            synthesisLines: durableLines,
-          }).catch(() => {});
+          if (removedClaims > 0) {
+            const nowMs = Date.parse(nowIso);
+            const fallbackNowMs = DateTime.toEpochMillis(DateTime.nowUnsafe());
+            const durableLines = kept
+              .filter(
+                (c) =>
+                  isClaimEffective(c, Number.isFinite(nowMs) ? nowMs : fallbackNowMs) &&
+                  (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
+              )
+              .slice(0, 24)
+              .map((c) => `- ${c.text}`);
+            await rebuildAlignmentSynthesis({
+              stateDir,
+              binding,
+              nowIso,
+              synthesisLines: durableLines,
+            }).catch(() => {});
+          }
         }
       }
 

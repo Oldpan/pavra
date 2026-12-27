@@ -32,9 +32,11 @@ import {
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import {
+  buildExpiredClaimIndex,
   type ClaimMetaEntry,
   countMemoryLines,
-  filterExpiredClaimLines,
+  type ExpiredClaimIndex,
+  filterExpiredClaimLinesWithIndex,
   memoryStatePaths,
   memoryVersionStore,
 } from "./memoryVersioning.ts";
@@ -219,6 +221,8 @@ export async function readStandingIdentityFile(input: {
   readonly exclusions?: ExclusionLookup;
   readonly claims?: readonly PavraMemoryClaim[];
   readonly claimMetaEntries?: readonly ClaimMetaEntry[];
+  readonly expiredIndex?: ExpiredClaimIndex;
+  readonly failClosedExplicitClaims?: boolean;
   readonly nowMs?: number;
 }): Promise<PavraIdentityFileDetail> {
   const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false).catch(
@@ -248,18 +252,60 @@ export async function readStandingIdentityFile(input: {
     let filtered = exclRes.content;
     let expiredRemovedCount = 0;
     if (input.fileName === "MEMORY.md") {
-      const claimMetaEntries =
-        input.claimMetaEntries ??
-        (await memoryVersionStore(input.stateDir).readClaimMetaEntries(input.binding.id));
-      if ((input.claims && input.claims.length > 0) || claimMetaEntries.length > 0) {
-        const expRes = filterExpiredClaimLines(
-          exclRes.content,
-          input.claims ?? [],
-          input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe()),
-          claimMetaEntries,
-        );
+      if (input.expiredIndex) {
+        const expRes = filterExpiredClaimLinesWithIndex(exclRes.content, input.expiredIndex);
         filtered = expRes.content;
         expiredRemovedCount = expRes.removedCount;
+      } else {
+        const claimMetaEntries =
+          input.claimMetaEntries ??
+          (await memoryVersionStore(input.stateDir).readClaimMetaEntries(input.binding.id));
+        if ((input.claims && input.claims.length > 0) || claimMetaEntries.length > 0) {
+          const idx = buildExpiredClaimIndex(
+            input.claims ?? [],
+            input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe()),
+            claimMetaEntries,
+          );
+          const expRes = filterExpiredClaimLinesWithIndex(exclRes.content, idx);
+          filtered = expRes.content;
+          expiredRemovedCount = expRes.removedCount;
+        }
+      }
+    } else if (/\bclaim:[0-9a-f-]{36}\b/iu.test(exclRes.content)) {
+      if (input.failClosedExplicitClaims) {
+        const lines = exclRes.content.split(/\r\n?|\n/u);
+        const kept = lines.filter((line) => !/\bclaim:[0-9a-f-]{36}\b/iu.test(line));
+        expiredRemovedCount = lines.length - kept.length;
+        if (expiredRemovedCount > 0) filtered = kept.join("\n");
+      } else if (input.expiredIndex) {
+        const expRes = filterExpiredClaimLinesWithIndex(exclRes.content, input.expiredIndex, {
+          explicitClaimIdOnly: true,
+        });
+        filtered = expRes.content;
+        expiredRemovedCount = expRes.removedCount;
+      } else {
+        const versionStore = memoryVersionStore(input.stateDir);
+        const [claims, claimMetaEntries] = await Promise.all([
+          input.claims !== undefined
+            ? Promise.resolve(input.claims)
+            : versionStore.readClaims(input.binding.id).then((s) => s.claims),
+          input.claimMetaEntries !== undefined
+            ? Promise.resolve(input.claimMetaEntries)
+            : versionStore.readClaimMetaEntries(input.binding.id),
+        ]);
+        if (claims.length > 0 || claimMetaEntries.length > 0) {
+          const idx = buildExpiredClaimIndex(
+            claims,
+            input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe()),
+            claimMetaEntries,
+            { includeNorms: false },
+          );
+          const expRes = filterExpiredClaimLinesWithIndex(exclRes.content, idx, {
+            explicitClaimIdOnly: true,
+          });
+          filtered = expRes.content;
+          expiredRemovedCount = expRes.removedCount;
+        }
       }
     }
     const lossyPreview =
@@ -541,7 +587,7 @@ export function parseDailyEntryMeta(rawLine: string): {
   let handleKey: string | undefined;
   for (const part of parts) {
     if (part.startsWith("entry:")) entryId = part.slice("entry:".length).trim();
-    else if (part.startsWith("claim:")) claimId = part.slice("claim:".length).trim();
+    else if (/^claim:/iu.test(part)) claimId = part.slice("claim:".length).trim();
     else if (part.length > 0 && !handleKey) handleKey = part;
   }
   return {
@@ -587,6 +633,11 @@ export async function readDailyMemoryChunks(input: {
     .sort((a, b) => b.localeCompare(a))
     .slice(0, input.maxFiles ?? 180);
 
+  const inactiveClaimIdsLower =
+    input.inactiveClaimIds && input.inactiveClaimIds.size > 0
+      ? new Set(Array.from(input.inactiveClaimIds, (id) => id.toLowerCase()))
+      : null;
+
   const chunks: DailyMemoryChunk[] = [];
   for (const fileName of files) {
     const filePath = NodePath.join(memoryDir, fileName);
@@ -601,7 +652,19 @@ export async function readDailyMemoryChunks(input: {
         const line = (redactedLines[i] ?? "").trim();
         if (!rawLine || !line || line.startsWith("# ")) continue;
         const meta = parseDailyEntryMeta(rawLine);
-        if (meta.claimId && input.inactiveClaimIds?.has(meta.claimId)) continue;
+        if (inactiveClaimIdsLower) {
+          if (meta.claimId && inactiveClaimIdsLower.has(meta.claimId.toLowerCase())) continue;
+          if (/claim:[0-9a-f-]{36}/iu.test(rawLine)) {
+            let lineHasInactiveClaim = false;
+            for (const match of rawLine.matchAll(/claim:([0-9a-f-]{36})/giu)) {
+              if (inactiveClaimIdsLower.has(match[1]!.toLowerCase())) {
+                lineHasInactiveClaim = true;
+                break;
+              }
+            }
+            if (lineHasInactiveClaim) continue;
+          }
+        }
         const rawCleaned = rawLine.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
         const cleaned = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
         if (!cleaned) continue;
@@ -822,6 +885,8 @@ export async function readRelationshipIndexHead(input: {
   readonly stateDir: string;
   readonly binding: Binding;
   readonly exclusions?: ExclusionLookup;
+  readonly expiredIndex?: ExpiredClaimIndex;
+  readonly failClosedExplicitClaims?: boolean;
 }): Promise<string> {
   let homeDir: string;
   try {
@@ -852,9 +917,22 @@ export async function readRelationshipIndexHead(input: {
         parentParts.length > 0 ? await ensureSubdirChain(homeDir, parentParts, false) : homeDir;
       const fullPath = NodePath.join(parentDir, relParts[relParts.length - 1]!);
       const raw = await readPrivateFile(fullPath, { maxBytes: 32 * 1024 });
-      const filtered = input.exclusions
+      const exclFiltered = input.exclusions
         ? filterExcludedMemoryLines(raw, input.exclusions).content
         : raw;
+      let filtered = exclFiltered;
+      if (/\bclaim:[0-9a-f-]{36}\b/iu.test(exclFiltered)) {
+        if (input.failClosedExplicitClaims) {
+          filtered = exclFiltered
+            .split(/\r\n?|\n/u)
+            .filter((line) => !/\bclaim:[0-9a-f-]{36}\b/iu.test(line))
+            .join("\n");
+        } else if (input.expiredIndex) {
+          filtered = filterExpiredClaimLinesWithIndex(exclFiltered, input.expiredIndex, {
+            explicitClaimIdOnly: true,
+          }).content;
+        }
+      }
       const redacted = redactMemorySecrets(filtered).text.trim();
       if (!redacted) return;
       const remaining = MAX_CHARS - totalChars;
@@ -1236,38 +1314,22 @@ export async function readAssistantLibraryFile(input: {
     if (claimsStore.claims.length > 0 || claimMetaEntries.length > 0) {
       const effectiveNowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
       if (isClaimBackedMemoryPath) {
-        const expRes = filterExpiredClaimLines(
-          filtered,
-          claimsStore.claims,
-          effectiveNowMs,
-          claimMetaEntries,
-        );
+        const idx = buildExpiredClaimIndex(claimsStore.claims, effectiveNowMs, claimMetaEntries);
+        const expRes = filterExpiredClaimLinesWithIndex(filtered, idx);
         filtered = expRes.content;
         expiredRemovedCount = expRes.removedCount;
       } else {
         // For copied/custom notes outside system paths, filter ONLY lines carrying explicit
         // `claim:<uuid>` references (whether wrapped in HTML comments or bare) so plain user
         // notes like packing lists stay untouched.
-        const lines = filtered.split(/\r\n?|\n/u);
-        const keptLines: string[] = [];
-        for (const line of lines) {
-          if (/\bclaim:[0-9a-f-]{36}\b/iu.test(line)) {
-            const lineRes = filterExpiredClaimLines(
-              line,
-              claimsStore.claims,
-              effectiveNowMs,
-              claimMetaEntries,
-            );
-            if (lineRes.removedCount > 0) {
-              expiredRemovedCount += lineRes.removedCount;
-              continue;
-            }
-          }
-          keptLines.push(line);
-        }
-        if (expiredRemovedCount > 0) {
-          filtered = keptLines.join("\n");
-        }
+        const idx = buildExpiredClaimIndex(claimsStore.claims, effectiveNowMs, claimMetaEntries, {
+          includeNorms: false,
+        });
+        const expRes = filterExpiredClaimLinesWithIndex(filtered, idx, {
+          explicitClaimIdOnly: true,
+        });
+        filtered = expRes.content;
+        expiredRemovedCount = expRes.removedCount;
       }
     }
   }
@@ -1391,16 +1453,12 @@ export async function writeAssistantLibraryFile(input: {
         ]);
         if (claimsStore.claims.length > 0 || claimMetaEntries.length > 0) {
           const nowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
-          for (const line of existingExcl.content.split(/\r\n?|\n/u)) {
-            if (/\bclaim:[0-9a-f-]{36}\b/iu.test(line)) {
-              existingExpiredRemoved += filterExpiredClaimLines(
-                line,
-                claimsStore.claims,
-                nowMs,
-                claimMetaEntries,
-              ).removedCount;
-            }
-          }
+          const idx = buildExpiredClaimIndex(claimsStore.claims, nowMs, claimMetaEntries, {
+            includeNorms: false,
+          });
+          existingExpiredRemoved = filterExpiredClaimLinesWithIndex(existingExcl.content, idx, {
+            explicitClaimIdOnly: true,
+          }).removedCount;
         }
       }
       if (

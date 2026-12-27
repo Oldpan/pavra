@@ -35,6 +35,7 @@ import {
 } from "./assistantHome.ts";
 import {
   canonicalEvidenceHandleKey,
+  claimIdHandleHashes,
   collectLineExclusionProtectionHashes,
   extractDailyCoreCandidates,
   filterExcludedMemoryLines,
@@ -598,12 +599,24 @@ export function buildExclusionLookup(
   return { contentHashes, legacyContentHashes, sourceHandleHashes };
 }
 
-export function filterExpiredClaimLines(
-  content: string,
+export interface ExpiredClaimIndex {
+  readonly expiredNorms: ReadonlySet<string>;
+  readonly expiredClaimIds: ReadonlySet<string>;
+  readonly isEmpty: boolean;
+}
+
+const LEGACY_NUMBERED_CONTENT_PREFIXES: readonly string[] = Array.from(
+  { length: 201 },
+  (_, n) => `pavra-memory-content:${n}) `,
+);
+
+export function buildExpiredClaimIndex(
   claims: readonly PavraMemoryClaim[],
   nowMs: number,
   extraMetaEntries?: readonly ClaimMetaEntry[],
-): { readonly content: string; readonly removedCount: number } {
+  options?: { readonly includeNorms?: boolean },
+): ExpiredClaimIndex {
+  const includeNorms = options?.includeNorms !== false;
   const expiredNorms = new Set<string>();
   const expiredClaimIds = new Set<string>();
   const addExpiredHashes = (text: string) => {
@@ -617,20 +630,53 @@ export function filterExpiredClaimLines(
       claim.status === "expired" || (Number.isFinite(expiresAt) && expiresAt <= nowMs);
     if (!isExpired) continue;
     expiredClaimIds.add(claim.claimId.toLowerCase());
-    addExpiredHashes(claim.text);
-    if (claim.memoryLine) addExpiredHashes(claim.memoryLine);
-    if (claim.quote) addExpiredHashes(`${claim.text} (${claim.quote})`);
+    if (includeNorms) {
+      addExpiredHashes(claim.text);
+      if (claim.memoryLine) addExpiredHashes(claim.memoryLine);
+      if (claim.quote) addExpiredHashes(`${claim.text} (${claim.quote})`);
+    }
   }
   for (const meta of extraMetaEntries ?? []) {
     const expiresAt = meta.validUntil ? Date.parse(meta.validUntil) : Number.NaN;
     const isExpired = meta.expired === true || (Number.isFinite(expiresAt) && expiresAt <= nowMs);
     if (!isExpired) continue;
     expiredClaimIds.add(meta.claimId.toLowerCase());
-    if (meta.textHash) expiredNorms.add(meta.textHash);
-    if (meta.bulletTextHash) expiredNorms.add(meta.bulletTextHash);
-    if (meta.memoryLine) addExpiredHashes(meta.memoryLine);
+    if (includeNorms) {
+      if (meta.textHash) expiredNorms.add(meta.textHash);
+      if (meta.bulletTextHash) expiredNorms.add(meta.bulletTextHash);
+      if (meta.memoryLine) addExpiredHashes(meta.memoryLine);
+    }
   }
-  if ((expiredNorms.size === 0 && expiredClaimIds.size === 0) || !content.trim()) {
+  return {
+    expiredNorms,
+    expiredClaimIds,
+    isEmpty: expiredNorms.size === 0 && expiredClaimIds.size === 0,
+  };
+}
+
+export function buildExpiredClaimFingerprint(
+  claims: readonly PavraMemoryClaim[],
+  nowMs: number,
+  extraMetaEntries?: readonly ClaimMetaEntry[],
+): string {
+  const idx = buildExpiredClaimIndex(claims, nowMs, extraMetaEntries, { includeNorms: false });
+  if (idx.expiredClaimIds.size === 0) return "empty";
+  return sha256Hex(Array.from(idx.expiredClaimIds).sort().join(","));
+}
+
+export function filterExpiredClaimLinesWithIndex(
+  content: string,
+  index: ExpiredClaimIndex,
+  options?: { readonly explicitClaimIdOnly?: boolean },
+): { readonly content: string; readonly removedCount: number } {
+  const explicitOnly = options?.explicitClaimIdOnly === true;
+  if (index.isEmpty || !content.trim()) {
+    return { content, removedCount: 0 };
+  }
+  if (
+    explicitOnly &&
+    (index.expiredClaimIds.size === 0 || !/claim:[0-9a-f-]{36}/iu.test(content))
+  ) {
     return { content, removedCount: 0 };
   }
   const tokens = splitLinesPreservingTerminators(content);
@@ -644,13 +690,21 @@ export function filterExpiredClaimLines(
       continue;
     }
     let matchedClaimId = false;
-    if (expiredClaimIds.size > 0) {
+    if (index.expiredClaimIds.size > 0 && /claim:[0-9a-f-]{36}/iu.test(trimmed)) {
       for (const match of trimmed.matchAll(/claim:([0-9a-f-]{36})/giu)) {
-        if (expiredClaimIds.has(match[1]!.toLowerCase())) {
+        if (index.expiredClaimIds.has(match[1]!.toLowerCase())) {
           matchedClaimId = true;
           break;
         }
       }
+    }
+    if (matchedClaimId) {
+      removedCount += 1;
+      continue;
+    }
+    if (explicitOnly || index.expiredNorms.size === 0) {
+      kept.push(tok);
+      continue;
     }
     const withoutComment = trimmed.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
     const strippedBullet = withoutComment.replace(/^(?:[-*+•]\s+|\d+[.)]\s+)/u, "").trim();
@@ -675,11 +729,10 @@ export function filterExpiredClaimLines(
       ...dailyCores,
     ];
     if (
-      matchedClaimId ||
       candidates.some(
         (cand) =>
           cand.length > 0 &&
-          fingerprintMemoryContentCandidates(cand).some((h) => expiredNorms.has(h)),
+          fingerprintMemoryContentCandidates(cand).some((h) => index.expiredNorms.has(h)),
       )
     ) {
       removedCount += 1;
@@ -691,6 +744,16 @@ export function filterExpiredClaimLines(
     return { content, removedCount: 0 };
   }
   return { content: kept.map((tok) => tok.text + tok.eol).join(""), removedCount };
+}
+
+export function filterExpiredClaimLines(
+  content: string,
+  claims: readonly PavraMemoryClaim[],
+  nowMs: number,
+  extraMetaEntries?: readonly ClaimMetaEntry[],
+): { readonly content: string; readonly removedCount: number } {
+  const index = buildExpiredClaimIndex(claims, nowMs, extraMetaEntries);
+  return filterExpiredClaimLinesWithIndex(content, index);
 }
 
 export function isClaimExcluded(claim: PavraMemoryClaim, lookup: ExclusionLookup): boolean {
@@ -1336,7 +1399,7 @@ export function memoryVersionStore(stateDir: string) {
     const variants = Array.from(new Set([baseText, linkUnwrapped, outerEmphStripped, plainText]));
     const legSet = exclusions.legacyContentHashes;
     const hasLegacy = legSet !== undefined && legSet.size > 0;
-    const matchesFastCjkHash = (normalizedLowerSub: string): boolean => {
+    const matchesFastCjkHash = (normalizedLowerSub: string, checkAllNumbered: boolean): boolean => {
       if (normalizedLowerSub.length < 2) return false;
       const legacyNorm = /\s/u.test(normalizedLowerSub)
         ? normalizedLowerSub.replace(/\s+/gu, " ").trim()
@@ -1352,9 +1415,11 @@ export function memoryVersionStore(stateDir: string) {
       ) {
         return true;
       }
-      for (let n = 1; n <= 9; n += 1) {
-        if (legSet.has(sha256Hex(`pavra-memory-content:${n}) ${legacyNorm}`))) {
-          return true;
+      if (checkAllNumbered) {
+        for (let n = 0; n <= 200; n += 1) {
+          if (legSet.has(sha256Hex(LEGACY_NUMBERED_CONTENT_PREFIXES[n]! + legacyNorm))) {
+            return true;
+          }
         }
       }
       return false;
@@ -1371,9 +1436,10 @@ export function memoryVersionStore(stateDir: string) {
         (hasLegacy && legSet.has(sha256Hex(candidate.toLowerCase())))
       );
     };
-    const wrapperTrimRe = /^[\s"'`“”‘’()[\],;:，；：*_~]+|[\s"'`“”‘’()[\],;:，；：*_~]+$/gu;
+    const wrapperTrimRe =
+      /^[\s"'`“”‘’「」『』【】《》()[\],;:，；：*_~…/\\·]+|[\s"'`“”‘’「」『』【】《》()[\],;:，；：*_~…/\\·]+$/gu;
     const edgeTrimRe =
-      /^[\s"'`“”‘’()[\].,;:!?，。；：！？*_~]+|[\s"'`“”‘’()[\].,;:!?，。；：！？*_~]+$/gu;
+      /^[\s"'`“”‘’「」『』【】《》()[\].,;:!?，。；：！？、*_~…/\\·]+|[\s"'`“”‘’「」『』【】《》()[\].,;:!?，。；：！？、*_~…/\\·]+$/gu;
 
     const computeMatch = (): boolean => {
       const seenWordSpans = new Set<string>();
@@ -1389,7 +1455,7 @@ export function memoryVersionStore(stateDir: string) {
           const afterColon = text.slice(colonIdx + 1).trim();
           if (afterColon) segments.add(afterColon);
         }
-        for (const part of text.split(/[:：;；|—–―\n]+|\s+-\s+/u)) {
+        for (const part of text.split(/[:：;；|—–―…/\n]+|\s+-\s+/u)) {
           const trimmed = part.trim();
           if (trimmed) segments.add(trimmed);
         }
@@ -1408,11 +1474,11 @@ export function memoryVersionStore(stateDir: string) {
           text.trim().split(/\s+/u).filter(Boolean),
           text
             .trim()
-            .split(/[\s—–―|;:：；()[\]{}“”"]+/u)
+            .split(/[\s—–―…/\\|;:：；()[\]{}“”"「」『』【】《》·]+/u)
             .filter(Boolean),
           text
             .trim()
-            .split(/[\s—–―|;:：；,，()[\]{}“”‘’"']+/u)
+            .split(/[\s—–―…/\\|;:：；,，、()[\]{}“”‘’"'「」『』【】《》·]+/u)
             .filter(Boolean),
         ];
         for (const words of tokenLists) {
@@ -1438,16 +1504,28 @@ export function memoryVersionStore(stateDir: string) {
           }
         }
       }
-      // Scan NFKC-normalized CJK character spans once across base/plain variants: full legacy
-      // 0)..200) matching for summaries <= 48 chars, and fast direct + `• ` + `1)..9)` matching
-      // for longer Han paragraphs so repeated recovery stays sub-second without privacy regressions.
+      // Scan NFKC-normalized CJK character spans once across base/plain variants:
+      // full 0)..200) legacy matching across all substrings for summaries <= 80 chars, and for
+      // longer summaries across all clauses plus all 2..24-char substrings (with direct + bullet
+      // matching across every substring up to full length).
       const cjkVariants = plainText !== baseText ? [baseText, plainText] : [baseText];
       const seenCjk = new Set<string>();
       for (const text of cjkVariants) {
         if (!CJK_RE.test(text) || text.length > 240) continue;
         const trimmedCjk = text.trim().normalize("NFKC").toLowerCase();
         const len = trimmedCjk.length;
-        const useFullLegacy = len <= 48;
+        const fullAllSpans = len <= 80;
+        if (!fullAllSpans && hasLegacy) {
+          for (const clause of trimmedCjk.split(
+            /[，。！？；：、,.!?;:\s()[\]{}“”‘’"'「」『』【】《》—–―…/|]+/u,
+          )) {
+            const cleanClause = clause.trim();
+            if (cleanClause.length >= 2 && !seenCjk.has(cleanClause)) {
+              seenCjk.add(cleanClause);
+              if (matchesFastCjkHash(cleanClause, true)) return true;
+            }
+          }
+        }
         for (let start = 0; start < len - 1; start += 1) {
           if (/\s/u.test(trimmedCjk[start]!)) continue;
           for (let end = start + 2; end <= len; end += 1) {
@@ -1455,7 +1533,8 @@ export function memoryVersionStore(stateDir: string) {
             const sub = trimmedCjk.slice(start, end);
             if (seenCjk.has(sub)) continue;
             seenCjk.add(sub);
-            if (useFullLegacy ? matchesFullHash(sub) : matchesFastCjkHash(sub)) return true;
+            const checkNumbered = fullAllSpans || end - start <= 24;
+            if (matchesFastCjkHash(sub, checkNumbered)) return true;
           }
         }
       }
@@ -1703,7 +1782,7 @@ export function memoryVersionStore(stateDir: string) {
         };
         for (const claim of allCandidateClaims) {
           if (!isClaimExcluded(claim, currentLookup)) continue;
-          addHandleHash(fingerprintSourceHandle(`claim:${claim.claimId}`));
+          for (const ch of claimIdHandleHashes(claim.claimId)) addHandleHash(ch);
           addTermVariants(scrubSummaryTerms, claim.text);
           for (const h of fingerprintMemoryContentCandidates(claim.text)) addContentHash(h);
           if (claim.memoryLine) {
@@ -1716,9 +1795,9 @@ export function memoryVersionStore(stateDir: string) {
           }
         }
         for (const entry of allCandidateMeta) {
-          const claimHandleHash = fingerprintSourceHandle(`claim:${entry.claimId}`);
+          const claimHandleHashes = claimIdHandleHashes(entry.claimId);
           const matched =
-            augmentedHandleHashes.has(claimHandleHash) ||
+            claimHandleHashes.some((h) => augmentedHandleHashes.has(h)) ||
             (entry.textHash !== undefined && augmentedContentHashes.has(entry.textHash)) ||
             (entry.bulletTextHash !== undefined &&
               augmentedContentHashes.has(entry.bulletTextHash)) ||
@@ -1729,7 +1808,7 @@ export function memoryVersionStore(stateDir: string) {
                 liveExclForPrivacy.legacyContentHashes,
               ));
           if (!matched) continue;
-          addHandleHash(claimHandleHash);
+          for (const ch of claimHandleHashes) addHandleHash(ch);
           addContentHash(entry.textHash);
           addContentHash(entry.bulletTextHash);
           if (entry.memoryLine) {
@@ -2000,8 +2079,8 @@ export function memoryVersionStore(stateDir: string) {
           }
           if (preMetaMap.size > 0) {
             const isMetaExcluded = (entry: ClaimMetaEntry) =>
-              effectiveRollbackExcl.sourceHandleHashes.has(
-                fingerprintSourceHandle(`claim:${entry.claimId}`),
+              claimIdHandleHashes(entry.claimId).some((h) =>
+                effectiveRollbackExcl.sourceHandleHashes.has(h),
               ) ||
               (entry.textHash !== undefined &&
                 effectiveRollbackExcl.contentHashes.has(entry.textHash)) ||
@@ -2842,7 +2921,7 @@ export function memoryVersionStore(stateDir: string) {
       };
       for (const claim of preClaims?.claims ?? []) {
         if (!isClaimExcluded(claim, currentLookup)) continue;
-        addHandleHash(fingerprintSourceHandle(`claim:${claim.claimId}`));
+        for (const ch of claimIdHandleHashes(claim.claimId)) addHandleHash(ch);
         addTermVariants(scrubSummaryTerms, claim.text);
         for (const h of fingerprintMemoryContentCandidates(claim.text)) addContentHash(h);
         if (claim.memoryLine) {
@@ -2855,9 +2934,9 @@ export function memoryVersionStore(stateDir: string) {
         }
       }
       for (const entry of preMetaMap.values()) {
-        const claimHandleHash = fingerprintSourceHandle(`claim:${entry.claimId}`);
+        const claimHandleHashes = claimIdHandleHashes(entry.claimId);
         const matched =
-          augmentedHandleHashes.has(claimHandleHash) ||
+          claimHandleHashes.some((h) => augmentedHandleHashes.has(h)) ||
           (entry.textHash !== undefined && augmentedContentHashes.has(entry.textHash)) ||
           (entry.bulletTextHash !== undefined &&
             augmentedContentHashes.has(entry.bulletTextHash)) ||
@@ -2868,7 +2947,7 @@ export function memoryVersionStore(stateDir: string) {
               baseExcl.legacyContentHashes,
             ));
         if (!matched) continue;
-        addHandleHash(claimHandleHash);
+        for (const ch of claimHandleHashes) addHandleHash(ch);
         addContentHash(entry.textHash);
         addContentHash(entry.bulletTextHash);
         if (entry.memoryLine) {
@@ -3012,7 +3091,7 @@ export function memoryVersionStore(stateDir: string) {
     }
     if (preMetaMap.size > 0) {
       const isMetaExcluded = (entry: ClaimMetaEntry) =>
-        effectiveExcl.sourceHandleHashes.has(fingerprintSourceHandle(`claim:${entry.claimId}`)) ||
+        claimIdHandleHashes(entry.claimId).some((h) => effectiveExcl.sourceHandleHashes.has(h)) ||
         (entry.textHash !== undefined && effectiveExcl.contentHashes.has(entry.textHash)) ||
         (entry.bulletTextHash !== undefined &&
           effectiveExcl.contentHashes.has(entry.bulletTextHash)) ||
@@ -3396,9 +3475,13 @@ export function memoryVersionStore(stateDir: string) {
       if (isMissingFileError(cause)) return new Map<string, ClaimMetaEntry>();
       throw cause;
     });
+    const purgeLower =
+      options?.purgeClaimMetaIds && options.purgeClaimMetaIds.size > 0
+        ? new Set(Array.from(options.purgeClaimMetaIds, (id) => id.toLowerCase()))
+        : null;
     const nextMetaMap = new Map<string, ClaimMetaEntry>();
     for (const claim of boundedClaims) {
-      if (options?.purgeClaimMetaIds?.has(claim.claimId)) continue;
+      if (purgeLower?.has(claim.claimId.toLowerCase())) continue;
       const prior = existingMeta.get(claim.claimId);
       const memoryLine = claim.memoryLine ?? prior?.memoryLine;
       const validUntil = claim.validUntil ?? prior?.validUntil;
@@ -3418,7 +3501,7 @@ export function memoryVersionStore(stateDir: string) {
     // Also preserve rolled-off claims from the input `store.claims` slice AND previously persisted
     // timed/expired claims in `claim-meta.json` until explicitly purged by Forget!
     for (const claim of store.claims.slice(PAVRA_MEMORY_CLAIMS_MAX)) {
-      if (options?.purgeClaimMetaIds?.has(claim.claimId)) continue;
+      if (purgeLower?.has(claim.claimId.toLowerCase())) continue;
       if (claim.validUntil !== undefined || claim.status === "expired") {
         const textHashes = fingerprintMemoryContentCandidates(claim.text);
         nextMetaMap.set(claim.claimId, {
@@ -3433,14 +3516,14 @@ export function memoryVersionStore(stateDir: string) {
     }
     for (const meta of options?.extraMetaEntries ?? []) {
       if (nextMetaMap.has(meta.claimId)) continue;
-      if (options?.purgeClaimMetaIds?.has(meta.claimId)) continue;
+      if (purgeLower?.has(meta.claimId.toLowerCase())) continue;
       if (meta.validUntil !== undefined || meta.expired === true) {
         nextMetaMap.set(meta.claimId, meta);
       }
     }
     for (const [claimId, meta] of existingMeta) {
       if (nextMetaMap.has(claimId)) continue;
-      if (options?.purgeClaimMetaIds?.has(claimId)) continue;
+      if (purgeLower?.has(claimId.toLowerCase())) continue;
       if (meta.validUntil !== undefined || meta.expired === true) {
         nextMetaMap.set(claimId, meta);
       }

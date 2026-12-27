@@ -13108,4 +13108,619 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "Round 29 Backend + Round 30 UI server regressions: multi-claim note Forget isolation, uppercase slot-201 claim-meta Forget, turnContext/daily/live-revalidation expiry, long legacy CJK/English summaries, and editorial privacy/benign boundaries",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const nowIso = "2026-12-27T12:00:00.000Z";
+          const nowMs = Date.parse(nowIso);
+          const pastIso = "2020-01-01T00:00:00.000Z";
+          const futureIso = "2028-01-01T00:00:00.000Z";
+          const launchHome = async (dir: string) => {
+            const mgr = assistantHome(dir, "personal");
+            const b = { ...(await mgr.initialize()), launched: true };
+            await mgr.storeBinding(b);
+            return b;
+          };
+
+          // 1. Multi-claim note Forget isolation: forgetting A retains unrelated claim B.
+          const dir1 = yield* fs.makeTempDirectoryScoped();
+          const bind1 = yield* Effect.promise(() => launchHome(dir1));
+          const store1 = memoryVersionStore(dir1);
+          const home1 = assistantHome(dir1, "personal").directory(bind1);
+          const claimAId = NodeCrypto.randomUUID();
+          const claimBId = NodeCrypto.randomUUID();
+          yield* Effect.promise(() =>
+            store1.writeClaims({
+              version: 1,
+              bindingId: bind1.id,
+              claims: [
+                {
+                  claimId: claimAId,
+                  kind: "preference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Prefers oolong tea in mornings",
+                  evidenceHandles: [{ sourceKind: "memory", noteId: "ev-a", observedAt: nowIso }],
+                  status: "active",
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+                {
+                  claimId: claimBId,
+                  kind: "preference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Uses ergonomic split keyboard",
+                  evidenceHandles: [{ sourceKind: "memory", noteId: "ev-b", observedAt: nowIso }],
+                  status: "active",
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(NodePath.join(home1, "notes"), { recursive: true, mode: 0o700 }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(home1, "notes", "combined.md"),
+              `- Keep unrelated bullet\n- Shared reference <!-- claim:${claimAId} | claim:${claimBId} -->\n`,
+              { mode: 0o600 },
+            ),
+          );
+          const planA = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir: dir1,
+              binding: bind1,
+              threadId: bind1.threadId,
+              claimId: claimAId.toUpperCase(),
+              nowIso,
+            }),
+          );
+          expect(planA.targets.some((t) => t.sourceHandle === `claim:${claimAId}`)).toBe(true);
+          expect(planA.targets.some((t) => t.sourceHandle === `claim:${claimBId}`)).toBe(false);
+          expect(planA.targets.some((t) => t.locationKind === "home_note")).toBe(true);
+          const receiptA = yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir: dir1,
+              binding: bind1,
+              storedPlan: planA,
+              targetIds: planA.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          expect(receiptA.removedClaims).toBe(1);
+          const claimsAfterA = yield* Effect.promise(() => store1.readClaims(bind1.id));
+          expect(claimsAfterA.claims.map((c) => c.claimId)).toEqual([claimBId]);
+
+          // 2. Uppercase rolled-off claim at position 201 forgotten via linked note scrubs MEMORY.md & metadata.
+          const dir2 = yield* fs.makeTempDirectoryScoped();
+          const bind2 = yield* Effect.promise(() => launchHome(dir2));
+          const store2 = memoryVersionStore(dir2);
+          const home2 = assistantHome(dir2, "personal").directory(bind2);
+          const upperRolledId = NodeCrypto.randomUUID().toUpperCase();
+          const initRev2 = (yield* Effect.promise(() => store2.readDiskMemory(bind2))).revision;
+          yield* Effect.promise(() =>
+            store2.commitMemoryWrite({
+              binding: bind2,
+              baseRevision: initRev2,
+              content: "- Keep baseline\n- Distinct upper rolled secret line\n",
+              actor: "user",
+              summary: "seed upper rolled",
+              nowIso,
+            }),
+          );
+          const filler200: PavraMemoryClaim[] = Array.from({ length: 200 }, (_, i) => ({
+            claimId: NodeCrypto.randomUUID(),
+            kind: "fact",
+            salience: "low",
+            confidence: 0.5,
+            speaker: "user",
+            text: `Filler active claim ${i}`,
+            evidenceHandles: [{ sourceKind: "memory", noteId: `f-${i}`, observedAt: nowIso }],
+            status: "active",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          }));
+          yield* Effect.promise(() =>
+            store2.writeClaims({
+              version: 1,
+              bindingId: bind2.id,
+              claims: [
+                ...filler200,
+                {
+                  claimId: upperRolledId,
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Upper rolled secret text",
+                  memoryLine: "- Distinct upper rolled secret line",
+                  validUntil: futureIso,
+                  evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                  status: "active",
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(NodePath.join(home2, "notes"), { recursive: true, mode: 0o700 }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(home2, "notes", "linked.md"),
+              `- Safe line\n- Linked upper note entry <!-- claim:${upperRolledId} -->\n`,
+              { mode: 0o600 },
+            ),
+          );
+          const planUpper = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir: dir2,
+              binding: bind2,
+              threadId: bind2.threadId,
+              query: "Linked upper note entry",
+              nowIso,
+            }),
+          );
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir: dir2,
+              binding: bind2,
+              storedPlan: planUpper,
+              targetIds: planUpper.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          yield* Effect.promise(() => store2.recoverPendingOnly(bind2));
+          const diskAfterUpper = yield* Effect.promise(() => store2.readDiskMemory(bind2));
+          expect(diskAfterUpper.content).not.toContain("Distinct upper rolled secret line");
+          const metaAfterUpper = yield* Effect.promise(() => store2.readClaimMetaEntries(bind2.id));
+          expect(
+            metaAfterUpper.some((e) => e.claimId.toLowerCase() === upperRolledId.toLowerCase()),
+          ).toBe(false);
+
+          // 3. Expired rolled-off claim excluded from assistantTurnContext standing & relationship files,
+          //    AND daily logs with uppercase comment or bare lowercase handle excluded from search, embeddings & GET.
+          const dir3 = yield* fs.makeTempDirectoryScoped();
+          const bind3 = yield* Effect.promise(() => launchHome(dir3));
+          const store3 = memoryVersionStore(dir3);
+          const home3 = assistantHome(dir3, "personal").directory(bind3);
+          const expLowerId = NodeCrypto.randomUUID().toLowerCase();
+          const expUpperRef = expLowerId.toUpperCase();
+          yield* Effect.promise(() =>
+            store3.writeClaims({
+              version: 1,
+              bindingId: bind3.id,
+              claims: [
+                ...filler200,
+                {
+                  claimId: expLowerId,
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Temporary conference hotel badge",
+                  validUntil: pastIso,
+                  evidenceHandles: [{ sourceKind: "memory", observedAt: pastIso }],
+                  status: "active",
+                  createdAt: pastIso,
+                  updatedAt: pastIso,
+                },
+              ],
+            }),
+          );
+          yield* Effect.promise(() =>
+            Promise.all([
+              NodeFSP.mkdir(NodePath.join(home3, "notes", "people"), {
+                recursive: true,
+                mode: 0o700,
+              }),
+              NodeFSP.mkdir(NodePath.join(home3, "memory", "people"), {
+                recursive: true,
+                mode: 0o700,
+              }),
+            ]),
+          );
+          yield* Effect.promise(() =>
+            Promise.all([
+              NodeFSP.writeFile(
+                NodePath.join(home3, "USER.md"),
+                `- Keep user bio\n- Expired user fact <!-- claim:${expLowerId} -->\n`,
+                { mode: 0o600 },
+              ),
+              NodeFSP.writeFile(
+                NodePath.join(home3, "notes", "people.md"),
+                `- Keep people heading\n- Expired people note <!-- claim:${expUpperRef} -->\n`,
+                { mode: 0o600 },
+              ),
+              NodeFSP.writeFile(
+                NodePath.join(home3, "notes", "people", "alice.md"),
+                `- Keep Alice\n- Expired Alice detail claim:${expLowerId}\n`,
+                { mode: 0o600 },
+              ),
+              NodeFSP.writeFile(
+                NodePath.join(home3, "memory", "people", "INDEX.md"),
+                `- Keep index\n- Expired index entry <!-- claim:${expLowerId} -->\n`,
+                { mode: 0o600 },
+              ),
+              NodeFSP.writeFile(
+                NodePath.join(home3, "memory", "2026-12-27.md"),
+                [
+                  "# 2026-12-27",
+                  `- [09:00:00] (user/fact) Expired upper comment secret <!-- entry:e1 | claim:${expUpperRef} -->`,
+                  `- [09:05:00] (user/fact) Expired bare handle secret claim:${expLowerId} <!-- entry:e2 -->`,
+                  "- [09:10:00] (user/fact) Active daily keep line <!-- entry:e3 -->",
+                ].join("\n") + "\n",
+                { mode: 0o600 },
+              ),
+            ]),
+          );
+          yield* TestClock.setTime(nowMs);
+          const turnCtx = yield* assistantTurnContext({
+            stateDir: dir3,
+            thread: {
+              id: bind3.threadId,
+              projectId: bind3.projectId,
+              worktreePath: null,
+            },
+            cwd: home3,
+          });
+          expect(turnCtx).toContain("Keep user bio");
+          expect(turnCtx).not.toContain("Expired user fact");
+          expect(turnCtx).not.toContain("Expired people note");
+          expect(turnCtx).not.toContain("Expired Alice detail");
+          expect(turnCtx).not.toContain("Expired index entry");
+
+          const dailyLex = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir: dir3,
+              binding: bind3,
+              threadId: bind3.threadId,
+              query: "Expired",
+              kinds: ["daily_note"],
+              nowMs,
+              nowIso,
+            }),
+          );
+          expect(dailyLex.results).toHaveLength(0);
+          const dailyGetUpper = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir: dir3,
+              binding: bind3,
+              threadId: bind3.threadId,
+              ref: "daily_note:2026-12-27.md:e1",
+              nowMs,
+            }),
+          );
+          expect(dailyGetUpper.found).toBe(false);
+          const capturedEmbedInputs: string[] = [];
+          const mockEmbedFetch: RetrievalFetch = async (_url, init) => {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as { input?: string[] };
+            if (Array.isArray(parsed.input)) capturedEmbedInputs.push(...parsed.input);
+            return new Response(
+              JSON.stringify({
+                data: (parsed.input ?? []).map((_, idx) => ({ index: idx, embedding: [1, 0, 0] })),
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          };
+          yield* Effect.promise(() =>
+            store3.writeRetrievalConfig({
+              version: 1,
+              bindingId: bind3.id,
+              configRevision: 1,
+              embedding: { enabled: true, baseUrl: "http://127.0.0.1:8081/v1", model: "bge-m3" },
+              rerank: { enabled: false, baseUrl: "", model: "" },
+              degradedToLexical: false,
+            }),
+          );
+          yield* Effect.promise(() =>
+            reindexScopedMemory({
+              stateDir: dir3,
+              binding: bind3,
+              threadId: bind3.threadId,
+              nowMs,
+              nowIso,
+              fetchImpl: mockEmbedFetch,
+            }),
+          );
+          expect(capturedEmbedInputs.join("\n")).not.toContain("Expired upper comment secret");
+          expect(capturedEmbedInputs.join("\n")).not.toContain("Expired bare handle secret");
+
+          // 4. Live expiry during isBindingLive updates GET, bounded GET, lexical search, and aborts reindex.
+          const liveClaimId = NodeCrypto.randomUUID();
+          const makeLiveClaim = (validUntil: string): PavraMemoryClaim => ({
+            claimId: liveClaimId,
+            kind: "fact",
+            salience: "high",
+            confidence: 0.9,
+            speaker: "user",
+            text: "Midflight expiring locker code",
+            validUntil,
+            evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+            status: "active",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(home3, "notes", "midflight.md"),
+              `- Safe persistent note\n- Midflight secret token 9981 <!-- claim:${liveClaimId} -->\n`,
+              { mode: 0o600 },
+            ),
+          );
+          const expireDuringAuth = async () => {
+            await store3.writeClaims({
+              version: 1,
+              bindingId: bind3.id,
+              claims: [makeLiveClaim(pastIso)],
+            });
+            return true;
+          };
+          // Reset active claim before each probe
+          const resetLiveClaim = () =>
+            store3.writeClaims({
+              version: 1,
+              bindingId: bind3.id,
+              claims: [makeLiveClaim(futureIso)],
+            });
+
+          yield* Effect.promise(resetLiveClaim);
+          const liveGet = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir: dir3,
+              binding: bind3,
+              threadId: bind3.threadId,
+              ref: "home_note:midflight.md",
+              nowMs,
+              isBindingLive: expireDuringAuth,
+            }),
+          );
+          expect(liveGet.found).toBe(true);
+          expect(liveGet.content).toContain("Safe persistent note");
+          expect(liveGet.content).not.toContain("Midflight secret token 9981");
+
+          yield* Effect.promise(resetLiveClaim);
+          const liveBoundedGet = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir: dir3,
+              binding: bind3,
+              threadId: bind3.threadId,
+              ref: "home_note:midflight.md",
+              startLine: 1,
+              endLine: 2,
+              nowMs,
+              isBindingLive: expireDuringAuth,
+            }),
+          );
+          expect(liveBoundedGet.content).not.toContain("Midflight secret token 9981");
+
+          yield* Effect.promise(resetLiveClaim);
+          yield* Effect.promise(() =>
+            store3.writeRetrievalConfig({
+              version: 1,
+              bindingId: bind3.id,
+              configRevision: 2,
+              embedding: { enabled: false, baseUrl: "", model: "" },
+              rerank: { enabled: false, baseUrl: "", model: "" },
+              degradedToLexical: false,
+            }),
+          );
+          const liveLex = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir: dir3,
+              binding: bind3,
+              threadId: bind3.threadId,
+              query: "Midflight secret token 9981",
+              kinds: ["home_note"],
+              nowMs,
+              nowIso,
+              isBindingLive: expireDuringAuth,
+            }),
+          );
+          expect(liveLex.results).toHaveLength(0);
+
+          yield* Effect.promise(resetLiveClaim);
+          yield* Effect.promise(() =>
+            store3.writeRetrievalConfig({
+              version: 1,
+              bindingId: bind3.id,
+              configRevision: 3,
+              embedding: { enabled: true, baseUrl: "http://127.0.0.1:8081/v1", model: "bge-m3" },
+              rerank: { enabled: false, baseUrl: "", model: "" },
+              degradedToLexical: false,
+            }),
+          );
+          const midflightEmbedInputs: string[] = [];
+          yield* Effect.promise(() =>
+            reindexScopedMemory({
+              stateDir: dir3,
+              binding: bind3,
+              threadId: bind3.threadId,
+              nowMs,
+              nowIso,
+              isBindingLive: expireDuringAuth,
+              fetchImpl: async (_url, init) => {
+                const parsed = JSON.parse(String(init?.body ?? "{}")) as { input?: string[] };
+                if (Array.isArray(parsed.input)) midflightEmbedInputs.push(...parsed.input);
+                return new Response(
+                  JSON.stringify({
+                    data: (parsed.input ?? []).map((_, idx) => ({
+                      index: idx,
+                      embedding: [1, 0, 0],
+                    })),
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              },
+            }),
+          );
+          expect(midflightEmbedInputs.join("\n")).not.toContain("Midflight secret token 9981");
+
+          // 5. Legacy v2.16.0 summary exclusions: 0)/10)/200) in 49-57 char Han summaries + English ellipsis/slash.
+          const dir4 = yield* fs.makeTempDirectoryScoped();
+          const bind4 = yield* Effect.promise(() => launchHome(dir4));
+          const store4 = memoryVersionStore(dir4);
+          const paths4 = memoryStatePaths(dir4, bind4.id);
+          let curRev4 = (yield* Effect.promise(() => store4.readDiskMemory(bind4))).revision;
+          const summaryCases4 = [
+            "今天下午复诊结束后医生特别嘱咐建议继续服用阿司匹林三天后再看看具体恢复情况并按时回访复查记录一下",
+            "今天下午会议讨论项目进度并且顺便提到湖边公寓门禁码需要保密千万不要外传以免带来安全风险请牢记",
+            "Moved to Seattle, WA… updated",
+            "Saved O'Brien address/phone",
+          ];
+          const vids4: string[] = [];
+          for (let i = 0; i < summaryCases4.length; i += 1) {
+            const c = yield* Effect.promise(() =>
+              store4.commitMemoryWrite({
+                binding: bind4,
+                baseRevision: curRev4,
+                content: `- Safe note ${i + 1}\n`,
+                actor: "user",
+                summary: summaryCases4[i]!,
+                nowIso,
+              }),
+            );
+            curRev4 = c.manifest.currentRevision;
+            vids4.push(c.versionId!);
+          }
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              paths4.exclusionsFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: bind4.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${bind4.id}`,
+                    contentHash: sha256Hex("pavra-memory-content:10) 阿司匹林"),
+                    createdAt: nowIso,
+                  },
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${bind4.id}`,
+                    contentHash: sha256Hex("pavra-memory-content:200) 湖边公寓门禁码"),
+                    createdAt: nowIso,
+                  },
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${bind4.id}`,
+                    contentHash: fingerprintMemoryContent("Seattle, WA"),
+                    createdAt: nowIso,
+                  },
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${bind4.id}`,
+                    contentHash: fingerprintMemoryContent("O'Brien address"),
+                    createdAt: nowIso,
+                  },
+                ],
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() => store4.recoverPendingOnly(bind4));
+          for (const vid of vids4) {
+            const detail = yield* Effect.promise(() => store4.readVersion(bind4.id, vid));
+            expect(detail?.summary).toBe("Memory snapshot (redacted after forget)");
+          }
+
+          // 6. Editorial medical disclosures blocked AND benign technical/travel phrases preserved.
+          const mustBlockEditorial = [
+            "王芳的静脉滤器需要取出",
+            "王芳的静脉滤器昨天取出了",
+            "王芳的下腔静脉过滤器已取出",
+            "王芳的支架是“DES”",
+            "王芳的支架类型（药物涂层）",
+            "王芳的支架内血流不畅",
+            "王芳的宫内环已取出",
+            "Alice's embryo was successfully implanted yesterday",
+            "Alice's embryo has been implanted",
+          ];
+          for (const sample of mustBlockEditorial) {
+            expect(sanitizeSavedExcerptForEditorial(sample)).toBeNull();
+            expect(buildFeedGuidanceBlock({ savedExcerpts: [sample] })).toBeNull();
+          }
+          const mustKeepEditorial = [
+            "获取环境变量的方法",
+            "读取环境配置文件",
+            "提取环境音",
+            "播放环绕声",
+            "读取环境变量",
+            "排查线上环境问题",
+            "开放环境测试",
+            "香港上环美食攻略",
+            "空气净化器过滤器如何清洗",
+            "调整 Android 通知过滤器",
+          ];
+          for (const sample of mustKeepEditorial) {
+            expect(sanitizeSavedExcerptForEditorial(sample)).not.toBeNull();
+            expect(buildFeedGuidanceBlock({ savedExcerpts: [sample] })).toContain(sample);
+          }
+
+          // 7. Large note with 800 claim-referenced lines & 16,384 metadata records filters accurately.
+          const bigExpId = NodeCrypto.randomUUID();
+          const bigActiveId = NodeCrypto.randomUUID();
+          const bigPaths = memoryStatePaths(dir4, bind4.id);
+          const bigHome = assistantHome(dir4, "personal").directory(bind4);
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(NodePath.join(bigHome, "notes"), { recursive: true, mode: 0o700 }),
+          );
+          const bigMetaEntries = [
+            ...Array.from({ length: 16_382 }, () => ({
+              claimId: NodeCrypto.randomUUID(),
+              validUntil: pastIso,
+              expired: true,
+            })),
+            { claimId: bigExpId, validUntil: pastIso, expired: true },
+            { claimId: bigActiveId, validUntil: futureIso },
+          ];
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              bigPaths.claimMetaFile,
+              JSON.stringify({ version: 1, bindingId: bind4.id, entries: bigMetaEntries }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          const bigNoteLines = [
+            ...Array.from(
+              { length: 799 },
+              (_, i) => `- Active ref row ${i} <!-- claim:${bigActiveId} -->`,
+            ),
+            `- Expired ref row 800 <!-- claim:${bigExpId} -->`,
+          ];
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(bigHome, "notes", "large.md"),
+              bigNoteLines.join("\n") + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          const bigGet = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir: dir4,
+              binding: bind4,
+              threadId: bind4.threadId,
+              ref: "home_note:large.md",
+              startLine: 795,
+              endLine: 800,
+              nowMs,
+            }),
+          );
+          expect(bigGet.found).toBe(true);
+          expect(bigGet.content).toContain("Active ref row 798");
+          expect(bigGet.content).not.toContain("Expired ref row 800");
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

@@ -41,6 +41,7 @@ import {
 } from "./memoryStandingFiles.ts";
 import {
   buildExclusionLookup,
+  buildExpiredClaimIndex,
   filterExpiredClaimLines,
   memoryVersionStore,
   readMemoryPaused,
@@ -351,6 +352,17 @@ async function personalSections(
   let standing: string | undefined;
   if (options.includeStanding && !options.memoryPaused) {
     const standingMap: Record<string, string> = {};
+    const [claimsStore, claimMetaEntries] = await Promise.all([
+      versionStore.readClaims(binding.id).catch(() => null),
+      versionStore.readClaimMetaEntries(binding.id).catch(() => null),
+    ]);
+    const expiredExplicitIndex =
+      claimsStore && claimMetaEntries
+        ? buildExpiredClaimIndex(claimsStore.claims, options.nowMs, claimMetaEntries, {
+            includeNorms: false,
+          })
+        : null;
+    const failClosedExplicitClaims = expiredExplicitIndex === null;
     for (const fileName of STANDING_IDENTITY_FILES) {
       try {
         const detail = await readStandingIdentityFile({
@@ -358,6 +370,9 @@ async function personalSections(
           binding,
           fileName,
           ...(exclusions ? { exclusions } : {}),
+          ...(expiredExplicitIndex ? { expiredIndex: expiredExplicitIndex } : {}),
+          ...(failClosedExplicitClaims ? { failClosedExplicitClaims: true } : {}),
+          nowMs: options.nowMs,
         });
         const redactedStanding = redactMemorySecrets(detail.content).text.trim();
         if (detail.exists && redactedStanding) {
@@ -368,11 +383,15 @@ async function personalSections(
       }
     }
     if (exclusions) {
-      const [synthesis, claimsStore, claimMetaEntries, relationshipHead] = await Promise.all([
+      const [synthesis, relationshipHead] = await Promise.all([
         readAlignmentSynthesis({ stateDir, binding, exclusions }).catch(() => ""),
-        versionStore.readClaims(binding.id).catch(() => null),
-        versionStore.readClaimMetaEntries(binding.id).catch(() => null),
-        readRelationshipIndexHead({ stateDir, binding, exclusions }).catch(() => ""),
+        readRelationshipIndexHead({
+          stateDir,
+          binding,
+          exclusions,
+          ...(expiredExplicitIndex ? { expiredIndex: expiredExplicitIndex } : {}),
+          ...(failClosedExplicitClaims ? { failClosedExplicitClaims: true } : {}),
+        }).catch(() => ""),
       ]);
       // Fail closed on ALIGNMENT_SYNTHESIS.md if claims or claim-meta.json cannot be verified
       // so corrupt expiry metadata can NEVER leak expired synthesis facts into turn context!

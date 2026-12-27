@@ -408,6 +408,10 @@ export function AssistantIdentityView({
   const lastLiveExclusionCountRef = useRef<number | null>(
     liveMemorySnapshot?.exclusionCount ?? null,
   );
+  const seenRevBindingRef = useRef<string | null>(null);
+  const seenRevOrderRef = useRef<Map<string, number>>(new Map());
+  const seenRevSeqRef = useRef(0);
+  const lastSeenRevRef = useRef<string | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronously mirror live capability/connection state before late RPC microtasks settle.
   useLayoutEffect(() => {
     liveInspectScopeRef.current = inspectScopeKey;
@@ -422,6 +426,23 @@ export function AssistantIdentityView({
     liveMemorySnapshotRef.current = liveMemorySnapshot;
     const nextBindingId = liveMemorySnapshot?.bindingId ?? null;
     const nextExclusionCount = liveMemorySnapshot?.exclusionCount ?? null;
+    if (liveMemorySnapshot) {
+      if (seenRevBindingRef.current !== liveMemorySnapshot.bindingId) {
+        seenRevBindingRef.current = liveMemorySnapshot.bindingId;
+        seenRevOrderRef.current = new Map();
+        seenRevSeqRef.current = 0;
+        lastSeenRevRef.current = null;
+      }
+      if (lastSeenRevRef.current !== liveMemorySnapshot.revision) {
+        lastSeenRevRef.current = liveMemorySnapshot.revision;
+        seenRevSeqRef.current += 1;
+        seenRevOrderRef.current.set(liveMemorySnapshot.revision, seenRevSeqRef.current);
+        if (seenRevOrderRef.current.size > 128) {
+          const oldest = seenRevOrderRef.current.keys().next().value;
+          if (oldest !== undefined) seenRevOrderRef.current.delete(oldest);
+        }
+      }
+    }
     if (
       (lastLiveBindingIdRef.current !== null &&
         nextBindingId !== null &&
@@ -682,13 +703,20 @@ export function AssistantIdentityView({
       if (outcome.value.conflict) {
         const conflictFile = outcome.value.file;
         const liveSnapClaimIds = snapshotClaimStateIds(liveSnap);
+        const conflictRevOrder = seenRevOrderRef.current.get(conflictFile.revision);
+        const liveRevOrder =
+          liveSnap !== null ? seenRevOrderRef.current.get(liveSnap.revision) : undefined;
         const conflictBehindLive =
           isMemorySave &&
           liveSnap !== null &&
-          saveStartSnapRev !== null &&
-          liveSnap.revision !== saveStartSnapRev &&
-          (conflictFile.revision === saveStartSnapRev ||
-            conflictFile.revision === submittedRevision);
+          conflictFile.revision !== liveSnap.revision &&
+          ((conflictRevOrder !== undefined &&
+            liveRevOrder !== undefined &&
+            conflictRevOrder < liveRevOrder) ||
+            (saveStartSnapRev !== null &&
+              liveSnap.revision !== saveStartSnapRev &&
+              (conflictFile.revision === saveStartSnapRev ||
+                conflictFile.revision === submittedRevision)));
         const { readOnly: _cRo, truncated: _cTr, ...baseConflictFile } = conflictFile;
         const effectiveConflictFile =
           conflictBehindLive && liveSnap !== null

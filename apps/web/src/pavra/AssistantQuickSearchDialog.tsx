@@ -12,7 +12,7 @@ import {
   SearchIcon,
   SquareCheckBigIcon,
 } from "lucide-react";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -46,6 +46,16 @@ export function AssistantQuickSearchDialog({
   const hasMemoryPermission = useAtomValue(
     projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
   );
+  const memoryProgress = useAtomValue(projectEnvironment.pavraMemoryAtom(session.threadRef));
+  const liveMemorySnapshot =
+    memoryProgress._tag === "Success" &&
+    memoryProgress.value !== null &&
+    memoryProgress.value.threadId === session.threadRef.threadId
+      ? memoryProgress.value
+      : null;
+  const memoryInvalidationKey = liveMemorySnapshot
+    ? `${liveMemorySnapshot.bindingId}:${liveMemorySnapshot.exclusionCount}:${liveMemorySnapshot.paused ? 1 : 0}`
+    : "none";
   // Gate Muse-only searchChats/listLibraryFiles RPCs strictly on session.museSupported === true
   // so 2.16.0 servers safely use local search fallback without RPC errors.
   const canSearchChats =
@@ -54,6 +64,7 @@ export function AssistantQuickSearchDialog({
   const [query, setQuery] = useState("");
   const [searchState, setSearchState] = useState<{
     readonly query: string;
+    readonly invalidationKey: string;
     readonly hits: readonly PavraChatSearchHit[];
     readonly files: readonly PavraLibraryFileEntry[];
     readonly failed: boolean;
@@ -61,6 +72,7 @@ export function AssistantQuickSearchDialog({
     readonly nextCursor: string | null;
   }>({
     query: "",
+    invalidationKey: memoryInvalidationKey,
     hits: [],
     files: [],
     failed: false,
@@ -69,6 +81,14 @@ export function AssistantQuickSearchDialog({
   });
   const [loadingMore, setLoadingMore] = useState(false);
   const reqSeqRef = useRef(0);
+  const memoryInvalidationKeyRef = useRef(memoryInvalidationKey);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronously invalidate in-flight Quick Search RPCs when binding, Forget exclusionCount, or pause state changes.
+  useLayoutEffect(() => {
+    if (memoryInvalidationKeyRef.current !== memoryInvalidationKey) {
+      memoryInvalidationKeyRef.current = memoryInvalidationKey;
+      reqSeqRef.current += 1;
+    }
+  }, [memoryInvalidationKey]);
 
   const trimmed = query.trim();
   const lower = trimmed.toLowerCase();
@@ -92,6 +112,7 @@ export function AssistantQuickSearchDialog({
       threadId: typeof session.threadRef.threadId,
       searchTerm: string,
       includeFiles: boolean,
+      invalidationKey: string,
       seq: number,
     ) => {
       const chatsPromise = runMemory({
@@ -116,7 +137,9 @@ export function AssistantQuickSearchDialog({
           })
         : Promise.resolve(null);
       void Promise.all([chatsPromise, filesPromise]).then(([chatOutcome, fileOutcome]) => {
-        if (seq !== reqSeqRef.current) return;
+        if (seq !== reqSeqRef.current || invalidationKey !== memoryInvalidationKeyRef.current) {
+          return;
+        }
         const matchedFiles =
           fileOutcome && fileOutcome._tag === "Success" && fileOutcome.value.kind === "libraryFiles"
             ? fileOutcome.value.entries
@@ -126,6 +149,7 @@ export function AssistantQuickSearchDialog({
           if (value.kind === "chatSearch") {
             setSearchState({
               query: searchTerm,
+              invalidationKey,
               hits: value.hits,
               files: matchedFiles,
               failed: false,
@@ -137,6 +161,7 @@ export function AssistantQuickSearchDialog({
         }
         setSearchState({
           query: searchTerm,
+          invalidationKey,
           hits: [],
           files: matchedFiles,
           failed: true,
@@ -147,7 +172,7 @@ export function AssistantQuickSearchDialog({
     },
   );
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounced remote cross-chat search RPC keyed by query
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounced remote cross-chat search RPC keyed by query and memory privacy epoch
   useEffect(() => {
     if (!canSearchChats || trimmed.length < 2) {
       reqSeqRef.current += 1;
@@ -156,23 +181,33 @@ export function AssistantQuickSearchDialog({
     const seq = ++reqSeqRef.current;
     const { environmentId, threadId } = session.threadRef;
     const timer = window.setTimeout(() => {
-      runSearchQuery(environmentId, threadId, trimmed, isMainChat, seq);
+      runSearchQuery(environmentId, threadId, trimmed, isMainChat, memoryInvalidationKey, seq);
     }, 220);
     return () => window.clearTimeout(timer);
-  }, [canSearchChats, isMainChat, session.threadRef, trimmed]);
+  }, [canSearchChats, isMainChat, memoryInvalidationKey, session.threadRef, trimmed]);
 
   const activeSearch =
-    canSearchChats && trimmed.length >= 2 && searchState.query === trimmed ? searchState : null;
+    canSearchChats &&
+    trimmed.length >= 2 &&
+    searchState.query === trimmed &&
+    searchState.invalidationKey === memoryInvalidationKey
+      ? searchState
+      : null;
   const hits = activeSearch?.hits ?? [];
   const matchingFiles = activeSearch?.files ?? [];
   const searchFailed = activeSearch?.failed ?? false;
   const hasMore = activeSearch?.hasMore ?? false;
   const nextCursor = activeSearch?.nextCursor ?? null;
   const loading =
-    loadingMore || (canSearchChats && trimmed.length >= 2 && searchState.query !== trimmed);
+    loadingMore ||
+    (canSearchChats &&
+      trimmed.length >= 2 &&
+      (searchState.query !== trimmed || searchState.invalidationKey !== memoryInvalidationKey));
 
   const loadMore = async () => {
     if (!nextCursor || loading || !canSearchChats) return;
+    const startSeq = reqSeqRef.current;
+    const startKey = memoryInvalidationKeyRef.current;
     setLoadingMore(true);
     const outcome = await runMemory({
       environmentId: session.threadRef.environmentId,
@@ -186,14 +221,18 @@ export function AssistantQuickSearchDialog({
       },
     });
     setLoadingMore(false);
+    if (reqSeqRef.current !== startSeq || memoryInvalidationKeyRef.current !== startKey) {
+      return;
+    }
     if (outcome._tag === "Success") {
       const value = outcome.value;
       if (value.kind === "chatSearch") {
         setSearchState((prev) =>
-          prev.query === trimmed
+          prev.query === trimmed && prev.invalidationKey === startKey
             ? {
                 ...prev,
                 query: trimmed,
+                invalidationKey: startKey,
                 hits: [...prev.hits, ...value.hits],
                 failed: false,
                 hasMore: value.hasMore,

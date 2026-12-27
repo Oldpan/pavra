@@ -38,6 +38,7 @@ import {
 } from "./memoryEmbeddingIndex.ts";
 import {
   canonicalEvidenceHandleKey,
+  claimIdHandleHashes,
   filterExcludedMemoryLines,
   fingerprintMemoryContent,
   fingerprintSourceHandle,
@@ -58,7 +59,9 @@ import {
 } from "./memoryStandingFiles.ts";
 import {
   buildExclusionLookup,
-  filterExpiredClaimLines,
+  buildExpiredClaimFingerprint,
+  buildExpiredClaimIndex,
+  filterExpiredClaimLinesWithIndex,
   isClaimEffective,
   isClaimExcluded,
   memoryVersionStore,
@@ -859,6 +862,7 @@ async function filterLiveAuthorizedDocs(input: {
   readonly binding: Binding;
   readonly callerThreadId: ThreadId;
   readonly docs: readonly RetrievalDocument[];
+  readonly nowMs?: number;
   readonly isBindingLive?: () => Promise<boolean>;
   readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
 }): Promise<{
@@ -899,13 +903,25 @@ async function filterLiveAuthorizedDocs(input: {
     }
 
     // 2. AFTER all async ownership callbacks resolve, read pause, live binding, workspace,
-    // tombstones, and exclusions together so no concurrent Pause or Forget can ever slip past!
-    const [pausedNow, liveBinding, workspace, pinState, exclusionsStore] = await Promise.all([
+    // tombstones, exclusions, and claim expiry state together so no concurrent Pause, Forget,
+    // or expiry can ever slip past!
+    const versionStore = memoryVersionStore(input.stateDir);
+    const [
+      pausedNow,
+      liveBinding,
+      workspace,
+      pinState,
+      exclusionsStore,
+      claimsStore,
+      claimMetaEntries,
+    ] = await Promise.all([
       readMemoryPaused(input.stateDir, input.binding.id),
       assistantHome(input.stateDir, "personal").readBinding(),
       assistantWorkspaceStore(input.stateDir).read(input.binding),
       chatPinStore(input.stateDir).read(input.binding.id),
-      memoryVersionStore(input.stateDir).readExclusions(input.binding.id),
+      versionStore.readExclusions(input.binding.id),
+      isSideCaller ? Promise.resolve(null) : versionStore.readClaims(input.binding.id),
+      isSideCaller ? Promise.resolve(null) : versionStore.readClaimMetaEntries(input.binding.id),
     ]);
     if (pausedNow) {
       return { paused: true, invalidated: true, docs: [] };
@@ -942,6 +958,11 @@ async function filterLiveAuthorizedDocs(input: {
       }
       return cached;
     };
+    const effectiveNowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
+    const expiredIndex =
+      !isSideCaller && claimsStore && claimMetaEntries
+        ? buildExpiredClaimIndex(claimsStore.claims, effectiveNowMs, claimMetaEntries)
+        : null;
     const kept: RetrievalDocument[] = [];
     for (const doc of input.docs) {
       if (
@@ -952,7 +973,37 @@ async function filterLiveAuthorizedDocs(input: {
         if (!isSideAuthorized(doc.originThreadId)) continue;
       }
       if (isDocumentExcluded(doc, lookupForOrigin(doc.originThreadId))) continue;
-      kept.push(doc);
+      let nextDoc = doc;
+      if (expiredIndex && !expiredIndex.isEmpty) {
+        if (doc.sourceKind === "claim") {
+          const cid = doc.ref.slice("claim:".length).toLowerCase();
+          if (expiredIndex.expiredClaimIds.has(cid)) continue;
+        } else if (doc.sourceKind === "daily_note") {
+          const handleExpired = (doc.canonicalHandles ?? []).some((h) => {
+            if (!/^claim:/iu.test(h)) return false;
+            return expiredIndex.expiredClaimIds.has(h.slice("claim:".length).toLowerCase());
+          });
+          if (handleExpired) continue;
+          if (filterExpiredClaimLinesWithIndex(doc.text, expiredIndex).removedCount > 0) continue;
+        } else if (doc.sourceKind === "home_note" || doc.ref.startsWith("standing:")) {
+          const expRes = filterExpiredClaimLinesWithIndex(doc.text, expiredIndex, {
+            explicitClaimIdOnly: true,
+          });
+          if (expRes.removedCount > 0) {
+            const nextText = expRes.content.trim();
+            if (!nextText) continue;
+            nextDoc = { ...doc, text: nextText };
+          }
+        } else if (doc.sourceKind === "memory") {
+          const expRes = filterExpiredClaimLinesWithIndex(doc.text, expiredIndex);
+          if (expRes.removedCount > 0) {
+            const nextText = expRes.content.trim();
+            if (!nextText) continue;
+            nextDoc = { ...doc, text: nextText };
+          }
+        }
+      }
+      kept.push(nextDoc);
     }
     return { paused: false, invalidated: false, docs: kept };
   } catch {
@@ -1000,15 +1051,28 @@ async function loadScopedMemoryDocuments(input: {
     ]);
     for (const claim of claimsForStatus.claims) {
       if (!isClaimEffective(claim, nowMs) || isClaimExcluded(claim, exclusions)) {
-        inactiveClaimIds.add(claim.claimId);
+        inactiveClaimIds.add(claim.claimId.toLowerCase());
       }
     }
     for (const meta of claimMetaEntries) {
       const expiresAt = meta.validUntil ? Date.parse(meta.validUntil) : Number.NaN;
-      if (meta.expired === true || (Number.isFinite(expiresAt) && expiresAt <= nowMs)) {
-        inactiveClaimIds.add(meta.claimId);
+      const metaExcluded =
+        claimIdHandleHashes(meta.claimId).some((h) => exclusions.sourceHandleHashes.has(h)) ||
+        (meta.textHash !== undefined && exclusions.contentHashes.has(meta.textHash)) ||
+        (meta.bulletTextHash !== undefined && exclusions.contentHashes.has(meta.bulletTextHash));
+      if (
+        meta.expired === true ||
+        (Number.isFinite(expiresAt) && expiresAt <= nowMs) ||
+        metaExcluded
+      ) {
+        inactiveClaimIds.add(meta.claimId.toLowerCase());
       }
     }
+    const expiredFullIndex = buildExpiredClaimIndex(
+      claimsForStatus.claims,
+      nowMs,
+      claimMetaEntries,
+    );
     if (wants("memory")) {
       try {
         const mem = await home.readMemory(binding);
@@ -1037,10 +1101,7 @@ async function loadScopedMemoryDocuments(input: {
           ) {
             continue;
           }
-          if (
-            filterExpiredClaimLines(rawLine, claimsForStatus.claims, nowMs, claimMetaEntries)
-              .removedCount > 0
-          ) {
+          if (filterExpiredClaimLinesWithIndex(rawLine, expiredFullIndex).removedCount > 0) {
             continue;
           }
           docs.push({
@@ -1061,27 +1122,6 @@ async function loadScopedMemoryDocuments(input: {
 
       // Include standing identity files & alignment synthesis when non-empty (always redacted
       // before outbound retrieval even if edited externally on disk!).
-      const filterExplicitExpiredLines = (content: string): string => {
-        if (
-          !/\bclaim:[0-9a-f-]{36}\b/iu.test(content) ||
-          (claimsForStatus.claims.length === 0 && claimMetaEntries.length === 0)
-        ) {
-          return content;
-        }
-        const keptLines: string[] = [];
-        for (const line of content.split(/\r\n?|\n/u)) {
-          if (/\bclaim:[0-9a-f-]{36}\b/iu.test(line)) {
-            if (
-              filterExpiredClaimLines(line, claimsForStatus.claims, nowMs, claimMetaEntries)
-                .removedCount > 0
-            ) {
-              continue;
-            }
-          }
-          keptLines.push(line);
-        }
-        return keptLines.join("\n");
-      };
       for (const fileName of STANDING_IDENTITY_FILES) {
         try {
           const standing = await readStandingIdentityFile({
@@ -1089,11 +1129,10 @@ async function loadScopedMemoryDocuments(input: {
             binding,
             fileName,
             exclusions,
+            expiredIndex: expiredFullIndex,
           });
           if (!standing.exists || !standing.content.trim()) continue;
-          const safeText = redactSafe(filterExplicitExpiredLines(standing.content))
-            .slice(0, 6_000)
-            .trim();
+          const safeText = redactSafe(standing.content).slice(0, 6_000).trim();
           if (!safeText) continue;
           docs.push({
             ref: `standing:${fileName}`,
@@ -1114,8 +1153,7 @@ async function loadScopedMemoryDocuments(input: {
         const rawSynthesis = await readAlignmentSynthesis({ stateDir, binding, exclusions });
         const synthesis = rawSynthesis
           ? redactSafe(
-              filterExpiredClaimLines(rawSynthesis, claimsForStatus.claims, nowMs, claimMetaEntries)
-                .content,
+              filterExpiredClaimLinesWithIndex(rawSynthesis, expiredFullIndex).content,
             ).trim()
           : "";
         if (synthesis) {
@@ -1193,25 +1231,9 @@ async function loadScopedMemoryDocuments(input: {
             try {
               const rawText = await readPrivateFile(filePath, { maxBytes: MAX_HOME_NOTE_BYTES });
               const exclFiltered = filterExcludedMemoryLines(rawText, exclusions).content;
-              let filtered = exclFiltered;
-              if (
-                /\bclaim:[0-9a-f-]{36}\b/iu.test(exclFiltered) &&
-                (claimsForStatus.claims.length > 0 || claimMetaEntries.length > 0)
-              ) {
-                const keptLines: string[] = [];
-                for (const line of exclFiltered.split(/\r\n?|\n/u)) {
-                  if (/\bclaim:[0-9a-f-]{36}\b/iu.test(line)) {
-                    if (
-                      filterExpiredClaimLines(line, claimsForStatus.claims, nowMs, claimMetaEntries)
-                        .removedCount > 0
-                    ) {
-                      continue;
-                    }
-                  }
-                  keptLines.push(line);
-                }
-                filtered = keptLines.join("\n");
-              }
+              const filtered = filterExpiredClaimLinesWithIndex(exclFiltered, expiredFullIndex, {
+                explicitClaimIdOnly: true,
+              }).content;
               const safeText = redactSafe(filtered).slice(0, 6_000).trim();
               if (!safeText) continue;
               const stat = await NodeFSP.lstat(filePath);
@@ -1552,10 +1574,12 @@ async function ensureIndexedEmbeddings(input: {
   readonly callerThreadId: ThreadId;
   readonly endpoint: { readonly baseUrl: string; readonly model: string; readonly apiKey?: string };
   readonly docs: readonly RetrievalDocument[];
+  readonly nowMs: number;
   readonly nowIso: string;
   readonly fetchImpl: RetrievalFetch;
   readonly expectedExclusionEpoch: number;
   readonly expectedSideEpochs: ReadonlyMap<string, number> | null;
+  readonly expectedExpiredFingerprint: string | null;
   readonly expectedConfigRevision: number;
   readonly expectedConfigFingerprint: string;
   readonly forceRebuild?: boolean;
@@ -1589,22 +1613,43 @@ async function ensureIndexedEmbeddings(input: {
     // deletion, or side archiving completed during `isBindingLive` is observed immediately
     // by the authoritative state checks below!
     if (input.isBindingLive && !(await input.isBindingLive())) return false;
-    const [pausedNow, epoch, sideEpochs, { config, corrupted }, pinState, workspace] =
-      await Promise.all([
-        readMemoryPaused(input.stateDir, bindingId),
-        readExclusionEpoch(input.stateDir, bindingId),
-        readSideExclusionEpochsMap(input.stateDir, bindingId),
-        store.readRetrievalConfigSafe(bindingId),
-        chatPinStore(input.stateDir)
-          .read(bindingId)
-          .catch(() => null),
-        assistantWorkspaceStore(input.stateDir)
-          .read(input.binding)
-          .catch(() => null),
-      ]);
+    const [
+      pausedNow,
+      epoch,
+      sideEpochs,
+      { config, corrupted },
+      pinState,
+      workspace,
+      claimsStore,
+      claimMetaEntries,
+    ] = await Promise.all([
+      readMemoryPaused(input.stateDir, bindingId),
+      readExclusionEpoch(input.stateDir, bindingId),
+      readSideExclusionEpochsMap(input.stateDir, bindingId),
+      store.readRetrievalConfigSafe(bindingId),
+      chatPinStore(input.stateDir)
+        .read(bindingId)
+        .catch(() => null),
+      assistantWorkspaceStore(input.stateDir)
+        .read(input.binding)
+        .catch(() => null),
+      isSideCaller ? Promise.resolve(null) : store.readClaims(bindingId).catch(() => null),
+      isSideCaller
+        ? Promise.resolve(null)
+        : store.readClaimMetaEntries(bindingId).catch(() => null),
+    ]);
     if (pausedNow) return false;
     if (epoch !== input.expectedExclusionEpoch) return false;
     if (!sameSideEpochMap(sideEpochs, input.expectedSideEpochs)) return false;
+    if (!isSideCaller && input.expectedExpiredFingerprint !== null) {
+      if (!claimsStore || !claimMetaEntries) return false;
+      const liveExpiredFp = buildExpiredClaimFingerprint(
+        claimsStore.claims,
+        input.nowMs,
+        claimMetaEntries,
+      );
+      if (liveExpiredFp !== input.expectedExpiredFingerprint) return false;
+    }
     if (
       corrupted ||
       (config.configRevision ?? 0) !== input.expectedConfigRevision ||
@@ -1701,6 +1746,7 @@ async function ensureIndexedEmbeddings(input: {
       binding: input.binding,
       callerThreadId: input.callerThreadId,
       docs: batchDocs,
+      nowMs: input.nowMs,
       ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
       ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
     });
@@ -1716,8 +1762,20 @@ async function ensureIndexedEmbeddings(input: {
         },
       };
     }
-    const liveRefSet = new Set(liveCheck.docs.map((d) => d.ref));
-    const batch = rawBatch.filter((item) => item.docs.some((d) => liveRefSet.has(d.ref)));
+    const liveDocByRef = new Map(liveCheck.docs.map((d) => [d.ref, d] as const));
+    if (batchDocs.some((orig) => liveDocByRef.get(orig.ref)?.text !== orig.text)) {
+      return {
+        stale: true,
+        dimMismatch: false,
+        vectorMap: new Map(),
+        stats: {
+          indexedEntries: 0,
+          totalEntries: input.docs.length,
+          lastReindexedAt: input.nowIso,
+        },
+      };
+    }
+    const batch = rawBatch.filter((item) => item.docs.some((d) => liveDocByRef.has(d.ref)));
     if (batch.length === 0) continue;
 
     const vectors = await fetchEmbeddings(
@@ -1887,10 +1945,19 @@ export async function reindexScopedMemory(input: {
     return { indexedEntries: 0, totalEntries: 0, lastReindexedAt: nowIso };
   }
 
-  const [startExclusionEpoch, startSideEpochs] = await Promise.all([
+  const isSideCaller = isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
+  const [startExclusionEpoch, startSideEpochs, startClaims, startClaimMeta] = await Promise.all([
     readExclusionEpoch(input.stateDir, input.binding.id),
     readSideExclusionEpochsMap(input.stateDir, input.binding.id),
+    isSideCaller ? Promise.resolve(null) : store.readClaims(input.binding.id).catch(() => null),
+    isSideCaller
+      ? Promise.resolve(null)
+      : store.readClaimMetaEntries(input.binding.id).catch(() => null),
   ]);
+  const startExpiredFingerprint =
+    !isSideCaller && startClaims && startClaimMeta
+      ? buildExpiredClaimFingerprint(startClaims.claims, nowMs, startClaimMeta)
+      : null;
   const docs = await loadScopedMemoryDocuments({
     stateDir: input.stateDir,
     binding: input.binding,
@@ -1940,10 +2007,12 @@ export async function reindexScopedMemory(input: {
         ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
       },
       docs,
+      nowMs,
       nowIso,
       fetchImpl: input.fetchImpl ?? globalThis.fetch,
       expectedExclusionEpoch: startExclusionEpoch,
       expectedSideEpochs: startSideEpochs,
+      expectedExpiredFingerprint: startExpiredFingerprint,
       expectedConfigRevision: retrievalConfig.configRevision ?? 0,
       expectedConfigFingerprint: retrievalConfigFingerprint(retrievalConfig),
       forceRebuild: true,
@@ -2033,10 +2102,20 @@ export async function searchScopedMemory(input: {
     .text.trim()
     .slice(0, MAX_HYBRID_DOC_CHARS);
 
-  const [startExclusionEpoch, startSideEpochs] = await Promise.all([
-    readExclusionEpoch(input.stateDir, input.binding.id),
-    readSideExclusionEpochsMap(input.stateDir, input.binding.id),
-  ]);
+  const isSideSearch = isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
+  const [startExclusionEpoch, startSideEpochs, startSearchClaims, startSearchClaimMeta] =
+    await Promise.all([
+      readExclusionEpoch(input.stateDir, input.binding.id),
+      readSideExclusionEpochsMap(input.stateDir, input.binding.id),
+      isSideSearch ? Promise.resolve(null) : store.readClaims(input.binding.id).catch(() => null),
+      isSideSearch
+        ? Promise.resolve(null)
+        : store.readClaimMetaEntries(input.binding.id).catch(() => null),
+    ]);
+  const startExpiredFingerprint =
+    !isSideSearch && startSearchClaims && startSearchClaimMeta
+      ? buildExpiredClaimFingerprint(startSearchClaims.claims, nowMs, startSearchClaimMeta)
+      : null;
   const docs = await loadScopedMemoryDocuments({
     stateDir: input.stateDir,
     binding: input.binding,
@@ -2078,12 +2157,13 @@ export async function searchScopedMemory(input: {
     validateRetrievalBaseUrl(retrievalConfig.rerank.baseUrl) !== null;
 
   if (!useEmbedding && !useRerank) {
-    // Re-check live binding, pause, live side-chat ownership, AND per-origin exclusions!
+    // Re-check live binding, pause, live side-chat ownership, per-origin exclusions, and expiry!
     const liveLexical = await filterLiveAuthorizedDocs({
       stateDir: input.stateDir,
       binding: input.binding,
       callerThreadId: input.threadId,
       docs: lexical.map((item) => item.doc),
+      nowMs,
       ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
       ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
     });
@@ -2093,8 +2173,19 @@ export async function searchScopedMemory(input: {
     if (liveLexical.invalidated) {
       return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
     }
-    const allowedRefs = new Set(liveLexical.docs.map((d) => d.ref));
-    const filteredLexical = lexical.filter(({ doc }) => allowedRefs.has(doc.ref));
+    const liveByRef = new Map(liveLexical.docs.map((d) => [d.ref, d] as const));
+    const filteredLexical: Array<{ readonly doc: RetrievalDocument; readonly score: number }> = [];
+    for (const item of lexical) {
+      const liveDoc = liveByRef.get(item.doc.ref);
+      if (!liveDoc) continue;
+      if (liveDoc.text !== item.doc.text) {
+        const rescored = scoreLexicalDocuments(safeOutboundQuery || input.query, [liveDoc], nowMs);
+        if (rescored.length > 0) filteredLexical.push(rescored[0]!);
+      } else {
+        filteredLexical.push(item);
+      }
+    }
+    filteredLexical.sort((a, b) => b.score - a.score);
     return {
       paused: false,
       retrievalMode: "lexical",
@@ -2126,13 +2217,14 @@ export async function searchScopedMemory(input: {
   let embeddingStatus: "idle" | "ok" | "degraded" = "idle";
   let rerankStatus: "idle" | "ok" | "degraded" = "idle";
 
-  // Authorize live binding, pause state, endpoint config, and caller scope BEFORE making ANY
-  // outbound embedding or rerank HTTP request so unauthorized/paused/revoked sessions NEVER leak!
+  // Authorize live binding, pause state, endpoint config, expiry, and caller scope BEFORE making
+  // ANY outbound embedding or rerank HTTP request so revoked or expired sessions NEVER leak!
   const preAuth = await filterLiveAuthorizedDocs({
     stateDir: input.stateDir,
     binding: input.binding,
     callerThreadId: input.threadId,
     docs,
+    nowMs,
     ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
     ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
   });
@@ -2143,6 +2235,19 @@ export async function searchScopedMemory(input: {
     return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
   }
   const authorizedDocs = preAuth.docs;
+  const activeLexical = scoreLexicalDocuments(
+    safeOutboundQuery || input.query,
+    authorizedDocs,
+    nowMs,
+  );
+  const preAuthExpiredFingerprint = !isSideSearch
+    ? await Promise.all([
+        store.readClaims(input.binding.id),
+        store.readClaimMetaEntries(input.binding.id),
+      ])
+        .then(([c, m]) => buildExpiredClaimFingerprint(c.claims, nowMs, m))
+        .catch(() => startExpiredFingerprint)
+    : null;
 
   // Full-corpus persistent dense retrieval: embed only missing chunks once, then verify pause &
   // endpoint config AGAIN immediately before sending the redacted query vector request!
@@ -2170,10 +2275,12 @@ export async function searchScopedMemory(input: {
         callerThreadId: input.threadId,
         endpoint,
         docs: authorizedDocs,
+        nowMs,
         nowIso,
         fetchImpl,
         expectedExclusionEpoch: startExclusionEpoch,
         expectedSideEpochs: startSideEpochs,
+        expectedExpiredFingerprint: preAuthExpiredFingerprint,
         expectedConfigRevision: configRevision,
         expectedConfigFingerprint: configFingerprint,
         ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
@@ -2201,7 +2308,7 @@ export async function searchScopedMemory(input: {
         const queryVectors = await fetchEmbeddings(endpoint, [safeOutboundQuery], fetchImpl);
         const queryUnit = normalizeQueryVector(queryVectors[0]!);
         let dimMismatch = false;
-        for (const doc of docs) {
+        for (const doc of authorizedDocs) {
           const docVecs = vectorMap.get(doc.ref);
           if (!docVecs || docVecs.length === 0) continue;
           let best = 0;
@@ -2242,7 +2349,7 @@ export async function searchScopedMemory(input: {
     string,
     { readonly doc: RetrievalDocument; readonly lexicalScore: number; readonly denseScore: number }
   >();
-  for (const hit of lexical.slice(0, MAX_HYBRID_CANDIDATES)) {
+  for (const hit of activeLexical.slice(0, MAX_HYBRID_CANDIDATES)) {
     candidateMap.set(hit.doc.ref, {
       doc: hit.doc,
       lexicalScore: hit.score,
@@ -2250,7 +2357,7 @@ export async function searchScopedMemory(input: {
     });
   }
   if (denseScores.size > 0) {
-    const topDense = [...docs]
+    const topDense = [...authorizedDocs]
       .filter((doc) => denseScores.has(doc.ref))
       .sort(
         (a, b) =>
@@ -2268,7 +2375,7 @@ export async function searchScopedMemory(input: {
       }
     }
   } else if (useRerank && candidateMap.size < MAX_HYBRID_CANDIDATES) {
-    const recentDocs = [...docs].sort(
+    const recentDocs = [...authorizedDocs].sort(
       (a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt),
     );
     for (const doc of recentDocs) {
@@ -2330,6 +2437,7 @@ export async function searchScopedMemory(input: {
       binding: input.binding,
       callerThreadId: input.threadId,
       docs: preRanked.map((entry) => entry.doc),
+      nowMs,
       ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
       ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
     });
@@ -2339,8 +2447,16 @@ export async function searchScopedMemory(input: {
     if (preRerankLive.invalidated || !(await isSearchConfigStillCurrent())) {
       return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
     }
-    const preRerankAllowed = new Set(preRerankLive.docs.map((d) => d.ref));
-    preRanked = preRanked.filter((entry) => preRerankAllowed.has(entry.doc.ref));
+    const preRerankByRef = new Map(preRerankLive.docs.map((d) => [d.ref, d] as const));
+    preRanked = preRanked.flatMap((entry) => {
+      const liveDoc = preRerankByRef.get(entry.doc.ref);
+      if (!liveDoc) return [];
+      if (liveDoc.text !== entry.doc.text) {
+        const rescored = scoreLexicalDocuments(safeOutboundQuery || input.query, [liveDoc], nowMs);
+        return [{ ...entry, doc: liveDoc, lexicalScore: rescored[0]?.score ?? 0 }];
+      }
+      return [entry];
+    });
     scores = preRanked.map((c) => c.preScore);
 
     if (preRanked.length > 0) {
@@ -2404,13 +2520,14 @@ export async function searchScopedMemory(input: {
     updatedAt: nowIso,
   });
 
-  // Perform the FINAL live binding + pause + side ownership + per-origin exclusion check AFTER
-  // ALL awaited bookkeeping so no concurrent Forget, side deletion, or Pause can ever leak!
+  // Perform the FINAL live binding + pause + side ownership + per-origin exclusion + expiry check
+  // AFTER ALL awaited bookkeeping so no concurrent Forget, side deletion, expiry, or Pause leaks!
   const finalLive = await filterLiveAuthorizedDocs({
     stateDir: input.stateDir,
     binding: input.binding,
     callerThreadId: input.threadId,
     docs: preRanked.map((entry) => entry.doc),
+    nowMs,
     ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
     ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
   });
@@ -2420,19 +2537,22 @@ export async function searchScopedMemory(input: {
   if (finalLive.invalidated) {
     return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
   }
-  const finalAllowedRefs = new Set(finalLive.docs.map((d) => d.ref));
+  const finalByRef = new Map(finalLive.docs.map((d) => [d.ref, d] as const));
 
   const mode: "lexical" | "hybrid" = hybridSucceeded ? "hybrid" : "lexical";
   const ranked = preRanked
-    .map((entry, idx) => ({
-      doc: entry.doc,
-      score: scores[idx]!,
-      lexicalScore: entry.lexicalScore,
-    }))
-    .filter((entry) => {
-      if (!finalAllowedRefs.has(entry.doc.ref)) return false;
-      return mode === "lexical" ? entry.lexicalScore > 0 : entry.score > 0.05;
+    .flatMap((entry, idx) => {
+      const liveDoc = finalByRef.get(entry.doc.ref);
+      if (!liveDoc) return [];
+      if (liveDoc.text !== entry.doc.text) {
+        const rescored = scoreLexicalDocuments(safeOutboundQuery || input.query, [liveDoc], nowMs);
+        const nextLex = rescored[0]?.score ?? 0;
+        if (nextLex <= 0) return [];
+        return [{ doc: liveDoc, score: scores[idx]!, lexicalScore: nextLex }];
+      }
+      return [{ doc: liveDoc, score: scores[idx]!, lexicalScore: entry.lexicalScore }];
     })
+    .filter((entry) => (mode === "lexical" ? entry.lexicalScore > 0 : entry.score > 0.05))
     .sort((a, b) => b.score - a.score)
     .slice(0, limit);
 
@@ -2510,9 +2630,18 @@ export async function getScopedMemoryRef(input: {
   const isSide = isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
   const ref = input.ref.trim();
 
+  type RecheckResult =
+    | boolean
+    | {
+        readonly ok: true;
+        readonly refreshedFullContent?: string;
+        readonly sliceStart?: number;
+        readonly sliceEnd?: number;
+      };
+
   const finalizeGet = async (
     result: RetrievalGetResponse,
-    recheckTyped?: (liveExclusions: ExclusionLookup) => Promise<boolean>,
+    recheckTyped?: (liveExclusions: ExclusionLookup) => Promise<RecheckResult>,
     originThreadId?: ThreadId,
   ): Promise<RetrievalGetResponse> => {
     if (await readMemoryPaused(input.stateDir, input.binding.id)) {
@@ -2567,14 +2696,28 @@ export async function getScopedMemoryRef(input: {
         }
       }
       const liveExclusions = buildExclusionLookup(liveExclusionsStore, checkOrigin);
-      if (recheckTyped && !(await recheckTyped(liveExclusions))) {
-        return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+      let effectiveResult = result;
+      if (recheckTyped) {
+        const recheck = await recheckTyped(liveExclusions);
+        if (recheck === false) {
+          return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+        }
+        if (typeof recheck === "object" && recheck.refreshedFullContent !== undefined) {
+          effectiveResult = {
+            ...result,
+            ...sliceLinesBounded(
+              recheck.refreshedFullContent,
+              recheck.sliceStart ?? input.startLine,
+              recheck.sliceEnd ?? input.endLine,
+            ),
+          };
+        }
       }
-      const scrubbed = filterExcludedMemoryLines(result.content, liveExclusions).content;
+      const scrubbed = filterExcludedMemoryLines(effectiveResult.content, liveExclusions).content;
       if (!scrubbed.trim()) {
         return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
       }
-      return { ...result, content: redactMemorySecrets(scrubbed).text };
+      return { ...effectiveResult, content: redactMemorySecrets(scrubbed).text };
     } catch {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
@@ -2595,39 +2738,58 @@ export async function getScopedMemoryRef(input: {
     const rawLines = rawContent.split(/\r\n?|\n/u);
     const redactedLines = redactMemorySecretsPreservingLines(rawContent).text.split(/\r\n?|\n/u);
     const lineMatch = /^memory:L(\d+)$/u.exec(ref);
-    const isLineSuppressed = (line: string, lookup: ExclusionLookup) =>
-      line.trim().length > 0 &&
-      (matchesExcludedContentHash(line, lookup.contentHashes, lookup.legacyContentHashes) ||
-        filterExpiredClaimLines(line, claimsStore.claims, nowMs, claimMetaEntries).removedCount >
-          0);
-    if (lineMatch) {
-      const targetIdx = Number(lineMatch[1]) - 1;
-      const targetLine = rawLines[targetIdx];
-      if (targetLine === undefined || isLineSuppressed(targetLine, exclusions)) {
-        return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+    const buildMaskedMemory = (
+      lookup: ExclusionLookup,
+      expiredIdx: ReturnType<typeof buildExpiredClaimIndex>,
+    ): { readonly masked: string; readonly targetSuppressed: boolean } => {
+      const isLineSuppressed = (line: string) =>
+        line.trim().length > 0 &&
+        (matchesExcludedContentHash(line, lookup.contentHashes, lookup.legacyContentHashes) ||
+          filterExpiredClaimLinesWithIndex(line, expiredIdx).removedCount > 0);
+      if (lineMatch) {
+        const targetIdx = Number(lineMatch[1]) - 1;
+        const targetLine = rawLines[targetIdx];
+        if (targetLine === undefined || isLineSuppressed(targetLine)) {
+          return { masked: "", targetSuppressed: true };
+        }
       }
+      const masked = rawLines
+        .map((line, idx) => (isLineSuppressed(line) ? "" : (redactedLines[idx] ?? "")))
+        .join("\n");
+      return { masked, targetSuppressed: false };
+    };
+    const initialExpiredIdx = buildExpiredClaimIndex(claimsStore.claims, nowMs, claimMetaEntries);
+    const initialMasked = buildMaskedMemory(exclusions, initialExpiredIdx);
+    if (initialMasked.targetSuppressed) {
+      return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
-    const maskedContent = rawLines
-      .map((line, idx) => (isLineSuppressed(line, exclusions) ? "" : (redactedLines[idx] ?? "")))
-      .join("\n");
     const defaultStart = lineMatch ? Number(lineMatch[1]) : input.startLine;
     const defaultEnd = lineMatch ? Math.min(defaultStart! + 15, rawLines.length) : input.endLine;
     const bounded = sliceLinesBounded(
-      maskedContent,
+      initialMasked.masked,
       input.startLine ?? defaultStart,
       input.endLine ?? defaultEnd,
     );
     return finalizeGet(
       { paused: false, found: true, ref, sourceKind: "memory", ...bounded },
       async (liveExclusions) => {
-        if (lineMatch) {
-          const targetIdx = Number(lineMatch[1]) - 1;
-          const targetLine = rawLines[targetIdx];
-          if (targetLine === undefined || isLineSuppressed(targetLine, liveExclusions)) {
-            return false;
-          }
-        }
-        return true;
+        const [liveClaims, liveMeta] = await Promise.all([
+          store.readClaims(input.binding.id),
+          store.readClaimMetaEntries(input.binding.id),
+        ]);
+        const liveExpiredIdx = buildExpiredClaimIndex(liveClaims.claims, nowMs, liveMeta);
+        const liveMasked = buildMaskedMemory(liveExclusions, liveExpiredIdx);
+        if (liveMasked.targetSuppressed) return false;
+        return {
+          ok: true,
+          refreshedFullContent: liveMasked.masked,
+          ...(input.startLine !== undefined || defaultStart !== undefined
+            ? { sliceStart: input.startLine ?? defaultStart }
+            : {}),
+          ...(input.endLine !== undefined || defaultEnd !== undefined
+            ? { sliceEnd: input.endLine ?? defaultEnd }
+            : {}),
+        };
       },
       input.binding.threadId,
     );
@@ -2756,19 +2918,13 @@ export async function getScopedMemoryRef(input: {
         if (claimsStore.claims.length === 0 && claimMetaEntries.length === 0) {
           return redactMemorySecrets(exclFiltered).text;
         }
-        const keptLines: string[] = [];
-        for (const line of exclFiltered.split(/\r\n?|\n/u)) {
-          if (/\bclaim:[0-9a-f-]{36}\b/iu.test(line)) {
-            if (
-              filterExpiredClaimLines(line, claimsStore.claims, nowMs, claimMetaEntries)
-                .removedCount > 0
-            ) {
-              continue;
-            }
-          }
-          keptLines.push(line);
-        }
-        return redactMemorySecrets(keptLines.join("\n")).text;
+        const expiredIdx = buildExpiredClaimIndex(claimsStore.claims, nowMs, claimMetaEntries, {
+          includeNorms: false,
+        });
+        const expFiltered = filterExpiredClaimLinesWithIndex(exclFiltered, expiredIdx, {
+          explicitClaimIdOnly: true,
+        }).content;
+        return redactMemorySecrets(expFiltered).text;
       };
       const content = await filterHomeNoteContent(exclusions);
       if (!content.trim()) {
@@ -2782,9 +2938,16 @@ export async function getScopedMemoryRef(input: {
           sourceKind: "home_note",
           ...sliceLinesBounded(content, input.startLine, input.endLine),
         },
-        async (liveExclusions) =>
-          !liveExclusions.sourceHandleHashes.has(fingerprintSourceHandle(`home_note:${relPath}`)) &&
-          (await filterHomeNoteContent(liveExclusions)).trim().length > 0,
+        async (liveExclusions) => {
+          if (
+            liveExclusions.sourceHandleHashes.has(fingerprintSourceHandle(`home_note:${relPath}`))
+          ) {
+            return false;
+          }
+          const refreshed = await filterHomeNoteContent(liveExclusions);
+          if (!refreshed.trim()) return false;
+          return { ok: true, refreshedFullContent: refreshed };
+        },
         input.binding.threadId,
       );
     } catch {
@@ -2816,7 +2979,46 @@ export async function getScopedMemoryRef(input: {
       sourceKind: doc.sourceKind,
       ...sliceLinesBounded(doc.text, input.startLine, input.endLine),
     },
-    async (liveExclusions) => !isDocumentExcluded(doc, liveExclusions),
+    async (liveExclusions) => {
+      if (isDocumentExcluded(doc, liveExclusions)) return false;
+      if (!isSide) {
+        const [liveClaims, liveMeta] = await Promise.all([
+          store.readClaims(input.binding.id),
+          store.readClaimMetaEntries(input.binding.id),
+        ]);
+        const liveExpiredIdx = buildExpiredClaimIndex(liveClaims.claims, nowMs, liveMeta);
+        if (!liveExpiredIdx.isEmpty) {
+          if (doc.sourceKind === "daily_note") {
+            const handleExpired = (doc.canonicalHandles ?? []).some(
+              (h) =>
+                /^claim:/iu.test(h) &&
+                liveExpiredIdx.expiredClaimIds.has(h.slice("claim:".length).toLowerCase()),
+            );
+            if (
+              handleExpired ||
+              filterExpiredClaimLinesWithIndex(doc.text, liveExpiredIdx).removedCount > 0
+            ) {
+              return false;
+            }
+          } else if (doc.ref.startsWith("standing:")) {
+            const expRes = filterExpiredClaimLinesWithIndex(doc.text, liveExpiredIdx, {
+              explicitClaimIdOnly: true,
+            });
+            if (expRes.removedCount > 0) {
+              if (!expRes.content.trim()) return false;
+              return { ok: true, refreshedFullContent: expRes.content };
+            }
+          } else if (doc.sourceKind === "memory") {
+            const expRes = filterExpiredClaimLinesWithIndex(doc.text, liveExpiredIdx);
+            if (expRes.removedCount > 0) {
+              if (!expRes.content.trim()) return false;
+              return { ok: true, refreshedFullContent: expRes.content };
+            }
+          }
+        }
+      }
+      return true;
+    },
     doc.originThreadId,
   );
 }

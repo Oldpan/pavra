@@ -389,6 +389,9 @@ export function extractDailyQuoteCandidates(dailyBody: string): readonly string[
   return out;
 }
 
+const DREAM_REFLECTION_PREFIX_RE =
+  /^\((?:fact|event|correction|preference|boundary)\/(?:user|observed)(?:\/(?:active|superseded|expired|forgotten))?\)\s+/u;
+
 export function filterExcludedMemoryLines(
   content: string,
   exclusions: ExclusionLookup,
@@ -410,8 +413,8 @@ export function filterExcludedMemoryLines(
         ? trimmed.replace(/\s*<!--[^>]*-->\s*$/u, "").trim()
         : trimmed;
       const strippedBullet = withoutComment.replace(/^(?:[-*+•]\s+|\d+[.)]\s+)/u, "").trim();
-      const reflectionBody = strippedBullet.startsWith("(")
-        ? strippedBullet.replace(/^\([^)]+\)\s+/u, "").trim()
+      const reflectionBody = DREAM_REFLECTION_PREFIX_RE.test(strippedBullet)
+        ? strippedBullet.replace(DREAM_REFLECTION_PREFIX_RE, "").trim()
         : strippedBullet;
       const isTimestampedDaily = /^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u.test(strippedBullet);
       const dailyBody = isTimestampedDaily
@@ -499,13 +502,42 @@ export function filterExcludedMemoryLines(
   if (directExcluded.size === 0) return { content, removedCount: 0 };
   // Never strip only PEM delimiter lines and leave the secret key body exposed!
   const excludedIndices = expandPemBlockLineIndices(lines, directExcluded);
-  const kept: string[] = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    if (!excludedIndices.has(i)) kept.push(lines[i]!);
+  // Preserve exact original line endings (\r\n / \n / \r), trailing spaces, and final newline
+  // on all retained lines so historical scrubbing and rollback never corrupt formatting.
+  const tokens: Array<{ readonly text: string; readonly eol: string }> = [];
+  let cursor = 0;
+  const len = content.length;
+  while (cursor < len) {
+    let lineEnd = cursor;
+    while (
+      lineEnd < len &&
+      content.charCodeAt(lineEnd) !== 10 &&
+      content.charCodeAt(lineEnd) !== 13
+    ) {
+      lineEnd += 1;
+    }
+    let eol = "";
+    if (lineEnd < len) {
+      if (
+        content.charCodeAt(lineEnd) === 13 &&
+        lineEnd + 1 < len &&
+        content.charCodeAt(lineEnd + 1) === 10
+      ) {
+        eol = "\r\n";
+      } else {
+        eol = content[lineEnd]!;
+      }
+    }
+    tokens.push({ text: content.slice(cursor, lineEnd), eol });
+    cursor = lineEnd + eol.length;
   }
-  const cleaned = kept
-    .join("\n")
-    .replace(/\n{3,}/gu, "\n\n")
-    .trimEnd();
+  const kept: Array<{ readonly text: string; readonly eol: string }> = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (!excludedIndices.has(i)) kept.push(tokens[i]!);
+  }
+  if (kept.length === 0) {
+    return { content: "", removedCount: excludedIndices.size };
+  }
+  const cleaned = kept.map((tok) => tok.text + tok.eol).join("");
   return { content: cleaned, removedCount: excludedIndices.size };
 }

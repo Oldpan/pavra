@@ -2044,7 +2044,6 @@ export async function executeForgetSweep(input: {
           tokens.push({ text: rawContent.slice(cursor, lineEnd), eol });
           cursor = lineEnd + eol.length;
         }
-        const hadTrailingNewline = tokens.length > 0 && tokens[tokens.length - 1]!.eol.length > 0;
         const lines = rawContent.split(/\r\n?|\n/u);
         const expandedIndices = expandPemBlockLineIndices(lines, indicesToRemove);
         const kept: Array<{ readonly text: string; readonly eol: string }> = [];
@@ -2059,10 +2058,7 @@ export async function executeForgetSweep(input: {
         if (kept.length === 0) {
           return { content: "", removedCount };
         }
-        const lastIdx = kept.length - 1;
-        const assembled = kept
-          .map((tok, i) => (i === lastIdx && !hadTrailingNewline ? tok.text : tok.text + tok.eol))
-          .join("");
+        const assembled = kept.map((tok) => tok.text + tok.eol).join("");
         return { content: assembled, removedCount };
       };
 
@@ -2192,6 +2188,10 @@ export async function executeForgetSweep(input: {
               readonly store: ReturnType<typeof feedTasteFile>;
               readonly prev: Awaited<ReturnType<ReturnType<typeof feedTasteFile>["read"]>>;
             }> = [];
+            const writtenFallbackShared: Array<{
+              readonly file: ReturnType<typeof sharedFile>;
+              readonly prev: Awaited<ReturnType<ReturnType<typeof sharedFile>["read"]>>;
+            }> = [];
             try {
               for (const {
                 file,
@@ -2217,6 +2217,7 @@ export async function executeForgetSweep(input: {
                     ...removedIds,
                     ...conv.ignored.filter((id) => !removedIds.includes(id)),
                   ].slice(0, 256);
+                  writtenFallbackConvs.push({ file, prev: conv });
                   await file.write({
                     ...conv,
                     sequence: conv.sequence + 1,
@@ -2226,7 +2227,6 @@ export async function executeForgetSweep(input: {
                     reminders: conv.reminders.filter((id) => !feedIds.has(id)),
                     ignored,
                   });
-                  writtenFallbackConvs.push({ file, prev: conv });
                   const removedItemIds = new Set<string>([...feedIds, ...ideaIds]);
                   if (removedItemIds.size > 0 && tasteStore && taste) {
                     const nextProv = taste.editorialProvenance?.filter(
@@ -2243,6 +2243,7 @@ export async function executeForgetSweep(input: {
                       nextOrder.length !== taste.customOrderIds.length ||
                       nextFb.length !== taste.ideaFeedback.length
                     ) {
+                      writtenFallbackTastes.push({ store: tasteStore, prev: taste });
                       await tasteStore.write({
                         ...taste,
                         sequence: taste.sequence + 1,
@@ -2252,7 +2253,6 @@ export async function executeForgetSweep(input: {
                         ...(nextProv !== undefined ? { editorialProvenance: nextProv } : {}),
                         updatedAt: nowIso,
                       });
-                      writtenFallbackTastes.push({ store: tasteStore, prev: taste });
                     }
                   }
                 }
@@ -2261,6 +2261,7 @@ export async function executeForgetSweep(input: {
                 const kept = commonPrev.shared.filter((row) => !sharedIds.has(row.id));
                 removedSharedSummaries = commonPrev.shared.length - kept.length;
                 if (removedSharedSummaries > 0) {
+                  writtenFallbackShared.push({ file: sharedFileHandle, prev: commonPrev });
                   await sharedFileHandle.write({
                     ...commonPrev,
                     sequence: commonPrev.sequence + 1,
@@ -2270,6 +2271,11 @@ export async function executeForgetSweep(input: {
               }
               memoryMutationsStarted = true;
             } catch (writeErr) {
+              for (let i = writtenFallbackShared.length - 1; i >= 0; i -= 1) {
+                await writtenFallbackShared[i]!.file.write(writtenFallbackShared[i]!.prev).catch(
+                  () => {},
+                );
+              }
               for (let i = writtenFallbackTastes.length - 1; i >= 0; i -= 1) {
                 await writtenFallbackTastes[i]!.store.write(writtenFallbackTastes[i]!.prev).catch(
                   () => {},
@@ -2333,6 +2339,30 @@ export async function executeForgetSweep(input: {
         // Side-only Forget bumps ONLY the side chat's isolated epoch in `side-exclusions.json`
         // so unrelated main Dreaming runs are never cancelled or paused!
         await store.bumpSideExclusionEpochUnlocked(binding.id, storedPlan.threadId);
+      }
+
+      // When main-chat Forget removes content belonging to one or more side chats (notes, feed,
+      // ideas, side daily logs, or side saved results), advance ONLY those affected side chats'
+      // isolated epochs so their open Forget previews invalidate without exposing main counts!
+      if (storedPlan.scope === "main" && selected.length > 0) {
+        const affectedSideThreadIds = new Set<string>();
+        for (const target of selected) {
+          if (target.privateNoteThreadId && target.privateNoteThreadId !== binding.threadId) {
+            affectedSideThreadIds.add(target.privateNoteThreadId);
+          }
+          if (target.homeNoteThreadId && target.homeNoteThreadId !== binding.threadId) {
+            affectedSideThreadIds.add(target.homeNoteThreadId);
+          }
+          if (
+            target.workspaceResultThreadId &&
+            target.workspaceResultThreadId !== binding.threadId
+          ) {
+            affectedSideThreadIds.add(target.workspaceResultThreadId);
+          }
+        }
+        for (const sideTid of affectedSideThreadIds) {
+          await store.bumpSideExclusionEpochUnlocked(binding.id, sideTid);
+        }
       }
 
       // 3b. Physically scrub ALL retained historical MEMORY.md version snapshots & manifest summaries

@@ -470,18 +470,22 @@ export const make = Effect.gen(function* () {
       ...(contentReadOnly ? { contentReadOnly: true } : {}),
       activeVersionId: revision === manifest.currentRevision ? manifest.activeVersionId : null,
       versions: manifest.versions.map((v) => {
-        const safeSummary = redactMemorySecrets(v.summary).text;
+        const safeSummary =
+          redactMemorySecrets(v.summary).text.trim().slice(0, 240) || "Updated MEMORY.md";
         return safeSummary === v.summary ? v : { ...v, summary: safeSummary };
       }),
       claims: projectedClaims,
       conflicts: manifest.pendingConflicts
         .filter((c) => !isConflictExcluded(c, exclusions))
         .map((c) => {
-          const safeCurrent = redactMemorySecrets(c.currentText).text;
-          const safeCandidate = redactMemorySecrets(c.candidateText).text;
+          const safeCurrent = redactMemorySecrets(c.currentText).text.slice(0, PAVRA_MEMORY_CHARS);
+          const safeCandidate = redactMemorySecrets(c.candidateText).text.slice(
+            0,
+            PAVRA_MEMORY_CHARS,
+          );
           const safeMem =
             c.candidateMemoryContent !== undefined
-              ? redactMemorySecrets(c.candidateMemoryContent).text
+              ? redactMemorySecrets(c.candidateMemoryContent).text.slice(0, PAVRA_MEMORY_CHARS)
               : undefined;
           if (
             safeCurrent === c.currentText &&
@@ -503,7 +507,10 @@ export const make = Effect.gen(function* () {
         lastRunSummary: manifest.dreaming.lastRunSummary
           ? {
               ...manifest.dreaming.lastRunSummary,
-              summary: redactMemorySecrets(manifest.dreaming.lastRunSummary.summary).text,
+              summary:
+                redactMemorySecrets(manifest.dreaming.lastRunSummary.summary)
+                  .text.trim()
+                  .slice(0, 240) || "Dreaming run",
             }
           : null,
       },

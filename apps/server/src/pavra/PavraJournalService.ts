@@ -698,8 +698,16 @@ export const make = Effect.gen(function* () {
       readonly store: ReturnType<typeof feedTasteFile>;
       readonly prev: Awaited<ReturnType<ReturnType<typeof feedTasteFile>["read"]>>;
     }> = [];
+    const writtenShared: Array<{
+      readonly file: ReturnType<typeof sharedFile>;
+      readonly prev: Awaited<ReturnType<ReturnType<typeof sharedFile>["read"]>>;
+    }> = [];
     const rollbackJournalWrites = Effect.uninterruptible(
       Effect.gen(function* () {
+        for (let i = writtenShared.length - 1; i >= 0; i -= 1) {
+          const entry = writtenShared[i]!;
+          yield* files(() => entry.file.write(entry.prev)).pipe(Effect.ignore);
+        }
         for (let i = writtenTastes.length - 1; i >= 0; i -= 1) {
           const entry = writtenTastes[i]!;
           yield* files(() => entry.store.write(entry.prev)).pipe(Effect.ignore);
@@ -741,6 +749,9 @@ export const make = Effect.gen(function* () {
             removedDerivedIds.size > 0
               ? pruneBriefing(conv.briefing, { removeItemIds: removedDerivedIds })
               : conv.briefing;
+          // Register compensation BEFORE publishing so post-rename dir.sync failures ALWAYS
+          // restore the already-renamed file on disk!
+          writtenConvs.push({ file: convFile, prev: conv });
           yield* Effect.uninterruptible(
             files(() =>
               convFile.write({
@@ -755,7 +766,6 @@ export const make = Effect.gen(function* () {
               }),
             ),
           );
-          writtenConvs.push({ file: convFile, prev: conv });
           if (removedDerivedIds.size > 0 && tasteStore && curTaste) {
             let nextTaste = curTaste;
             for (const removedId of removedDerivedIds) {
@@ -768,8 +778,8 @@ export const make = Effect.gen(function* () {
             if (droppedIdeas > 0) {
               nextTaste = { ...nextTaste, onboardingSeenRealIdeas: true };
             }
-            yield* Effect.uninterruptible(files(() => tasteStore.write(nextTaste)));
             writtenTastes.push({ store: tasteStore, prev: curTaste });
+            yield* Effect.uninterruptible(files(() => tasteStore.write(nextTaste)));
           }
         }
       }
@@ -781,6 +791,7 @@ export const make = Effect.gen(function* () {
         );
         removedShared = commonToWrite.common.shared.length - kept.length;
         if (removedShared > 0) {
+          writtenShared.push({ file: commonToWrite.file, prev: commonToWrite.common });
           yield* Effect.uninterruptible(
             files(() =>
               commonToWrite.file.write({

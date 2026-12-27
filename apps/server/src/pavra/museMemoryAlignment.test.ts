@@ -9476,6 +9476,210 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
               ),
             ).toBe(true);
           }
+
+          // 6. R19 Backend + R20 UI regressions: parenthesized siblings, strict final-line CRLF,
+          //    240-char secret summary redaction bound, editorial stents/consumer/address precision,
+          //    main-chat Forget bumping affected side epoch, and intervening-commit roll-forward guard
+          {
+            // (a) Parenthesized siblings & unterminated final-line CRLF byte preservation
+            const dir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r19-paren-crlf-" });
+            const home = assistantHome(dir, "personal");
+            const binding = yield* Effect.promise(() => home.initialize());
+            const store = memoryVersionStore(dir);
+            const rawCrlf = "- (Planet) Mercury   \r\n- (水果) 苹果\r\n- Mercury\r\n- 苹果";
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(NodePath.join(home.directory(binding), "MEMORY.md"), rawCrlf, {
+                mode: 0o600,
+              }),
+            );
+            yield* Effect.promise(() => store.reconcileWithDisk(binding, nowIso));
+            const planParen = yield* Effect.promise(() =>
+              buildForgetPlan({
+                stateDir: dir,
+                binding,
+                threadId: binding.threadId,
+                query: "Mercury",
+                nowIso,
+              }),
+            );
+            const exactMercury = planParen.plan.targets.find((t) => t.excerpt === "- Mercury");
+            expect(exactMercury).toBeDefined();
+            yield* Effect.promise(() =>
+              executeForgetSweep({
+                stateDir: dir,
+                binding,
+                storedPlan: planParen,
+                targetIds: [exactMercury!.targetId],
+                nowIso,
+              }),
+            );
+            const planApple = yield* Effect.promise(() =>
+              buildForgetPlan({
+                stateDir: dir,
+                binding,
+                threadId: binding.threadId,
+                query: "苹果",
+                nowIso,
+              }),
+            );
+            const exactApple = planApple.plan.targets.find((t) => t.excerpt === "- 苹果");
+            expect(exactApple).toBeDefined();
+            yield* Effect.promise(() =>
+              executeForgetSweep({
+                stateDir: dir,
+                binding,
+                storedPlan: planApple,
+                targetIds: [exactApple!.targetId],
+                nowIso,
+              }),
+            );
+            // Deleting unterminated final line `- 苹果` preserves `- (水果) 苹果\r\n` terminator!
+            const afterBoth = yield* Effect.promise(() => store.readDiskMemory(binding));
+            expect(afterBoth.content).toBe("- (Planet) Mercury   \r\n- (水果) 苹果\r\n");
+            const exclNow = buildExclusionLookup(
+              yield* Effect.promise(() => store.readExclusions(binding.id)),
+            );
+            const standing = yield* Effect.promise(() =>
+              readStandingIdentityFile({
+                stateDir: dir,
+                binding,
+                fileName: "MEMORY.md",
+                exclusions: exclNow,
+              }),
+            );
+            expect(standing.readOnly).not.toBe(true);
+            // Real Dreaming reflection format IS still excluded!
+            const reflFiltered = filterExcludedMemoryLines("- (fact/user) Mercury\r\n", exclNow);
+            expect(reflFiltered.removedCount).toBe(1);
+            // Historical version scrubbing ALSO preserves exact CRLF + trailing spaces!
+            const manifestHist = yield* Effect.promise(() =>
+              store.readManifestOrDefault(binding.id),
+            );
+            const origVer = yield* Effect.promise(() =>
+              store.readVersion(
+                binding.id,
+                manifestHist.versions[manifestHist.versions.length - 1]!.versionId,
+              ),
+            );
+            expect(origVer?.content).toBe("- (Planet) Mercury   \r\n- (水果) 苹果\r\n");
+
+            // (b) Editorial precision: ZH stents + spacing + EN Plaza blocked; consumer 手机支架 kept
+            expect(sanitizeSavedExcerptForEditorial("王芳装了个支架")).toBeNull();
+            expect(sanitizeSavedExcerptForEditorial("王芳做了个支架")).toBeNull();
+            expect(sanitizeSavedExcerptForEditorial("王芳放了枚支架")).toBeNull();
+            expect(sanitizeSavedExcerptForEditorial("王芳上周植入了药物洗脱支架")).toBeNull();
+            expect(sanitizeSavedExcerptForEditorial("王芳刚植入了一枚药物支架")).toBeNull();
+            expect(sanitizeSavedExcerptForEditorial("王芳上周装了 2 个支架")).toBeNull();
+            expect(sanitizeSavedExcerptForEditorial("Alice moved to 123 Maple Plaza")).toBeNull();
+            expect(sanitizeSavedExcerptForEditorial("装了手机支架")).toBe("装了手机支架");
+            expect(sanitizeSavedExcerptForEditorial("装了 2 个手机支架")).toBe("装了 2 个手机支架");
+            const legacyConsumer = buildFeedGuidanceBlock({
+              briefing: {
+                focus: "",
+                read: [],
+                feedback: [],
+                updatedAt: nowIso,
+                signals: [
+                  {
+                    itemId: "sig-phone-stand",
+                    kind: "irrelevant",
+                    sourceKind: "message",
+                    reason: "conversation",
+                    terms: ["装了", "了手", "手机", "机支", "支架"],
+                    updatedAt: nowIso,
+                  },
+                ],
+              },
+            });
+            expect(legacyConsumer).not.toBeNull();
+            expect(legacyConsumer!).toContain("手机");
+
+            // (c) 240-char legacy summary expanding after secret redaction stays <= 240 chars
+            const dSum = yield* Effect.promise(() => store.readDiskMemory(binding));
+            const long240Summary = `${"x".repeat(228)}password=abc`;
+            expect(long240Summary.length).toBe(240);
+            const cSum = yield* Effect.promise(() =>
+              store.commitMemoryWrite({
+                binding,
+                baseRevision: dSum.revision,
+                content: "- Keep summary check\n",
+                actor: "user",
+                summary: long240Summary,
+                nowIso,
+              }),
+            );
+            expect(cSum.conflict).toBe(false);
+            expect(cSum.manifest.versions[0]!.summary.length).toBeLessThanOrEqual(240);
+            expect(cSum.manifest.versions[0]!.summary).not.toContain("password=abc");
+
+            // (d) Main-chat Forget targeting Side A note bumps ONLY Side A epoch (0 -> 1)
+            const sideA = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}${NodeCrypto.randomUUID()}`);
+            const sideB = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}${NodeCrypto.randomUUID()}`);
+            const wsStore = assistantWorkspaceStore(dir);
+            const ws0 = yield* Effect.promise(() => wsStore.read(binding));
+            yield* Effect.promise(() =>
+              wsStore.write(binding, {
+                ...ws0,
+                chats: [
+                  {
+                    threadId: sideA,
+                    title: "Side A",
+                    spaceId: null,
+                    archived: false,
+                    updatedAt: nowIso,
+                  },
+                  {
+                    threadId: sideB,
+                    title: "Side B",
+                    spaceId: null,
+                    archived: false,
+                    updatedAt: nowIso,
+                  },
+                ],
+              }),
+            );
+            const convA = conversationFile(dir, binding, sideA);
+            const convABase = yield* Effect.promise(() => convA.read());
+            yield* Effect.promise(() =>
+              convA.write({
+                ...convABase,
+                sequence: 1,
+                notes: [
+                  {
+                    id: sha256Hex("main-forget-side-a-note"),
+                    summary: "Main-targeted SideA note secret",
+                    source: { kind: "message", threadId: sideA, messageId: MessageId.make("ms1") },
+                    updatedAt: nowIso,
+                  },
+                ],
+              }),
+            );
+            const mainPlan = yield* Effect.promise(() =>
+              buildForgetPlan({
+                stateDir: dir,
+                binding,
+                threadId: binding.threadId,
+                query: "Main-targeted SideA note secret",
+                nowIso,
+              }),
+            );
+            expect(mainPlan.plan.targets.length).toBeGreaterThanOrEqual(1);
+            yield* Effect.promise(() =>
+              executeForgetSweep({
+                stateDir: dir,
+                binding,
+                storedPlan: mainPlan,
+                targetIds: mainPlan.plan.targets.map((t) => t.targetId),
+                nowIso,
+              }),
+            );
+            expect(
+              yield* Effect.promise(() => store.readSideExclusionIndicator(binding.id, sideA)),
+            ).toBe(1);
+            expect(
+              yield* Effect.promise(() => store.readSideExclusionIndicator(binding.id, sideB)),
+            ).toBe(0);
+          }
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

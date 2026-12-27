@@ -11,8 +11,9 @@ import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
+import * as Option from "effect/Option";
 import { useGT, useMessages } from "gt-react-native";
-import { useContext, useEffect, useEffectEvent, useRef, useState } from "react";
+import { useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
@@ -23,6 +24,7 @@ import { Sheet } from "../../components/ui/Sheet";
 import { SheetScrollView } from "../../components/ui/SheetScrollView";
 import { environmentPresentations } from "../../state/presentation";
 import { projectEnvironment } from "../../state/projects";
+import { environmentSession } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
@@ -33,6 +35,9 @@ const MEMORY_FILENAME = "MEMORY.md" as const;
 interface IdentityEditorState {
   readonly file: PavraIdentityFileDetail;
   readonly draft: string;
+  readonly initialContent: string;
+  readonly bindingId: string | null;
+  readonly exclusionCount: number | null;
   readonly conflict: boolean;
 }
 
@@ -63,8 +68,34 @@ export function AssistantIdentityFilesPanel({
   const allowed = useAtomValue(
     projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
   );
+  const transportProgress = useAtomValue(
+    environmentSession.transportSessionAtom(session.threadRef.environmentId),
+  );
+  const transportDisconnected =
+    transportProgress._tag === "Failure" ||
+    (transportProgress._tag === "Success" && Option.isNone(transportProgress.value));
+  const memoryProgress = useAtomValue(projectEnvironment.pavraMemoryAtom(session.threadRef));
+  const liveMemorySnapshot =
+    memoryProgress._tag === "Success" &&
+    memoryProgress.value !== null &&
+    memoryProgress.value.threadId === session.threadRef.threadId
+      ? memoryProgress.value
+      : null;
+  const [seenLiveMemorySnapshot, setSeenLiveMemorySnapshot] = useState(liveMemorySnapshot !== null);
+  if (liveMemorySnapshot !== null && !seenLiveMemorySnapshot) {
+    setSeenLiveMemorySnapshot(true);
+  }
+  const memoryLostAfterConnect =
+    seenLiveMemorySnapshot &&
+    (memoryProgress._tag === "Failure" ||
+      (memoryProgress._tag === "Success" && memoryProgress.value === null));
   const canInspectIdentityFiles =
-    isMainChat && allowed && session.museSupported === true && session.memorySupported === true;
+    isMainChat &&
+    allowed &&
+    !transportDisconnected &&
+    !memoryLostAfterConnect &&
+    session.museSupported === true &&
+    session.memorySupported === true;
 
   const runCommand = useAtomCommand(projectEnvironment.pavraMemoryCommand, {
     reportFailure: false,
@@ -85,13 +116,41 @@ export function AssistantIdentityFilesPanel({
       setEditing(null);
     }
   }
+  if (editing !== null && liveMemorySnapshot !== null) {
+    if (editing.bindingId !== null && liveMemorySnapshot.bindingId !== editing.bindingId) {
+      setEditing(null);
+    } else if (
+      editing.file.fileName === MEMORY_FILENAME &&
+      editing.exclusionCount !== null &&
+      liveMemorySnapshot.exclusionCount !== editing.exclusionCount
+    ) {
+      if (editing.draft === editing.initialContent) {
+        setEditing(null);
+      } else {
+        setEditing({
+          ...editing,
+          exclusionCount: liveMemorySnapshot.exclusionCount,
+          conflict: true,
+          file: {
+            ...editing.file,
+            content: liveMemorySnapshot.content,
+            revision: liveMemorySnapshot.revision,
+            ...(liveMemorySnapshot.contentTruncated ? { truncated: true } : {}),
+            ...(liveMemorySnapshot.contentReadOnly || liveMemorySnapshot.contentTruncated
+              ? { readOnly: true }
+              : {}),
+          },
+        });
+      }
+    }
+  }
   const inspectScopeKey = canInspectIdentityFiles
-    ? `${session.threadRef.environmentId}:${session.threadRef.threadId}`
+    ? `${session.threadRef.environmentId}:${session.threadRef.threadId}:${liveMemorySnapshot?.bindingId ?? ""}`
     : null;
   const capabilityGenRef = useRef(0);
   const liveInspectScopeRef = useRef<string | null>(inspectScopeKey);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Track live capability state and invalidate in-flight reads/writes on capability loss or thread change.
-  useEffect(() => {
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronously mirror live capability/connection state before late RPC microtasks settle.
+  useLayoutEffect(() => {
     liveInspectScopeRef.current = inspectScopeKey;
     capabilityGenRef.current += 1;
     return () => {
@@ -106,6 +165,15 @@ export function AssistantIdentityFilesPanel({
       !registry.get(
         projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
       )
+    ) {
+      return false;
+    }
+    const liveTransport = registry.get(
+      environmentSession.transportSessionAtom(session.threadRef.environmentId),
+    );
+    if (
+      liveTransport._tag === "Failure" ||
+      (liveTransport._tag === "Success" && Option.isNone(liveTransport.value))
     ) {
       return false;
     }
@@ -177,6 +245,9 @@ export function AssistantIdentityFilesPanel({
       setEditing({
         file: outcome.value.file,
         draft: outcome.value.file.content,
+        initialContent: outcome.value.file.content,
+        bindingId: liveMemorySnapshot?.bindingId ?? null,
+        exclusionCount: liveMemorySnapshot?.exclusionCount ?? null,
         conflict: false,
       });
     } else {
@@ -472,6 +543,10 @@ export function AssistantIdentityFilesPanel({
                       setEditing({
                         file: editing.file,
                         draft: editing.file.content,
+                        initialContent: editing.file.content,
+                        bindingId: liveMemorySnapshot?.bindingId ?? editing.bindingId,
+                        exclusionCount:
+                          liveMemorySnapshot?.exclusionCount ?? editing.exclusionCount,
                         conflict: false,
                       })
                     }
@@ -500,6 +575,9 @@ export function AssistantIdentityFilesPanel({
                     setEditing({
                       file: editing.file,
                       draft: editing.file.content,
+                      initialContent: editing.file.content,
+                      bindingId: liveMemorySnapshot?.bindingId ?? editing.bindingId,
+                      exclusionCount: liveMemorySnapshot?.exclusionCount ?? editing.exclusionCount,
                       conflict: false,
                     })
                   }

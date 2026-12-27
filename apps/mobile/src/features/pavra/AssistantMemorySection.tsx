@@ -145,6 +145,7 @@ function AuthorizedMobileMemorySection({
 
   const [forgetQuery, setForgetQuery] = useState("");
   const [forgetPlan, setForgetPlan] = useState<PavraMemoryForgetPlan | null>(null);
+  const [forgetPlanBindingId, setForgetPlanBindingId] = useState<string | null>(null);
   const [forgetPlanExclusionCount, setForgetPlanExclusionCount] = useState<number | null>(null);
   const [selectedForgetIds, setSelectedForgetIds] = useState<readonly string[]>([]);
   const [forgetReceipt, setForgetReceipt] = useState<PavraMemoryForgetReceipt | null>(null);
@@ -153,12 +154,14 @@ function AuthorizedMobileMemorySection({
   const [explainedPredecessors, setExplainedPredecessors] = useState<readonly PavraMemoryClaim[]>(
     [],
   );
+  const [explainedBindingId, setExplainedBindingId] = useState<string | null>(null);
   const [explainedExclusionCount, setExplainedExclusionCount] = useState<number | null>(null);
   const [explainedSourceRef, setExplainedSourceRef] = useState<{
     readonly sourcePath?: string;
     readonly sourceLine?: number;
   } | null>(null);
   const [versionPreview, setVersionPreview] = useState<PavraMemoryVersionDetail | null>(null);
+  const [versionPreviewBindingId, setVersionPreviewBindingId] = useState<string | null>(null);
   const [versionPreviewExclusionCount, setVersionPreviewExclusionCount] = useState<number | null>(
     null,
   );
@@ -166,11 +169,15 @@ function AuthorizedMobileMemorySection({
     readonly versionId: string;
     readonly versionRevision: string;
     readonly baseRevision: string;
+    readonly bindingId: string;
     readonly exclusionCount: number;
   } | null>(null);
   const [editingIndex, setEditingIndex] = useState<{
     readonly baseRevision: string;
     readonly draft: string;
+    readonly initialContent: string;
+    readonly bindingId: string;
+    readonly exclusionCount: number;
     readonly conflict?: boolean;
     readonly latestRevision?: string;
     readonly latestContent?: string;
@@ -224,10 +231,12 @@ function AuthorizedMobileMemorySection({
   const forgetPlanValid =
     forgetPlan !== null &&
     snapshot !== null &&
+    (forgetPlanBindingId === null || snapshot.bindingId === forgetPlanBindingId) &&
     (forgetPlanExclusionCount === null || snapshot.exclusionCount === forgetPlanExclusionCount);
   const rollbackTargetValid =
     rollbackTarget !== null &&
     snapshot !== null &&
+    snapshot.bindingId === rollbackTarget.bindingId &&
     snapshot.contentTruncated !== true &&
     snapshot.contentReadOnly !== true &&
     snapshot.revision === rollbackTarget.baseRevision &&
@@ -239,6 +248,7 @@ function AuthorizedMobileMemorySection({
   const liveSnapshotClaim =
     explainedClaim !== null &&
     snapshot !== null &&
+    (explainedBindingId === null || snapshot.bindingId === explainedBindingId) &&
     (explainedExclusionCount === null || snapshot.exclusionCount === explainedExclusionCount)
       ? (snapshot.claims.find((c) => c.claimId === explainedClaim.claimId) ?? null)
       : null;
@@ -269,37 +279,61 @@ function AuthorizedMobileMemorySection({
   const versionPreviewValid =
     versionPreview !== null &&
     snapshot !== null &&
+    (versionPreviewBindingId === null || snapshot.bindingId === versionPreviewBindingId) &&
     (versionPreviewExclusionCount === null ||
       snapshot.exclusionCount === versionPreviewExclusionCount) &&
     snapshot.versions.some(
       (v) => v.versionId === versionPreview.versionId && v.revision === versionPreview.revision,
     );
 
-  // Permanently dismiss invalidated private overlays & disconnected editors so they never remain
-  // visible after disconnect or spontaneously reopen when late RPC responses arrive.
+  // Permanently dismiss invalidated private overlays & disconnected/stale-privacy editors so they
+  // never remain visible after disconnect/binding change or display forgotten text when untouched.
   let dismissedPrivateOverlay = false;
   if (explainedClaim !== null && liveExplainedClaim === null) {
     setExplainedClaim(null);
     setExplainedPredecessors([]);
     setExplainedSourceRef(null);
+    setExplainedBindingId(null);
     setExplainedExclusionCount(null);
     dismissedPrivateOverlay = true;
   }
   if (versionPreview !== null && !versionPreviewValid) {
     setVersionPreview(null);
+    setVersionPreviewBindingId(null);
     setVersionPreviewExclusionCount(null);
     dismissedPrivateOverlay = true;
   }
   if (forgetPlan !== null && !forgetPlanValid) {
     setForgetPlan(null);
+    setForgetPlanBindingId(null);
     setForgetPlanExclusionCount(null);
     dismissedPrivateOverlay = true;
   }
-  if (editingIndex !== null && snapshot === null) {
-    setEditingIndex(null);
-    dismissedPrivateOverlay = true;
+  if (editingIndex !== null) {
+    if (snapshot === null || snapshot.bindingId !== editingIndex.bindingId) {
+      setEditingIndex(null);
+      dismissedPrivateOverlay = true;
+    } else if (snapshot.exclusionCount !== editingIndex.exclusionCount) {
+      if (editingIndex.draft === editingIndex.initialContent) {
+        setEditingIndex(null);
+        dismissedPrivateOverlay = true;
+      } else {
+        setEditingIndex({
+          ...editingIndex,
+          exclusionCount: snapshot.exclusionCount,
+          conflict: true,
+          latestRevision: snapshot.revision,
+          latestContent: snapshot.content,
+          ...(snapshot.contentTruncated ? { truncated: true } : {}),
+          ...(snapshot.contentReadOnly || snapshot.contentTruncated ? { readOnly: true } : {}),
+        });
+      }
+    }
   }
-  if (rollbackTarget !== null && snapshot === null) {
+  if (
+    rollbackTarget !== null &&
+    (snapshot === null || snapshot.bindingId !== rollbackTarget.bindingId)
+  ) {
     setRollbackTarget(null);
     dismissedPrivateOverlay = true;
   }
@@ -412,6 +446,7 @@ function AuthorizedMobileMemorySection({
     setExplainedClaim(null);
     setExplainedPredecessors([]);
     setExplainedSourceRef(null);
+    setExplainedBindingId(null);
     setExplainedExclusionCount(null);
   };
 
@@ -420,9 +455,11 @@ function AuthorizedMobileMemorySection({
     const reqOverlayEpoch = overlayEpochRef.current;
     const gen = ++explainReqGenRef.current;
     const reqThreadId = session.threadRef.threadId;
+    const capturedBindingId = snapshot.bindingId;
     const capturedExclusionCount = snapshot.exclusionCount;
     setExplainedClaim(claim);
     setExplainedPredecessors([]);
+    setExplainedBindingId(capturedBindingId);
     setExplainedExclusionCount(capturedExclusionCount);
     setExplainedSourceRef(
       claim.sourcePath
@@ -447,6 +484,7 @@ function AuthorizedMobileMemorySection({
       explainReqGenRef.current !== gen ||
       live === null ||
       live.threadId !== reqThreadId ||
+      live.bindingId !== capturedBindingId ||
       live.exclusionCount !== capturedExclusionCount
     ) {
       return;
@@ -510,6 +548,7 @@ function AuthorizedMobileMemorySection({
   const closeForgetPlan = () => {
     forgetPlanReqGenRef.current += 1;
     setForgetPlan(null);
+    setForgetPlanBindingId(null);
     setForgetPlanExclusionCount(null);
   };
 
@@ -518,6 +557,7 @@ function AuthorizedMobileMemorySection({
     const reqOverlayEpoch = overlayEpochRef.current;
     const reqGen = ++forgetPlanReqGenRef.current;
     const reqThreadId = session.threadRef.threadId;
+    const capturedBindingId = snapshot.bindingId;
     const capturedExclusionCount = snapshot.exclusionCount;
     const res = await send({
       action: "planForget",
@@ -531,6 +571,7 @@ function AuthorizedMobileMemorySection({
       forgetPlanReqGenRef.current !== reqGen ||
       live === null ||
       live.threadId !== reqThreadId ||
+      live.bindingId !== capturedBindingId ||
       live.exclusionCount !== capturedExclusionCount
     ) {
       return;
@@ -538,6 +579,7 @@ function AuthorizedMobileMemorySection({
     if (res?.kind === "forgetPlan") {
       setForgetReceipt(null);
       setForgetPlan(res.plan);
+      setForgetPlanBindingId(capturedBindingId);
       setForgetPlanExclusionCount(capturedExclusionCount);
       setSelectedForgetIds(res.plan.targets.map((t) => t.targetId));
     }
@@ -554,6 +596,7 @@ function AuthorizedMobileMemorySection({
     if (res?.kind === "forgetReceipt") {
       forgetPlanReqGenRef.current += 1;
       setForgetPlan(null);
+      setForgetPlanBindingId(null);
       setForgetPlanExclusionCount(null);
       setForgetReceipt(res.receipt);
       setForgetQuery("");
@@ -563,6 +606,7 @@ function AuthorizedMobileMemorySection({
   const closeVersionPreview = () => {
     versionPreviewReqGenRef.current += 1;
     setVersionPreview(null);
+    setVersionPreviewBindingId(null);
     setVersionPreviewExclusionCount(null);
   };
 
@@ -571,6 +615,7 @@ function AuthorizedMobileMemorySection({
     const reqOverlayEpoch = overlayEpochRef.current;
     const reqGen = ++versionPreviewReqGenRef.current;
     const reqThreadId = session.threadRef.threadId;
+    const capturedBindingId = snapshot.bindingId;
     const capturedExclusionCount = snapshot.exclusionCount;
     const res = await send({
       action: "readVersion",
@@ -583,6 +628,7 @@ function AuthorizedMobileMemorySection({
       versionPreviewReqGenRef.current !== reqGen ||
       live === null ||
       live.threadId !== reqThreadId ||
+      live.bindingId !== capturedBindingId ||
       live.exclusionCount !== capturedExclusionCount
     ) {
       return;
@@ -594,6 +640,7 @@ function AuthorizedMobileMemorySection({
       )
     ) {
       setVersionPreview(res.version);
+      setVersionPreviewBindingId(capturedBindingId);
       setVersionPreviewExclusionCount(capturedExclusionCount);
     }
   };
@@ -606,6 +653,7 @@ function AuthorizedMobileMemorySection({
       versionId,
       versionRevision,
       baseRevision: snapshot.revision,
+      bindingId: snapshot.bindingId,
       exclusionCount: snapshot.exclusionCount,
     });
   };
@@ -1041,6 +1089,9 @@ function AuthorizedMobileMemorySection({
                           setEditingIndex({
                             baseRevision: snapshot.revision,
                             draft: snapshot.content,
+                            initialContent: snapshot.content,
+                            bindingId: snapshot.bindingId,
+                            exclusionCount: snapshot.exclusionCount,
                             conflict: false,
                             ...(snapshot.contentTruncated ? { truncated: true } : {}),
                             ...(snapshot.contentReadOnly || snapshot.contentTruncated
@@ -1509,6 +1560,9 @@ function AuthorizedMobileMemorySection({
                         setEditingIndex({
                           baseRevision: latestRev,
                           draft: latestText,
+                          initialContent: latestText,
+                          bindingId: snapshot?.bindingId ?? editingIndex.bindingId,
+                          exclusionCount: snapshot?.exclusionCount ?? editingIndex.exclusionCount,
                           conflict: false,
                           ...(latestTruncated ? { truncated: true } : {}),
                           ...(latestReadOnly ? { readOnly: true } : {}),
@@ -1553,6 +1607,9 @@ function AuthorizedMobileMemorySection({
                       setEditingIndex({
                         baseRevision: latestRev,
                         draft: latestText,
+                        initialContent: latestText,
+                        bindingId: snapshot?.bindingId ?? editingIndex.bindingId,
+                        exclusionCount: snapshot?.exclusionCount ?? editingIndex.exclusionCount,
                         conflict: false,
                         ...(latestTruncated ? { truncated: true } : {}),
                         ...(latestReadOnly ? { readOnly: true } : {}),

@@ -3642,115 +3642,246 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
         await expect.element(page.getByText("Suggested idea")).not.toBeInTheDocument();
       }
 
-      let resolvePlanForget!: (val: PavraMemoryCommandResult) => void;
-      let resolveReadVersion!: (val: PavraMemoryCommandResult) => void;
-      let resolveExplainClaim!: (val: PavraMemoryCommandResult) => void;
-      const { registry, pushMemory, setTransportConnected } = createHarness({
-        initialMemory: lateSnap,
-        liveMemory: true,
-        memoryHandler: async (input) => {
-          if (input.action === "planForget") {
-            return await new Promise<PavraMemoryCommandResult>((resolve) => {
-              resolvePlanForget = resolve;
-            });
-          }
-          if (input.action === "readVersion") {
-            return await new Promise<PavraMemoryCommandResult>((resolve) => {
-              resolveReadVersion = resolve;
-            });
-          }
-          if (input.action === "explainClaim") {
-            return await new Promise<PavraMemoryCommandResult>((resolve) => {
-              resolveExplainClaim = resolve;
-            });
-          }
-          return { kind: "state", snapshot: lateSnap };
-        },
-      });
-      await using _lateScreen = await render(
-        <RegistryContext value={registry}>
-          <ToastProvider>
-            <AssistantMemoryPanel
-              session={makeSession()}
-              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
-              initialExpanded
-            />
-          </ToastProvider>
-        </RegistryContext>,
-      );
+      {
+        let resolvePlanForget!: (val: PavraMemoryCommandResult) => void;
+        let resolveReadVersion!: (val: PavraMemoryCommandResult) => void;
+        let resolveExplainClaim!: (val: PavraMemoryCommandResult) => void;
+        const { registry, pushMemory, setTransportConnected } = createHarness({
+          initialMemory: lateSnap,
+          liveMemory: true,
+          memoryHandler: async (input) => {
+            if (input.action === "planForget") {
+              return await new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolvePlanForget = resolve;
+              });
+            }
+            if (input.action === "readVersion") {
+              return await new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolveReadVersion = resolve;
+              });
+            }
+            if (input.action === "explainClaim") {
+              return await new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolveExplainClaim = resolve;
+              });
+            }
+            return { kind: "state", snapshot: lateSnap };
+          },
+        });
+        await using _lateScreen = await render(
+          <RegistryContext value={registry}>
+            <ToastProvider>
+              <AssistantMemoryPanel
+                session={makeSession()}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                initialExpanded
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
 
-      // 1. Raw MEMORY.md editor closes immediately on disconnect
-      await page.getByRole("button", { name: /Advanced/i }).click();
-      await page.getByRole("button", { name: "Edit memory notes" }).click();
-      await expect.element(page.getByRole("dialog")).toBeVisible();
-      setTransportConnected(false);
-      await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
-      setTransportConnected(true);
-      pushMemory(lateSnap);
+        // 1. Raw MEMORY.md editor closes immediately on disconnect
+        await page.getByRole("button", { name: /Advanced/i }).click();
+        await page.getByRole("button", { name: "Edit memory notes" }).click();
+        await expect.element(page.getByRole("dialog")).toBeVisible();
+        setTransportConnected(false);
+        await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+        setTransportConnected(true);
+        pushMemory(lateSnap);
 
-      // 2. Delayed planForget resolving after disconnect -> fresh reconnect MUST NOT reopen Forget dialog
-      await page.getByRole("button", { name: "Forget" }).first().click();
-      setTransportConnected(false);
-      setTransportConnected(true);
-      pushMemory(lateSnap);
-      resolvePlanForget({
-        kind: "forgetPlan",
-        plan: {
-          planId: "00000000-0000-4000-8000-0000000000f9",
-          createdAt: ISO,
-          expiresAt: ISO,
-          targets: [
-            {
-              targetId: "t-late",
-              locationKind: "private_note",
-              label: "Feed brief",
-              excerpt: "Stale late forget target",
-              contentHash: "e".repeat(64),
-            },
-          ],
-        },
-      });
-      await expect.element(page.getByRole("button", { name: "Forget" }).first()).toBeEnabled();
-      await expect.element(page.getByText("Stale late forget target")).not.toBeInTheDocument();
+        // 2. Delayed planForget resolving after disconnect -> fresh reconnect MUST NOT reopen Forget dialog
+        await page.getByRole("button", { name: "Forget" }).first().click();
+        setTransportConnected(false);
+        setTransportConnected(true);
+        pushMemory(lateSnap);
+        resolvePlanForget({
+          kind: "forgetPlan",
+          plan: {
+            planId: "00000000-0000-4000-8000-0000000000f9",
+            createdAt: ISO,
+            expiresAt: ISO,
+            targets: [
+              {
+                targetId: "t-late",
+                locationKind: "private_note",
+                label: "Feed brief",
+                excerpt: "Stale late forget target",
+                contentHash: "e".repeat(64),
+              },
+            ],
+          },
+        });
+        await expect.element(page.getByRole("button", { name: "Forget" }).first()).toBeEnabled();
+        await expect.element(page.getByText("Stale late forget target")).not.toBeInTheDocument();
 
-      // 3. Delayed readVersion resolving after disconnect -> fresh reconnect MUST NOT reopen Version Preview
-      await page.getByRole("button", { name: /Version history/i }).click();
-      await page.getByRole("button", { name: "Preview" }).last().click();
-      setTransportConnected(false);
-      setTransportConnected(true);
-      pushMemory(lateSnap);
-      resolveReadVersion({
-        kind: "version",
-        version: {
-          versionId: "v-old",
-          revision: revOld,
-          createdAt: ISO,
-          actor: "user",
-          summary: "Old version",
-          lineCount: 1,
-          charCount: 22,
-          content: "- Stale late version content",
-        },
-      });
-      await expect.element(page.getByRole("button", { name: "Preview" }).last()).toBeEnabled();
-      await expect.element(page.getByText("- Stale late version content")).not.toBeInTheDocument();
+        // 3. Delayed readVersion resolving after disconnect -> fresh reconnect MUST NOT reopen Version Preview
+        await page.getByRole("button", { name: /Version history/i }).click();
+        await page.getByRole("button", { name: "Preview" }).last().click();
+        setTransportConnected(false);
+        setTransportConnected(true);
+        pushMemory(lateSnap);
+        resolveReadVersion({
+          kind: "version",
+          version: {
+            versionId: "v-old",
+            revision: revOld,
+            createdAt: ISO,
+            actor: "user",
+            summary: "Old version",
+            lineCount: 1,
+            charCount: 22,
+            content: "- Stale late version content",
+          },
+        });
+        await expect.element(page.getByRole("button", { name: "Preview" }).last()).toBeEnabled();
+        await expect
+          .element(page.getByText("- Stale late version content"))
+          .not.toBeInTheDocument();
 
-      // 4. Delayed explainClaim resolving after disconnect -> fresh reconnect MUST NOT reopen Explain dialog
-      await page.getByRole("button", { name: "Why remembered" }).click();
-      setTransportConnected(false);
-      setTransportConnected(true);
-      pushMemory(lateSnap);
-      resolveExplainClaim({
-        kind: "claimDetail",
-        claim: { ...claimLate, quote: "Stale late explain quote" },
-        relatedConflicts: [],
-        predecessorChain: [],
-        supersededByClaimIds: [],
-      });
-      await vi.waitFor(() => {
-        expect(document.body.textContent ?? "").not.toContain("Stale late explain quote");
-      });
-      await expect.element(page.getByText("Stale late explain quote")).not.toBeInTheDocument();
+        // 4. Delayed explainClaim resolving after disconnect -> fresh reconnect MUST NOT reopen Explain dialog
+        await page.getByRole("button", { name: "Why remembered" }).click();
+        setTransportConnected(false);
+        setTransportConnected(true);
+        pushMemory(lateSnap);
+        resolveExplainClaim({
+          kind: "claimDetail",
+          claim: { ...claimLate, quote: "Stale late explain quote" },
+          relatedConflicts: [],
+          predecessorChain: [],
+          supersededByClaimIds: [],
+        });
+        await vi.waitFor(() => {
+          expect(document.body.textContent ?? "").not.toContain("Stale late explain quote");
+        });
+        await expect.element(page.getByText("Stale late explain quote")).not.toBeInTheDocument();
+      }
+
+      // 5. Round 20 UI P2-3: Open Forget preview dismisses on same-thread binding replacement even
+      //    when exclusionCount is unchanged, and untouched raw editor closes when Forget bumps exclusionCount
+      {
+        const { registry: r20Reg, pushMemory: pushR20 } = createHarness({
+          initialMemory: lateSnap,
+          liveMemory: true,
+          memoryHandler: (input) => {
+            if (input.action === "planForget") {
+              return {
+                kind: "forgetPlan",
+                plan: {
+                  planId: "00000000-0000-4000-8000-0000000000fa",
+                  createdAt: ISO,
+                  expiresAt: ISO,
+                  targets: [
+                    {
+                      targetId: "t-r20-1",
+                      locationKind: "memory_line",
+                      label: "MEMORY.md:1",
+                      excerpt: "Binding-bound forget preview item",
+                      contentHash: "a".repeat(64),
+                    },
+                  ],
+                },
+              };
+            }
+            return { kind: "state", snapshot: lateSnap };
+          },
+        });
+        await using _r20Screen = await render(
+          <RegistryContext value={r20Reg}>
+            <ToastProvider>
+              <AssistantMemoryPanel
+                session={makeSession()}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                initialExpanded
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        // Same-thread binding replacement with unchanged exclusionCount (0 -> 0) dismisses Forget preview!
+        await page.getByRole("button", { name: "Forget" }).first().click();
+        await expect.element(page.getByText("Binding-bound forget preview item")).toBeVisible();
+        const replacedBindingSnap: PavraMemorySnapshot = {
+          ...lateSnap,
+          bindingId: "99999999-9999-4999-8999-999999999999",
+          exclusionCount: 0,
+        };
+        pushR20(replacedBindingSnap);
+        await expect
+          .element(page.getByText("Binding-bound forget preview item"))
+          .not.toBeInTheDocument();
+
+        // Untouched raw MEMORY.md editor closes immediately when remote Forget bumps exclusionCount!
+        await page.getByRole("button", { name: /Advanced/i }).click();
+        await page.getByRole("button", { name: "Edit memory notes" }).click();
+        await expect.element(page.getByRole("dialog")).toBeVisible();
+        pushR20({
+          ...replacedBindingSnap,
+          revision: "e".repeat(64),
+          content: "",
+          exclusionCount: 1,
+        });
+        await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+      }
+
+      // 6. Round 20 UI P2-1: Identity -> MEMORY.md editor closes immediately when transport disconnects
+      {
+        const { registry: idReg, setTransportConnected: setIdConnected } = createHarness({
+          initialMemory: lateSnap,
+          liveMemory: true,
+          memoryHandler: (input) => {
+            if (input.action === "listIdentityFiles") {
+              return {
+                kind: "identityFiles",
+                files: [
+                  {
+                    fileName: "MEMORY.md",
+                    exists: true,
+                    lineCount: 1,
+                    charCount: 18,
+                    updatedAt: ISO,
+                  },
+                ],
+              };
+            }
+            if (input.action === "readIdentityFile") {
+              return {
+                kind: "identityFile",
+                file: {
+                  fileName: "MEMORY.md",
+                  exists: true,
+                  content: "- Private identity memory line",
+                  revision: revCur,
+                  lineCount: 1,
+                  charCount: 30,
+                  updatedAt: ISO,
+                },
+              };
+            }
+            return { kind: "state", snapshot: lateSnap };
+          },
+        });
+        await using _idScreen = await render(
+          <RegistryContext value={idReg}>
+            <ToastProvider>
+              <AssistantIdentityView
+                session={makeSession({ museSupported: true, memorySupported: true })}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                displayName="Pavra"
+                sideChatTitle={null}
+                identityLabel="Identity"
+                onEditIdentity={() => {}}
+                onCloseDialog={() => {}}
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await page.getByRole("button", { name: /MEMORY/ }).click();
+        await expect.element(page.getByRole("textbox", { name: "MEMORY.md" })).toBeVisible();
+        setIdConnected(false);
+        await expect
+          .element(page.getByRole("textbox", { name: "MEMORY.md" }))
+          .not.toBeInTheDocument();
+        setIdConnected(true);
+      }
     }
   });
 });

@@ -81,6 +81,7 @@ import {
   withRoomWorkerDeliveryReceipt,
 } from "./taskFencingStore.ts";
 import { buildHubEventKey, taskHubStore } from "./taskHubStore.ts";
+import { taskHandoffStore } from "./taskHandoffStore.ts";
 import {
   PAVRA_TASK_DELIVERY_CHUNK_BYTES,
   type DirectWorkerRecord,
@@ -250,7 +251,9 @@ interface HarnessOptions {
     readonly threadId: ThreadId;
     readonly messageId: MessageId;
     readonly text: string;
-  }) => Effect.Effect<void>;
+  }) => Effect.Effect<void, OrchestrationDispatchCommandError>;
+  readonly onResolvePersonalConversation?: (threadId: ThreadId) => Effect.Effect<void>;
+  readonly onActiveSideChats?: () => Effect.Effect<void>;
   readonly onGetProject?: (projectId: ProjectId) => Effect.Effect<void>;
   readonly onGetThreadProjection?: (
     threadId: ThreadId,
@@ -348,6 +351,7 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
     ThreadId,
     {
       readonly projectId: ProjectId;
+      title: string;
       archived: boolean;
       deleted: boolean;
     }
@@ -365,7 +369,12 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
 
   const testBindings: Pick<
     PavraAssistant["Service"],
-    "network" | "features" | "retiredTaskOrigins" | "resolve" | "resolvePersonalConversation"
+    | "network"
+    | "features"
+    | "retiredTaskOrigins"
+    | "resolve"
+    | "resolvePersonalConversation"
+    | "activeSideChats"
   > = {
     network: options.network,
     features: () => {
@@ -439,43 +448,56 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
       }
       return Effect.succeed(binding);
     },
-    resolvePersonalConversation: (threadId: ThreadId) => {
-      if (!personalBinding || options.network?.role === "member") {
-        return Effect.fail(
-          new OrchestrationDispatchCommandError({
+    activeSideChats: () =>
+      Effect.gen(function* () {
+        if (options.onActiveSideChats) {
+          yield* options.onActiveSideChats();
+        }
+        const map = new Map<ThreadId, { readonly title: string; readonly archived: boolean }>();
+        for (const [tid, info] of sideChats) {
+          if (!info.deleted) {
+            map.set(tid, { title: info.title, archived: info.archived });
+          }
+        }
+        return map;
+      }),
+    resolvePersonalConversation: (threadId: ThreadId) =>
+      Effect.gen(function* () {
+        if (options.onResolvePersonalConversation) {
+          yield* options.onResolvePersonalConversation(threadId);
+        }
+        if (!personalBinding || options.network?.role === "member") {
+          return yield* new OrchestrationDispatchCommandError({
             message: "This machine has no active personal binding.",
-          }),
-        );
-      }
-      if (threadId === personalBinding.threadId) {
-        return Effect.succeed({
-          binding: personalBinding,
-          projectId: personalBinding.projectId,
-          archived: personalArchived,
-        });
-      }
-      const side = sideChats.get(threadId);
-      const thread = threadMap.get(threadId);
-      if (
-        !side ||
-        side.deleted ||
-        !thread ||
-        thread.deletedAt !== null ||
-        thread.projectId !== side.projectId ||
-        thread.worktreePath !== null
-      ) {
-        return Effect.fail(
-          new OrchestrationDispatchCommandError({
+          });
+        }
+        if (threadId === personalBinding.threadId) {
+          return {
+            binding: personalBinding,
+            projectId: personalBinding.projectId,
+            archived: personalArchived,
+          };
+        }
+        const side = sideChats.get(threadId);
+        const thread = threadMap.get(threadId);
+        if (
+          !side ||
+          side.deleted ||
+          !thread ||
+          thread.deletedAt !== null ||
+          thread.projectId !== side.projectId ||
+          thread.worktreePath !== null
+        ) {
+          return yield* new OrchestrationDispatchCommandError({
             message: "Unknown or unavailable personal conversation.",
-          }),
-        );
-      }
-      return Effect.succeed({
-        binding: personalBinding,
-        projectId: side.projectId,
-        archived: side.archived,
-      });
-    },
+          });
+        }
+        return {
+          binding: personalBinding,
+          projectId: side.projectId,
+          archived: side.archived,
+        };
+      }),
   };
 
   const deletedProjects: Array<ProjectId> = [];
@@ -730,10 +752,15 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
     set personalArchived(next: boolean) {
       personalArchived = next;
     },
-    registerSideChat(id: ThreadId, projectId: ProjectId, opts?: { readonly archived?: boolean }) {
-      const entry = { projectId, archived: opts?.archived ?? false, deleted: false };
+    registerSideChat(
+      id: ThreadId,
+      projectId: ProjectId,
+      opts?: { readonly archived?: boolean; readonly title?: string },
+    ) {
+      const title = opts?.title ?? "Side chat";
+      const entry = { projectId, title, archived: opts?.archived ?? false, deleted: false };
       sideChats.set(id, entry);
-      ensureThread(id, projectId, "Side chat");
+      ensureThread(id, projectId, title);
       return entry;
     },
     sideChats,
@@ -11879,6 +11906,392 @@ it.effect(
         expect(ownerOnlyMainSnap.some((item) => item.id === mainFail.taskId)).toBe(true);
         expect(ownerOnlyMainSnap.every((item) => item.originChatId === undefined)).toBe(true);
         void tMainContact;
+      }),
+    ),
+);
+
+it.effect(
+  "Astra Round 2 regressions: batch crash recovery blocks during hub outage, follow-up send never overwrites undelivered completion, status/subscribe revalidation catches races, and title redacts before truncation",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkProj = ProjectId.make("proj-spark-r2");
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          projects: [sparkProj],
+          coordinatorGrantsV2: true,
+          members: [],
+        });
+
+        let holdMainSend = false;
+        let onResolveHook: ((threadId: ThreadId) => void) | null = null;
+        let onActiveSideHook: (() => void) | null = null;
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [
+            {
+              id: sparkProj,
+              title: "Spark App",
+              workspaceRoot: "/tmp/spark-r2",
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+          onSendToThread: ({ threadId }) => {
+            if (holdMainSend && threadId === coordinator.personalBinding?.threadId) {
+              return Effect.fail(
+                new OrchestrationDispatchCommandError({ message: "Main temporarily offline" }),
+              );
+            }
+            return Effect.void;
+          },
+          onResolvePersonalConversation: (tid) =>
+            Effect.sync(() => {
+              onResolveHook?.(tid);
+            }),
+          onActiveSideChats: () =>
+            Effect.sync(() => {
+              onActiveSideHook?.();
+            }),
+        });
+        const personal = coordinator.personalBinding!;
+        const hubBlockerPath = NodePath.join(
+          coordinator.serverConfig.stateDir,
+          "pavra",
+          "task-hub",
+        );
+        const handoffStore = taskHandoffStore(coordinator.serverConfig.stateDir);
+        const hubStore = taskHubStore(coordinator.serverConfig.stateDir);
+
+        // 1. Batch crash reconciliation (BOTH unsealed pendingBatch AND sealed inFlightBatches)
+        //    must block batch delivery while task-hub is unavailable so restart never duplicates!
+        const sideBatch1 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}33333333-3333-4333-8333-333333333333`,
+        );
+        const sideBatch2 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}44444444-4444-4444-8444-444444444444`,
+        );
+        coordinator.registerSideChat(
+          sideBatch1,
+          ProjectId.make(`pavra-home-side-${personal.id}-33333333`),
+          { title: "Batch Pending Chat" },
+        );
+        coordinator.registerSideChat(
+          sideBatch2,
+          ProjectId.make(`pavra-home-side-${personal.id}-44444444`),
+          { title: "Batch Sealed Chat" },
+        );
+        yield* Effect.promise(() => handoffStore.setDefaultMode(personal.id, "batch"));
+
+        const b1 = decodeJson(
+          (yield* coordinator.engine.run(sideBatch1, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "batch-pending-w",
+            requestId: "r2-batch-pending-1",
+            text: "Batch pending crash task",
+          })).message,
+        ) as { readonly taskId: string };
+        const b2 = decodeJson(
+          (yield* coordinator.engine.run(sideBatch2, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "batch-sealed-w",
+            requestId: "r2-batch-sealed-1",
+            text: "Batch sealed crash task",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+
+        // Simulate crash: outbox rows are completed + returned:false while handoffStore already
+        // holds an unsealed pendingBatch entry (b1) and a sealed inFlightBatch (b2)!
+        const rawLedgerForBatch = (yield* coordinator.readRawLedger()) as {
+          readonly version: number;
+          readonly machineId: string;
+          readonly outbox: ReadonlyArray<Outbox>;
+          readonly inbox: ReadonlyArray<Inbox>;
+          readonly directWorkers?: ReadonlyArray<DirectWorkerRecord>;
+        };
+        yield* coordinator.writeRawLedger({
+          ...rawLedgerForBatch,
+          outbox: rawLedgerForBatch.outbox.map((row) =>
+            row.id === b1.taskId || row.id === b2.taskId
+              ? { ...row, status: "completed" as const, returned: false, result: `Done ${row.id}` }
+              : row,
+          ),
+          directWorkers: (rawLedgerForBatch.directWorkers ?? []).map((w) =>
+            w.id === b1.taskId || w.id === b2.taskId
+              ? { ...w, status: "completed" as const, result: `Done ${w.id}` }
+              : w,
+          ),
+        });
+        yield* Effect.promise(async () => {
+          await handoffStore.enqueueBatchCompletion(personal.id, {
+            taskId: b1.taskId,
+            assistant: sideBatch1,
+            machineId: coordinatorNetwork.id,
+            machineName: "Spark",
+            workerName: "batch-pending-w",
+            title: "Batch pending crash task",
+            status: "completed",
+            result: `Done ${b1.taskId}`,
+            resultKey: `result-${b1.taskId}`,
+            bufferedAt: "2026-12-25T00:00:00.000Z",
+          });
+          await handoffStore.enqueueBatchCompletion(personal.id, {
+            taskId: b2.taskId,
+            assistant: sideBatch2,
+            machineId: coordinatorNetwork.id,
+            machineName: "Spark",
+            workerName: "batch-sealed-w",
+            title: "Batch sealed crash task",
+            status: "completed",
+            result: `Done ${b2.taskId}`,
+            resultKey: `result-${b2.taskId}`,
+            bufferedAt: "2026-12-25T00:00:00.000Z",
+          });
+          await handoffStore.sealBatchForDelivery(
+            personal.id,
+            sideBatch2,
+            "2026-12-25T00:00:01.000Z",
+          );
+          await NodeFSP.rm(hubBlockerPath, { recursive: true, force: true });
+          await NodeFSP.mkdir(NodePath.dirname(hubBlockerPath), { recursive: true, mode: 0o700 });
+          await NodeFSP.writeFile(hubBlockerPath, "hub-blocker", { mode: 0o600 });
+        });
+        const sealedBeforeOutage = yield* Effect.promise(() => handoffStore.read(personal.id));
+        const originalSealedReceipt = sealedBeforeOutage.inFlightBatches![0]!.deliveryReceiptKey;
+
+        const restarted1 = yield* coordinator.recreateEngine();
+        yield* TestClock.adjust(Duration.seconds(60));
+        yield* restarted1.tick;
+        // During outage: ZERO batch or result notifications sent to either side chat or Main!
+        expect(
+          coordinator.sentMessages.filter(
+            (m) => m.threadId === sideBatch1 || m.threadId === sideBatch2,
+          ),
+        ).toEqual([]);
+        expect(coordinator.sentMessages.filter((m) => m.threadId === personal.threadId)).toEqual(
+          [],
+        );
+        const stateDuringOutage = yield* Effect.promise(() => handoffStore.read(personal.id));
+        expect(stateDuringOutage.pendingBatch).toHaveLength(1);
+        expect(stateDuringOutage.inFlightBatches![0]!.deliveryReceiptKey).toBe(
+          originalSealedReceipt,
+        );
+
+        // Restore hub storage -> each side chat gets EXACTLY ONE batch message (zero result dupes)
+        // and Main Chat gets ONE briefing per task!
+        yield* Effect.promise(() => NodeFSP.rm(hubBlockerPath, { force: true }));
+        yield* restarted1.tick;
+        const b1SideMsgs = coordinator.sentMessages.filter((m) => m.threadId === sideBatch1);
+        const b2SideMsgs = coordinator.sentMessages.filter((m) => m.threadId === sideBatch2);
+        expect(b1SideMsgs).toHaveLength(1);
+        expect(String(b1SideMsgs[0]!.messageId)).toMatch(/^pavra-message-batch-/);
+        expect(b2SideMsgs).toHaveLength(1);
+        expect(String(b2SideMsgs[0]!.messageId)).toBe(`pavra-message-${originalSealedReceipt}`);
+        const hubMsgsAfterBatch = coordinator.sentMessages.filter(
+          (m) =>
+            m.threadId === personal.threadId &&
+            String(m.messageId).startsWith("pavra-message-hub-"),
+        );
+        expect(hubMsgsAfterBatch.filter((m) => m.text.includes(b1.taskId))).toHaveLength(1);
+        expect(hubMsgsAfterBatch.filter((m) => m.text.includes(b2.taskId))).toHaveLength(1);
+
+        // Switch back to immediate mode for remaining tests.
+        yield* Effect.promise(() => handoffStore.setDefaultMode(personal.id, "immediate"));
+
+        // 2. Follow-up `send` during hub outage must NOT overwrite undelivered turn-1 completion!
+        const sideFollow = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}55555555-5555-4555-8555-555555555555`,
+        );
+        coordinator.registerSideChat(
+          sideFollow,
+          ProjectId.make(`pavra-home-side-${personal.id}-55555555`),
+          { title: "Followup Outage Chat" },
+        );
+        const f1 = decodeJson(
+          (yield* restarted1.run(sideFollow, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "outage-followup-w",
+            requestId: "r2-followup-1",
+            text: "Outage turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* restarted1.tick;
+        yield* Effect.promise(async () => {
+          await NodeFSP.rm(hubBlockerPath, { recursive: true, force: true });
+          await NodeFSP.writeFile(hubBlockerPath, "hub-blocker", { mode: 0o600 });
+        });
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + f1.taskId),
+          taskKey("direct-start", f1.taskId),
+          "completed",
+          "Turn 1 precious report",
+        );
+        yield* restarted1.tick;
+        // Turn 1 is completed + returned:false during hub outage -> distinct follow-up MUST fail!
+        const blockedTurn2 = yield* restarted1
+          .run(sideFollow, {
+            action: "send",
+            taskId: f1.taskId,
+            requestId: "r2-followup-2",
+            text: "Outage turn 2",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(blockedTurn2)).toBe(true);
+        const preservedTurn1 = decodeDetails(yield* restarted1.details(sideFollow, f1.taskId));
+        expect(preservedTurn1.status).toBe("completed");
+        expect(preservedTurn1.result).toBe("Turn 1 precious report");
+
+        // Restore hub storage -> turn 1 delivers to BOTH side chat and Main, then turn 2 runs cleanly!
+        yield* Effect.promise(() => NodeFSP.rm(hubBlockerPath, { force: true }));
+        yield* restarted1.tick;
+        expect(
+          coordinator.sentMessages.some(
+            (m) => m.threadId === sideFollow && m.text.includes("Turn 1 precious report"),
+          ),
+        ).toBe(true);
+        expect(
+          coordinator.sentMessages.some(
+            (m) =>
+              m.threadId === personal.threadId &&
+              String(m.messageId).startsWith("pavra-message-hub-") &&
+              m.text.includes("Turn 1 precious report"),
+          ),
+        ).toBe(true);
+        yield* restarted1.run(sideFollow, {
+          action: "send",
+          taskId: f1.taskId,
+          requestId: "r2-followup-2",
+          text: "Outage turn 2",
+        });
+        yield* restarted1.tick;
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + f1.taskId),
+          taskKey("direct-send", f1.taskId, "r2-followup-2"),
+          "completed",
+          "Turn 2 final report",
+        );
+        yield* restarted1.tick;
+        expect(
+          coordinator.sentMessages.some(
+            (m) => m.threadId === sideFollow && m.text.includes("Turn 2 final report"),
+          ),
+        ).toBe(true);
+        expect(
+          coordinator.sentMessages.some(
+            (m) =>
+              m.threadId === personal.threadId &&
+              String(m.messageId).startsWith("pavra-message-hub-") &&
+              m.text.includes("Turn 2 final report"),
+          ),
+        ).toBe(true);
+
+        // 3. Title truncation must NOT defeat secret redaction on disk or in Main Chat briefing!
+        const sideSecret = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}66666666-6666-4666-8666-666666666666`,
+        );
+        coordinator.registerSideChat(
+          sideSecret,
+          ProjectId.make(`pavra-home-side-${personal.id}-66666666`),
+          { title: `${"B".repeat(101)} password="SIDEKEY" end` },
+        );
+        holdMainSend = true;
+        const secretTask = decodeJson(
+          (yield* restarted1.run(sideSecret, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "secret-trunc-w",
+            requestId: "r2-secret-trunc-1",
+            text: `${"A".repeat(101)} password="DEMOXYZ" continue`,
+          })).message,
+        ) as { readonly taskId: string };
+        yield* restarted1.tick;
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + secretTask.taskId),
+          taskKey("direct-start", secretTask.taskId),
+          "completed",
+          "Secret task finished",
+        );
+        yield* restarted1.tick;
+        const pendingHub = yield* Effect.promise(() => hubStore.read(personal.id));
+        const pendingSecretNotice = pendingHub.pending.find((p) => p.taskId === secretTask.taskId);
+        expect(pendingSecretNotice).toBeDefined();
+        expect(JSON.stringify(pendingSecretNotice)).not.toContain("DEMOXYZ");
+        expect(JSON.stringify(pendingSecretNotice)).not.toContain("SIDEKEY");
+
+        holdMainSend = false;
+        yield* restarted1.tick;
+        const secretHubBriefing = coordinator.sentMessages.find(
+          (m) =>
+            m.threadId === personal.threadId &&
+            String(m.messageId).startsWith("pavra-message-hub-") &&
+            m.text.includes(secretTask.taskId),
+        );
+        expect(secretHubBriefing).toBeDefined();
+        expect(secretHubBriefing!.text).not.toContain("DEMOXYZ");
+        expect(secretHubBriefing!.text).not.toContain("SIDEKEY");
+
+        // 4a. Delete a side origin during the Main lookup of an unqualified `status` request ->
+        //     returned list must NOT contain its taskId or originChatId!
+        const sideRace = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}77777777-7777-4777-8777-777777777777`,
+        );
+        const sideRaceEntry = coordinator.registerSideChat(
+          sideRace,
+          ProjectId.make(`pavra-home-side-${personal.id}-77777777`),
+          { title: "Race Delete Chat" },
+        );
+        const raceTask = decodeJson(
+          (yield* restarted1.run(sideRace, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "race-status-w",
+            requestId: "r2-race-status-1",
+            text: "Status delete race task",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* restarted1.tick;
+
+        let mainLookupCount = 0;
+        onResolveHook = (tid) => {
+          if (tid === personal.threadId) {
+            mainLookupCount += 1;
+            if (mainLookupCount === 2) {
+              sideRaceEntry.deleted = true;
+            }
+          }
+        };
+        const statusRes = decodeJson(
+          (yield* restarted1.run(personal.threadId, { action: "status" })).message,
+        ) as ReadonlyArray<{ readonly taskId: string; readonly originChatId?: string }>;
+        onResolveHook = null;
+        expect(mainLookupCount).toBeGreaterThanOrEqual(2);
+        expect(statusRes.some((item) => item.taskId === raceTask.taskId)).toBe(false);
+        expect(statusRes.some((item) => item.originChatId === sideRace)).toBe(false);
+
+        // 4b. Replace Main's threadId while preserving binding UUID during initial `subscribe`
+        //     directory enumeration -> retired Main subscriber MUST fail and receive nothing!
+        const oldMainThreadId = personal.threadId;
+        onActiveSideHook = () => {
+          coordinator.personalBinding = {
+            ...personal,
+            threadId: ThreadId.make("pavra-assistant-replaced-r2-sub"),
+          };
+        };
+        const replacedSubResult = yield* restarted1
+          .subscribe(oldMainThreadId)
+          .pipe(Stream.runHead, Effect.result);
+        onActiveSideHook = null;
+        expect(Result.isFailure(replacedSubResult)).toBe(true);
       }),
     ),
 );

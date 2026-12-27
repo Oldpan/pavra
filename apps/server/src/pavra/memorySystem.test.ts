@@ -2805,4 +2805,278 @@ describe("Pavra Phase 3 Memory System", () => {
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );
+
+  it.effect(
+    "closes Astra Round 2 memory isolation races: side Forget & live expiry during explain, thread/project archival, and mid-flight synthesis archival",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-muse-r2-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const store = memoryVersionStore(stateDir);
+          const wsStore = assistantWorkspaceStore(stateDir);
+
+          const sideA = sideChatThreadId("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+          yield* Effect.promise(async () => {
+            await sideChatHome(stateDir, binding, sideA, true);
+            const ws = await wsStore.read(binding);
+            await wsStore.write(binding, {
+              ...ws,
+              revision: 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side A",
+                  spaceId: null,
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                  archived: false,
+                },
+              ],
+            });
+            const initialMem = await store.readDiskMemory(binding);
+            await store.commitMemoryWrite({
+              binding,
+              baseRevision: initialMem.revision,
+              content:
+                "- Always run strict typecheck\n- Keep deployment rollback scripts ready\n- Keep shared secret-free runbook",
+              actor: "user",
+              operator: "owner",
+              summary: "Seed memory",
+              nowIso: "2026-12-25T00:00:00.000Z",
+            });
+            const derivedDir = NodePath.join(
+              home.directory(binding),
+              "dreams",
+              "alignment",
+              "derived",
+            );
+            await NodeFSP.mkdir(derivedDir, { recursive: true, mode: 0o700 });
+            await NodeFSP.writeFile(
+              NodePath.join(derivedDir, "ALIGNMENT_SYNTHESIS.md"),
+              "# Alignment Synthesis\n- Synthesized user priority aurora-99\n",
+              { encoding: "utf8", mode: 0o600 },
+            );
+            const conv = await conversationFile(stateDir, binding, sideA).read();
+            await conversationFile(stateDir, binding, sideA).write({
+              ...conv,
+              sequence: 1,
+              notes: [
+                {
+                  id: "e".repeat(64),
+                  summary: "Own side note lavender-44",
+                  source: { kind: "message", threadId: sideA, messageId: "m-side-1" },
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                },
+              ],
+            });
+          });
+
+          const claimActive: PavraMemoryClaim = {
+            claimId: NodeCrypto.randomUUID(),
+            kind: "preference",
+            text: "Prefers Bun workspace scripts cobalt-11",
+            confidence: 0.9,
+            salience: "high",
+            speaker: "user",
+            status: "active",
+            evidenceHandles: [{ sourceKind: "memory", observedAt: "2026-12-25T00:00:00.000Z" }],
+            createdAt: "2026-12-25T00:00:00.000Z",
+            updatedAt: "2026-12-25T00:00:00.000Z",
+          };
+          const claimExpireRace: PavraMemoryClaim = {
+            claimId: NodeCrypto.randomUUID(),
+            kind: "preference",
+            text: "Uses temporary staging bucket amber-22",
+            confidence: 0.7,
+            salience: "medium",
+            speaker: "user",
+            status: "active",
+            evidenceHandles: [{ sourceKind: "memory", observedAt: "2026-12-25T00:00:00.000Z" }],
+            createdAt: "2026-12-25T00:00:00.000Z",
+            updatedAt: "2026-12-25T00:00:00.000Z",
+          };
+          yield* Effect.promise(() =>
+            store.writeClaims({
+              version: 1,
+              bindingId: binding.id,
+              claims: [claimActive, claimExpireRace],
+            }),
+          );
+
+          // 1. Concurrent side-specific Forget during second ownership check invalidates explain!
+          let sideForgetChecks = 0;
+          const explainAfterSideForget = yield* Effect.promise(() =>
+            explainScopedClaims({
+              stateDir,
+              binding,
+              threadId: sideA,
+              claimId: claimActive.claimId,
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              isSideThreadLive: async () => {
+                sideForgetChecks += 1;
+                if (sideForgetChecks === 2) {
+                  await store.writeExclusions({
+                    version: 1,
+                    bindingId: binding.id,
+                    exclusions: [
+                      {
+                        id: NodeCrypto.randomUUID(),
+                        scopeKey: `thread:${sideA}`,
+                        contentHash: fingerprintMemoryContent(claimActive.text),
+                        createdAt: "2026-12-25T01:00:01.000Z",
+                      },
+                    ],
+                  });
+                  await store.bumpSideExclusionEpochUnlocked(binding.id, sideA);
+                }
+                return true;
+              },
+            }),
+          );
+          expect(sideForgetChecks).toBe(2);
+          expect(explainAfterSideForget.claims).toEqual([]);
+
+          // 2. Concurrent claim status -> "expired" during second ownership check drops claim!
+          let expireChecks = 0;
+          const explainAfterExpire = yield* Effect.promise(() =>
+            explainScopedClaims({
+              stateDir,
+              binding,
+              threadId: sideA,
+              claimId: claimExpireRace.claimId,
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              isSideThreadLive: async () => {
+                expireChecks += 1;
+                if (expireChecks === 2) {
+                  await store.writeClaims({
+                    version: 1,
+                    bindingId: binding.id,
+                    claims: [claimActive, { ...claimExpireRace, status: "expired" }],
+                  });
+                }
+                return true;
+              },
+            }),
+          );
+          expect(expireChecks).toBe(2);
+          expect(explainAfterExpire.claims).toEqual([]);
+
+          // 3. Thread/project-only archival (workspace.chats archived=false, authoritative resolver
+          //    returns archived initially OR mid-flight) blocks shared memory while keeping own notes!
+          const initArchSearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              callerArchived: true,
+              query: "secret-free runbook",
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              resolveSideThreadState: async () => "archived",
+            }),
+          );
+          expect(initArchSearch.results).toEqual([]);
+
+          const initArchGet = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir,
+              binding,
+              threadId: sideA,
+              callerArchived: true,
+              ref: "memory:L3",
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              resolveSideThreadState: async () => "archived",
+            }),
+          );
+          expect(initArchGet.found).toBe(false);
+
+          const midFlightArchSearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              callerArchived: false,
+              query: "secret-free runbook",
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              resolveSideThreadState: async () => "archived",
+            }),
+          );
+          expect(midFlightArchSearch.results).toEqual([]);
+
+          const midFlightArchGet = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir,
+              binding,
+              threadId: sideA,
+              callerArchived: false,
+              ref: "memory:L3",
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              resolveSideThreadState: async () => "archived",
+            }),
+          );
+          expect(midFlightArchGet.found).toBe(false);
+
+          // Own private note remains accessible when archived via thread/project resolver!
+          const archOwnNoteSearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              callerArchived: true,
+              query: "lavender-44",
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              resolveSideThreadState: async () => "archived",
+            }),
+          );
+          expect(archOwnNoteSearch.results.some((r) => r.sourceKind === "private_note")).toBe(true);
+
+          const archOwnNoteGet = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir,
+              binding,
+              threadId: sideA,
+              callerArchived: true,
+              ref: `private_note:${"e".repeat(64)}`,
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              resolveSideThreadState: async () => "archived",
+            }),
+          );
+          expect(archOwnNoteGet.found).toBe(true);
+          expect(archOwnNoteGet.content).toContain("lavender-44");
+
+          // 4. Mid-flight workspace archival blocks `dream:ALIGNMENT_SYNTHESIS.md` get!
+          const synthWhileActive = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir,
+              binding,
+              threadId: sideA,
+              ref: "dream:ALIGNMENT_SYNTHESIS.md",
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+            }),
+          );
+          expect(synthWhileActive.found).toBe(true);
+          expect(synthWhileActive.content).toContain("aurora-99");
+
+          const synthMidFlightArchive = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir,
+              binding,
+              threadId: sideA,
+              ref: "dream:ALIGNMENT_SYNTHESIS.md",
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              isSideThreadLive: async () => {
+                const ws = await wsStore.read(binding);
+                await wsStore.write(binding, {
+                  ...ws,
+                  chats: ws.chats.map((c) => (c.threadId === sideA ? { ...c, archived: true } : c)),
+                });
+                return true;
+              },
+            }),
+          );
+          expect(synthMidFlightArchive.found).toBe(false);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
 });

@@ -242,10 +242,12 @@ function TaskDialogHarness({
   threadRef,
   task,
   onOpenThread,
+  canCancel = false,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly task: PavraTaskSummary;
   readonly onOpenThread: (threadId: ThreadId, environmentId?: EnvironmentId) => void;
+  readonly canCancel?: boolean;
 }) {
   const [selection, select] = useState<{
     readonly id: string;
@@ -258,7 +260,7 @@ function TaskDialogHarness({
       task={task}
       selection={selection}
       select={select}
-      canCancel={false}
+      canCancel={canCancel}
       timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
       onOpenThread={onOpenThread}
     />
@@ -1017,16 +1019,18 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
     {
       locale: "en" as const,
       openSideLabel: "Open side chat",
+      cancelLabel: "Request cancellation",
       manageNotice: "Started in a side chat. Open that chat to cancel or follow up.",
     },
     {
       locale: "zh" as const,
       openSideLabel: "打开侧聊",
+      cancelLabel: "请求取消",
       manageNotice: "此任务由侧聊发起。请打开该侧聊以取消或继续跟进。",
     },
   ])(
     "renders Main Chat hub side-chat origin badge, 1-click Open side chat, and hides cancel for side-chat tasks ($locale)",
-    async ({ locale, openSideLabel, manageNotice }) => {
+    async ({ locale, openSideLabel, cancelLabel, manageNotice }) => {
       await page.viewport(VIEWPORT.width, VIEWPORT.height);
       const sourceRef = scopeThreadRef(HOST_ENV, MAIN_THREAD);
       const sideOriginTask: PavraTaskSummary = {
@@ -1035,7 +1039,39 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
         originChatId: SIDE_THREAD,
         originChatTitle: "Mac build chat",
       };
+      const ownMainTask: PavraTaskSummary = {
+        ...makeTaskSummary(),
+        id: "task-main-own",
+        status: "working",
+      };
       const onOpenThread = vi.fn();
+
+      // Positive control: with canCancel={true}, Main Chat's own working task DOES show the
+      // localized cancellation button by role.
+      {
+        using ownSeeded = seedRegistry({
+          sourceRef,
+          task: ownMainTask,
+        });
+        await using ownScreen = await render(
+          <RegistryContext value={ownSeeded.registry}>
+            <div className="p-4 space-y-4">
+              <TaskDialogHarness
+                threadRef={sourceRef}
+                task={ownMainTask}
+                canCancel={true}
+                onOpenThread={onOpenThread}
+              />
+            </div>
+          </RegistryContext>,
+          { locale },
+        );
+        const ownCancelButton = page.getByRole("button", { name: cancelLabel });
+        await expect.element(ownCancelButton).toBeVisible();
+        expect(ownCancelButton.elements()).toHaveLength(1);
+        void ownScreen;
+      }
+
       using seeded = seedRegistry({
         sourceRef,
         task: sideOriginTask,
@@ -1050,6 +1086,7 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
             <TaskDialogHarness
               threadRef={sourceRef}
               task={sideOriginTask}
+              canCancel={true}
               onOpenThread={onOpenThread}
             />
           </div>
@@ -1059,10 +1096,9 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
 
       await expect.element(screen.getByText("Mac build chat").first()).toBeVisible();
       await expect.element(screen.getByText(manageNotice)).toBeVisible();
-      // Cancel is hidden in Main Chat for side-chat tasks, and only ONE Open side chat button exists.
-      expect(document.body.textContent).not.toContain("Cancel task");
-      expect(document.body.textContent).not.toContain("Request cancellation");
-      expect(document.body.textContent).not.toContain("取消任务");
+      // Even with canCancel={true}, Main Chat hides the localized cancel button for side-chat tasks,
+      // and renders exactly ONE Open side chat button.
+      expect(page.getByRole("button", { name: cancelLabel }).elements()).toHaveLength(0);
       const openButtons = page.getByRole("button", { name: openSideLabel });
       await expect.element(openButtons).toBeVisible();
       expect(openButtons.elements()).toHaveLength(1);

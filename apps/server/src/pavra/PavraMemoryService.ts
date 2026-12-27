@@ -2560,16 +2560,16 @@ export const make = Effect.gen(function* () {
             Effect.orElseSucceed(() => false),
           ),
         );
-      const isSideThreadLive = (sideTid: ThreadId) =>
+      const resolveSideThreadState = (sideTid: ThreadId) =>
         runWithServices(
           assistant.resolvePersonalConversation(sideTid).pipe(
-            Effect.map(
-              (c) =>
-                c.binding.id === binding.id &&
-                c.binding.threadId === binding.threadId &&
-                (sideTid === callerThreadId || !c.archived),
-            ),
-            Effect.orElseSucceed(() => false),
+            Effect.map((c) => {
+              if (c.binding.id !== binding.id || c.binding.threadId !== binding.threadId) {
+                return "retired" as const;
+              }
+              return c.archived ? ("archived" as const) : ("active" as const);
+            }),
+            Effect.orElseSucceed(() => "retired" as const),
           ),
         );
       const response = yield* Effect.tryPromise({
@@ -2578,6 +2578,7 @@ export const make = Effect.gen(function* () {
             stateDir,
             binding,
             threadId: callerThreadId,
+            callerArchived: isSideCaller && resolved.archived,
             query,
             getNowMs: () => runWithServices(DateTime.now.pipe(Effect.map(DateTime.toEpochMillis))),
             nowIso: DateTime.formatIso(now),
@@ -2586,7 +2587,7 @@ export const make = Effect.gen(function* () {
             ...(chatHistory.length > 0 ? { chatHistory } : {}),
             ...(authorizedSideThreadIds.length > 0 ? { authorizedSideThreadIds } : {}),
             isBindingLive,
-            isSideThreadLive,
+            resolveSideThreadState,
           }),
         catch: () =>
           new OrchestratorMcpFailure({
@@ -2728,16 +2729,16 @@ export const make = Effect.gen(function* () {
             Effect.orElseSucceed(() => false),
           ),
         );
-      const isSideThreadLive = (sideTid: ThreadId) =>
+      const resolveSideThreadState = (sideTid: ThreadId) =>
         runWithServices(
           assistant.resolvePersonalConversation(sideTid).pipe(
-            Effect.map(
-              (c) =>
-                c.binding.id === binding.id &&
-                c.binding.threadId === binding.threadId &&
-                (sideTid === callerThreadId || !c.archived),
-            ),
-            Effect.orElseSucceed(() => false),
+            Effect.map((c) => {
+              if (c.binding.id !== binding.id || c.binding.threadId !== binding.threadId) {
+                return "retired" as const;
+              }
+              return c.archived ? ("archived" as const) : ("active" as const);
+            }),
+            Effect.orElseSucceed(() => "retired" as const),
           ),
         );
       const response = yield* Effect.tryPromise({
@@ -2746,6 +2747,7 @@ export const make = Effect.gen(function* () {
             stateDir,
             binding,
             threadId: callerThreadId,
+            callerArchived: isSideCaller && resolved.archived,
             ref,
             getNowMs: () => runWithServices(DateTime.now.pipe(Effect.map(DateTime.toEpochMillis))),
             ...(input.startLine !== undefined ? { startLine: input.startLine } : {}),
@@ -2753,7 +2755,7 @@ export const make = Effect.gen(function* () {
             ...(chatHistory.length > 0 ? { chatHistory } : {}),
             ...(authorizedSideThreadIds.length > 0 ? { authorizedSideThreadIds } : {}),
             isBindingLive,
-            isSideThreadLive,
+            resolveSideThreadState,
           }),
         catch: () =>
           new OrchestratorMcpFailure({

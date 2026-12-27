@@ -879,6 +879,8 @@ function isSharedPersonalMemoryDoc(
   );
 }
 
+type SideThreadLiveState = "active" | "archived" | "retired";
+
 function isSharedPersonalRef(
   ref: string,
   originThreadId: ThreadId | undefined,
@@ -888,8 +890,11 @@ function isSharedPersonalRef(
     return true;
   }
   return (
+    ref === "memory" ||
     ref.startsWith("memory:") ||
     ref.startsWith("standing:") ||
+    ref.startsWith("dream:") ||
+    ref.startsWith("dreams/") ||
     ref.startsWith("synthesis:") ||
     ref.startsWith("claim:") ||
     ref.startsWith("home_note:")
@@ -914,11 +919,13 @@ async function filterLiveAuthorizedDocs(input: {
   readonly stateDir: string;
   readonly binding: Binding;
   readonly callerThreadId: ThreadId;
+  readonly callerArchived?: boolean;
   readonly docs: readonly RetrievalDocument[];
   readonly nowMs?: number;
   readonly getNowMs?: () => number | Promise<number>;
   readonly isBindingLive?: () => Promise<boolean>;
   readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
+  readonly resolveSideThreadState?: (threadId: ThreadId) => Promise<SideThreadLiveState>;
 }): Promise<{
   readonly paused: boolean;
   readonly invalidated: boolean;
@@ -932,8 +939,8 @@ async function filterLiveAuthorizedDocs(input: {
       isPavraSideChat(input.callerThreadId) && input.callerThreadId !== input.binding.threadId;
 
     // 1. Run ALL async binding & side-chat ownership callbacks FIRST so any pause, Forget,
-    // config revocation, or side deletion completed during authorization is ALWAYS observed
-    // by the subsequent authoritative disk reads!
+    // config revocation, archive, or side deletion completed during authorization is ALWAYS
+    // observed by the subsequent authoritative disk reads!
     if (input.isBindingLive && !(await input.isBindingLive())) {
       return { paused: false, invalidated: true, docs: [] };
     }
@@ -948,11 +955,16 @@ async function filterLiveAuthorizedDocs(input: {
         candidateSideIds.add(doc.originThreadId);
       }
     }
-    const sideLiveOk = new Map<string, boolean>();
-    if (input.isSideThreadLive) {
+    const sideLiveState = new Map<string, SideThreadLiveState>();
+    if (input.resolveSideThreadState) {
+      for (const tid of candidateSideIds) {
+        const state = await input.resolveSideThreadState(tid).catch(() => "retired" as const);
+        sideLiveState.set(tid, state);
+      }
+    } else if (input.isSideThreadLive) {
       for (const tid of candidateSideIds) {
         const ok = await input.isSideThreadLive(tid).catch(() => false);
-        sideLiveOk.set(tid, ok);
+        sideLiveState.set(tid, ok ? "active" : "retired");
       }
     }
 
@@ -992,14 +1004,24 @@ async function filterLiveAuthorizedDocs(input: {
     // never collide in isolation or deletion checks.
     const deletedSet = new Set(pinState.deletedThreadIds);
     const chatById = new Map(workspace.chats.map((chat) => [chat.threadId, chat] as const));
+    const callerLiveState = sideLiveState.get(input.callerThreadId);
     const callerIsArchivedSide =
-      isSideCaller && chatById.get(input.callerThreadId)?.archived === true;
+      isSideCaller &&
+      (input.callerArchived === true ||
+        callerLiveState === "archived" ||
+        chatById.get(input.callerThreadId)?.archived === true);
     const isSideAuthorized = (tid: ThreadId): boolean => {
       if (deletedSet.has(tid)) return false;
       const entry = chatById.get(tid);
       if (!entry) return false;
       if (tid !== input.callerThreadId && entry.archived) return false;
-      if (input.isSideThreadLive && sideLiveOk.get(tid) !== true) return false;
+      if (input.resolveSideThreadState) {
+        const state = sideLiveState.get(tid);
+        return tid === input.callerThreadId
+          ? state === "active" || state === "archived"
+          : state === "active";
+      }
+      if (input.isSideThreadLive && sideLiveState.get(tid) !== "active") return false;
       return true;
     };
     if (isSideCaller && !isSideAuthorized(input.callerThreadId)) {
@@ -1104,6 +1126,7 @@ async function loadScopedMemoryDocuments(input: {
   readonly stateDir: string;
   readonly binding: Binding;
   readonly threadId: ThreadId;
+  readonly callerArchived?: boolean;
   readonly kinds?: readonly RetrievalSourceKind[];
   readonly nowMs?: number;
   readonly nowIso?: string;
@@ -1138,7 +1161,10 @@ async function loadScopedMemoryDocuments(input: {
     : undefined;
   const allowSharedPersonalMemory = !(
     isSide &&
-    (deletedThreadSet.has(threadId) || !callerSideEntry || callerSideEntry.archived)
+    (input.callerArchived === true ||
+      deletedThreadSet.has(threadId) ||
+      !callerSideEntry ||
+      callerSideEntry.archived)
   );
   const activeSideChatIds = new Set(
     workspace.chats
@@ -1731,6 +1757,7 @@ async function ensureIndexedEmbeddings(input: {
   readonly stateDir: string;
   readonly binding: Binding;
   readonly callerThreadId: ThreadId;
+  readonly callerArchived?: boolean;
   readonly endpoint: { readonly baseUrl: string; readonly model: string; readonly apiKey?: string };
   readonly docs: readonly RetrievalDocument[];
   readonly nowMs?: number;
@@ -1745,6 +1772,7 @@ async function ensureIndexedEmbeddings(input: {
   readonly forceRebuild?: boolean;
   readonly isBindingLive?: () => Promise<boolean>;
   readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
+  readonly resolveSideThreadState?: (threadId: ThreadId) => Promise<SideThreadLiveState>;
 }): Promise<{
   readonly stale: boolean;
   readonly dimMismatch: boolean;
@@ -1767,12 +1795,29 @@ async function ensureIndexedEmbeddings(input: {
 
   const isSideCaller =
     isPavraSideChat(input.callerThreadId) && input.callerThreadId !== input.binding.threadId;
+  const hasSharedDocsForSide =
+    isSideCaller && input.docs.some((doc) => isSharedPersonalMemoryDoc(doc, input.callerThreadId));
 
   const isFenceValid = async (): Promise<boolean> => {
-    // Always await async binding authorization FIRST so any pause, Forget, disable, side
-    // deletion, or side archiving completed during `isBindingLive` is observed immediately
-    // by the authoritative state checks below!
+    // Always await async binding & side ownership authorization FIRST so any pause, Forget,
+    // disable, side deletion, or thread/project archival completed during authorization is
+    // observed immediately by the authoritative state checks below!
     if (input.isBindingLive && !(await input.isBindingLive())) return false;
+    if (isSideCaller && input.callerArchived === true && hasSharedDocsForSide) return false;
+    if (input.resolveSideThreadState) {
+      if (isSideCaller) {
+        const callerState = await input
+          .resolveSideThreadState(input.callerThreadId)
+          .catch(() => "retired" as const);
+        if (callerState === "retired") return false;
+        if (callerState === "archived" && hasSharedDocsForSide) return false;
+      }
+      for (const tid of sideOriginIds) {
+        if (tid === input.callerThreadId) continue;
+        const state = await input.resolveSideThreadState(tid).catch(() => "retired" as const);
+        if (state !== "active") return false;
+      }
+    }
     const [
       pausedNow,
       liveBinding,
@@ -1923,11 +1968,15 @@ async function ensureIndexedEmbeddings(input: {
       stateDir: input.stateDir,
       binding: input.binding,
       callerThreadId: input.callerThreadId,
+      ...(input.callerArchived !== undefined ? { callerArchived: input.callerArchived } : {}),
       docs: batchDocs,
       ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
       ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
       ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
       ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+      ...(input.resolveSideThreadState
+        ? { resolveSideThreadState: input.resolveSideThreadState }
+        : {}),
     });
     if (liveCheck.paused || liveCheck.invalidated || !(await isFenceValid())) {
       return {
@@ -2253,6 +2302,7 @@ export async function searchScopedMemory(input: {
   readonly stateDir: string;
   readonly binding: Binding;
   readonly threadId: ThreadId;
+  readonly callerArchived?: boolean;
   readonly query: string;
   readonly limit?: number;
   readonly kinds?: readonly RetrievalSourceKind[];
@@ -2264,6 +2314,7 @@ export async function searchScopedMemory(input: {
   readonly authorizedSideThreadIds?: readonly ThreadId[];
   readonly isBindingLive?: () => Promise<boolean>;
   readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
+  readonly resolveSideThreadState?: (threadId: ThreadId) => Promise<SideThreadLiveState>;
 }): Promise<
   RetrievalSearchResponse & { readonly lastError?: string; readonly lastErrorCode?: string }
 > {
@@ -2296,6 +2347,7 @@ export async function searchScopedMemory(input: {
     stateDir: input.stateDir,
     binding: input.binding,
     threadId: input.threadId,
+    ...(input.callerArchived !== undefined ? { callerArchived: input.callerArchived } : {}),
     nowMs,
     nowIso,
     ...(input.kinds ? { kinds: input.kinds } : {}),
@@ -2338,11 +2390,15 @@ export async function searchScopedMemory(input: {
       stateDir: input.stateDir,
       binding: input.binding,
       callerThreadId: input.threadId,
+      ...(input.callerArchived !== undefined ? { callerArchived: input.callerArchived } : {}),
       docs: lexical.map((item) => item.doc),
       ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
       ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
       ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
       ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+      ...(input.resolveSideThreadState
+        ? { resolveSideThreadState: input.resolveSideThreadState }
+        : {}),
     });
     if (liveLexical.paused) {
       return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
@@ -2400,11 +2456,15 @@ export async function searchScopedMemory(input: {
     stateDir: input.stateDir,
     binding: input.binding,
     callerThreadId: input.threadId,
+    ...(input.callerArchived !== undefined ? { callerArchived: input.callerArchived } : {}),
     docs,
     ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
     ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
     ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
     ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+    ...(input.resolveSideThreadState
+      ? { resolveSideThreadState: input.resolveSideThreadState }
+      : {}),
   });
   if (preAuth.paused) {
     return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
@@ -2450,6 +2510,7 @@ export async function searchScopedMemory(input: {
         stateDir: input.stateDir,
         binding: input.binding,
         callerThreadId: input.threadId,
+        ...(input.callerArchived !== undefined ? { callerArchived: input.callerArchived } : {}),
         endpoint,
         docs: authorizedDocs,
         ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
@@ -2463,6 +2524,9 @@ export async function searchScopedMemory(input: {
         expectedConfigFingerprint: configFingerprint,
         ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
         ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+        ...(input.resolveSideThreadState
+          ? { resolveSideThreadState: input.resolveSideThreadState }
+          : {}),
       });
       if (stale) {
         if (await readMemoryPaused(input.stateDir, input.binding.id)) {
@@ -2614,11 +2678,15 @@ export async function searchScopedMemory(input: {
       stateDir: input.stateDir,
       binding: input.binding,
       callerThreadId: input.threadId,
+      ...(input.callerArchived !== undefined ? { callerArchived: input.callerArchived } : {}),
       docs: preRanked.map((entry) => entry.doc),
       ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
       ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
       ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
       ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+      ...(input.resolveSideThreadState
+        ? { resolveSideThreadState: input.resolveSideThreadState }
+        : {}),
     });
     if (preRerankLive.paused) {
       return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
@@ -2705,11 +2773,15 @@ export async function searchScopedMemory(input: {
     stateDir: input.stateDir,
     binding: input.binding,
     callerThreadId: input.threadId,
+    ...(input.callerArchived !== undefined ? { callerArchived: input.callerArchived } : {}),
     docs: preRanked.map((entry) => entry.doc),
     ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
     ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
     ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
     ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+    ...(input.resolveSideThreadState
+      ? { resolveSideThreadState: input.resolveSideThreadState }
+      : {}),
   });
   if (finalLive.paused) {
     return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
@@ -2781,6 +2853,7 @@ export async function getScopedMemoryRef(input: {
   readonly stateDir: string;
   readonly binding: Binding;
   readonly threadId: ThreadId;
+  readonly callerArchived?: boolean;
   readonly ref: string;
   readonly startLine?: number;
   readonly endLine?: number;
@@ -2790,6 +2863,7 @@ export async function getScopedMemoryRef(input: {
   readonly authorizedSideThreadIds?: readonly ThreadId[];
   readonly isBindingLive?: () => Promise<boolean>;
   readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
+  readonly resolveSideThreadState?: (threadId: ThreadId) => Promise<SideThreadLiveState>;
 }): Promise<RetrievalGetResponse> {
   const liveNowMs = () => resolveRetrievalNowMs(input.nowMs, input.getNowMs);
   const nowMs = await liveNowMs();
@@ -2810,6 +2884,22 @@ export async function getScopedMemoryRef(input: {
     input.threadId,
   );
   const ref = input.ref.trim();
+  const isSideCallerInitial =
+    isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
+  if (
+    isSideCallerInitial &&
+    input.callerArchived === true &&
+    isSharedPersonalRef(ref, undefined, input.threadId)
+  ) {
+    return {
+      paused: false,
+      found: false,
+      ref,
+      content: "",
+      truncated: false,
+      totalLines: 0,
+    };
+  }
 
   type RecheckResult =
     | boolean
@@ -2840,26 +2930,61 @@ export async function getScopedMemoryRef(input: {
       const isSideOrigin = isPavraSideChat(checkOrigin) && checkOrigin !== input.binding.threadId;
       const isSideCallerThread =
         isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
+      const requiresActiveSharedAccess =
+        isSharedPersonalRef(ref, originThreadId, input.threadId) ||
+        (result.sourceKind !== undefined &&
+          isSharedPersonalMemoryDoc(
+            {
+              sourceKind: result.sourceKind,
+              ...(originThreadId !== undefined ? { originThreadId } : {}),
+            },
+            input.threadId,
+          ));
 
-      // Always await async ownership callbacks FIRST so pausing memory, forgetting, or deleting
-      // the side chat during authorization is immediately reflected in the final reads below!
+      // Always await async ownership callbacks FIRST so pausing memory, forgetting, archiving,
+      // or deleting the side chat during authorization is immediately reflected in the final reads!
       if (input.isBindingLive && !(await input.isBindingLive())) {
         return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
       }
-      if (
-        isSideCallerThread &&
-        input.isSideThreadLive &&
-        !(await input.isSideThreadLive(input.threadId))
-      ) {
-        return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+      let callerArchivedFromResolver = input.callerArchived === true;
+      if (isSideCallerThread) {
+        if (input.resolveSideThreadState) {
+          const callerState = await input
+            .resolveSideThreadState(input.threadId)
+            .catch(() => "retired" as const);
+          if (callerState === "retired") {
+            return {
+              paused: false,
+              found: false,
+              ref,
+              content: "",
+              truncated: false,
+              totalLines: 0,
+            };
+          }
+          if (callerState === "archived") callerArchivedFromResolver = true;
+        } else if (input.isSideThreadLive && !(await input.isSideThreadLive(input.threadId))) {
+          return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+        }
       }
-      if (
-        isSideOrigin &&
-        checkOrigin !== input.threadId &&
-        input.isSideThreadLive &&
-        !(await input.isSideThreadLive(checkOrigin))
-      ) {
-        return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+      if (isSideOrigin && checkOrigin !== input.threadId) {
+        if (input.resolveSideThreadState) {
+          const originState = await input
+            .resolveSideThreadState(checkOrigin)
+            .catch(() => "retired" as const);
+          if (originState !== "active") {
+            return {
+              paused: false,
+              found: false,
+              ref,
+              content: "",
+              truncated: false,
+              totalLines: 0,
+            };
+          }
+        } else if (input.isSideThreadLive && !(await input.isSideThreadLive(checkOrigin))) {
+          return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+        }
       }
 
       const [pausedNow, liveBinding, liveExclusionsStore] = await Promise.all([
@@ -2888,7 +3013,7 @@ export async function getScopedMemoryRef(input: {
           if (
             pinState.deletedThreadIds.includes(input.threadId) ||
             !callerEntry ||
-            (callerEntry.archived && isSharedPersonalRef(ref, originThreadId, input.threadId))
+            ((callerEntry.archived || callerArchivedFromResolver) && requiresActiveSharedAccess)
           ) {
             return {
               paused: false,
@@ -3196,6 +3321,7 @@ export async function getScopedMemoryRef(input: {
     stateDir: input.stateDir,
     binding: input.binding,
     threadId: input.threadId,
+    ...(input.callerArchived !== undefined ? { callerArchived: input.callerArchived } : {}),
     nowMs,
     ...(input.chatHistory ? { chatHistory: input.chatHistory } : {}),
     ...(input.authorizedSideThreadIds
@@ -3302,13 +3428,15 @@ export async function explainScopedClaims(input: {
     return { paused: false, claims: [] };
   }
 
-  const startExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
+  const [startExclusionEpoch, startSideEpochs] = await Promise.all([
+    readExclusionEpoch(input.stateDir, input.binding.id),
+    readSideExclusionEpochsMap(input.stateDir, input.binding.id),
+  ]);
   const [
     pausedNow,
     liveBinding,
     workspace,
     pinState,
-    manifest,
     claimsStore,
     claimMetaEntries,
     exclusionsStore,
@@ -3323,12 +3451,14 @@ export async function explainScopedClaims(input: {
     chatPinStore(input.stateDir)
       .read(input.binding.id)
       .catch(() => null),
-    store.readManifestRaw(input.binding.id),
     store.readClaims(input.binding.id),
     store.readClaimMetaEntries(input.binding.id),
     store.readExclusions(input.binding.id),
   ]);
-  const endExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
+  const [endExclusionEpoch, endSideEpochs] = await Promise.all([
+    readExclusionEpoch(input.stateDir, input.binding.id),
+    readSideExclusionEpochsMap(input.stateDir, input.binding.id),
+  ]);
   if (pausedNow || (await readMemoryPaused(input.stateDir, input.binding.id))) {
     return { paused: true, claims: [] };
   }
@@ -3351,12 +3481,11 @@ export async function explainScopedClaims(input: {
   }
   const effectiveNowMs = await resolveRetrievalNowMs(input.nowMs, input.getNowMs);
   const liveExclusionsStore =
-    endExclusionEpoch !== startExclusionEpoch
+    endExclusionEpoch !== startExclusionEpoch || !sameSideEpochMap(endSideEpochs, startSideEpochs)
       ? await store.readExclusions(input.binding.id)
       : exclusionsStore;
   const exclusions = buildExclusionLookup(liveExclusionsStore, input.threadId);
   const expiredIndex = buildExpiredClaimIndex(claimsStore.claims, effectiveNowMs, claimMetaEntries);
-  const conflicts = manifest?.pendingConflicts ?? [];
 
   const visibleClaims = claimsStore.claims.filter(
     (c) =>
@@ -3391,7 +3520,8 @@ export async function explainScopedClaims(input: {
     matched = matched.slice(0, 6);
   }
 
-  // Final post-computation revalidation against live pause, binding replacement, and caller state.
+  // Final post-computation revalidation against live pause, binding replacement, caller state,
+  // global + per-side exclusion epochs, and freshly read claims/expiry metadata.
   if (input.isBindingLive && !(await input.isBindingLive().catch(() => false))) {
     return { paused: false, claims: [] };
   }
@@ -3402,22 +3532,42 @@ export async function explainScopedClaims(input: {
   ) {
     return { paused: false, claims: [] };
   }
-  const [finalPaused, finalBinding, finalEpoch] = await Promise.all([
+  const [
+    finalPaused,
+    finalBinding,
+    finalEpoch,
+    finalSideEpochs,
+    finalManifest,
+    finalClaimsStore,
+    finalClaimMetaEntries,
+    finalExclusionsStore,
+  ] = await Promise.all([
     readMemoryPaused(input.stateDir, input.binding.id),
     assistantHome(input.stateDir, "personal")
       .readBinding()
       .catch(() => null),
     readExclusionEpoch(input.stateDir, input.binding.id),
+    readSideExclusionEpochsMap(input.stateDir, input.binding.id),
+    store.readManifestRaw(input.binding.id),
+    store.readClaims(input.binding.id),
+    store.readClaimMetaEntries(input.binding.id),
+    store.readExclusions(input.binding.id),
   ]);
   if (finalPaused) {
     return { paused: true, claims: [] };
   }
+  const callerSideEpochChanged =
+    isSideCaller &&
+    (finalSideEpochs === null ||
+      endSideEpochs === null ||
+      (finalSideEpochs.get(input.threadId) ?? 0) !== (endSideEpochs.get(input.threadId) ?? 0));
   if (
     !finalBinding ||
     finalBinding.id !== input.binding.id ||
     finalBinding.threadId !== input.binding.threadId ||
     (input.binding.launched && !finalBinding.launched) ||
-    finalEpoch !== endExclusionEpoch
+    finalEpoch !== endExclusionEpoch ||
+    callerSideEpochChanged
   ) {
     return { paused: false, claims: [] };
   }
@@ -3442,14 +3592,23 @@ export async function explainScopedClaims(input: {
     }
   }
   const finalNowMs = await resolveRetrievalNowMs(input.nowMs, input.getNowMs);
+  const finalExclusions = buildExclusionLookup(finalExclusionsStore, input.threadId);
   const finalExpiredIndex = buildExpiredClaimIndex(
-    claimsStore.claims,
+    finalClaimsStore.claims,
     finalNowMs,
-    claimMetaEntries,
+    finalClaimMetaEntries,
   );
-  const finalMatched = matched.filter((claim) =>
-    isClaimNotExpiredForExplain(claim, finalNowMs, finalExpiredIndex),
+  const finalVisibleClaims = finalClaimsStore.claims.filter(
+    (c) =>
+      c.status !== "forgotten" &&
+      isClaimNotExpiredForExplain(c, finalNowMs, finalExpiredIndex) &&
+      !isClaimExcluded(c, finalExclusions),
   );
+  const finalClaimById = new Map(finalVisibleClaims.map((c) => [c.claimId, c]));
+  const finalConflicts = finalManifest?.pendingConflicts ?? [];
+  const finalMatched = matched
+    .map((claim) => finalClaimById.get(claim.claimId))
+    .filter((claim): claim is PavraMemoryClaim => claim !== undefined);
 
   return {
     paused: false,
@@ -3459,7 +3618,7 @@ export async function explainScopedClaims(input: {
       let cursorId = claim.supersedesClaimId;
       while (cursorId && !visited.has(cursorId) && predecessorChain.length < 64) {
         visited.add(cursorId);
-        const prev = claimById.get(cursorId);
+        const prev = finalClaimById.get(cursorId);
         if (!prev || !isClaimNotExpiredForExplain(prev, finalNowMs, finalExpiredIndex)) break;
         predecessorChain.push(prev);
         cursorId = prev.supersedesClaimId;
@@ -3469,7 +3628,7 @@ export async function explainScopedClaims(input: {
       const queue: string[] = [claim.claimId];
       while (queue.length > 0 && supersededByClaimIds.length < 64) {
         const currentId = queue.shift()!;
-        for (const other of visibleClaims) {
+        for (const other of finalVisibleClaims) {
           if (
             other.supersedesClaimId !== currentId ||
             visitedSuccessors.has(other.claimId) ||
@@ -3486,7 +3645,7 @@ export async function explainScopedClaims(input: {
       return {
         claim,
         effectiveStatus: claim.status,
-        hasConflict: conflicts.some((conflict) => conflict.existingClaimId === claim.claimId),
+        hasConflict: finalConflicts.some((conflict) => conflict.existingClaimId === claim.claimId),
         predecessorChain,
         supersededByClaimIds,
       };

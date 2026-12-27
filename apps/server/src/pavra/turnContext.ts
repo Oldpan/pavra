@@ -261,7 +261,9 @@ async function compactHubTasksSection(
         row.assistant === binding.threadId
           ? "main"
           : quoteSlashCommands(
-              redactMemorySecrets(sideTitles.get(row.assistant) ?? "Side chat").text,
+              summarizeTaskTitle(
+                redactMemorySecrets(sideTitles.get(row.assistant) ?? "Side chat").text,
+              ),
             );
       summary.push({
         taskId: row.id,
@@ -269,7 +271,7 @@ async function compactHubTasksSection(
         ...(row.assistant !== binding.threadId ? { originChatId: row.assistant } : {}),
         machine: machineNames.get(row.machineId) ?? row.machineId,
         ...(row.workerName ? { workerName: row.workerName } : {}),
-        title: quoteSlashCommands(redactMemorySecrets(summarizeTaskTitle(row.text)).text),
+        title: quoteSlashCommands(summarizeTaskTitle(redactMemorySecrets(row.text).text)),
         status: row.status,
         ...(row.status === "waiting" && row.pendingAttention
           ? { pendingAttention: row.pendingAttention }

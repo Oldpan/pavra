@@ -519,7 +519,9 @@ export const make = Effect.gen(function* () {
         retrievalHealth,
         indexStats ?? undefined,
       ),
-      exclusionCount: exclusionsStore.exclusions.length,
+      exclusionCount: exclusionsStore.exclusions.filter(
+        (entry) => entry.scopeKey === `binding:${binding.id}`,
+      ).length,
     };
     return snapshot;
   });

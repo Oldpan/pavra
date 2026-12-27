@@ -135,7 +135,41 @@ export function AssistantIdentityView({
     }
   }
   if (editing !== null && liveMemorySnapshot !== null) {
-    if (editing.bindingId !== null && liveMemorySnapshot.bindingId !== editing.bindingId) {
+    if (editing.bindingId === null) {
+      if (
+        editing.file.fileName === MEMORY_FILENAME &&
+        (liveMemorySnapshot.revision !== editing.file.revision ||
+          liveMemorySnapshot.content !== editing.initialContent ||
+          liveMemorySnapshot.contentTruncated === true ||
+          liveMemorySnapshot.contentReadOnly === true)
+      ) {
+        if (editing.draft === editing.initialContent) {
+          setEditing(null);
+        } else {
+          setEditing({
+            ...editing,
+            bindingId: liveMemorySnapshot.bindingId,
+            exclusionCount: liveMemorySnapshot.exclusionCount,
+            conflict: true,
+            file: {
+              ...editing.file,
+              content: liveMemorySnapshot.content,
+              revision: liveMemorySnapshot.revision,
+              ...(liveMemorySnapshot.contentTruncated ? { truncated: true } : {}),
+              ...(liveMemorySnapshot.contentReadOnly || liveMemorySnapshot.contentTruncated
+                ? { readOnly: true }
+                : {}),
+            },
+          });
+        }
+      } else {
+        setEditing({
+          ...editing,
+          bindingId: liveMemorySnapshot.bindingId,
+          exclusionCount: liveMemorySnapshot.exclusionCount,
+        });
+      }
+    } else if (liveMemorySnapshot.bindingId !== editing.bindingId) {
       setEditing(null);
     } else if (
       editing.file.fileName === MEMORY_FILENAME &&
@@ -163,10 +197,12 @@ export function AssistantIdentityView({
     }
   }
   const inspectScopeKey = canInspectIdentityFiles
-    ? `${session.threadRef.environmentId}:${session.threadRef.threadId}:${liveMemorySnapshot?.bindingId ?? ""}`
+    ? `${session.threadRef.environmentId}:${session.threadRef.threadId}`
     : null;
   const capabilityGenRef = useRef(0);
   const liveInspectScopeRef = useRef<string | null>(inspectScopeKey);
+  const liveMemorySnapshotRef = useRef(liveMemorySnapshot);
+  const lastLiveBindingIdRef = useRef<string | null>(liveMemorySnapshot?.bindingId ?? null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronously mirror live capability/connection state before late RPC microtasks settle.
   useLayoutEffect(() => {
     liveInspectScopeRef.current = inspectScopeKey;
@@ -176,6 +212,21 @@ export function AssistantIdentityView({
       capabilityGenRef.current += 1;
     };
   }, [inspectScopeKey]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keep latest memory snapshot readable across async Identity reads and invalidate on binding replacement.
+  useLayoutEffect(() => {
+    liveMemorySnapshotRef.current = liveMemorySnapshot;
+    const nextBindingId = liveMemorySnapshot?.bindingId ?? null;
+    if (
+      lastLiveBindingIdRef.current !== null &&
+      nextBindingId !== null &&
+      lastLiveBindingIdRef.current !== nextBindingId
+    ) {
+      capabilityGenRef.current += 1;
+    }
+    if (nextBindingId !== null) {
+      lastLiveBindingIdRef.current = nextBindingId;
+    }
+  }, [liveMemorySnapshot]);
 
   const isIdentityInspectLive = () => {
     if (liveInspectScopeRef.current === null) return false;
@@ -245,6 +296,7 @@ export function AssistantIdentityView({
   const openIdentityFile = async (fileName: PavraIdentityFileName) => {
     if (!canInspectIdentityFiles || !isIdentityInspectLive() || busy) return;
     const gen = capabilityGenRef.current;
+    const openBindingId = liveMemorySnapshotRef.current?.bindingId ?? null;
     setBusy(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
@@ -255,16 +307,28 @@ export function AssistantIdentityView({
       },
     });
     setBusy(false);
-    if (gen !== capabilityGenRef.current || !isIdentityInspectLive()) {
+    const currentSnap = liveMemorySnapshotRef.current;
+    if (
+      gen !== capabilityGenRef.current ||
+      !isIdentityInspectLive() ||
+      (openBindingId !== null && currentSnap !== null && currentSnap.bindingId !== openBindingId)
+    ) {
       return;
     }
     if (outcome._tag === "Success" && outcome.value.kind === "identityFile") {
+      if (
+        fileName === MEMORY_FILENAME &&
+        currentSnap !== null &&
+        currentSnap.revision !== outcome.value.file.revision
+      ) {
+        return;
+      }
       setEditing({
         file: outcome.value.file,
         draft: outcome.value.file.content,
         initialContent: outcome.value.file.content,
-        bindingId: liveMemorySnapshot?.bindingId ?? null,
-        exclusionCount: liveMemorySnapshot?.exclusionCount ?? null,
+        bindingId: currentSnap?.bindingId ?? null,
+        exclusionCount: currentSnap?.exclusionCount ?? null,
         conflict: false,
       });
     } else {

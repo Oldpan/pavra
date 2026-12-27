@@ -216,14 +216,17 @@ export function createProjectEnvironmentAtoms<R, E>(
             Stream.changesWith(
               (previous, next) => Option.getOrNull(previous) === Option.getOrNull(next),
             ),
-            Stream.switchMap(
-              Option.match({
+            Stream.zipWithIndex,
+            Stream.switchMap(([sessionOption, index]) =>
+              Option.match(sessionOption, {
                 onNone: () => Stream.make(null as PavraMemorySnapshot | null),
                 onSome: () =>
-                  Stream.concat(
-                    Stream.make(null as PavraMemorySnapshot | null),
-                    Stream.map(stream, (snapshot): PavraMemorySnapshot | null => snapshot),
-                  ),
+                  index === 0
+                    ? Stream.map(stream, (snapshot): PavraMemorySnapshot | null => snapshot)
+                    : Stream.concat(
+                        Stream.make(null as PavraMemorySnapshot | null),
+                        Stream.map(stream, (snapshot): PavraMemorySnapshot | null => snapshot),
+                      ),
               }),
             ),
           );

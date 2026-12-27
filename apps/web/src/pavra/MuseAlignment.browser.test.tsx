@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { RegistryContext } from "@effect/atom-react";
 import {
   EnvironmentRegistry,
@@ -2417,15 +2418,25 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
             };
           }) => Promise<{ readonly _tag: string }>)
         | null = null;
-      function JournalProbe() {
+      function JournalProbe({
+        onReady,
+      }: {
+        readonly onReady: (fn: NonNullable<typeof runJournalCmd>) => void;
+      }) {
         const run = useAtomCommand(projectEnvironment.pavraUpdateJournal);
-        runJournalCmd = (arg) => run(arg);
+        useEffect(() => {
+          onReady((arg) => run(arg));
+        }, [onReady, run]);
         return null;
       }
       await using _screen = await render(
         <RegistryContext value={registry}>
           <ToastProvider>
-            <JournalProbe />
+            <JournalProbe
+              onReady={(fn) => {
+                runJournalCmd = fn;
+              }}
+            />
             <AssistantWorkspace
               threadRef={{ environmentId: ENV_ID, threadId: MAIN_THREAD }}
               tasksSupported={false}
@@ -2505,14 +2516,24 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
             readonly input: PavraMemoryCommandInput;
           }) => Promise<{ readonly _tag: string }>)
         | null = null;
-      function MemoryProbe() {
+      function MemoryProbe({
+        onReady,
+      }: {
+        readonly onReady: (fn: NonNullable<typeof runMemoryCmd>) => void;
+      }) {
         const run = useAtomCommand(projectEnvironment.pavraMemoryCommand);
-        runMemoryCmd = (arg) => run(arg);
+        useEffect(() => {
+          onReady((arg) => run(arg));
+        }, [onReady, run]);
         return null;
       }
       await using _probeScreen = await render(
         <RegistryContext value={registry}>
-          <MemoryProbe />
+          <MemoryProbe
+            onReady={(fn) => {
+              runMemoryCmd = fn;
+            }}
+          />
         </RegistryContext>,
       );
       const listPromise = runMemoryCmd!({
@@ -3881,6 +3902,145 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
           .element(page.getByRole("textbox", { name: "MEMORY.md" }))
           .not.toBeInTheDocument();
         setIdConnected(true);
+      }
+
+      // 7. Round 21 UI P2-1: Identity editor opened BEFORE first memory snapshot arrives still
+      //    hydrates bindingId/exclusionCount on first snapshot and responds to subsequent Forget
+      //    and binding replacement!
+      {
+        const { registry: delayedReg, pushMemory: pushDelayed } = createHarness({
+          liveMemory: true,
+          memoryHandler: (input) => {
+            if (input.action === "listIdentityFiles") {
+              return {
+                kind: "identityFiles",
+                files: [
+                  {
+                    fileName: "MEMORY.md",
+                    exists: true,
+                    lineCount: 1,
+                    charCount: 18,
+                    updatedAt: ISO,
+                  },
+                ],
+              };
+            }
+            if (input.action === "readIdentityFile") {
+              return {
+                kind: "identityFile",
+                file: {
+                  fileName: "MEMORY.md",
+                  exists: true,
+                  content: "- Prefers espresso",
+                  revision: revCur,
+                  lineCount: 1,
+                  charCount: 18,
+                  updatedAt: ISO,
+                },
+              };
+            }
+            return { kind: "state", snapshot: lateSnap };
+          },
+        });
+        await using _delayedIdScreen = await render(
+          <RegistryContext value={delayedReg}>
+            <ToastProvider>
+              <AssistantIdentityView
+                session={makeSession({ museSupported: true, memorySupported: true })}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                displayName="Pavra"
+                sideChatTitle={null}
+                identityLabel="Identity"
+                onEditIdentity={() => {}}
+                onCloseDialog={() => {}}
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        // Open MEMORY.md BEFORE any memory snapshot arrives!
+        await page.getByRole("button", { name: /MEMORY/ }).click();
+        await expect.element(page.getByRole("textbox", { name: "MEMORY.md" })).toBeVisible();
+        // First snapshot arrives matching current revision/content -> hydrates binding & exclusionCount
+        pushDelayed({
+          ...lateSnap,
+          content: "- Prefers espresso",
+          revision: revCur,
+          exclusionCount: 0,
+        });
+        await expect.element(page.getByRole("textbox", { name: "MEMORY.md" })).toBeVisible();
+        // Edit draft, then remote Forget bumps exclusionCount -> conflict banner appears & Save disabled
+        await page.getByRole("textbox", { name: "MEMORY.md" }).fill("- Edited espresso draft");
+        pushDelayed({
+          ...lateSnap,
+          content: "",
+          revision: "c".repeat(64),
+          exclusionCount: 1,
+        });
+        await expect.element(page.getByRole("alert")).toBeVisible();
+        await expect.element(page.getByRole("button", { name: "Save" })).toBeDisabled();
+        // Subsequent binding replacement closes editor immediately!
+        pushDelayed({
+          ...lateSnap,
+          bindingId: "88888888-8888-4888-8888-888888888888",
+          content: "",
+          revision: "c".repeat(64),
+          exclusionCount: 0,
+        });
+        await expect
+          .element(page.getByRole("textbox", { name: "MEMORY.md" }))
+          .not.toBeInTheDocument();
+      }
+
+      // 8. Round 21 UI P3: Clicking "Reload latest" in raw MEMORY.md editor keeps the editor open
+      //    with the fresh text even when retry() re-subscribes pavraMemoryAtom!
+      {
+        const freshRev = "f".repeat(64);
+        const freshSnap: PavraMemorySnapshot = {
+          ...lateSnap,
+          revision: freshRev,
+          content: "- Latest server memory line",
+          exclusionCount: 0,
+        };
+        let snapForSub: PavraMemorySnapshot = lateSnap;
+        const { registry: reloadReg, pushMemory: pushReload } = createHarness({
+          initialMemory: lateSnap,
+          liveMemory: true,
+          memoryHandler: (input) => {
+            if (input.action === "saveMemory") {
+              snapForSub = freshSnap;
+              return {
+                kind: "save",
+                conflict: true,
+                snapshot: freshSnap,
+                redactedCount: 0,
+                excludedLinesRemoved: 0,
+              };
+            }
+            return { kind: "state", snapshot: snapForSub };
+          },
+        });
+        await using _reloadScreen = await render(
+          <RegistryContext value={reloadReg}>
+            <ToastProvider>
+              <AssistantMemoryPanel
+                session={makeSession()}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                initialExpanded
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await page.getByRole("button", { name: /Advanced/i }).click();
+        await page.getByRole("button", { name: "Edit memory notes" }).click();
+        await page.getByRole("textbox").fill("- My stale local draft");
+        await page.getByRole("button", { name: "Save" }).click();
+        await expect.element(page.getByRole("button", { name: "Reload latest" })).toBeVisible();
+        await page.getByRole("button", { name: "Reload latest" }).click();
+        pushReload(freshSnap);
+        // Editor stays open with the latest server text and Save re-enabled!
+        await expect.element(page.getByRole("dialog")).toBeVisible();
+        await expect.element(page.getByRole("textbox")).toHaveValue("- Latest server memory line");
+        await expect.element(page.getByRole("button", { name: "Save" })).toBeEnabled();
       }
     }
   });

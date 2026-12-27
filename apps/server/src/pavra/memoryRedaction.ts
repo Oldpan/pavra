@@ -392,6 +392,104 @@ export function extractDailyQuoteCandidates(dailyBody: string): readonly string[
 const DREAM_REFLECTION_PREFIX_RE =
   /^\((?:fact|event|correction|preference|boundary)\/(?:user|observed)(?:\/(?:active|superseded|expired|forgotten))?\)\s+/u;
 
+export interface LineWithTerminator {
+  readonly text: string;
+  readonly eol: string;
+}
+
+/**
+ * Splits `content` into `{ text, eol }` tokens preserving exact original `\r\n`, `\r`, `\n`,
+ * trailing spaces, and presence/absence of a final newline.
+ */
+export function splitLinesPreservingTerminators(content: string): readonly LineWithTerminator[] {
+  const tokens: LineWithTerminator[] = [];
+  let cursor = 0;
+  const len = content.length;
+  while (cursor < len) {
+    let lineEnd = cursor;
+    while (
+      lineEnd < len &&
+      content.charCodeAt(lineEnd) !== 10 &&
+      content.charCodeAt(lineEnd) !== 13
+    ) {
+      lineEnd += 1;
+    }
+    let eol = "";
+    if (lineEnd < len) {
+      if (
+        content.charCodeAt(lineEnd) === 13 &&
+        lineEnd + 1 < len &&
+        content.charCodeAt(lineEnd + 1) === 10
+      ) {
+        eol = "\r\n";
+      } else {
+        eol = content[lineEnd]!;
+      }
+    }
+    tokens.push({ text: content.slice(cursor, lineEnd), eol });
+    cursor = lineEnd + eol.length;
+  }
+  return tokens;
+}
+
+/**
+ * Populates `target` with every exclusion contentHash (both current normalized variants and any
+ * matching v2.16.0 legacy `• ` / `0)..200) ` hashes in `legacyCandidateSet`) that would exclude
+ * `line`, so capacity compaction NEVER evicts a tombstone protecting retained memory or history.
+ */
+export function collectLineExclusionProtectionHashes(
+  line: string,
+  target: Set<string>,
+  legacyCandidateSet?: ReadonlySet<string>,
+): void {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const withoutComment = trimmed.includes("<!--")
+    ? trimmed.replace(/\s*<!--[^>]*-->\s*$/u, "").trim()
+    : trimmed;
+  const strippedBullet = withoutComment.replace(/^(?:[-*+•]\s+|\d+[.)]\s+)/u, "").trim();
+  const reflectionBody = DREAM_REFLECTION_PREFIX_RE.test(strippedBullet)
+    ? strippedBullet.replace(DREAM_REFLECTION_PREFIX_RE, "").trim()
+    : strippedBullet;
+  const isTimestampedDaily = /^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u.test(strippedBullet);
+  const dailyBody = isTimestampedDaily
+    ? strippedBullet.replace(/^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u, "").trim()
+    : strippedBullet;
+  const dailyCores =
+    isTimestampedDaily && dailyBody.endsWith('"') ? extractDailyCoreCandidates(dailyBody) : [];
+  const dailyQuotes =
+    isTimestampedDaily && dailyBody.endsWith('"') ? extractDailyQuoteCandidates(dailyBody) : [];
+  const seenCores = new Set<string>();
+  const addCand = (cand: string) => {
+    if (!cand) return;
+    for (const h of fingerprintMemoryContentCandidates(cand)) {
+      if (h) target.add(h);
+    }
+    if (legacyCandidateSet && legacyCandidateSet.size > 0) {
+      const core = normalizeMemoryBulletKey(cand);
+      if (core && !seenCores.has(core)) {
+        seenCores.add(core);
+        const bulletHash = sha256Hex("pavra-memory-content:• " + core);
+        if (legacyCandidateSet.has(bulletHash)) target.add(bulletHash);
+        for (let n = 0; n <= 200; n += 1) {
+          const numHash = sha256Hex(`pavra-memory-content:${n}) ${core}`);
+          if (legacyCandidateSet.has(numHash)) target.add(numHash);
+        }
+      }
+    }
+  };
+  addCand(trimmed);
+  addCand(withoutComment);
+  addCand(strippedBullet);
+  addCand(reflectionBody);
+  addCand(dailyBody);
+  for (const core of dailyCores) addCand(core);
+  for (const quote of dailyQuotes) {
+    addCand(quote);
+    target.add(fingerprintDailyQuotePrefix(quote));
+  }
+}
+
 export function filterExcludedMemoryLines(
   content: string,
   exclusions: ExclusionLookup,
@@ -504,34 +602,8 @@ export function filterExcludedMemoryLines(
   const excludedIndices = expandPemBlockLineIndices(lines, directExcluded);
   // Preserve exact original line endings (\r\n / \n / \r), trailing spaces, and final newline
   // on all retained lines so historical scrubbing and rollback never corrupt formatting.
-  const tokens: Array<{ readonly text: string; readonly eol: string }> = [];
-  let cursor = 0;
-  const len = content.length;
-  while (cursor < len) {
-    let lineEnd = cursor;
-    while (
-      lineEnd < len &&
-      content.charCodeAt(lineEnd) !== 10 &&
-      content.charCodeAt(lineEnd) !== 13
-    ) {
-      lineEnd += 1;
-    }
-    let eol = "";
-    if (lineEnd < len) {
-      if (
-        content.charCodeAt(lineEnd) === 13 &&
-        lineEnd + 1 < len &&
-        content.charCodeAt(lineEnd + 1) === 10
-      ) {
-        eol = "\r\n";
-      } else {
-        eol = content[lineEnd]!;
-      }
-    }
-    tokens.push({ text: content.slice(cursor, lineEnd), eol });
-    cursor = lineEnd + eol.length;
-  }
-  const kept: Array<{ readonly text: string; readonly eol: string }> = [];
+  const tokens = splitLinesPreservingTerminators(content);
+  const kept: LineWithTerminator[] = [];
   for (let i = 0; i < tokens.length; i += 1) {
     if (!excludedIndices.has(i)) kept.push(tokens[i]!);
   }

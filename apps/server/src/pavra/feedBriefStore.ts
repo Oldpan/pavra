@@ -19,7 +19,11 @@ import {
   workspacePaths,
 } from "./assistantHome.ts";
 import { stripSensitiveInput } from "./memoryRedaction.ts";
-import { isSensitivePersonalClause, sanitizeSavedExcerptForEditorial } from "./journalDigest.ts";
+import {
+  containsSensitiveChineseStent,
+  isSensitivePersonalClause,
+  sanitizeSavedExcerptForEditorial,
+} from "./journalDigest.ts";
 import { taskKey } from "./taskLedger.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
@@ -206,13 +210,21 @@ export function buildFeedGuidanceBlock(input: {
     "circle",
     "plaza",
     "alley",
+    "square",
+    "crescent",
+    "trail",
+    "row",
+    "mews",
+    "close",
+    "moved",
+    "relocated",
     "bldg",
     "postcode",
     "zipcode",
   ]);
   // Words like "live" ("Live music") or "building" ("Building a garden") are benign on their own,
   // but indicate a residential address when paired with house/unit digits in legacy signals.
-  const LEGACY_ADDR_IF_DIGIT_TERMS = new Set(["live", "building", "unit"]);
+  const LEGACY_ADDR_IF_DIGIT_TERMS = new Set(["live", "building", "unit", "place", "way", "loop"]);
   const LEGACY_AMBIGUOUS_MEDICAL_OR_KIN_TERMS = new Set([
     "heart",
     "murmur",
@@ -381,7 +393,9 @@ export function buildFeedGuidanceBlock(input: {
             (hasDigit && LEGACY_ADDR_IF_DIGIT_TERMS.has(t)) ||
             (LEGACY_AMBIGUOUS_MEDICAL_OR_KIN_TERMS.has(t) && !(t === "kidney" && isCulinaryKidney)),
         ) ||
-        (stitchedHan.length > 0 && LEGACY_ZH_AMBIGUOUS_RE.test(stitchedHan)));
+        (stitchedHan.length > 0 &&
+          (LEGACY_ZH_AMBIGUOUS_RE.test(stitchedHan) ||
+            containsSensitiveChineseStent(stitchedHan))));
     if (
       isAmbiguousLegacySignal ||
       isSensitivePersonalClause(joined) ||

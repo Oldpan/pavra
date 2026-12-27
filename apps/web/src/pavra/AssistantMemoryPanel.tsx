@@ -192,9 +192,11 @@ function AuthorizedMemoryPanel({
     readonly initialContent: string;
     readonly bindingId: string;
     readonly exclusionCount: number;
+    readonly targetExclusionCount?: number;
     readonly conflict?: boolean;
     readonly latestRevision?: string;
     readonly latestContent?: string;
+    readonly latestExclusionCount?: number;
     readonly truncated?: boolean;
     readonly readOnly?: boolean;
   } | null>(null);
@@ -327,7 +329,19 @@ function AuthorizedMemoryPanel({
     if (snapshot === null || snapshot.bindingId !== editingIndex.bindingId) {
       setEditingIndex(null);
       dismissedPrivateOverlay = true;
-    } else if (snapshot.exclusionCount !== editingIndex.exclusionCount) {
+    } else if (
+      editingIndex.targetExclusionCount !== undefined &&
+      snapshot.exclusionCount === editingIndex.targetExclusionCount
+    ) {
+      const { targetExclusionCount: _target, ...restEditing } = editingIndex;
+      setEditingIndex({
+        ...restEditing,
+        exclusionCount: snapshot.exclusionCount,
+      });
+    } else if (
+      snapshot.exclusionCount !== editingIndex.exclusionCount &&
+      snapshot.exclusionCount !== editingIndex.targetExclusionCount
+    ) {
       if (editingIndex.draft === editingIndex.initialContent) {
         setEditingIndex(null);
         dismissedPrivateOverlay = true;
@@ -338,6 +352,7 @@ function AuthorizedMemoryPanel({
           conflict: true,
           latestRevision: snapshot.revision,
           latestContent: snapshot.content,
+          latestExclusionCount: snapshot.exclusionCount,
           ...(snapshot.contentTruncated ? { truncated: true } : {}),
           ...(snapshot.contentReadOnly || snapshot.contentTruncated ? { readOnly: true } : {}),
         });
@@ -601,6 +616,7 @@ function AuthorizedMemoryPanel({
                 conflict: true,
                 latestRevision: res.snapshot.revision,
                 latestContent: res.snapshot.content,
+                latestExclusionCount: res.snapshot.exclusionCount,
                 ...(res.snapshot.contentTruncated ? { truncated: true } : {}),
                 ...(res.snapshot.contentReadOnly || res.snapshot.contentTruncated
                   ? { readOnly: true }
@@ -639,6 +655,11 @@ function AuthorizedMemoryPanel({
       snapshot && snapshot.revision !== editingIndex.baseRevision
         ? snapshot.content
         : (editingIndex.latestContent ?? editingIndex.draft);
+    const currentSnapExcl = snapshot?.exclusionCount ?? editingIndex.exclusionCount;
+    const targetExcl =
+      snapshot && snapshot.revision !== editingIndex.baseRevision
+        ? snapshot.exclusionCount
+        : (editingIndex.latestExclusionCount ?? currentSnapExcl);
     const latestTruncated = snapshot?.contentTruncated === true || editingIndex.truncated === true;
     const latestReadOnly =
       latestTruncated || snapshot?.contentReadOnly === true || editingIndex.readOnly === true;
@@ -647,7 +668,8 @@ function AuthorizedMemoryPanel({
       draft: latestText,
       initialContent: latestText,
       bindingId: snapshot?.bindingId ?? editingIndex.bindingId,
-      exclusionCount: snapshot?.exclusionCount ?? editingIndex.exclusionCount,
+      exclusionCount: currentSnapExcl,
+      ...(targetExcl !== currentSnapExcl ? { targetExclusionCount: targetExcl } : {}),
       conflict: false,
       ...(latestTruncated ? { truncated: true } : {}),
       ...(latestReadOnly ? { readOnly: true } : {}),

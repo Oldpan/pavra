@@ -974,9 +974,9 @@ async function filterLiveAuthorizedDocs(input: {
       isPavraSideChat(input.callerThreadId) && input.callerThreadId !== input.binding.threadId;
     const versionStore = memoryVersionStore(input.stateDir);
 
-    // 0. Resolve the clock and early retrieval-config fence BEFORE ownership callbacks so any
-    // archival, pause, or Forget triggered during clock/config reads is observed before dispatch.
-    const effectiveNowMs = await resolveRetrievalNowMs(input.nowMs, input.getNowMs);
+    // 0. Run early retrieval-config and live-binding checks FIRST, then resolve the clock BEFORE
+    // side-chat ownership callbacks and disk reads so both expiry during `isBindingLive` AND
+    // archival during async `getNowMs()` are observed before any outbound dispatch.
     if (input.expectedConfig) {
       const earlyConfig = await versionStore.readRetrievalConfigSafe(input.binding.id);
       if (
@@ -987,13 +987,13 @@ async function filterLiveAuthorizedDocs(input: {
         return { paused: false, invalidated: true, docs: [] };
       }
     }
-
-    // 1. Run ALL async binding & side-chat ownership callbacks FIRST so any pause, Forget,
-    // config revocation, archive, or side deletion completed during authorization is ALWAYS
-    // observed by the subsequent authoritative disk reads!
     if (input.isBindingLive && !(await input.isBindingLive())) {
       return { paused: false, invalidated: true, docs: [] };
     }
+    const effectiveNowMs = await resolveRetrievalNowMs(input.nowMs, input.getNowMs);
+
+    // 1. Run ALL side-chat ownership callbacks FIRST so any pause, Forget, config revocation,
+    // archive, or side deletion completed during authorization is observed by Phase 2 disk reads!
     const siblingSideIds = new Set<ThreadId>();
     for (const doc of input.docs) {
       if (
@@ -1923,12 +1923,9 @@ async function ensureIndexedEmbeddings(input: {
     readonly status: "ok" | "archived_caller_shared" | "invalid";
     readonly gen?: number;
   }> => {
-    // Resolve clock and early retrieval config FIRST, then all async ownership callbacks
-    // (siblings before caller), then a revocation-consistent snapshot of all disk state.
-    const effectiveNowMs =
-      input.expectedExpiredFingerprint !== null
-        ? await resolveRetrievalNowMs(input.nowMs, input.getNowMs)
-        : 0;
+    // Check early retrieval config and live binding FIRST, then resolve the clock BEFORE side
+    // ownership callbacks and seqlock disk reads so both expiry during `isBindingLive` AND
+    // archival during async `getNowMs()` are observed before dispatch.
     const earlyConfig = await store.readRetrievalConfigSafe(bindingId);
     if (
       earlyConfig.corrupted ||
@@ -1938,6 +1935,10 @@ async function ensureIndexedEmbeddings(input: {
       return { status: "invalid" };
     }
     if (input.isBindingLive && !(await input.isBindingLive())) return { status: "invalid" };
+    const effectiveNowMs =
+      input.expectedExpiredFingerprint !== null
+        ? await resolveRetrievalNowMs(input.nowMs, input.getNowMs)
+        : 0;
     let callerArchivedByResolver = input.callerArchived === true;
     if (input.resolveSideThreadState) {
       for (const tid of sideOriginIds) {

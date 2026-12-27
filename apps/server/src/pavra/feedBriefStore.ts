@@ -19,7 +19,7 @@ import {
   workspacePaths,
 } from "./assistantHome.ts";
 import { stripSensitiveInput } from "./memoryRedaction.ts";
-import { sanitizeSavedExcerptForEditorial } from "./journalDigest.ts";
+import { isSensitivePersonalClause, sanitizeSavedExcerptForEditorial } from "./journalDigest.ts";
 import { taskKey } from "./taskLedger.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
@@ -131,7 +131,7 @@ export function buildFeedGuidanceBlock(input: {
     parts.push(`User feed instructions: ${cleanBrief}`);
   }
   const focus = input.briefing?.focus?.trim();
-  if (focus) {
+  if (focus && !isSensitivePersonalClause(focus)) {
     parts.push(`Priority focus keywords: ${stripSensitiveInput(focus).slice(0, 160)}`);
   }
   const avoidTerms = new Set<string>();

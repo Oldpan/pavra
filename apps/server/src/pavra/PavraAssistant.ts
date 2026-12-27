@@ -53,7 +53,6 @@ import * as DueHint from "../scheduling/DueHint.ts";
 import { Scheduler } from "../scheduling/Scheduler.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import {
-  AssistantFileError,
   isAssistantFileError,
   assistantHome,
   type AgentRole,
@@ -103,7 +102,7 @@ import { chatPinStore, isDeletedSideChat } from "./chatPinStore.ts";
 import { buildChatSeenMap, chatSeenStore, computeSideChatUnread } from "./chatSeenStore.ts";
 import { feedBriefFile } from "./feedBriefStore.ts";
 import { feedTasteFile } from "./feedTasteStore.ts";
-import { goalMetaStore, goalSnapshotFingerprint } from "./goalMetaStore.ts";
+import { goalMetaStore, goalSnapshotFingerprint, workspaceSnapshotHash } from "./goalMetaStore.ts";
 import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
 import { readStandingIdentityFile } from "./memoryStandingFiles.ts";
 import {
@@ -1517,6 +1516,7 @@ export const make = Effect.gen(function* () {
                 {
                   previousGoalUpdatedAt: target.updatedAt,
                   expectedGoalUpdatedAt: goalUpdatedAt,
+                  expectedWorkspaceHash: workspaceSnapshotHash(nextWorkspace),
                   ...(nextTargetGoal
                     ? {
                         expectedGoalCompleted: nextTargetGoal.completed,
@@ -1854,6 +1854,7 @@ export const make = Effect.gen(function* () {
                   ...(goalMetaPatch.expectedGoalFingerprint !== undefined
                     ? { expectedGoalFingerprint: goalMetaPatch.expectedGoalFingerprint }
                     : {}),
+                  expectedWorkspaceHash: workspaceSnapshotHash(outcome.next),
                   ...(goalMetaPatch.expectCreated ? { expectCreated: true } : {}),
                 },
               ),
@@ -1867,6 +1868,7 @@ export const make = Effect.gen(function* () {
                 change.id,
                 undefined,
                 current.revision,
+                { expectedWorkspaceHash: workspaceSnapshotHash(outcome.next) },
               ),
             );
           }
@@ -1997,7 +1999,11 @@ export const make = Effect.gen(function* () {
           });
         if (input.action === "save") {
           const currentDetail = await readProtectedDetail();
-          if (input.revision !== currentDetail.revision) {
+          if (
+            input.revision !== currentDetail.revision ||
+            currentDetail.truncated === true ||
+            currentDetail.readOnly === true
+          ) {
             return {
               content: currentDetail.content,
               revision: currentDetail.revision,
@@ -2005,14 +2011,6 @@ export const make = Effect.gen(function* () {
               ...(currentDetail.truncated ? { truncated: true } : {}),
               ...(currentDetail.readOnly ? { readOnly: true } : {}),
             };
-          }
-          if (currentDetail.truncated === true || currentDetail.readOnly === true) {
-            throw new AssistantFileError({
-              message:
-                currentDetail.truncated === true
-                  ? "MEMORY.md exceeds the safe in-place edit limit and is read-only."
-                  : "MEMORY.md contains hidden or filtered content and is read-only.",
-            });
           }
           let committed: Awaited<ReturnType<typeof memStore.commitMemoryWrite>>;
           try {

@@ -147,5 +147,16 @@ export function pavraMemoryCopy(resolve: M = mSource) {
       msg("Side chats never inject MEMORY.md. Pausing memory applies across the assistant."),
     ),
     openMemoryControls: resolve(msg("Manage memory & Dreaming")),
+    memoryCapacityError: resolve(
+      msg(
+        "MEMORY.md is at its 200-line or 16,000-character limit. Remove unused lines before accepting this update.",
+      ),
+    ),
+    memoryForgottenConflictError: resolve(
+      msg("This proposed memory matches a forgotten item and cannot be accepted."),
+    ),
+    memoryConflictChangedError: resolve(
+      msg("MEMORY.md changed while resolving this conflict. Reload and try again."),
+    ),
   };
 }

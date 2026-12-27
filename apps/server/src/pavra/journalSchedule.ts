@@ -23,6 +23,7 @@ import {
   appendInstructionDigests,
   digestBatch,
   eligibleExchanges,
+  isSensitivePersonalClause,
   regenerateDigestBatch,
   sanitizeSavedExcerptForEditorial,
   topicBatch,
@@ -449,6 +450,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               })
             : [];
           const liveActiveGoalTitles = liveActiveGoals
+            .filter((g) => !g.detail || !isSensitivePersonalClause(g.detail))
             .map((g) => sanitizeSavedExcerptForEditorial(g.title))
             .filter((title): title is string => title !== null)
             .slice(0, 6);

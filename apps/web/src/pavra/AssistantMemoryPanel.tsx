@@ -1,6 +1,8 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { isPavraMemorySupported } from "@t3tools/client-runtime/pavra/capabilities";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   buildRetrievalDraft,
   evidenceToPavraSource,
@@ -193,7 +195,15 @@ function AuthorizedMemoryPanel({
     inFlightRef.current = false;
     setBusy(false);
     if (outcome._tag !== "Success") {
-      toastManager.add({ type: "error", title: wcopy.saveError });
+      const detail = thrownErrorMessage(squashAtomCommandFailure(outcome), m) ?? "";
+      const title = /\b200-line\b|\b16,?000\b|free space|exceeds the.*limit/iu.test(detail)
+        ? copy.memoryCapacityError
+        : /matches a forgotten item/iu.test(detail)
+          ? copy.memoryForgottenConflictError
+          : /changed while resolving this conflict/iu.test(detail)
+            ? copy.memoryConflictChangedError
+            : wcopy.saveError;
+      toastManager.add({ type: "error", title });
       return null;
     }
     return outcome.value;

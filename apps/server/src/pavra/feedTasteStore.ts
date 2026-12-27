@@ -14,6 +14,7 @@ import {
   workspacePaths,
 } from "./assistantHome.ts";
 import { stripSensitiveInput } from "./memoryRedaction.ts";
+import { isSensitivePersonalClause } from "./journalDigest.ts";
 import { taskKey } from "./taskLedger.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
@@ -700,11 +701,14 @@ export function projectMuseFeedAndIdeas(input: {
  */
 export function buildTasteSignalsBlock(taste: StoredFeedTaste): string | null {
   const parts: string[] = [];
-  if (taste.tasteTerms.length > 0) {
-    parts.push(`Topics user loved in Feed: ${taste.tasteTerms.slice(0, 12).join(", ")}`);
+  const safeTerms = taste.tasteTerms.filter((term) => !isSensitivePersonalClause(term));
+  if (safeTerms.length > 0) {
+    parts.push(`Topics user loved in Feed: ${safeTerms.slice(0, 12).join(", ")}`);
   }
   const negativeNotes = taste.ideaFeedback
-    .map((fb) => (fb.note ? `${fb.reason}: ${fb.note}` : fb.reason))
+    .map((fb) =>
+      fb.note && !isSensitivePersonalClause(fb.note) ? `${fb.reason}: ${fb.note}` : fb.reason,
+    )
     .slice(0, 8);
   if (negativeNotes.length > 0) {
     parts.push(`Recent Ideas feedback to respect: ${negativeNotes.join(" | ")}`);

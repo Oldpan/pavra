@@ -198,7 +198,7 @@ export function isSensitiveBehaviorOrAuthorityEdit(text: string): boolean {
 export function normalizeMemoryMatchText(text: string): string {
   return text
     .normalize("NFKC")
-    .replace(/^\s*(?:[-*+]\s+|\d+\.\s+|#{1,6}\s+)/u, "")
+    .replace(/^\s*(?:[-*+•]\s+|\d+[.)]\s+|#{1,6}\s+)/u, "")
     .replace(/\s+/gu, " ")
     .trim()
     .toLowerCase();

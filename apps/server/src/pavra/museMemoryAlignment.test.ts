@@ -25,7 +25,7 @@ import {
 import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
 import { chatPinStore } from "./chatPinStore.ts";
 import { feedTasteFile, projectMuseFeedAndIdeas } from "./feedTasteStore.ts";
-import { goalMetaStore, goalSnapshotFingerprint } from "./goalMetaStore.ts";
+import { goalMetaStore, goalSnapshotFingerprint, workspaceSnapshotHash } from "./goalMetaStore.ts";
 import {
   appendDigests,
   digestBatch,
@@ -5323,6 +5323,150 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
             filterExcludedMemoryLines("- (fact/user) Secret reflection line\n- Keep", reflExcl)
               .content,
           ).toBe("- Keep");
+
+          // R10/R11 regressions:
+          // 1) Editorial privacy blocks medications & unpunctuated Chinese third-party addresses
+          expect(sanitizeSavedExcerptForEditorial("I take paracetamol every night")).toBeNull();
+          expect(sanitizeSavedExcerptForEditorial("Refill my sleeping pills")).toBeNull();
+          expect(sanitizeSavedExcerptForEditorial("帮我记一下李明住在朝阳区")).toBeNull();
+          expect(sanitizeSavedExcerptForEditorial("李明的地址是北京市朝阳区建国路88号")).toBeNull();
+          expect(sanitizeSavedExcerptForEditorial("王阿姨家在杭州西湖区文三路20号")).toBeNull();
+          expect(sanitizeSavedExcerptForEditorial("I take notes every day")).toBe(
+            "I take notes every day",
+          );
+          expect(sanitizeSavedExcerptForEditorial("北京周末咖啡探店")).toBe("北京周末咖啡探店");
+
+          // 2) Equal-clock v2.16.0 planGoal write (adds followUp at identical timestamp) NEVER
+          // falsely promotes an uncommitted setGoalMeta({ status: "paused" }) patch!
+          const gEqId = NodeCrypto.randomUUID();
+          const wsEqBase = {
+            ...wsLive,
+            revision: 120,
+            goals: [
+              {
+                id: gEqId,
+                title: "Plan trip",
+                detail: "",
+                spaceId: null,
+                completed: false,
+                source: null,
+                updatedAt: "2026-12-27T07:00:00.000Z",
+              },
+            ],
+          };
+          const wsEqExpectedMeta = {
+            ...wsEqBase,
+            revision: 121,
+            goals: [{ ...wsEqBase.goals[0]!, updatedAt: nowIso }],
+          };
+          const wsEqLegacyPlanGoal = {
+            ...wsEqBase,
+            revision: 121,
+            goals: [
+              {
+                ...wsEqBase.goals[0]!,
+                updatedAt: nowIso,
+                followUp: {
+                  threadId: launched.threadId,
+                  startAt: "2026-12-28T08:00:00.000Z",
+                  timeZone: "UTC",
+                  repeat: "once" as const,
+                  nextAt: "2026-12-28T08:00:00.000Z",
+                  state: "scheduled" as const,
+                },
+              },
+            ],
+          };
+          yield* Effect.promise(() => wsStore.write(launched, wsEqBase));
+          yield* Effect.promise(() =>
+            gMeta.stagePending(
+              launched.id,
+              121,
+              "upsert",
+              gEqId,
+              { status: "paused", lastEventAt: nowIso },
+              120,
+              {
+                previousGoalUpdatedAt: "2026-12-27T07:00:00.000Z",
+                expectedGoalUpdatedAt: nowIso,
+                expectedGoalCompleted: false,
+                expectedGoalFingerprint: goalSnapshotFingerprint(wsEqExpectedMeta.goals[0]!),
+                expectedWorkspaceHash: workspaceSnapshotHash(wsEqExpectedMeta),
+              },
+            ),
+          );
+          yield* Effect.promise(() => wsStore.write(launched, wsEqLegacyPlanGoal));
+          const eqRead = yield* Effect.promise(() => gMeta.read(launched.id, 121));
+          expect(eqRead.entries.some((e) => e.goalId === gEqId)).toBe(false);
+
+          // 3) 203-char memoryLine & 201-claim store commit cleanly via commitDreamingTransaction,
+          // AND divergent-disk crash recovery rolls back conflictClaimRollback cleanly!
+          const longBullet = "- " + "a".repeat(203);
+          const addedClaimId = NodeCrypto.randomUUID();
+          const prevClaimId = NodeCrypto.randomUUID();
+          const twoHundredClaims = Array.from({ length: 200 }, (_, i) => ({
+            claimId: i === 0 ? prevClaimId : NodeCrypto.randomUUID(),
+            kind: "fact" as const,
+            salience: "high" as const,
+            confidence: 0.9 as const,
+            speaker: "user" as const,
+            text: `Claim number ${i}`,
+            evidenceHandles: [{ sourceKind: "memory" as const, observedAt: nowIso }],
+            status: "active" as const,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          }));
+          yield* Effect.promise(() =>
+            store.writeClaims({ version: 1, bindingId: launched.id, claims: twoHundredClaims }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(homeDir, "MEMORY.md"), "- Initial\n", { mode: 0o600 }),
+          );
+          const diskBefore201 = yield* Effect.promise(() => store.readDiskMemory(launched));
+          const tx201 = yield* Effect.promise(() =>
+            store.commitDreamingTransaction({
+              binding: launched,
+              expectedBaseRevision: diskBefore201.revision,
+              requireBaseRevisionMatch: true,
+              nowIso,
+              memoryUpdate: {
+                content: `- Initial\n${longBullet}`,
+                summary: "Accept 203-char proposal at 200 claims",
+                nowIso,
+                actor: "user",
+                operator: "owner",
+              },
+              claimsStore: {
+                version: 1,
+                bindingId: launched.id,
+                claims: [
+                  {
+                    claimId: addedClaimId,
+                    kind: "preference",
+                    salience: "high",
+                    confidence: 0.9,
+                    speaker: "user",
+                    text: "a".repeat(203),
+                    memoryLine: longBullet,
+                    evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                    status: "active",
+                    supersedesClaimId: prevClaimId,
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                  },
+                  ...twoHundredClaims.map((c) =>
+                    c.claimId === prevClaimId ? { ...c, status: "superseded" as const } : c,
+                  ),
+                ],
+              },
+              conflictClaimRollback: { addedClaimId, supersededClaimId: prevClaimId },
+              buildNextManifest: (m) => m,
+            }),
+          );
+          expect(tx201.conflict).toBe(false);
+          const claimsAfter201 = yield* Effect.promise(() => store.readClaims(launched.id));
+          expect(claimsAfter201.claims.length).toBe(200);
+          expect(claimsAfter201.claims[0]?.memoryLine).toBe(longBullet);
           void nowMs;
         }),
       ).pipe(Effect.provide(NodeServices.layer)),

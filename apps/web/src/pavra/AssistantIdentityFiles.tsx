@@ -263,12 +263,12 @@ export function AssistantIdentityView({
             onClick={() => void openIdentityFile("SOUL.md")}
             className="flex cursor-pointer flex-col gap-2 rounded-2xl border border-destructive/35 bg-linear-to-br from-destructive/16 via-destructive/8 to-transparent p-3.5 text-start outline-none transition-colors hover:from-destructive/22 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
               <span className="inline-flex items-center gap-1.5 text-sm font-semibold tracking-tight text-destructive-foreground">
                 <FlameIcon aria-hidden className="size-4 shrink-0" />
                 {pcopy.identitySoulTitle}
               </span>
-              <Badge size="sm" variant="error">
+              <Badge size="sm" variant="error" className="shrink-0">
                 <ShieldAlertIcon aria-hidden className="size-3" />
                 {pcopy.accessWithCare}
               </Badge>
@@ -289,12 +289,12 @@ export function AssistantIdentityView({
             onClick={() => void openIdentityFile("MEMORY.md")}
             className="flex cursor-pointer flex-col gap-2 rounded-2xl border border-info/35 bg-linear-to-br from-info/16 via-info/8 to-transparent p-3.5 text-start outline-none transition-colors hover:from-info/22 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
               <span className="inline-flex items-center gap-1.5 text-sm font-semibold tracking-tight text-info-foreground">
                 <BrainIcon aria-hidden className="size-4 shrink-0" />
                 {pcopy.identityMemoryTitle}
               </span>
-              <Badge size="sm" variant="info">
+              <Badge size="sm" variant="info" className="shrink-0">
                 <ShieldAlertIcon aria-hidden className="size-3" />
                 {pcopy.accessWithCare}
               </Badge>

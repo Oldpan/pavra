@@ -51,8 +51,27 @@ const PendingGoalMetaPatchSchema = Schema.Struct({
   expectedGoalUpdatedAt: Schema.optionalKey(IsoDateTime),
   expectedGoalCompleted: Schema.optionalKey(Schema.Boolean),
   expectedGoalFingerprint: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
+  expectedWorkspaceHash: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
   expectCreated: Schema.optionalKey(Schema.Boolean),
 });
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return "[" + value.map((item) => canonicalJson(item)).join(",") + "]";
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record)
+    .filter((k) => record[k] !== undefined)
+    .toSorted();
+  return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(record[k])).join(",") + "}";
+}
+
+export function workspaceSnapshotHash(workspace: unknown): string {
+  return NodeCrypto.createHash("sha256").update(canonicalJson(workspace), "utf8").digest("hex");
+}
 
 export function goalSnapshotFingerprint(goal: {
   readonly title?: unknown;
@@ -60,18 +79,24 @@ export function goalSnapshotFingerprint(goal: {
   readonly completed?: unknown;
   readonly spaceId?: unknown;
   readonly parentId?: unknown;
+  readonly source?: unknown;
+  readonly followUp?: unknown;
+  readonly suggested?: unknown;
   readonly updatedAt?: unknown;
 }): string {
   return NodeCrypto.createHash("sha256")
     .update(
-      JSON.stringify([
-        typeof goal.title === "string" ? goal.title : "",
-        typeof goal.detail === "string" ? goal.detail : "",
-        Boolean(goal.completed),
-        typeof goal.spaceId === "string" ? goal.spaceId : null,
-        typeof goal.parentId === "string" ? goal.parentId : null,
-        typeof goal.updatedAt === "string" ? goal.updatedAt : "",
-      ]),
+      canonicalJson({
+        title: typeof goal.title === "string" ? goal.title : "",
+        detail: typeof goal.detail === "string" ? goal.detail : "",
+        completed: Boolean(goal.completed),
+        spaceId: typeof goal.spaceId === "string" ? goal.spaceId : null,
+        parentId: typeof goal.parentId === "string" ? goal.parentId : null,
+        source: goal.source ?? null,
+        followUp: goal.followUp ?? null,
+        suggested: goal.suggested === true,
+        updatedAt: typeof goal.updatedAt === "string" ? goal.updatedAt : "",
+      }),
       "utf8",
     )
     .digest("hex");
@@ -179,6 +204,7 @@ export function goalMetaStore(stateDir: string) {
   ): Promise<{
     readonly available: boolean;
     readonly exists: boolean;
+    readonly workspaceHash?: string;
     readonly updatedAt?: string;
     readonly completed?: boolean;
     readonly fingerprint?: string;
@@ -195,6 +221,9 @@ export function goalMetaStore(stateDir: string) {
           readonly completed?: unknown;
           readonly spaceId?: unknown;
           readonly parentId?: unknown;
+          readonly source?: unknown;
+          readonly followUp?: unknown;
+          readonly suggested?: unknown;
           readonly updatedAt?: unknown;
         }>;
       };
@@ -205,6 +234,7 @@ export function goalMetaStore(stateDir: string) {
       return {
         available: true,
         exists: match !== undefined,
+        workspaceHash: workspaceSnapshotHash(parsed),
         ...(typeof match?.updatedAt === "string" ? { updatedAt: match.updatedAt } : {}),
         ...(typeof match?.completed === "boolean" ? { completed: match.completed } : {}),
         ...(match ? { fingerprint: goalSnapshotFingerprint(match) } : {}),
@@ -249,7 +279,12 @@ export function goalMetaStore(stateDir: string) {
             return readRaw(bindingId);
           }
           let committed = false;
-          if (pending.action === "remove") {
+          if (
+            pending.expectedWorkspaceHash !== undefined &&
+            workspaceRevision === pending.expectedWorkspaceRevision
+          ) {
+            committed = liveGoal.workspaceHash === pending.expectedWorkspaceHash;
+          } else if (pending.action === "remove") {
             committed = !liveGoal.exists;
           } else if (liveGoal.exists) {
             if (pending.expectedGoalFingerprint !== undefined) {
@@ -316,6 +351,7 @@ export function goalMetaStore(stateDir: string) {
         readonly expectedGoalUpdatedAt?: string;
         readonly expectedGoalCompleted?: boolean;
         readonly expectedGoalFingerprint?: string;
+        readonly expectedWorkspaceHash?: string;
         readonly expectCreated?: boolean;
       },
     ): Promise<void> {
@@ -369,6 +405,9 @@ export function goalMetaStore(stateDir: string) {
           : {}),
         ...(options?.expectedGoalFingerprint !== undefined
           ? { expectedGoalFingerprint: options.expectedGoalFingerprint }
+          : {}),
+        ...(options?.expectedWorkspaceHash !== undefined
+          ? { expectedWorkspaceHash: options.expectedWorkspaceHash }
           : {}),
         ...(expectCreated ? { expectCreated: true } : {}),
       });

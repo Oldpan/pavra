@@ -240,7 +240,7 @@ const MAX_CLAIM_META_ENTRIES = 16_384;
 
 const ClaimMetaEntrySchema = Schema.Struct({
   claimId: uuid,
-  memoryLine: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(200))),
+  memoryLine: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
   validUntil: Schema.optionalKey(IsoDateTime),
   textHash: Schema.optionalKey(hex64),
   expired: Schema.optionalKey(Schema.Boolean),
@@ -273,6 +273,12 @@ const PendingDreamingTxSchema = Schema.Struct({
   ),
   synthesisLines: Schema.optionalKey(
     Schema.Array(Schema.String.check(Schema.isMaxLength(600))).check(Schema.isMaxLength(32)),
+  ),
+  conflictClaimRollback: Schema.optionalKey(
+    Schema.Struct({
+      addedClaimId: uuid,
+      supersededClaimId: Schema.optionalKey(uuid),
+    }),
   ),
   manifest: MemoryManifestSchema,
 });
@@ -1185,14 +1191,44 @@ export function memoryVersionStore(stateDir: string) {
           .map((c) => c.conflictId),
       );
       await pruneOldConflicts(binding.id, keptConflicts);
-    } else if (tx.versionId) {
-      // External edit happened concurrently after crash -> only delete staged version if it was
-      // NOT already committed into manifest.json's version history.
-      const currentManifest = await readManifestRaw(binding.id).catch(() => null);
-      const isReferenced =
-        currentManifest?.versions.some((v) => v.versionId === tx.versionId) ?? false;
-      if (!isReferenced) {
-        await NodeFSP.rm(paths.versionFile(tx.versionId), { force: true }).catch(() => {});
+    } else {
+      if (tx.conflictClaimRollback) {
+        try {
+          const rawClaims = await readPrivateFile(paths.claimsFile, {
+            maxBytes: MAX_CLAIMS_BYTES,
+            privateMode: true,
+          });
+          const parsedClaims = decodeClaims(rawClaims);
+          if (parsedClaims.bindingId === binding.id) {
+            const { addedClaimId, supersededClaimId } = tx.conflictClaimRollback;
+            const hasAdded = parsedClaims.claims.some((c) => c.claimId === addedClaimId);
+            const hasSuperseded =
+              supersededClaimId !== undefined &&
+              parsedClaims.claims.some(
+                (c) => c.claimId === supersededClaimId && c.status === "superseded",
+              );
+            if (hasAdded || hasSuperseded) {
+              const restoredClaims = parsedClaims.claims
+                .filter((c) => c.claimId !== addedClaimId)
+                .map((c) =>
+                  c.claimId === supersededClaimId && c.status === "superseded"
+                    ? { ...c, status: "active" as const }
+                    : c,
+                );
+              await writeClaimsUnlocked({ ...parsedClaims, claims: restoredClaims });
+            }
+          }
+        } catch {
+          // Best-effort rollback on missing/unreadable claims store.
+        }
+      }
+      if (tx.versionId) {
+        const currentManifest = await readManifestRaw(binding.id).catch(() => null);
+        const isReferenced =
+          currentManifest?.versions.some((v) => v.versionId === tx.versionId) ?? false;
+        if (!isReferenced) {
+          await NodeFSP.rm(paths.versionFile(tx.versionId), { force: true }).catch(() => {});
+        }
       }
     }
     await NodeFSP.rm(paths.pendingTxFile, { force: true });
@@ -2317,6 +2353,10 @@ export function memoryVersionStore(stateDir: string) {
     readonly dailyEntries?: readonly PendingDailyEntry[];
     readonly reflectionLines?: readonly string[];
     readonly synthesisLines?: readonly string[];
+    readonly conflictClaimRollback?: {
+      readonly addedClaimId: string;
+      readonly supersededClaimId?: string;
+    };
     readonly buildNextManifest: (base: MemoryManifest) => MemoryManifest;
     readonly simulateCrashAfterStage?: () => Promise<void>;
   }): Promise<{
@@ -2378,12 +2418,28 @@ export function memoryVersionStore(stateDir: string) {
         externalPayloads.length > 0 ? ["versions", "conflicts"] : ["versions"];
       const paths = await ensureMemoryDirectoryChain(stateDir, input.binding.id, true, subdirs);
 
-      // 0. Pre-validate claims & claim-meta count and UTF-8 byte limits against the PROJECTED
-      // post-write file contents BEFORE staging `pending-tx.json` or writing `MEMORY.md`, so
-      // oversized stores fail cleanly with zero disk mutations and never leave a stuck pending tx!
+      // 0. Bound claimsStore to PAVRA_MEMORY_CLAIMS_MAX and pre-validate against projected
+      // post-write contents BEFORE staging `pending-tx.json` or writing `MEMORY.md`.
+      let boundedClaimsStore: MemoryClaimsStore | undefined;
+      let mergedRolledOffMeta: readonly ClaimMetaEntry[] = input.rolledOffClaimMeta ?? [];
       if (input.claimsStore) {
-        await prepareClaimsAndMetaUnlocked(input.claimsStore, {
-          ...(input.rolledOffClaimMeta ? { extraMetaEntries: input.rolledOffClaimMeta } : {}),
+        const keptClaims = input.claimsStore.claims.slice(0, PAVRA_MEMORY_CLAIMS_MAX);
+        const rolledOff = input.claimsStore.claims
+          .slice(PAVRA_MEMORY_CLAIMS_MAX)
+          .filter((c) => c.validUntil !== undefined || c.status === "expired")
+          .map((c) => ({
+            claimId: c.claimId,
+            ...(c.memoryLine !== undefined ? { memoryLine: c.memoryLine } : {}),
+            ...(c.validUntil !== undefined ? { validUntil: c.validUntil } : {}),
+            textHash: fingerprintMemoryContent(c.text),
+            ...(c.status === "expired" ? { expired: true as const } : {}),
+          }));
+        boundedClaimsStore = { ...input.claimsStore, claims: keptClaims };
+        if (rolledOff.length > 0) {
+          mergedRolledOffMeta = [...mergedRolledOffMeta, ...rolledOff];
+        }
+        await prepareClaimsAndMetaUnlocked(boundedClaimsStore, {
+          ...(mergedRolledOffMeta.length > 0 ? { extraMetaEntries: mergedRolledOffMeta } : {}),
           reserveClaimsAnchorBytes: (input.dailyEntries?.length ?? 0) * 160,
           ...(finalMemoryContent !== undefined
             ? { projectedMemoryContent: finalMemoryContent }
@@ -2399,6 +2455,15 @@ export function memoryVersionStore(stateDir: string) {
             : {}),
         });
       }
+
+      const prevClaimsRaw = await readPrivateFile(paths.claimsFile, {
+        maxBytes: MAX_CLAIMS_BYTES,
+        privateMode: true,
+      }).catch((cause) => (isMissingFileError(cause) ? null : Promise.reject(cause)));
+      const prevClaimMetaRaw = await readPrivateFile(paths.claimMetaFile, {
+        maxBytes: MAX_CLAIM_META_BYTES,
+        privateMode: true,
+      }).catch((cause) => (isMissingFileError(cause) ? null : Promise.reject(cause)));
 
       // 1. Write immutable snapshot artifacts first.
       if (versionSummary && finalMemoryContent !== undefined) {
@@ -2417,8 +2482,7 @@ export function memoryVersionStore(stateDir: string) {
         });
       }
 
-      // 2. Stage durable pending transaction manifest (BEFORE publishing daily logs,
-      // claims, synthesis, or MEMORY.md so crash recovery applies everything idempotently).
+      // 2. Stage durable pending transaction manifest before publishing derived files.
       const pendingTx: PendingDreamingTx = {
         version: 1,
         txId: NodeCrypto.randomUUID(),
@@ -2427,10 +2491,8 @@ export function memoryVersionStore(stateDir: string) {
         ...(nowIso ? { nowIso } : {}),
         ...(finalMemoryContent !== undefined ? { memoryContent: finalMemoryContent } : {}),
         ...(versionSummary ? { versionId: versionSummary.versionId } : {}),
-        ...(input.claimsStore ? { claimsStore: input.claimsStore } : {}),
-        ...(input.rolledOffClaimMeta && input.rolledOffClaimMeta.length > 0
-          ? { rolledOffClaimMeta: input.rolledOffClaimMeta }
-          : {}),
+        ...(boundedClaimsStore ? { claimsStore: boundedClaimsStore } : {}),
+        ...(mergedRolledOffMeta.length > 0 ? { rolledOffClaimMeta: mergedRolledOffMeta } : {}),
         ...(input.dailyEntries && input.dailyEntries.length > 0
           ? { dailyEntries: input.dailyEntries }
           : {}),
@@ -2438,6 +2500,9 @@ export function memoryVersionStore(stateDir: string) {
           ? { reflectionLines: input.reflectionLines }
           : {}),
         ...(input.synthesisLines !== undefined ? { synthesisLines: input.synthesisLines } : {}),
+        ...(input.conflictClaimRollback
+          ? { conflictClaimRollback: input.conflictClaimRollback }
+          : {}),
         manifest: compact,
       };
       const pendingRaw = encodePendingTx(pendingTx) + "\n";
@@ -2450,69 +2515,102 @@ export function memoryVersionStore(stateDir: string) {
         await input.simulateCrashAfterStage();
       }
 
-      // 3. Apply committed targets in deterministic order.
-      if (finalMemoryContent !== undefined) {
-        const memoryPath = NodePath.join(home.directory(input.binding), "MEMORY.md");
-        await replacePrivateFile(memoryPath, finalMemoryContent, { syncDir: true });
-      }
-      const anchors = new Map<
-        string,
-        { readonly sourcePath: string; readonly sourceLine: number }
-      >();
-      if (input.dailyEntries && input.dailyEntries.length > 0) {
-        for (const entry of input.dailyEntries) {
-          const anchored = await appendDailyMemoryEntry({
+      // 3. Apply committed targets in order; roll back pre-manifest writes on write failures.
+      const memoryPath = NodePath.join(home.directory(input.binding), "MEMORY.md");
+      let wroteMemory = false;
+      let touchedClaims = false;
+      try {
+        if (finalMemoryContent !== undefined) {
+          await replacePrivateFile(memoryPath, finalMemoryContent, { syncDir: true });
+          wroteMemory = true;
+        }
+        const anchors = new Map<
+          string,
+          { readonly sourcePath: string; readonly sourceLine: number }
+        >();
+        if (input.dailyEntries && input.dailyEntries.length > 0) {
+          for (const entry of input.dailyEntries) {
+            const anchored = await appendDailyMemoryEntry({
+              stateDir,
+              binding: input.binding,
+              threadId: input.binding.threadId,
+              observedAt: entry.observedAt,
+              speaker: entry.speaker,
+              kind: entry.kind,
+              text: entry.text,
+              ...(entry.quote ? { quote: entry.quote } : {}),
+              handleKey: entry.handleKey,
+              ...(entry.claimId ? { claimId: entry.claimId } : {}),
+              ...(entry.entryId ? { entryId: entry.entryId } : {}),
+            });
+            if (entry.claimId) anchors.set(entry.claimId, anchored);
+          }
+        }
+        if (input.reflectionLines && input.reflectionLines.length > 0) {
+          await writeDreamReflectionFiles({
             stateDir,
             binding: input.binding,
-            threadId: input.binding.threadId,
-            observedAt: entry.observedAt,
-            speaker: entry.speaker,
-            kind: entry.kind,
-            text: entry.text,
-            ...(entry.quote ? { quote: entry.quote } : {}),
-            handleKey: entry.handleKey,
-            ...(entry.claimId ? { claimId: entry.claimId } : {}),
-            ...(entry.entryId ? { entryId: entry.entryId } : {}),
+            nowIso: nowIso || DateTime.formatIso(DateTime.nowUnsafe()),
+            reflectionLines: input.reflectionLines,
+            synthesisLines: [],
           });
-          if (entry.claimId) anchors.set(entry.claimId, anchored);
         }
+        if (input.synthesisLines !== undefined) {
+          await rebuildAlignmentSynthesis({
+            stateDir,
+            binding: input.binding,
+            nowIso: nowIso || DateTime.formatIso(DateTime.nowUnsafe()),
+            synthesisLines: input.synthesisLines,
+          });
+        }
+        if (boundedClaimsStore) {
+          const anchoredClaims: MemoryClaimsStore =
+            anchors.size > 0
+              ? {
+                  ...boundedClaimsStore,
+                  claims: boundedClaimsStore.claims.map((claim) => {
+                    const anchor = anchors.get(claim.claimId);
+                    return anchor && !claim.sourcePath
+                      ? { ...claim, sourcePath: anchor.sourcePath, sourceLine: anchor.sourceLine }
+                      : claim;
+                  }),
+                }
+              : boundedClaimsStore;
+          touchedClaims = true;
+          await writeClaimsUnlocked(
+            anchoredClaims,
+            mergedRolledOffMeta.length > 0 ? { extraMetaEntries: mergedRolledOffMeta } : undefined,
+          );
+        }
+        await replacePrivateFile(paths.manifestFile, encoded, { syncDir: true });
+      } catch (cause) {
+        if (touchedClaims) {
+          if (prevClaimsRaw !== null) {
+            await replacePrivateFile(paths.claimsFile, prevClaimsRaw, { syncDir: true }).catch(
+              () => {},
+            );
+          } else {
+            await NodeFSP.rm(paths.claimsFile, { force: true }).catch(() => {});
+          }
+          if (prevClaimMetaRaw !== null) {
+            await replacePrivateFile(paths.claimMetaFile, prevClaimMetaRaw, {
+              syncDir: true,
+            }).catch(() => {});
+          } else {
+            await NodeFSP.rm(paths.claimMetaFile, { force: true }).catch(() => {});
+          }
+        }
+        if (wroteMemory) {
+          await replacePrivateFile(memoryPath, disk.content, { syncDir: true }).catch(() => {});
+        }
+        await NodeFSP.rm(paths.pendingTxFile, { force: true }).catch(() => {});
+        if (versionSummary) {
+          await NodeFSP.rm(paths.versionFile(versionSummary.versionId), { force: true }).catch(
+            () => {},
+          );
+        }
+        throw cause;
       }
-      if (input.reflectionLines && input.reflectionLines.length > 0) {
-        await writeDreamReflectionFiles({
-          stateDir,
-          binding: input.binding,
-          nowIso: nowIso || DateTime.formatIso(DateTime.nowUnsafe()),
-          reflectionLines: input.reflectionLines,
-          synthesisLines: [],
-        });
-      }
-      if (input.synthesisLines !== undefined) {
-        await rebuildAlignmentSynthesis({
-          stateDir,
-          binding: input.binding,
-          nowIso: nowIso || DateTime.formatIso(DateTime.nowUnsafe()),
-          synthesisLines: input.synthesisLines,
-        });
-      }
-      if (input.claimsStore) {
-        const anchoredClaims: MemoryClaimsStore =
-          anchors.size > 0
-            ? {
-                ...input.claimsStore,
-                claims: input.claimsStore.claims.map((claim) => {
-                  const anchor = anchors.get(claim.claimId);
-                  return anchor && !claim.sourcePath
-                    ? { ...claim, sourcePath: anchor.sourcePath, sourceLine: anchor.sourceLine }
-                    : claim;
-                }),
-              }
-            : input.claimsStore;
-        await writeClaimsUnlocked(
-          anchoredClaims,
-          input.rolledOffClaimMeta ? { extraMetaEntries: input.rolledOffClaimMeta } : undefined,
-        );
-      }
-      await replacePrivateFile(paths.manifestFile, encoded, { syncDir: true });
 
       // 4. Clear pending transaction marker & prune obsolete snapshots.
       await NodeFSP.rm(paths.pendingTxFile, { force: true });

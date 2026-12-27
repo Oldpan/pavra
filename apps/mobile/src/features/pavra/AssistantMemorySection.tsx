@@ -1,5 +1,7 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { isPavraMemorySupported } from "@t3tools/client-runtime/pavra/capabilities";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   buildRetrievalDraft,
   evidenceToPavraSource,
@@ -175,7 +177,15 @@ function AuthorizedMobileMemorySection({
     inFlight.current = false;
     setBusy(false);
     if (outcome._tag !== "Success") {
-      Dialog.alert(wcopy.saveError);
+      const detail = thrownErrorMessage(squashAtomCommandFailure(outcome), m) ?? "";
+      const message = /\b200-line\b|\b16,?000\b|free space|exceeds the.*limit/iu.test(detail)
+        ? copy.memoryCapacityError
+        : /matches a forgotten item/iu.test(detail)
+          ? copy.memoryForgottenConflictError
+          : /changed while resolving this conflict/iu.test(detail)
+            ? copy.memoryConflictChangedError
+            : wcopy.saveError;
+      Dialog.alert(message);
       return null;
     }
     return outcome.value;

@@ -3775,6 +3775,380 @@ describe("Pavra Phase 3 Memory System", () => {
           expect(embedCalls).toBe(0);
           expect(embedClockArch.results.some((r) => r.sourceKind === "private_note")).toBe(true);
           expect(embedClockArch.results.every((r) => r.sourceKind === "private_note")).toBe(true);
+
+          // 4. Astra Round 7 regression (P1): Forget, retrieval disablement, or sibling archival
+          //    occurring DURING the final caller `resolveSideThreadState` MUST prevent outbound
+          //    embedding AND rerank requests from leaking the revoked content!
+          const sideB = sideChatThreadId("bbbbbbbb-6666-4bbb-8bbb-bbbbbbbbbbbb");
+          yield* Effect.promise(async () => {
+            await sideChatHome(stateDir, binding, sideB, true);
+            const ws = await wsStore.read(binding);
+            await wsStore.write(binding, {
+              ...ws,
+              revision: ws.revision + 1,
+              chats: [
+                ...ws.chats,
+                {
+                  threadId: sideB,
+                  title: "Side B R7",
+                  spaceId: null,
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                  archived: false,
+                },
+              ],
+            });
+          });
+          const siblingHistory = [
+            {
+              threadId: sideB,
+              messageId: "sib-r7-1",
+              role: "user" as const,
+              text: "Sibling secret phrase vermilion-44",
+              observedAt: "2026-12-25T00:30:00.000Z",
+            },
+          ];
+
+          // 4a. Disable retrieval during the final caller resolver -> 0 outbound rerank & embed!
+          for (const mode of ["rerank", "embed"] as const) {
+            yield* Effect.promise(() =>
+              store.writeRetrievalConfig({
+                version: 1,
+                bindingId: binding.id,
+                configRevision: mode === "rerank" ? 10 : 12,
+                embedding:
+                  mode === "embed"
+                    ? { enabled: true, baseUrl: "http://127.0.0.1:19995/v1", model: "test-embed" }
+                    : { enabled: false, baseUrl: "", model: "" },
+                rerank:
+                  mode === "rerank"
+                    ? { enabled: true, baseUrl: "http://127.0.0.1:19994/v1", model: "test-rerank" }
+                    : { enabled: false, baseUrl: "", model: "" },
+                degradedToLexical: false,
+              }),
+            );
+            let outboundCount = 0;
+            let callerCalls = 0;
+            yield* Effect.promise(() =>
+              searchScopedMemory({
+                stateDir,
+                binding,
+                threadId: sideA,
+                query: "cobalt-signal-99",
+                nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+                resolveSideThreadState: async () => {
+                  callerCalls += 1;
+                  if (callerCalls >= 2) {
+                    await store.writeRetrievalConfig({
+                      version: 1,
+                      bindingId: binding.id,
+                      configRevision: mode === "rerank" ? 11 : 13,
+                      embedding: { enabled: false, baseUrl: "", model: "" },
+                      rerank: { enabled: false, baseUrl: "", model: "" },
+                      degradedToLexical: false,
+                    });
+                  }
+                  return "active";
+                },
+                fetchImpl: (async () => {
+                  outboundCount += 1;
+                  throw new Error(`should not send ${mode} after disablement during resolver`);
+                }) as RetrievalFetch,
+              }),
+            );
+            expect(outboundCount).toBe(0);
+          }
+
+          // 4b. Archiving sibling `sideB` in workspace during caller resolver -> 0 leaks of sideB!
+          for (const mode of ["rerank", "embed"] as const) {
+            yield* Effect.promise(async () => {
+              const ws = await wsStore.read(binding);
+              await wsStore.write(binding, {
+                ...ws,
+                revision: ws.revision + 1,
+                chats: ws.chats.map((c) => (c.threadId === sideB ? { ...c, archived: false } : c)),
+              });
+              await store.writeRetrievalConfig({
+                version: 1,
+                bindingId: binding.id,
+                configRevision: mode === "rerank" ? 14 : 15,
+                embedding:
+                  mode === "embed"
+                    ? { enabled: true, baseUrl: "http://127.0.0.1:19995/v1", model: "test-embed" }
+                    : { enabled: false, baseUrl: "", model: "" },
+                rerank:
+                  mode === "rerank"
+                    ? { enabled: true, baseUrl: "http://127.0.0.1:19994/v1", model: "test-rerank" }
+                    : { enabled: false, baseUrl: "", model: "" },
+                degradedToLexical: false,
+              });
+            });
+            let leakedBodies = 0;
+            let callerCalls = 0;
+            yield* Effect.promise(() =>
+              searchScopedMemory({
+                stateDir,
+                binding,
+                threadId: sideA,
+                query: "vermilion-44",
+                chatHistory: siblingHistory,
+                authorizedSideThreadIds: [sideB],
+                nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+                resolveSideThreadState: async (tid) => {
+                  if (tid === sideA) {
+                    callerCalls += 1;
+                    if (callerCalls >= 2) {
+                      const ws = await wsStore.read(binding);
+                      await wsStore.write(binding, {
+                        ...ws,
+                        revision: ws.revision + 1,
+                        chats: ws.chats.map((c) =>
+                          c.threadId === sideB ? { ...c, archived: true } : c,
+                        ),
+                      });
+                    }
+                  }
+                  return "active";
+                },
+                fetchImpl: (async (_url, init) => {
+                  const body = String(init?.body ?? "");
+                  if (body.includes("Sibling secret phrase")) {
+                    leakedBodies += 1;
+                    throw new Error("unexpected outbound leak of archived sibling");
+                  }
+                  if (mode === "rerank") {
+                    const parsed = JSON.parse(body) as { readonly documents?: readonly string[] };
+                    const count = parsed.documents?.length ?? 0;
+                    return new Response(
+                      JSON.stringify({
+                        results: Array.from({ length: count }, (_, index) => ({
+                          index,
+                          relevance_score: 0.5,
+                        })),
+                      }),
+                      { status: 200, headers: { "content-type": "application/json" } },
+                    );
+                  }
+                  throw new Error("unexpected embed request after sibling archival");
+                }) as RetrievalFetch,
+              }),
+            );
+            expect(leakedBodies).toBe(0);
+          }
+
+          // 4c. Real `executeForgetSweep` during final caller resolver -> 0 outbound leaks across
+          //     BOTH rerank AND embed!
+          for (const mode of ["rerank", "embed"] as const) {
+            const token = mode === "rerank" ? "chartreuse-77" : "celadon-88";
+            const secretPhrase =
+              mode === "rerank"
+                ? "Ultra-sensitive forget target chartreuse-77"
+                : "Ultra-sensitive embed forget target celadon-88";
+            yield* Effect.promise(async () => {
+              await store.writeRetrievalConfig({
+                version: 1,
+                bindingId: binding.id,
+                configRevision: mode === "rerank" ? 16 : 17,
+                embedding:
+                  mode === "embed"
+                    ? { enabled: true, baseUrl: "http://127.0.0.1:19995/v1", model: "test-embed" }
+                    : { enabled: false, baseUrl: "", model: "" },
+                rerank:
+                  mode === "rerank"
+                    ? { enabled: true, baseUrl: "http://127.0.0.1:19994/v1", model: "test-rerank" }
+                    : { enabled: false, baseUrl: "", model: "" },
+                degradedToLexical: false,
+              });
+              const convA = await conversationFile(stateDir, binding, sideA).read();
+              await conversationFile(stateDir, binding, sideA).write({
+                ...convA,
+                sequence: convA.sequence + 1,
+                notes: [
+                  ...convA.notes,
+                  {
+                    id: (mode === "rerank" ? "d" : "a").repeat(64),
+                    summary: secretPhrase,
+                    source: { kind: "message", threadId: sideA, messageId: `r7-forget-${mode}` },
+                    updatedAt: "2026-12-25T00:00:00.000Z",
+                  },
+                ],
+              });
+            });
+            let forgetLeaked = 0;
+            let forgetResolverCalls = 0;
+            let forgetRemovedNotes = 0;
+            yield* Effect.promise(() =>
+              searchScopedMemory({
+                stateDir,
+                binding,
+                threadId: sideA,
+                query: token,
+                nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+                resolveSideThreadState: async () => {
+                  forgetResolverCalls += 1;
+                  if (forgetResolverCalls === 2) {
+                    const storedPlan = await buildForgetPlan({
+                      stateDir,
+                      binding,
+                      threadId: sideA,
+                      query: token,
+                      nowIso: "2026-12-25T01:00:00.000Z",
+                    });
+                    const receipt = await executeForgetSweep({
+                      stateDir,
+                      binding,
+                      storedPlan,
+                      targetIds: storedPlan.plan.targets.map((t) => t.targetId),
+                      nowIso: "2026-12-25T01:00:00.000Z",
+                    });
+                    forgetRemovedNotes = receipt.removedPrivateNotes;
+                  }
+                  return "active";
+                },
+                fetchImpl: (async (_url, init) => {
+                  const body = String(init?.body ?? "");
+                  if (body.includes(secretPhrase)) {
+                    forgetLeaked += 1;
+                    throw new Error(`should not send forgotten note to ${mode}`);
+                  }
+                  if (mode === "rerank") {
+                    const parsed = JSON.parse(body) as { readonly documents?: readonly string[] };
+                    const count = parsed.documents?.length ?? 0;
+                    return new Response(
+                      JSON.stringify({
+                        results: Array.from({ length: count }, (_, index) => ({
+                          index,
+                          relevance_score: 0.5,
+                        })),
+                      }),
+                      { status: 200, headers: { "content-type": "application/json" } },
+                    );
+                  }
+                  throw new Error("should not dispatch embed after Forget during resolver");
+                }) as RetrievalFetch,
+              }),
+            );
+            expect(forgetRemovedNotes).toBe(1);
+            expect(forgetLeaked).toBe(0);
+          }
+
+          // 5. Astra Round 7 regression (P2-3): 36 matching Main-origin goals AND 36 saved
+          //    excerpts MUST NOT suppress the own-chat private note on archived fallback (`limit: 3`)!
+          const goalIds: string[] = [];
+          yield* Effect.promise(async () => {
+            const ws = await wsStore.read(binding);
+            const goals = Array.from({ length: 36 }, (_, idx) => {
+              const id = NodeCrypto.randomUUID();
+              goalIds.push(id);
+              return {
+                id,
+                title: `Goal ${idx + 1} indigo-beacon-55 indigo-beacon-55`,
+                detail: "High rank shared goal indigo-beacon-55",
+                spaceId: null,
+                completed: false,
+                source: null,
+                updatedAt: "2026-12-25T00:50:00.000Z",
+              };
+            });
+            const saved = Array.from({ length: 36 }, (_, idx) => ({
+              text: `Saved excerpt ${idx + 1} indigo-beacon-55 indigo-beacon-55 indigo-beacon-55`,
+              source: {
+                kind: "message" as const,
+                threadId: binding.threadId,
+                messageId: `main-saved-${idx + 1}`,
+              },
+              updatedAt: "2026-12-25T00:55:00.000Z",
+            }));
+            await wsStore.write(binding, {
+              ...ws,
+              revision: ws.revision + 1,
+              goals,
+              saved,
+            });
+            const convA = await conversationFile(stateDir, binding, sideA).read();
+            await conversationFile(stateDir, binding, sideA).write({
+              ...convA,
+              sequence: convA.sequence + 1,
+              notes: [
+                ...convA.notes,
+                {
+                  id: "c".repeat(64),
+                  summary: "Own side A note mentioning indigo-beacon-55 once.",
+                  source: { kind: "message", threadId: sideA, messageId: "r7-indigo-1" },
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                },
+              ],
+            });
+          });
+          // Archive immediately BEFORE rerank with `limit: 3` -> only own private_note returned!
+          let preGoalRerankCalls = 0;
+          let preGoalAuthCalls = 0;
+          const archBeforeRerankGoals = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: "indigo-beacon-55",
+              limit: 3,
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              resolveSideThreadState: async () => {
+                preGoalAuthCalls += 1;
+                return preGoalAuthCalls === 1 ? "active" : "archived";
+              },
+              fetchImpl: (async () => {
+                preGoalRerankCalls += 1;
+                throw new Error("should not rerank after archival");
+              }) as RetrievalFetch,
+            }),
+          );
+          expect(preGoalRerankCalls).toBe(0);
+          expect(archBeforeRerankGoals.results).toHaveLength(1);
+          expect(archBeforeRerankGoals.results[0]!.sourceKind).toBe("private_note");
+
+          // Archive DURING rerank with `limit: 3` -> only own private_note returned (0 goals/saved)!
+          let duringGoalArchived = false;
+          const archDuringRerankGoals = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: "indigo-beacon-55",
+              limit: 3,
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              resolveSideThreadState: async () => (duringGoalArchived ? "archived" : "active"),
+              fetchImpl: (async (_url, init) => {
+                duringGoalArchived = true;
+                const body = JSON.parse(String(init?.body ?? "{}")) as {
+                  readonly documents?: readonly string[];
+                };
+                const count = body.documents?.length ?? 0;
+                return new Response(
+                  JSON.stringify({
+                    results: Array.from({ length: count }, (_, index) => ({
+                      index,
+                      relevance_score: 0.9 - index * 0.01,
+                    })),
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }) as RetrievalFetch,
+            }),
+          );
+          expect(duringGoalArchived).toBe(true);
+          expect(archDuringRerankGoals.results).toHaveLength(1);
+          expect(archDuringRerankGoals.results[0]!.sourceKind).toBe("private_note");
+
+          // Direct getScopedMemoryRef for shared goal from archived side chat is also blocked!
+          const archivedGoalGet = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir,
+              binding,
+              threadId: sideA,
+              callerArchived: true,
+              ref: `goal:${goalIds[0]!}`,
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+            }),
+          );
+          expect(archivedGoalGet.found).toBe(false);
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );

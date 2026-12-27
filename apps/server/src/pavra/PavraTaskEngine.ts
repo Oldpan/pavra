@@ -133,7 +133,6 @@ import {
   type StoredTaskHandoffState,
 } from "./taskHandoffStore.ts";
 import {
-  TASK_HUB_MAX_DELIVERED,
   buildHubEventKey,
   buildHubReceiptKey,
   compactHubText,
@@ -1754,14 +1753,29 @@ export const make = Effect.gen(function* () {
           }
         }
         if (confirmedStale.size > 0) {
-          const dropped = yield* Effect.tryPromise({
-            try: () => hubStorage.dropPending(binding.id, confirmedStale),
-            catch: () => null,
-          }).pipe(Effect.orElseSucceed(() => null));
-          if (dropped !== null) {
-            for (const eventKey of confirmedStale) {
-              clearedHubEventKeys.add(eventKey);
-            }
+          // Clear matching `pendingHubEventKey` in the ledger BEFORE dropping from hub storage so
+          // a transient ledger write failure never leaves an orphaned marker without its notice.
+          const clearStaleOutcome = yield* Effect.result(
+            locked(
+              Effect.gen(function* () {
+                const latest = yield* load;
+                for (const row of latest.outbox) {
+                  if (
+                    row.pendingHubEventKey !== undefined &&
+                    confirmedStale.has(row.pendingHubEventKey)
+                  ) {
+                    const { pendingHubEventKey: _cleared, ...rest } = row;
+                    yield* putOutbox(rest, false);
+                  }
+                }
+              }),
+            ),
+          );
+          if (Result.isSuccess(clearStaleOutcome)) {
+            yield* Effect.tryPromise({
+              try: () => hubStorage.dropPending(binding.id, confirmedStale),
+              catch: () => null,
+            }).pipe(Effect.ignore);
           }
         }
       }
@@ -4421,12 +4435,24 @@ export const make = Effect.gen(function* () {
                           if (deliveredInHub) {
                             const { pendingHubEventKey: _clearedHubKey, ...rest } = task;
                             task = yield* putOutbox(rest, false);
-                          } else if (
-                            !hubExists ||
-                            hubState.delivered.length < TASK_HUB_MAX_DELIVERED
-                          ) {
+                          } else if (!hubExists) {
                             return yield* failed(
                               "Main chat briefing storage is temporarily unavailable. Try again shortly.",
+                            );
+                          } else if (!flushedPendingHubForTask) {
+                            // Hub file exists (e.g. restored older snapshot with 0..512 unrelated
+                            // delivered receipts) without positive delivery evidence: idempotently
+                            // re-enqueue and flush Main FIRST (`receiptKey` prevents duplicates).
+                            flushedPendingHubForTask = true;
+                            return {
+                              kind: "recover_and_flush_hub" as const,
+                              binding: liveCaller.binding,
+                              task,
+                              ledger,
+                            };
+                          } else {
+                            return yield* failed(
+                              "Previous task briefing to Main Chat is still pending delivery. Try again shortly.",
                             );
                           }
                         }
@@ -4471,6 +4497,20 @@ export const make = Effect.gen(function* () {
                 ),
               );
 
+              if (target.kind === "recover_and_flush_hub") {
+                const recovered = yield* enqueueMainChatHubCompletion(
+                  target.binding,
+                  target.task,
+                  target.ledger,
+                );
+                if (!recovered.ok) {
+                  return yield* failed(
+                    "Main chat briefing storage is temporarily unavailable. Try again shortly.",
+                  );
+                }
+                yield* syncMainChatHubBriefings(target.binding).pipe(Effect.ignore);
+                continue;
+              }
               if (target.kind === "flush_hub") {
                 yield* syncMainChatHubBriefings(target.binding).pipe(Effect.ignore);
                 continue;

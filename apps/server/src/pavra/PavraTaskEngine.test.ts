@@ -13849,6 +13849,156 @@ it.effect(
           requestId: "r6-lost-4",
           text: "Fresh request after 180s expiry",
         });
+
+        // 5. Astra Round 7 regression (P2-1): Restoring an older valid hub snapshot containing 512
+        //    unrelated delivered receipts MUST NOT bypass an unconfirmed `pendingHubEventKey`!
+        const side7 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}77777777-7777-4777-8777-777777777777`,
+        );
+        coordinator.registerSideChat(
+          side7,
+          ProjectId.make(`pavra-home-side-${personal.id}-77777777`),
+          { title: "512 Delivered Snapshot Chat" },
+        );
+        const t7 = decodeJson(
+          (yield* coordinator.engine.run(side7, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "snap-512-w",
+            requestId: "r7-512-1",
+            text: "Snapshot 512 turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + t7.taskId),
+          taskKey("direct-start", t7.taskId),
+          "completed",
+          "Snapshot 512 turn 1 must brief Main first",
+        );
+        failMainTell = true;
+        yield* coordinator.engine.tick;
+        // Overwrite hub file with an older valid snapshot containing 512 unrelated delivered items.
+        const hubFile = NodePath.join(hubDir, `${personal.id}.json`);
+        const fullDelivered = Array.from({ length: 512 }, (_, idx) => {
+          const unrelatedId = taskKey("unrelated", personal.id, `entry-${idx}`);
+          return {
+            eventKey: `${unrelatedId}:seq-0:completed`,
+            taskId: unrelatedId,
+            originChatId: side7,
+            event: "completed",
+            deliveredAt: "2026-12-20T00:00:00.000Z",
+          };
+        });
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            hubFile,
+            JSON.stringify({
+              version: 1,
+              bindingId: personal.id,
+              pending: [],
+              delivered: fullDelivered,
+            }),
+            { mode: 0o600 },
+          ),
+        );
+        const restartedFor512 = yield* coordinator.recreateEngine();
+        // While Main is still offline, turn 2 MUST fail (no premature `SIDE -> TURN 2`)!
+        const blocked512Offline = yield* restartedFor512
+          .run(side7, {
+            action: "send",
+            taskId: t7.taskId,
+            requestId: "r7-512-2",
+            text: "Snapshot 512 turn 2",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(blocked512Offline)).toBe(true);
+        expect(coordinator.sentMessages.some((m) => m.text.includes("Snapshot 512 turn 2"))).toBe(
+          false,
+        );
+        // Once Main recovers, turn 2 idempotently delivers turn 1 to Main FIRST, then launches turn 2!
+        failMainTell = false;
+        yield* restartedFor512.run(side7, {
+          action: "send",
+          taskId: t7.taskId,
+          requestId: "r7-512-2",
+          text: "Snapshot 512 turn 2",
+        });
+        const t7MainIdx = coordinator.sentMessages.findIndex(
+          (m) =>
+            m.threadId === personal.threadId &&
+            String(m.messageId).startsWith("pavra-message-hub-") &&
+            m.text.includes("Snapshot 512 turn 1 must brief Main first"),
+        );
+        const t7Turn2Idx = coordinator.sentMessages.findIndex((m) =>
+          m.text.includes("Snapshot 512 turn 2"),
+        );
+        expect(t7MainIdx).toBeGreaterThanOrEqual(0);
+        expect(t7Turn2Idx).toBeGreaterThan(t7MainIdx);
+
+        // 6. Astra Round 7 regression (P2-2): Failed ledger write during a silent-drop cleanup tick
+        //    MUST NOT strand the worker after restoring writes, restarting, and selecting immediate!
+        const side8 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}88888888-8888-4888-8888-888888888888`,
+        );
+        coordinator.registerSideChat(
+          side8,
+          ProjectId.make(`pavra-home-side-${personal.id}-88888888`),
+          { title: "Silent Drop Ledger Fail Chat" },
+        );
+        const t8 = decodeJson(
+          (yield* restartedFor512.run(side8, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "silent-drop-w",
+            requestId: "r7-sil-1",
+            text: "Silent drop turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + t8.taskId),
+          taskKey("direct-start", t8.taskId),
+          "completed",
+          "Silent drop turn 1 recovered",
+        );
+        failMainTell = true;
+        yield* restartedFor512.tick;
+        const handoffStore = taskHandoffStore(coordinator.serverConfig.stateDir);
+        yield* Effect.promise(() =>
+          handoffStore.setTaskMode(personal.id, t8.taskId, "silent", "2026-12-26T00:00:00.000Z"),
+        );
+        // Prevent ledger writes during the silent-drop cleanup tick (read-only secrets dir).
+        const secretsDir = coordinator.secretsDir;
+        yield* Effect.promise(() => NodeFSP.chmod(secretsDir, 0o500));
+        try {
+          yield* restartedFor512.tick;
+        } finally {
+          yield* Effect.promise(() => NodeFSP.chmod(secretsDir, 0o700));
+        }
+        // Restart, switch back to immediate, bring Main online -> turn 2 MUST succeed (not stranded)!
+        const restartedAfterDrop = yield* coordinator.recreateEngine();
+        yield* Effect.promise(() =>
+          handoffStore.setTaskMode(personal.id, t8.taskId, "immediate", "2026-12-26T00:01:00.000Z"),
+        );
+        failMainTell = false;
+        yield* restartedAfterDrop.run(side8, {
+          action: "send",
+          taskId: t8.taskId,
+          requestId: "r7-sil-2",
+          text: "Silent drop turn 2",
+        });
+        const t8MainIdx = coordinator.sentMessages.findIndex(
+          (m) =>
+            m.threadId === personal.threadId &&
+            String(m.messageId).startsWith("pavra-message-hub-") &&
+            m.text.includes("Silent drop turn 1 recovered"),
+        );
+        const t8Turn2Idx = coordinator.sentMessages.findIndex((m) =>
+          m.text.includes("Silent drop turn 2"),
+        );
+        expect(t8MainIdx).toBeGreaterThanOrEqual(0);
+        expect(t8Turn2Idx).toBeGreaterThan(t8MainIdx);
       }),
     ),
 );

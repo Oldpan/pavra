@@ -21,8 +21,7 @@ import { withBindingHubLock } from "./memoryWriteCoordinator.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
 const MAX_BYTES = 1024 * 1024;
-export const TASK_HUB_MAX_DELIVERED = 512;
-const MAX_DELIVERED_NOTICES = TASK_HUB_MAX_DELIVERED;
+const MAX_DELIVERED_NOTICES = 512;
 const MAX_PENDING_NOTICES = 128;
 const MAX_HUB_SUMMARY_CHARS = 800;
 

@@ -878,7 +878,9 @@ function isSharedPersonalMemoryDoc(
     doc.sourceKind === "memory" ||
     doc.sourceKind === "claim" ||
     doc.sourceKind === "home_note" ||
-    doc.sourceKind === "shared_summary"
+    doc.sourceKind === "shared_summary" ||
+    doc.sourceKind === "saved_excerpt" ||
+    doc.sourceKind === "goal"
   );
 }
 
@@ -901,7 +903,9 @@ function isSharedPersonalRef(
     ref.startsWith("synthesis:") ||
     ref.startsWith("claim:") ||
     ref.startsWith("home_note:") ||
-    ref.startsWith("shared_summary:")
+    ref.startsWith("shared_summary:") ||
+    ref.startsWith("saved_excerpt:") ||
+    ref.startsWith("goal:")
   );
 }
 
@@ -928,7 +932,6 @@ async function filterLiveAuthorizedDocs(input: {
   readonly nowMs?: number;
   readonly getNowMs?: () => number | Promise<number>;
   readonly expectedConfig?: { readonly revision: number; readonly fingerprint: string };
-  readonly verifyCallerBeforeOutbound?: boolean;
   readonly isBindingLive?: () => Promise<boolean>;
   readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
   readonly resolveSideThreadState?: (threadId: ThreadId) => Promise<SideThreadLiveState>;
@@ -944,10 +947,21 @@ async function filterLiveAuthorizedDocs(input: {
   try {
     const isSideCaller =
       isPavraSideChat(input.callerThreadId) && input.callerThreadId !== input.binding.threadId;
+    const versionStore = memoryVersionStore(input.stateDir);
 
-    // 0. Resolve the clock BEFORE async ownership callbacks and disk reads so any archival,
-    // pause, or Forget triggered during an async clock lookup is observed before dispatch.
+    // 0. Resolve the clock and early retrieval-config fence BEFORE ownership callbacks so any
+    // archival, pause, or Forget triggered during clock/config reads is observed before dispatch.
     const effectiveNowMs = await resolveRetrievalNowMs(input.nowMs, input.getNowMs);
+    if (input.expectedConfig) {
+      const earlyConfig = await versionStore.readRetrievalConfigSafe(input.binding.id);
+      if (
+        earlyConfig.corrupted ||
+        (earlyConfig.config.configRevision ?? 0) !== input.expectedConfig.revision ||
+        retrievalConfigFingerprint(earlyConfig.config) !== input.expectedConfig.fingerprint
+      ) {
+        return { paused: false, invalidated: true, docs: [] };
+      }
+    }
 
     // 1. Run ALL async binding & side-chat ownership callbacks FIRST so any pause, Forget,
     // config revocation, archive, or side deletion completed during authorization is ALWAYS
@@ -991,10 +1005,19 @@ async function filterLiveAuthorizedDocs(input: {
       }
     }
 
-    // 2. AFTER all async ownership callbacks resolve, read pause, live binding, workspace,
-    // tombstones, exclusions, config, and claim expiry state together so no concurrent Pause,
-    // Forget, config change, or expiry can ever slip past!
-    const versionStore = memoryVersionStore(input.stateDir);
+    // 2. AFTER the final async ownership callback resolves, revalidate retrieval config FIRST and
+    // then read pause, live binding, workspace (caller + siblings), tombstones, exclusions, and
+    // claim expiry state together with ZERO further ownership callbacks before dispatch.
+    if (input.expectedConfig) {
+      const configCheck = await versionStore.readRetrievalConfigSafe(input.binding.id);
+      if (
+        configCheck.corrupted ||
+        (configCheck.config.configRevision ?? 0) !== input.expectedConfig.revision ||
+        retrievalConfigFingerprint(configCheck.config) !== input.expectedConfig.fingerprint
+      ) {
+        return { paused: false, invalidated: true, docs: [] };
+      }
+    }
     const [
       pausedNow,
       liveBinding,
@@ -1003,7 +1026,6 @@ async function filterLiveAuthorizedDocs(input: {
       exclusionsStore,
       claimsStore,
       claimMetaEntries,
-      configCheck,
     ] = await Promise.all([
       readMemoryPaused(input.stateDir, input.binding.id),
       assistantHome(input.stateDir, "personal").readBinding(),
@@ -1012,9 +1034,6 @@ async function filterLiveAuthorizedDocs(input: {
       versionStore.readExclusions(input.binding.id),
       versionStore.readClaims(input.binding.id),
       versionStore.readClaimMetaEntries(input.binding.id),
-      input.expectedConfig
-        ? versionStore.readRetrievalConfigSafe(input.binding.id)
-        : Promise.resolve(null),
     ]);
     if (pausedNow) {
       return { paused: true, invalidated: true, docs: [] };
@@ -1027,21 +1046,12 @@ async function filterLiveAuthorizedDocs(input: {
     ) {
       return { paused: false, invalidated: true, docs: [] };
     }
-    if (
-      input.expectedConfig &&
-      (!configCheck ||
-        configCheck.corrupted ||
-        (configCheck.config.configRevision ?? 0) !== input.expectedConfig.revision ||
-        retrievalConfigFingerprint(configCheck.config) !== input.expectedConfig.fingerprint)
-    ) {
-      return { paused: false, invalidated: true, docs: [] };
-    }
     // Match legacy side chats by exact threadId casing so uppercase/lowercase UUID siblings
     // never collide in isolation or deletion checks.
     const deletedSet = new Set(pinState.deletedThreadIds);
     const chatById = new Map(workspace.chats.map((chat) => [chat.threadId, chat] as const));
     const callerLiveState = sideLiveState.get(input.callerThreadId);
-    let callerIsArchivedSide =
+    const callerIsArchivedSide =
       isSideCaller &&
       (input.callerArchived === true ||
         callerLiveState === "archived" ||
@@ -1062,47 +1072,6 @@ async function filterLiveAuthorizedDocs(input: {
     };
     if (isSideCaller && !isSideAuthorized(input.callerThreadId)) {
       return { paused: false, invalidated: true, docs: [] };
-    }
-    // When dispatching outbound HTTP (embed/rerank) for an active side chat, perform one final
-    // caller archival/pause/deletion check AFTER reading retrieval config so archiving during
-    // config inspection never sends private notes to an outbound endpoint.
-    if (input.verifyCallerBeforeOutbound === true && isSideCaller && !callerIsArchivedSide) {
-      if (input.resolveSideThreadState) {
-        const finalCallerState = await input
-          .resolveSideThreadState(input.callerThreadId)
-          .catch(() => "retired" as const);
-        if (finalCallerState === "retired") {
-          return { paused: false, invalidated: true, docs: [] };
-        }
-        if (finalCallerState === "archived") {
-          callerIsArchivedSide = true;
-        }
-      } else if (input.isSideThreadLive) {
-        const stillLive = await input.isSideThreadLive(input.callerThreadId).catch(() => false);
-        if (!stillLive) {
-          return { paused: false, invalidated: true, docs: [] };
-        }
-      }
-      if (!callerIsArchivedSide) {
-        const [finalPaused, finalPins, finalWorkspace] = await Promise.all([
-          readMemoryPaused(input.stateDir, input.binding.id),
-          chatPinStore(input.stateDir).read(input.binding.id),
-          assistantWorkspaceStore(input.stateDir).read(input.binding),
-        ]);
-        if (finalPaused) {
-          return { paused: true, invalidated: true, docs: [] };
-        }
-        const finalDeleted = new Set(finalPins.deletedThreadIds);
-        const finalCaller = finalWorkspace.chats.find(
-          (chat) => chat.threadId === input.callerThreadId,
-        );
-        if (finalDeleted.has(input.callerThreadId) || !finalCaller) {
-          return { paused: false, invalidated: true, docs: [] };
-        }
-        if (finalCaller.archived) {
-          callerIsArchivedSide = true;
-        }
-      }
     }
     const lookupCache = new Map<string, ExclusionLookup>();
     const lookupForOrigin = (originTid: ThreadId | undefined): ExclusionLookup => {
@@ -1625,7 +1594,7 @@ async function loadScopedMemoryDocuments(input: {
     }
   }
 
-  if (wants("saved_excerpt")) {
+  if (wants("saved_excerpt") && allowSharedPersonalMemory) {
     for (const item of workspace.saved) {
       const savedRef = stableSavedExcerptRef(item.source, item.text);
       const srcHandle =
@@ -1658,7 +1627,7 @@ async function loadScopedMemoryDocuments(input: {
     }
   }
 
-  if (wants("goal")) {
+  if (wants("goal") && allowSharedPersonalMemory) {
     for (const goal of workspace.goals) {
       const rawText = goal.detail ? `${goal.title}: ${goal.detail}` : goal.title;
       const goalRef = `goal:${goal.id}`;
@@ -1879,12 +1848,20 @@ async function ensureIndexedEmbeddings(input: {
     isPavraSideChat(input.callerThreadId) && input.callerThreadId !== input.binding.threadId;
 
   const validateFence = async (): Promise<"ok" | "archived_caller_shared" | "invalid"> => {
-    // Resolve clock FIRST, then async ownership callbacks (siblings before caller), then disk
-    // state so any pause, Forget, disable, deletion, or late archival is observed immediately.
+    // Resolve clock and early retrieval config FIRST, then all async ownership callbacks
+    // (siblings before caller), then post-callback config and full authoritative disk reads.
     const effectiveNowMs =
       input.expectedExpiredFingerprint !== null
         ? await resolveRetrievalNowMs(input.nowMs, input.getNowMs)
         : 0;
+    const earlyConfig = await store.readRetrievalConfigSafe(bindingId);
+    if (
+      earlyConfig.corrupted ||
+      (earlyConfig.config.configRevision ?? 0) !== input.expectedConfigRevision ||
+      retrievalConfigFingerprint(earlyConfig.config) !== input.expectedConfigFingerprint
+    ) {
+      return "invalid";
+    }
     if (input.isBindingLive && !(await input.isBindingLive())) return "invalid";
     let callerArchivedByResolver = input.callerArchived === true;
     if (input.resolveSideThreadState) {
@@ -1901,12 +1878,19 @@ async function ensureIndexedEmbeddings(input: {
         if (callerState === "archived") callerArchivedByResolver = true;
       }
     }
+    const { config, corrupted } = await store.readRetrievalConfigSafe(bindingId);
+    if (
+      corrupted ||
+      (config.configRevision ?? 0) !== input.expectedConfigRevision ||
+      retrievalConfigFingerprint(config) !== input.expectedConfigFingerprint
+    ) {
+      return "invalid";
+    }
     const [
       pausedNow,
       liveBinding,
       epoch,
       sideEpochs,
-      { config, corrupted },
       pinState,
       workspace,
       claimsStore,
@@ -1918,7 +1902,6 @@ async function ensureIndexedEmbeddings(input: {
         .catch(() => null),
       readExclusionEpoch(input.stateDir, bindingId),
       readSideExclusionEpochsMap(input.stateDir, bindingId),
-      store.readRetrievalConfigSafe(bindingId),
       chatPinStore(input.stateDir)
         .read(bindingId)
         .catch(() => null),
@@ -1948,13 +1931,6 @@ async function ensureIndexedEmbeddings(input: {
       );
       if (liveExpiredFp !== input.expectedExpiredFingerprint) return "invalid";
     }
-    if (
-      corrupted ||
-      (config.configRevision ?? 0) !== input.expectedConfigRevision ||
-      retrievalConfigFingerprint(config) !== input.expectedConfigFingerprint
-    ) {
-      return "invalid";
-    }
     let callerArchived = callerArchivedByResolver;
     if (sideOriginIds.size > 0 || isSideCaller) {
       if (!pinState || !workspace) return "invalid";
@@ -1972,35 +1948,6 @@ async function ensureIndexedEmbeddings(input: {
         const entry = chatById.get(tid);
         if (!entry) return "invalid";
         if (tid !== input.callerThreadId && entry.archived) return "invalid";
-      }
-    }
-    if (isSideCaller && !callerArchived) {
-      // Re-verify caller archival/pause/deletion AFTER reading retrieval config so archiving
-      // during config inspection cannot dispatch private notes to an embedding endpoint.
-      if (input.resolveSideThreadState) {
-        const finalCallerState = await input
-          .resolveSideThreadState(input.callerThreadId)
-          .catch(() => "retired" as const);
-        if (finalCallerState === "retired") return "invalid";
-        if (finalCallerState === "archived") callerArchived = true;
-      }
-      if (!callerArchived) {
-        const [finalPaused, finalPins, finalWorkspace] = await Promise.all([
-          readMemoryPaused(input.stateDir, bindingId),
-          chatPinStore(input.stateDir)
-            .read(bindingId)
-            .catch(() => null),
-          assistantWorkspaceStore(input.stateDir)
-            .read(input.binding)
-            .catch(() => null),
-        ]);
-        if (finalPaused || !finalPins || !finalWorkspace) return "invalid";
-        const finalDeleted = new Set(finalPins.deletedThreadIds);
-        const finalCaller = finalWorkspace.chats.find(
-          (chat) => chat.threadId === input.callerThreadId,
-        );
-        if (finalDeleted.has(input.callerThreadId) || !finalCaller) return "invalid";
-        if (finalCaller.archived) callerArchived = true;
       }
     }
     if (isSideCaller && callerArchived) {
@@ -2629,7 +2576,6 @@ export async function searchScopedMemory(input: {
     ...(input.callerArchived !== undefined ? { callerArchived: input.callerArchived } : {}),
     docs,
     expectedConfig,
-    verifyCallerBeforeOutbound: true,
     ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
     ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
     ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
@@ -2746,7 +2692,6 @@ export async function searchScopedMemory(input: {
           ...(input.callerArchived !== undefined ? { callerArchived: input.callerArchived } : {}),
           docs: [],
           expectedConfig,
-          verifyCallerBeforeOutbound: true,
           ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
           ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
           ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
@@ -2895,7 +2840,6 @@ export async function searchScopedMemory(input: {
       ...(input.callerArchived !== undefined ? { callerArchived: input.callerArchived } : {}),
       docs: preRanked.map((entry) => entry.doc),
       expectedConfig,
-      verifyCallerBeforeOutbound: true,
       ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
       ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
       ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),

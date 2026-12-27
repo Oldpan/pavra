@@ -15,6 +15,7 @@ import {
   PAVRA_MEMORY_LINES,
 } from "@t3tools/contracts/pavraAssistant";
 import { PAVRA_SIDE_CHAT_PREFIX } from "@t3tools/contracts/pavraWorkspace";
+import { withStateDirRevocationWrite } from "./memoryWriteCoordinator.ts";
 
 const Binding = Schema.Struct({
   version: Schema.Literal(1),
@@ -379,9 +380,11 @@ export function assistantHome(stateDir: string, role: AgentRole = "personal") {
     }
   }
   async function storeBinding(binding: Binding) {
-    await ensureLocalDirectory(root, true);
-    await replacePrivateFile(metadata, JSON.stringify(binding) + "\n");
-    return binding;
+    return withStateDirRevocationWrite(stateDir, async () => {
+      await ensureLocalDirectory(root, true);
+      await replacePrivateFile(metadata, JSON.stringify(binding) + "\n");
+      return binding;
+    });
   }
   async function checkDirectories(binding: Binding, create = false) {
     await ensureLocalDirectory(root, create);

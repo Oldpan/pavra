@@ -26,6 +26,7 @@ import {
   StoredTracking,
   validTracking,
 } from "./goalChecks.ts";
+import { withBindingRevocationWrite } from "./memoryWriteCoordinator.ts";
 
 const MAX_WORKSPACE_BYTES = 4 * 1024 * 1024;
 
@@ -215,17 +216,19 @@ export function assistantWorkspaceStore(stateDir: string) {
   }
 
   async function write(binding: Pick<Binding, "id">, workspace: StoredWorkspace): Promise<void> {
-    validateWorkspaceIntegrity(workspace, binding.id);
-    const paths = workspacePaths(stateDir, binding.id);
-    const body = encodeStoredWorkspace(workspace) + "\n";
-    if (utf8Encoder.encode(body).byteLength > MAX_WORKSPACE_BYTES) {
-      throw new AssistantFileError({
-        message: "The assistant workspace exceeds the storage size limit.",
-      });
-    }
-    await ensureLocalDirectory(paths.root, true);
-    await ensureLocalDirectory(paths.directory, true);
-    await replacePrivateFile(paths.file, body, { syncDir: true });
+    return withBindingRevocationWrite(stateDir, binding.id, async () => {
+      validateWorkspaceIntegrity(workspace, binding.id);
+      const paths = workspacePaths(stateDir, binding.id);
+      const body = encodeStoredWorkspace(workspace) + "\n";
+      if (utf8Encoder.encode(body).byteLength > MAX_WORKSPACE_BYTES) {
+        throw new AssistantFileError({
+          message: "The assistant workspace exceeds the storage size limit.",
+        });
+      }
+      await ensureLocalDirectory(paths.root, true);
+      await ensureLocalDirectory(paths.directory, true);
+      await replacePrivateFile(paths.file, body, { syncDir: true });
+    });
   }
 
   return { read, write };

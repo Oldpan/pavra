@@ -55,7 +55,7 @@ import {
   rebuildAlignmentSynthesis,
   writeDreamReflectionFiles,
 } from "./memoryStandingFiles.ts";
-import { withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
+import { withBindingMemoryLock, withBindingRevocationWrite } from "./memoryWriteCoordinator.ts";
 
 const isUuid = Schema.is(Schema.String.check(Schema.isUUID()));
 const hex64 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
@@ -1346,21 +1346,23 @@ export function memoryVersionStore(stateDir: string) {
   }
 
   async function writeManifestUnlocked(manifest: MemoryManifest): Promise<void> {
-    const { encoded, externalPayloads, keptConflictIds } = await prepareCompactManifest(manifest);
-    const subdirs: ("versions" | "conflicts")[] =
-      externalPayloads.length > 0 ? ["versions", "conflicts"] : ["versions"];
-    const paths = await ensureMemoryDirectoryChain(stateDir, manifest.bindingId, true, subdirs);
-    for (const payload of externalPayloads) {
-      const payloadRaw = encodeConflictPayload(payload) + "\n";
-      if (Buffer.byteLength(payloadRaw, "utf8") > MAX_CONFLICT_PAYLOAD_BYTES) {
-        throw new AssistantFileError({ message: "Memory conflict payload exceeds size limit." });
+    return withBindingRevocationWrite(stateDir, manifest.bindingId, async () => {
+      const { encoded, externalPayloads, keptConflictIds } = await prepareCompactManifest(manifest);
+      const subdirs: ("versions" | "conflicts")[] =
+        externalPayloads.length > 0 ? ["versions", "conflicts"] : ["versions"];
+      const paths = await ensureMemoryDirectoryChain(stateDir, manifest.bindingId, true, subdirs);
+      for (const payload of externalPayloads) {
+        const payloadRaw = encodeConflictPayload(payload) + "\n";
+        if (Buffer.byteLength(payloadRaw, "utf8") > MAX_CONFLICT_PAYLOAD_BYTES) {
+          throw new AssistantFileError({ message: "Memory conflict payload exceeds size limit." });
+        }
+        await replacePrivateFile(paths.conflictFile(payload.conflictId), payloadRaw, {
+          syncDir: true,
+        });
       }
-      await replacePrivateFile(paths.conflictFile(payload.conflictId), payloadRaw, {
-        syncDir: true,
-      });
-    }
-    await replacePrivateFile(paths.manifestFile, encoded, { syncDir: true });
-    await pruneOldConflicts(manifest.bindingId, keptConflictIds).catch(() => {});
+      await replacePrivateFile(paths.manifestFile, encoded, { syncDir: true });
+      await pruneOldConflicts(manifest.bindingId, keptConflictIds).catch(() => {});
+    });
   }
 
   async function writeManifest(manifest: MemoryManifest): Promise<void> {
@@ -3830,15 +3832,17 @@ export function memoryVersionStore(stateDir: string) {
       readonly skipMetaWrite?: boolean;
     },
   ): Promise<void> {
-    const { paths, encoded, encodedMeta } = await prepareClaimsAndMetaUnlocked(store, options);
-    if (!options?.skipMetaWrite) {
-      if (encodedMeta !== null) {
-        await replacePrivateFile(paths.claimMetaFile, encodedMeta, { syncDir: true });
-      } else {
-        await NodeFSP.rm(paths.claimMetaFile, { force: true });
+    return withBindingRevocationWrite(stateDir, store.bindingId, async () => {
+      const { paths, encoded, encodedMeta } = await prepareClaimsAndMetaUnlocked(store, options);
+      if (!options?.skipMetaWrite) {
+        if (encodedMeta !== null) {
+          await replacePrivateFile(paths.claimMetaFile, encodedMeta, { syncDir: true });
+        } else {
+          await NodeFSP.rm(paths.claimMetaFile, { force: true });
+        }
       }
-    }
-    await replacePrivateFile(paths.claimsFile, encoded, { syncDir: true });
+      await replacePrivateFile(paths.claimsFile, encoded, { syncDir: true });
+    });
   }
 
   async function writeClaims(
@@ -4217,97 +4221,103 @@ export function memoryVersionStore(stateDir: string) {
       readonly bumpSideEpochThreadIds?: readonly string[];
     },
   ): Promise<void> {
-    return withBindingMemoryLock(stateDir, store.bindingId, async () => {
-      const paths = await ensureMemoryDirectoryChain(
-        stateDir,
-        store.bindingId,
-        true,
-        options?.sideOnly === true ? [] : ["versions"],
-      );
-      const { mainEncoded, overflowEncoded, sideEncoded, hasSideData } =
-        await prepareExclusionsPayloadsUnlocked(store, options);
-      if (options?.sideOnly !== true) {
-        await replacePrivateFile(paths.exclusionsFile, mainEncoded, { syncDir: true });
-        if (overflowEncoded !== null) {
-          await replacePrivateFile(paths.exclusionsOverflowFile, overflowEncoded, {
-            syncDir: true,
-          });
-        } else {
-          await NodeFSP.rm(paths.exclusionsOverflowFile, { force: true }).catch(() => {});
+    return withBindingMemoryLock(stateDir, store.bindingId, () =>
+      withBindingRevocationWrite(stateDir, store.bindingId, async () => {
+        const paths = await ensureMemoryDirectoryChain(
+          stateDir,
+          store.bindingId,
+          true,
+          options?.sideOnly === true ? [] : ["versions"],
+        );
+        const { mainEncoded, overflowEncoded, sideEncoded, hasSideData } =
+          await prepareExclusionsPayloadsUnlocked(store, options);
+        if (options?.sideOnly !== true) {
+          await replacePrivateFile(paths.exclusionsFile, mainEncoded, { syncDir: true });
+          if (overflowEncoded !== null) {
+            await replacePrivateFile(paths.exclusionsOverflowFile, overflowEncoded, {
+              syncDir: true,
+            });
+          } else {
+            await NodeFSP.rm(paths.exclusionsOverflowFile, { force: true }).catch(() => {});
+          }
         }
-      }
-      if (hasSideData) {
-        await replacePrivateFile(paths.sideExclusionsFile, sideEncoded, { syncDir: true });
-      }
-    });
+        if (hasSideData) {
+          await replacePrivateFile(paths.sideExclusionsFile, sideEncoded, { syncDir: true });
+        }
+      }),
+    );
   }
 
   async function bumpSideExclusionEpochUnlocked(
     bindingId: string,
     sideThreadId: string,
   ): Promise<number> {
-    const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, true, []);
-    const current = await readSideExclusionsRaw(bindingId);
-    const nextEpochs = applySideEpochBumps(current.sideEpochs, [sideThreadId]) ?? [];
-    const nextEpoch = nextEpochs.find((entry) => entry.threadId === sideThreadId)?.epoch ?? 1;
-    const nextTotalSideBumps = computeNextTotalSideEpochBumps(current, [sideThreadId]);
-    const nextStore: SideMemoryExclusionsStore = {
-      ...current,
-      sideEpochs: nextEpochs,
-      totalSideEpochBumps: nextTotalSideBumps,
-    };
-    const encoded = encodeSideExclusions(nextStore) + "\n";
-    if (Buffer.byteLength(encoded, "utf8") > MAX_EXCLUSIONS_BYTES) {
-      throw new AssistantFileError({
-        message: "Side exclusion tombstone file exceeds maximum safe size.",
-      });
-    }
-    await replacePrivateFile(paths.sideExclusionsFile, encoded, {
-      syncDir: true,
-    });
-    return nextEpoch;
-  }
-
-  async function removeSideExclusions(bindingId: string, sideThreadId: string): Promise<void> {
-    return withBindingMemoryLock(stateDir, bindingId, async () => {
-      const targetScope = `thread:${sideThreadId}`;
-      const paths = memoryStatePaths(stateDir, bindingId);
-      const side = await readSideExclusionsRaw(bindingId);
-      const keptSide = side.exclusions.filter((entry) => entry.scopeKey !== targetScope);
-      // Always advance and retain a durable per-thread epoch on side-chat deletion (even if the
-      // side chat had 0 prior exclusions) so any in-flight semantic reindex/search immediately
-      // detects the deletion inside `writeIfFenced` and never restores deleted-side vectors!
-      const nextEpochs = applySideEpochBumps(side.sideEpochs, [sideThreadId]) ?? [];
-      const nextTotalSideBumps = computeNextTotalSideEpochBumps(side, [sideThreadId]);
-      const nextSide: SideMemoryExclusionsStore = {
-        version: 1,
-        bindingId,
+    return withBindingRevocationWrite(stateDir, bindingId, async () => {
+      const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, true, []);
+      const current = await readSideExclusionsRaw(bindingId);
+      const nextEpochs = applySideEpochBumps(current.sideEpochs, [sideThreadId]) ?? [];
+      const nextEpoch = nextEpochs.find((entry) => entry.threadId === sideThreadId)?.epoch ?? 1;
+      const nextTotalSideBumps = computeNextTotalSideEpochBumps(current, [sideThreadId]);
+      const nextStore: SideMemoryExclusionsStore = {
+        ...current,
         sideEpochs: nextEpochs,
         totalSideEpochBumps: nextTotalSideBumps,
-        exclusions: keptSide,
       };
-      const encodedSide = encodeSideExclusions(nextSide) + "\n";
-      if (Buffer.byteLength(encodedSide, "utf8") > MAX_EXCLUSIONS_BYTES) {
+      const encoded = encodeSideExclusions(nextStore) + "\n";
+      if (Buffer.byteLength(encoded, "utf8") > MAX_EXCLUSIONS_BYTES) {
         throw new AssistantFileError({
           message: "Side exclusion tombstone file exceeds maximum safe size.",
         });
       }
-      await ensureMemoryDirectoryChain(stateDir, bindingId, true, []);
-      await replacePrivateFile(paths.sideExclusionsFile, encodedSide, {
+      await replacePrivateFile(paths.sideExclusionsFile, encoded, {
         syncDir: true,
       });
-      // Also strip any legacy thread-scoped entries matching this exact side thread in exclusions.json.
-      const main = await readMainExclusionsRaw(bindingId);
-      const keptMain = main.exclusions.filter((entry) => entry.scopeKey !== targetScope);
-      if (keptMain.length !== main.exclusions.length) {
-        await ensureMemoryDirectoryChain(stateDir, bindingId, true, ["versions"]);
-        await replacePrivateFile(
-          paths.exclusionsFile,
-          encodeExclusions({ ...main, exclusions: keptMain }) + "\n",
-          { syncDir: true },
-        );
-      }
+      return nextEpoch;
     });
+  }
+
+  async function removeSideExclusions(bindingId: string, sideThreadId: string): Promise<void> {
+    return withBindingMemoryLock(stateDir, bindingId, () =>
+      withBindingRevocationWrite(stateDir, bindingId, async () => {
+        const targetScope = `thread:${sideThreadId}`;
+        const paths = memoryStatePaths(stateDir, bindingId);
+        const side = await readSideExclusionsRaw(bindingId);
+        const keptSide = side.exclusions.filter((entry) => entry.scopeKey !== targetScope);
+        // Always advance and retain a durable per-thread epoch on side-chat deletion (even if the
+        // side chat had 0 prior exclusions) so any in-flight semantic reindex/search immediately
+        // detects the deletion inside `writeIfFenced` and never restores deleted-side vectors!
+        const nextEpochs = applySideEpochBumps(side.sideEpochs, [sideThreadId]) ?? [];
+        const nextTotalSideBumps = computeNextTotalSideEpochBumps(side, [sideThreadId]);
+        const nextSide: SideMemoryExclusionsStore = {
+          version: 1,
+          bindingId,
+          sideEpochs: nextEpochs,
+          totalSideEpochBumps: nextTotalSideBumps,
+          exclusions: keptSide,
+        };
+        const encodedSide = encodeSideExclusions(nextSide) + "\n";
+        if (Buffer.byteLength(encodedSide, "utf8") > MAX_EXCLUSIONS_BYTES) {
+          throw new AssistantFileError({
+            message: "Side exclusion tombstone file exceeds maximum safe size.",
+          });
+        }
+        await ensureMemoryDirectoryChain(stateDir, bindingId, true, []);
+        await replacePrivateFile(paths.sideExclusionsFile, encodedSide, {
+          syncDir: true,
+        });
+        // Also strip any legacy thread-scoped entries matching this exact side thread in exclusions.json.
+        const main = await readMainExclusionsRaw(bindingId);
+        const keptMain = main.exclusions.filter((entry) => entry.scopeKey !== targetScope);
+        if (keptMain.length !== main.exclusions.length) {
+          await ensureMemoryDirectoryChain(stateDir, bindingId, true, ["versions"]);
+          await replacePrivateFile(
+            paths.exclusionsFile,
+            encodeExclusions({ ...main, exclusions: keptMain }) + "\n",
+            { syncDir: true },
+          );
+        }
+      }),
+    );
   }
 
   async function readRetrievalConfig(bindingId: string): Promise<StoredRetrievalConfig> {
@@ -4365,29 +4375,31 @@ export function memoryVersionStore(stateDir: string) {
   async function writeRetrievalConfig(
     config: StoredRetrievalConfig,
   ): Promise<StoredRetrievalConfig> {
-    return withBindingMemoryLock(stateDir, config.bindingId, async () => {
-      const paths = await ensureMemoryDirectoryChain(stateDir, config.bindingId, true, [
-        "versions",
-      ]);
-      // Use repair-aware safe read so a corrupted retrieval-config.json can always be overwritten
-      // cleanly through the UI without throwing on the old malformed file.
-      const { config: current, corrupted } = await readRetrievalConfigSafe(config.bindingId);
-      const nextRev = corrupted
-        ? (current.configRevision ?? 0) + 2
-        : (current.configRevision ?? 0) + 1;
-      const nextConfig: StoredRetrievalConfig = {
-        ...config,
-        configRevision: nextRev,
-        configEpoch: NodeCrypto.randomUUID(),
-        degradedToLexical: false,
-      };
-      await replacePrivateFile(paths.retrievalConfigFile, encodeRetrieval(nextConfig) + "\n", {
-        syncDir: true,
-      });
-      // Remove stale health sidecar from previous config revision so fresh config starts clean.
-      await NodeFSP.rm(paths.retrievalHealthFile, { force: true }).catch(() => {});
-      return nextConfig;
-    });
+    return withBindingMemoryLock(stateDir, config.bindingId, () =>
+      withBindingRevocationWrite(stateDir, config.bindingId, async () => {
+        const paths = await ensureMemoryDirectoryChain(stateDir, config.bindingId, true, [
+          "versions",
+        ]);
+        // Use repair-aware safe read so a corrupted retrieval-config.json can always be overwritten
+        // cleanly through the UI without throwing on the old malformed file.
+        const { config: current, corrupted } = await readRetrievalConfigSafe(config.bindingId);
+        const nextRev = corrupted
+          ? (current.configRevision ?? 0) + 2
+          : (current.configRevision ?? 0) + 1;
+        const nextConfig: StoredRetrievalConfig = {
+          ...config,
+          configRevision: nextRev,
+          configEpoch: NodeCrypto.randomUUID(),
+          degradedToLexical: false,
+        };
+        await replacePrivateFile(paths.retrievalConfigFile, encodeRetrieval(nextConfig) + "\n", {
+          syncDir: true,
+        });
+        // Remove stale health sidecar from previous config revision so fresh config starts clean.
+        await NodeFSP.rm(paths.retrievalHealthFile, { force: true }).catch(() => {});
+        return nextConfig;
+      }),
+    );
   }
 
   /**

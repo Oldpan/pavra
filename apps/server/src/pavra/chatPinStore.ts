@@ -9,6 +9,7 @@ import {
   readPrivateFile,
   replacePrivateFile,
 } from "./assistantHome.ts";
+import { withBindingRevocationWrite } from "./memoryWriteCoordinator.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
 const isUuid = Schema.is(uuid);
@@ -72,12 +73,13 @@ export function chatPinStore(stateDir: string) {
     }
   };
 
-  const write = async (next: StoredChatPins): Promise<void> => {
-    const raw = encode(next);
-    if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw invalid();
-    await ensureDirs(true);
-    await replacePrivateFile(fileFor(next.bindingId), raw, { syncDir: true });
-  };
+  const write = async (next: StoredChatPins): Promise<void> =>
+    withBindingRevocationWrite(stateDir, next.bindingId, async () => {
+      const raw = encode(next);
+      if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw invalid();
+      await ensureDirs(true);
+      await replacePrivateFile(fileFor(next.bindingId), raw, { syncDir: true });
+    });
 
   return {
     read,

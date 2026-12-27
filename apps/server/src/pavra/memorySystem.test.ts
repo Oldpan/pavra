@@ -4152,4 +4152,286 @@ describe("Pavra Phase 3 Memory System", () => {
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );
+
+  it.effect(
+    "Astra Round 8 regressions: concurrent unawaited revocations with 5,500 claim-meta entries and forgotten queries on cached query embed / rerank with surviving candidates produce zero outbound leaks",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-mem-r8-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const store = memoryVersionStore(stateDir);
+          const paths = memoryStatePaths(stateDir, binding.id);
+          const sideA = sideChatThreadId("aaaaaaaa-8888-4aaa-8aaa-aaaaaaaaaaaa");
+          const sideB = sideChatThreadId("bbbbbbbb-8888-4bbb-8bbb-bbbbbbbbbbbb");
+
+          yield* Effect.promise(async () => {
+            await sideChatHome(stateDir, binding, sideA, true);
+            await sideChatHome(stateDir, binding, sideB, true);
+            const ws = await wsStore.read(binding);
+            await wsStore.write(binding, {
+              ...ws,
+              revision: 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side A R8",
+                  spaceId: null,
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                  archived: false,
+                },
+                {
+                  threadId: sideB,
+                  title: "Side B R8",
+                  spaceId: null,
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                  archived: false,
+                },
+              ],
+            });
+            const convA = await conversationFile(stateDir, binding, sideA).read();
+            await conversationFile(stateDir, binding, sideA).write({
+              ...convA,
+              sequence: 1,
+              notes: [
+                {
+                  id: "1".repeat(64),
+                  summary: "Protected private note obsidian-r8-secret",
+                  source: { kind: "message", threadId: sideA, messageId: "r8-note-1" },
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                },
+                {
+                  id: "2".repeat(64),
+                  summary: "Unrelated surviving candidate granite-keep-99",
+                  source: { kind: "message", threadId: sideA, messageId: "r8-note-2" },
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                },
+              ],
+            });
+            // Seed 5,500 valid claim-meta entries to widen the parallel disk-read window!
+            await NodeFSP.mkdir(NodePath.dirname(paths.claimMetaFile), {
+              recursive: true,
+              mode: 0o700,
+            });
+            const entries = Array.from({ length: 5_500 }, (_, i) => ({
+              claimId: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+              expired: false,
+            }));
+            await NodeFSP.writeFile(
+              paths.claimMetaFile,
+              JSON.stringify({ version: 1, bindingId: binding.id, entries }) + "\n",
+              { mode: 0o600 },
+            );
+          });
+
+          const siblingHistory = [
+            {
+              threadId: sideB,
+              messageId: "r8-sib-1",
+              role: "user" as const,
+              text: "Sibling confidential text malachite-r8-secret",
+              observedAt: "2026-12-25T00:30:00.000Z",
+            },
+          ];
+
+          const resetActive = async (mode: "embed" | "rerank", rev: number) => {
+            const ws = await wsStore.read(binding);
+            await wsStore.write(binding, {
+              ...ws,
+              revision: ws.revision + 1,
+              chats: ws.chats.map((c) => ({ ...c, archived: false })),
+            });
+            await store.writeRetrievalConfig({
+              version: 1,
+              bindingId: binding.id,
+              configRevision: rev,
+              embedding:
+                mode === "embed"
+                  ? { enabled: true, baseUrl: "http://127.0.0.1:19991/v1", model: "test-embed" }
+                  : { enabled: false, baseUrl: "", model: "" },
+              rerank:
+                mode === "rerank"
+                  ? { enabled: true, baseUrl: "http://127.0.0.1:19992/v1", model: "test-rerank" }
+                  : { enabled: false, baseUrl: "", model: "" },
+              degradedToLexical: false,
+            });
+          };
+
+          // 1. All 6 concurrent unawaited revocation combinations (disablement, caller archive,
+          //    sibling archive x embed & rerank) under 5,500 claim-meta entries -> 0 leaks!
+          let revCounter = 1;
+          for (const mode of ["embed", "rerank"] as const) {
+            for (const kind of ["disable", "archive_caller", "archive_sibling"] as const) {
+              revCounter += 2;
+              yield* Effect.promise(() => resetActive(mode, revCounter));
+              let leaked = 0;
+              let callerResolverCalls = 0;
+              let pendingWrite: Promise<unknown> | null = null;
+              const isSiblingCase = kind === "archive_sibling";
+              yield* Effect.promise(async () => {
+                await searchScopedMemory({
+                  stateDir,
+                  binding,
+                  threadId: sideA,
+                  query: isSiblingCase ? "malachite-r8-secret" : "obsidian-r8-secret",
+                  ...(isSiblingCase
+                    ? { chatHistory: siblingHistory, authorizedSideThreadIds: [sideB] }
+                    : {}),
+                  nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+                  resolveSideThreadState: async (tid) => {
+                    if (tid === sideA) {
+                      callerResolverCalls += 1;
+                      if (callerResolverCalls === 2) {
+                        // Start concurrent revocation WITHOUT awaiting it inside the resolver!
+                        if (kind === "disable") {
+                          pendingWrite = store.writeRetrievalConfig({
+                            version: 1,
+                            bindingId: binding.id,
+                            configRevision: revCounter + 1,
+                            embedding: { enabled: false, baseUrl: "", model: "" },
+                            rerank: { enabled: false, baseUrl: "", model: "" },
+                            degradedToLexical: false,
+                          });
+                        } else {
+                          const targetTid = kind === "archive_caller" ? sideA : sideB;
+                          const wsSnap = await wsStore.read(binding);
+                          pendingWrite = wsStore.write(binding, {
+                            ...wsSnap,
+                            revision: wsSnap.revision + 1,
+                            chats: wsSnap.chats.map((c) =>
+                              c.threadId === targetTid ? { ...c, archived: true } : c,
+                            ),
+                          });
+                        }
+                      }
+                    }
+                    return "active";
+                  },
+                  fetchImpl: (async (_url, init) => {
+                    const body = String(init?.body ?? "");
+                    const needle = isSiblingCase
+                      ? "Sibling confidential text"
+                      : "Protected private note";
+                    if (body.includes(needle) || kind === "disable" || kind === "archive_caller") {
+                      leaked += 1;
+                      throw new Error(`Unexpected outbound ${mode} leak for ${kind}`);
+                    }
+                    if (mode === "rerank") {
+                      const parsed = JSON.parse(body) as { readonly documents?: readonly string[] };
+                      const count = parsed.documents?.length ?? 0;
+                      return new Response(
+                        JSON.stringify({
+                          results: Array.from({ length: count }, (_, index) => ({
+                            index,
+                            relevance_score: 0.5,
+                          })),
+                        }),
+                        { status: 200, headers: { "content-type": "application/json" } },
+                      );
+                    }
+                    throw new Error(`Unexpected outbound embed call for ${kind}`);
+                  }) as RetrievalFetch,
+                });
+                if (pendingWrite) await pendingWrite;
+              });
+              expect(leaked).toBe(0);
+            }
+          }
+
+          // 2. Cached query embedding: warm the embedding cache first, then run Forget on the exact
+          //    query text during `preQueryLive` -> 0 outbound query embedding calls!
+          revCounter += 2;
+          yield* Effect.promise(() => resetActive("embed", revCounter));
+          const warmRes = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: "granite-keep-99",
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              fetchImpl: (async (_url, init) => {
+                const body = JSON.parse(String(init?.body ?? "{}")) as {
+                  readonly input?: readonly string[];
+                };
+                const inputs = body.input ?? [];
+                return new Response(
+                  JSON.stringify({
+                    data: inputs.map((_, index) => ({ index, embedding: [1, 0, 0, 0] })),
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }) as RetrievalFetch,
+            }),
+          );
+          expect(warmRes.retrievalMode).toBe("hybrid");
+
+          // Now all docs are cached! Query the exact note text while Forget completes in preQueryLive.
+          const exactForgottenText = "Protected private note obsidian-r8-secret";
+          let cachedQueryOutbound = 0;
+          let cachedResolverCalls = 0;
+          let cachedForgetRemoved = 0;
+          yield* Effect.promise(async () => {
+            await searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: exactForgottenText,
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              resolveSideThreadState: async () => {
+                cachedResolverCalls += 1;
+                // Call 1 = preAuth, Call 2 = ensureIndexedEmbeddings initialFence, Call 3 = preQueryLive.
+                if (cachedResolverCalls === 3) {
+                  const plan = await buildForgetPlan({
+                    stateDir,
+                    binding,
+                    threadId: sideA,
+                    query: exactForgottenText,
+                    nowIso: "2026-12-25T01:00:00.000Z",
+                  });
+                  const receipt = await executeForgetSweep({
+                    stateDir,
+                    binding,
+                    storedPlan: plan,
+                    targetIds: plan.plan.targets.map((t) => t.targetId),
+                    nowIso: "2026-12-25T01:00:00.000Z",
+                  });
+                  cachedForgetRemoved = receipt.removedPrivateNotes;
+                }
+                return "active";
+              },
+              fetchImpl: (async () => {
+                cachedQueryOutbound += 1;
+                throw new Error("should not send forgotten query to cached embedding endpoint");
+              }) as RetrievalFetch,
+            });
+          });
+          expect(cachedForgetRemoved).toBe(1);
+          expect(cachedQueryOutbound).toBe(0);
+
+          // 3. Rerank with unrelated surviving candidate ("granite-keep-99"): searching for the
+          //    already-forgotten exact phrase MUST send 0 outbound rerank requests!
+          revCounter += 2;
+          yield* Effect.promise(() => resetActive("rerank", revCounter));
+          let rerankForgottenQueryCalls = 0;
+          const rerankAfterForget = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: exactForgottenText,
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              fetchImpl: (async () => {
+                rerankForgottenQueryCalls += 1;
+                throw new Error("should not send forgotten query to rerank with surviving docs");
+              }) as RetrievalFetch,
+            }),
+          );
+          expect(rerankForgottenQueryCalls).toBe(0);
+          expect(rerankAfterForget.results).toEqual([]);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
 });

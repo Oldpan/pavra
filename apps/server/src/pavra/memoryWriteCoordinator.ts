@@ -6,21 +6,25 @@ function createKeyedMutex() {
   const tails = new Map<string, Promise<void>>();
   const heldStorage = new NodeAsyncHooks.AsyncLocalStorage<ReadonlySet<string>>();
 
-  return async function withLock<A>(key: string, fn: () => Promise<A>): Promise<A> {
+  const isHeld = (key: string): boolean => heldStorage.getStore()?.has(key) === true;
+
+  const withLock = async function withLock<A>(key: string, fn: () => Promise<A>): Promise<A> {
     const held = heldStorage.getStore();
     if (held?.has(key)) {
       return fn();
     }
 
-    const previous = tails.get(key) ?? Promise.resolve();
+    const previous = tails.get(key);
     let release!: () => void;
     const current = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const tail = previous.then(() => current);
+    const tail = previous ? previous.then(() => current) : current;
     tails.set(key, tail);
 
-    await previous;
+    if (previous) {
+      await previous;
+    }
     const nextHeld = new Set(held ?? []);
     nextHeld.add(key);
     try {
@@ -32,14 +36,56 @@ function createKeyedMutex() {
       }
     }
   };
+
+  return { withLock, isHeld };
 }
 
-const runMemoryLock = createKeyedMutex();
-const runHandoffLock = createKeyedMutex();
-const runHubLock = createKeyedMutex();
+const memoryLock = createKeyedMutex();
+const handoffLock = createKeyedMutex();
+const hubLock = createKeyedMutex();
+
+const revocationGenerations = new Map<string, number>();
+const activeRevocationWrites = new Map<string, Set<Promise<void>>>();
+const heldRevocationStorage = new NodeAsyncHooks.AsyncLocalStorage<ReadonlySet<Promise<void>>>();
 
 function bindingKey(stateDir: string, bindingId: string): string {
   return `${NodePath.resolve(stateDir)}::${bindingId}`;
+}
+
+function stateDirKey(stateDir: string): string {
+  return `${NodePath.resolve(stateDir)}::*`;
+}
+
+function bumpKeyGeneration(key: string): number {
+  const next = (revocationGenerations.get(key) ?? 0) + 1;
+  revocationGenerations.set(key, next);
+  return next;
+}
+
+async function runTrackedRevocation<A>(key: string, fn: () => Promise<A>): Promise<A> {
+  bumpKeyGeneration(key);
+  let resolveDone!: () => void;
+  const donePromise = new Promise<void>((resolve) => {
+    resolveDone = resolve;
+  });
+  let set = activeRevocationWrites.get(key);
+  if (!set) {
+    set = new Set();
+    activeRevocationWrites.set(key, set);
+  }
+  set.add(donePromise);
+  const nextHeld = new Set(heldRevocationStorage.getStore() ?? []);
+  nextHeld.add(donePromise);
+  try {
+    return await heldRevocationStorage.run(nextHeld, fn);
+  } finally {
+    bumpKeyGeneration(key);
+    set.delete(donePromise);
+    if (set.size === 0 && activeRevocationWrites.get(key) === set) {
+      activeRevocationWrites.delete(key);
+    }
+    resolveDone();
+  }
 }
 
 /**
@@ -52,7 +98,71 @@ export function withBindingMemoryLock<A>(
   bindingId: string,
   fn: () => Promise<A>,
 ): Promise<A> {
-  return runMemoryLock(bindingKey(stateDir, bindingId), fn);
+  return memoryLock.withLock(bindingKey(stateDir, bindingId), fn);
+}
+
+/**
+ * Coordinates revocation/policy writers (retrieval config, workspace archive/delete, chat pins,
+ * manifest pause, Forget/exclusions) with outbound retrieval authorization. Must be nested
+ * INSIDE `withBindingMemoryLock` whenever a writer also acquires the memory lock.
+ */
+export function withBindingRevocationWrite<A>(
+  stateDir: string,
+  bindingId: string,
+  fn: () => Promise<A>,
+): Promise<A> {
+  return runTrackedRevocation(bindingKey(stateDir, bindingId), fn);
+}
+
+/** Coordinates stateDir-wide binding replacements with all binding retrieval authorizations. */
+export function withStateDirRevocationWrite<A>(stateDir: string, fn: () => Promise<A>): Promise<A> {
+  return runTrackedRevocation(stateDirKey(stateDir), fn);
+}
+
+export function getBindingRevocationGeneration(stateDir: string, bindingId: string): number {
+  return (
+    (revocationGenerations.get(bindingKey(stateDir, bindingId)) ?? 0) +
+    (revocationGenerations.get(stateDirKey(stateDir)) ?? 0)
+  );
+}
+
+export function hasInFlightBindingRevocation(stateDir: string, bindingId: string): boolean {
+  const held = heldRevocationStorage.getStore();
+  for (const key of [bindingKey(stateDir, bindingId), stateDirKey(stateDir)]) {
+    const set = activeRevocationWrites.get(key);
+    if (!set) continue;
+    for (const promise of set) {
+      if (!held?.has(promise)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Awaits active revocation writes outside the caller's own async context before taking an
+ * authorization snapshot. Skips waiting if the caller already holds `withBindingMemoryLock` to
+ * preserve a strictly acyclic wait graph.
+ */
+export async function waitForBindingRevocations(
+  stateDir: string,
+  bindingId: string,
+): Promise<void> {
+  const bKey = bindingKey(stateDir, bindingId);
+  if (memoryLock.isHeld(bKey)) return;
+  const sKey = stateDirKey(stateDir);
+  const held = heldRevocationStorage.getStore();
+  for (let round = 0; round < 8; round += 1) {
+    const pending: Promise<void>[] = [];
+    for (const key of [bKey, sKey]) {
+      const set = activeRevocationWrites.get(key);
+      if (!set) continue;
+      for (const promise of set) {
+        if (!held?.has(promise)) pending.push(promise);
+      }
+    }
+    if (pending.length === 0) return;
+    await Promise.allSettled(pending);
+  }
 }
 
 /**
@@ -64,7 +174,7 @@ export function withBindingHandoffLock<A>(
   bindingId: string,
   fn: () => Promise<A>,
 ): Promise<A> {
-  return runHandoffLock(bindingKey(stateDir, bindingId), fn);
+  return handoffLock.withLock(bindingKey(stateDir, bindingId), fn);
 }
 
 /**
@@ -76,5 +186,5 @@ export function withBindingHubLock<A>(
   bindingId: string,
   fn: () => Promise<A>,
 ): Promise<A> {
-  return runHubLock(bindingKey(stateDir, bindingId), fn);
+  return hubLock.withLock(bindingKey(stateDir, bindingId), fn);
 }

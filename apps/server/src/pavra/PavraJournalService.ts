@@ -640,6 +640,8 @@ export const make = Effect.gen(function* () {
       readonly noteIds: ReadonlySet<string>;
       readonly feedIds: ReadonlySet<string>;
       readonly ideaIds: ReadonlySet<string>;
+      readonly tasteStore?: ReturnType<typeof feedTasteFile>;
+      readonly curTaste?: Awaited<ReturnType<ReturnType<typeof feedTasteFile>["read"]>>;
     }> = [];
     for (const convThreadId of allThreadIds) {
       const noteIds = request.privateNotesByThread.get(convThreadId) ?? new Set<string>();
@@ -654,7 +656,21 @@ export const make = Effect.gen(function* () {
           message: "Private notes changed since preview. Refresh the forget preview and try again.",
         });
       }
-      verifiedConvs.push({ convThreadId, file: convFile, conv, noteIds, feedIds, ideaIds });
+      // Pre-read affected taste sidecars BEFORE writing any conversation file so an unreadable
+      // sidecar fails cleanly at pre-flight without partially deleting feed/idea cards!
+      const hasDerived = feedIds.size > 0 || ideaIds.size > 0;
+      const tasteStore = hasDerived ? feedTasteFile(stateDir, binding, convThreadId) : undefined;
+      const curTaste = tasteStore ? yield* files(tasteStore.read) : undefined;
+      verifiedConvs.push({
+        convThreadId,
+        file: convFile,
+        conv,
+        noteIds,
+        feedIds,
+        ideaIds,
+        ...(tasteStore ? { tasteStore } : {}),
+        ...(curTaste ? { curTaste } : {}),
+      });
     }
 
     let commonToWrite: {
@@ -674,78 +690,110 @@ export const make = Effect.gen(function* () {
     }
 
     const nowIso = DateTime.formatIso(yield* DateTime.now);
-    let removedPrivateNotes = 0;
-    for (const { convThreadId, file: convFile, conv, noteIds, feedIds, ideaIds } of verifiedConvs) {
-      const keptNotes = conv.notes.filter((n) => !noteIds.has(n.id));
-      const keptFeed = conv.feed.filter((f) => !feedIds.has(f.id));
-      const keptIdeas = conv.ideas.filter((i) => !ideaIds.has(i.id));
-      const droppedNotes = conv.notes.length - keptNotes.length;
-      const droppedFeed = conv.feed.length - keptFeed.length;
-      const droppedIdeas = conv.ideas.length - keptIdeas.length;
-      const totalDropped = droppedNotes + droppedFeed + droppedIdeas;
-      if (totalDropped > 0) {
-        removedPrivateNotes += totalDropped;
-        const removedDerivedIds = new Set<string>([...feedIds, ...ideaIds]);
-        const allIgnoredIds = [...noteIds, ...feedIds, ...ideaIds];
-        const ignored = [
-          ...allIgnoredIds,
-          ...conv.ignored.filter((id) => !allIgnoredIds.includes(id)),
-        ].slice(0, 256);
-        const prunedBriefing =
-          removedDerivedIds.size > 0
-            ? pruneBriefing(conv.briefing, { removeItemIds: removedDerivedIds })
-            : conv.briefing;
-        yield* Effect.uninterruptible(
-          files(() =>
-            convFile.write({
-              ...conv,
-              sequence: conv.sequence + 1,
-              notes: keptNotes,
-              feed: keptFeed,
-              ideas: keptIdeas,
-              reminders: conv.reminders.filter((id) => !feedIds.has(id)),
-              ignored,
-              ...(prunedBriefing !== undefined ? { briefing: prunedBriefing } : {}),
-            }),
-          ),
-        );
-        if (removedDerivedIds.size > 0) {
-          const tStore = feedTasteFile(stateDir, binding, convThreadId);
-          const curTaste = yield* files(tStore.read);
-          let nextTaste = curTaste;
-          for (const removedId of removedDerivedIds) {
-            nextTaste = applyFeedTasteUpdate(
-              nextTaste,
-              { action: "deleteFeedItem", itemId: removedId },
-              nowIso,
-            );
+    const writtenConvs: Array<{
+      readonly file: ReturnType<typeof conversationFile>;
+      readonly prev: Conversation;
+    }> = [];
+    const writtenTastes: Array<{
+      readonly store: ReturnType<typeof feedTasteFile>;
+      readonly prev: Awaited<ReturnType<ReturnType<typeof feedTasteFile>["read"]>>;
+    }> = [];
+    const rollbackJournalWrites = Effect.uninterruptible(
+      Effect.gen(function* () {
+        for (let i = writtenTastes.length - 1; i >= 0; i -= 1) {
+          const entry = writtenTastes[i]!;
+          yield* files(() => entry.store.write(entry.prev)).pipe(Effect.ignore);
+        }
+        for (let i = writtenConvs.length - 1; i >= 0; i -= 1) {
+          const entry = writtenConvs[i]!;
+          yield* files(() => entry.file.write(entry.prev)).pipe(Effect.ignore);
+        }
+      }),
+    );
+
+    const { removedPrivateNotes, removedSharedSummaries } = yield* Effect.gen(function* () {
+      let removedPrivate = 0;
+      for (const {
+        file: convFile,
+        conv,
+        noteIds,
+        feedIds,
+        ideaIds,
+        tasteStore,
+        curTaste,
+      } of verifiedConvs) {
+        const keptNotes = conv.notes.filter((n) => !noteIds.has(n.id));
+        const keptFeed = conv.feed.filter((f) => !feedIds.has(f.id));
+        const keptIdeas = conv.ideas.filter((i) => !ideaIds.has(i.id));
+        const droppedNotes = conv.notes.length - keptNotes.length;
+        const droppedFeed = conv.feed.length - keptFeed.length;
+        const droppedIdeas = conv.ideas.length - keptIdeas.length;
+        const totalDropped = droppedNotes + droppedFeed + droppedIdeas;
+        if (totalDropped > 0) {
+          removedPrivate += totalDropped;
+          const removedDerivedIds = new Set<string>([...feedIds, ...ideaIds]);
+          const allIgnoredIds = [...noteIds, ...feedIds, ...ideaIds];
+          const ignored = [
+            ...allIgnoredIds,
+            ...conv.ignored.filter((id) => !allIgnoredIds.includes(id)),
+          ].slice(0, 256);
+          const prunedBriefing =
+            removedDerivedIds.size > 0
+              ? pruneBriefing(conv.briefing, { removeItemIds: removedDerivedIds })
+              : conv.briefing;
+          yield* Effect.uninterruptible(
+            files(() =>
+              convFile.write({
+                ...conv,
+                sequence: conv.sequence + 1,
+                notes: keptNotes,
+                feed: keptFeed,
+                ideas: keptIdeas,
+                reminders: conv.reminders.filter((id) => !feedIds.has(id)),
+                ignored,
+                ...(prunedBriefing !== undefined ? { briefing: prunedBriefing } : {}),
+              }),
+            ),
+          );
+          writtenConvs.push({ file: convFile, prev: conv });
+          if (removedDerivedIds.size > 0 && tasteStore && curTaste) {
+            let nextTaste = curTaste;
+            for (const removedId of removedDerivedIds) {
+              nextTaste = applyFeedTasteUpdate(
+                nextTaste,
+                { action: "deleteFeedItem", itemId: removedId },
+                nowIso,
+              );
+            }
+            if (droppedIdeas > 0) {
+              nextTaste = { ...nextTaste, onboardingSeenRealIdeas: true };
+            }
+            yield* Effect.uninterruptible(files(() => tasteStore.write(nextTaste)));
+            writtenTastes.push({ store: tasteStore, prev: curTaste });
           }
-          if (droppedIdeas > 0) {
-            nextTaste = { ...nextTaste, onboardingSeenRealIdeas: true };
-          }
-          yield* Effect.uninterruptible(files(() => tStore.write(nextTaste)));
         }
       }
-    }
 
-    let removedSharedSummaries = 0;
-    if (commonToWrite) {
-      const kept = commonToWrite.common.shared.filter(
-        (row) => !request.sharedSummaryIds.has(row.id),
-      );
-      removedSharedSummaries = commonToWrite.common.shared.length - kept.length;
-      if (removedSharedSummaries > 0) {
-        yield* Effect.uninterruptible(
-          files(() =>
-            commonToWrite.file.write({
-              ...commonToWrite.common,
-              sequence: commonToWrite.common.sequence + 1,
-              shared: kept,
-            }),
-          ),
+      let removedShared = 0;
+      if (commonToWrite) {
+        const kept = commonToWrite.common.shared.filter(
+          (row) => !request.sharedSummaryIds.has(row.id),
         );
+        removedShared = commonToWrite.common.shared.length - kept.length;
+        if (removedShared > 0) {
+          yield* Effect.uninterruptible(
+            files(() =>
+              commonToWrite.file.write({
+                ...commonToWrite.common,
+                sequence: commonToWrite.common.sequence + 1,
+                shared: kept,
+              }),
+            ),
+          );
+        }
       }
-    }
+      return { removedPrivateNotes: removedPrivate, removedSharedSummaries: removedShared };
+    }).pipe(Effect.tapError(() => rollbackJournalWrites));
 
     if (removedPrivateNotes > 0 || removedSharedSummaries > 0) {
       yield* notify;

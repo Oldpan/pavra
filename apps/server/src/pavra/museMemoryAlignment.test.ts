@@ -9064,4 +9064,419 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.live(
+    "Round 18 Backend + Round 19 UI server regressions: quoted/400-char/CRLF Forget preservation, atomic journal rollback, privacy recovery, summary redaction, editorial filters, and side-chat invalidation",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const nowIso = "2026-12-27T12:00:00.000Z";
+
+          // 1. R18 P1-4 / UI R19 P1-1 + P3: Quoted Markdown line, >400-char sibling, and CRLF + trailing-whitespace byte preservation
+          {
+            const dir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r18-forget-exact-" });
+            const home = assistantHome(dir, "personal");
+            const binding = yield* Effect.promise(() => home.initialize());
+            const store = memoryVersionStore(dir);
+            const prefix400 = "- " + "a".repeat(398);
+            const long440 = prefix400 + " trailing-extra-forty-chars-0123456789ab";
+            const initialMem =
+              ['- Album title: "Jazz"   ', "- Jazz   ", long440, prefix400].join("\r\n") + "\r\n";
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(NodePath.join(home.directory(binding), "MEMORY.md"), initialMem, {
+                mode: 0o600,
+              }),
+            );
+            // Seed an initial version snapshot so historical scrub is also exercised!
+            const d0 = yield* Effect.promise(() => store.readDiskMemory(binding));
+            yield* Effect.promise(() => store.reconcileWithDisk(binding, nowIso));
+            expect(d0.content).toBe(initialMem);
+
+            // Forget ONLY `- Album title: "Jazz"` and the 440-char line
+            const plan1 = yield* Effect.promise(() =>
+              buildForgetPlan({
+                stateDir: dir,
+                binding,
+                threadId: binding.threadId,
+                query: "Album title",
+                nowIso,
+              }),
+            );
+            const albumTarget = plan1.plan.targets.find((t) => t.label.startsWith("MEMORY.md:"));
+            expect(albumTarget).toBeDefined();
+            yield* Effect.promise(() =>
+              executeForgetSweep({
+                stateDir: dir,
+                binding,
+                storedPlan: plan1,
+                targetIds: [albumTarget!.targetId],
+                nowIso,
+              }),
+            );
+            const afterAlbum = yield* Effect.promise(() => store.readDiskMemory(binding));
+            // Exact CRLF and trailing spaces on `- Jazz   ` preserved!
+            expect(afterAlbum.content).toBe(
+              ["- Jazz   ", long440, prefix400].join("\r\n") + "\r\n",
+            );
+            // Retained history still keeps `- Jazz` and readStandingIdentityFile is NOT read-only!
+            const excl1 = buildExclusionLookup(
+              yield* Effect.promise(() => store.readExclusions(binding.id)),
+            );
+            const standing1 = yield* Effect.promise(() =>
+              readStandingIdentityFile({
+                stateDir: dir,
+                binding,
+                fileName: "MEMORY.md",
+                exclusions: excl1,
+              }),
+            );
+            expect(standing1.content).toContain("- Jazz");
+            expect(standing1.readOnly).not.toBe(true);
+
+            // Now forget ONLY the 440-char line; 400-char prefix sibling MUST survive intact!
+            const plan2 = yield* Effect.promise(() =>
+              buildForgetPlan({
+                stateDir: dir,
+                binding,
+                threadId: binding.threadId,
+                query: "trailing-extra-forty-chars",
+                nowIso,
+              }),
+            );
+            const longTarget = plan2.plan.targets.find((t) => t.label.startsWith("MEMORY.md:"));
+            expect(longTarget).toBeDefined();
+            yield* Effect.promise(() =>
+              executeForgetSweep({
+                stateDir: dir,
+                binding,
+                storedPlan: plan2,
+                targetIds: [longTarget!.targetId],
+                nowIso,
+              }),
+            );
+            const afterLong = yield* Effect.promise(() => store.readDiskMemory(binding));
+            expect(afterLong.content).toBe(["- Jazz   ", prefix400].join("\r\n") + "\r\n");
+            const excl2 = buildExclusionLookup(
+              yield* Effect.promise(() => store.readExclusions(binding.id)),
+            );
+            const standing2 = yield* Effect.promise(() =>
+              readStandingIdentityFile({
+                stateDir: dir,
+                binding,
+                fileName: "MEMORY.md",
+                exclusions: excl2,
+              }),
+            );
+            expect(standing2.content).toContain(prefix400);
+            expect(standing2.readOnly).not.toBe(true);
+          }
+
+          // 2. R18 P1-5 & UI R19 P1-3: Editorial privacy filters (ZH stents, EN singular rash, legacy addresses, benign preserved)
+          {
+            expect(sanitizeSavedExcerptForEditorial("王芳冠脉里放了两枚支架")).toBeNull();
+            expect(sanitizeSavedExcerptForEditorial("王芳上周装了两个支架")).toBeNull();
+            expect(sanitizeSavedExcerptForEditorial("I have a rash")).toBeNull();
+            expect(sanitizeSavedExcerptForEditorial("买了个手机支架")).toBe("买了个手机支架");
+            const legacyGuidance = buildFeedGuidanceBlock({
+              briefing: {
+                focus: "",
+                read: [],
+                feedback: [],
+                updatedAt: nowIso,
+                signals: [
+                  {
+                    itemId: "sig-legacy-addr",
+                    kind: "irrelevant",
+                    sourceKind: "message",
+                    reason: "conversation",
+                    terms: ["alice", "lives", "maple", "plaza"],
+                    updatedAt: nowIso,
+                  },
+                  {
+                    itemId: "sig-legacy-live",
+                    kind: "irrelevant",
+                    sourceKind: "message",
+                    reason: "conversation",
+                    terms: ["live", "music"],
+                    updatedAt: nowIso,
+                  },
+                  {
+                    itemId: "sig-legacy-build",
+                    kind: "irrelevant",
+                    sourceKind: "message",
+                    reason: "conversation",
+                    terms: ["building", "garden"],
+                    updatedAt: nowIso,
+                  },
+                ],
+              },
+            });
+            expect(legacyGuidance).not.toBeNull();
+            expect(legacyGuidance!).not.toContain("alice");
+            expect(legacyGuidance!).not.toContain("plaza");
+            expect(legacyGuidance!).toContain("live");
+            expect(legacyGuidance!).toContain("building");
+          }
+
+          // 3. R18 P2-4: Version summary secret redaction on write AND read
+          {
+            const dir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r18-sum-redact-" });
+            const home = assistantHome(dir, "personal");
+            const binding = yield* Effect.promise(() => home.initialize());
+            const store = memoryVersionStore(dir);
+            const d0 = yield* Effect.promise(() => store.readDiskMemory(binding));
+            const secretTok = `sk-${"A".repeat(32)}`;
+            const committed = yield* Effect.promise(() =>
+              store.commitMemoryWrite({
+                binding,
+                baseRevision: d0.revision,
+                content: "- Prefers green tea",
+                actor: "user",
+                summary: `Saved note with token ${secretTok}`,
+                nowIso,
+              }),
+            );
+            expect(committed.conflict).toBe(false);
+            expect(committed.manifest.versions[0]!.summary).not.toContain(secretTok);
+            const ver = yield* Effect.promise(() =>
+              store.readVersion(binding.id, committed.versionId!),
+            );
+            expect(ver).not.toBeNull();
+            expect(ver!.summary).not.toContain(secretTok);
+          }
+
+          // 4. UI R19 P2-2: Side-chat Forget advances ONLY that side chat's isolated indicator
+          {
+            const dir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r19-side-epoch-" });
+            const home = assistantHome(dir, "personal");
+            const binding = yield* Effect.promise(() => home.initialize());
+            const store = memoryVersionStore(dir);
+            const sideA = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}${NodeCrypto.randomUUID()}`);
+            const sideB = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}${NodeCrypto.randomUUID()}`);
+            const wsStore = assistantWorkspaceStore(dir);
+            const ws = yield* Effect.promise(() => wsStore.read(binding));
+            yield* Effect.promise(() =>
+              wsStore.write(binding, {
+                ...ws,
+                chats: [
+                  {
+                    threadId: sideA,
+                    title: "Side A",
+                    spaceId: null,
+                    archived: false,
+                    updatedAt: nowIso,
+                  },
+                  {
+                    threadId: sideB,
+                    title: "Side B",
+                    spaceId: null,
+                    archived: false,
+                    updatedAt: nowIso,
+                  },
+                ],
+              }),
+            );
+            const convA = conversationFile(dir, binding, sideA);
+            const convABase = yield* Effect.promise(() => convA.read());
+            yield* Effect.promise(() =>
+              convA.write({
+                ...convABase,
+                sequence: 1,
+                notes: [
+                  {
+                    id: sha256Hex("side-a-note-1"),
+                    summary: "SideA private secret note",
+                    source: { kind: "message", threadId: sideA, messageId: MessageId.make("m1") },
+                    updatedAt: nowIso,
+                  },
+                ],
+              }),
+            );
+            expect(
+              yield* Effect.promise(() => store.readSideExclusionIndicator(binding.id, sideA)),
+            ).toBe(0);
+            const planSide = yield* Effect.promise(() =>
+              buildForgetPlan({
+                stateDir: dir,
+                binding,
+                threadId: sideA,
+                query: "SideA private secret note",
+                nowIso,
+              }),
+            );
+            expect(planSide.plan.targets.length).toBeGreaterThanOrEqual(1);
+            yield* Effect.promise(() =>
+              executeForgetSweep({
+                stateDir: dir,
+                binding,
+                storedPlan: planSide,
+                targetIds: planSide.plan.targets.map((t) => t.targetId),
+                nowIso,
+              }),
+            );
+            expect(
+              yield* Effect.promise(() => store.readSideExclusionIndicator(binding.id, sideA)),
+            ).toBe(1);
+            expect(
+              yield* Effect.promise(() => store.readSideExclusionIndicator(binding.id, sideB)),
+            ).toBe(0);
+          }
+
+          // 5. R18 P1-1 & P2-1: Memory-only tx recovery persists linked forgotten-claim hashes
+          //    and cleans up discarded external conflict payloads on privacy rollback
+          {
+            const dir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r18-recovery-" });
+            const home = assistantHome(dir, "personal");
+            const binding = yield* Effect.promise(() => home.initialize());
+            const store = memoryVersionStore(dir);
+            const secretClaimId = NodeCrypto.randomUUID();
+            const diffLine = "- Prefers quiet Kyoto ryokans";
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(home.directory(binding), "MEMORY.md"),
+                `${diffLine}\n- Keep normal line\n`,
+                { mode: 0o600 },
+              ),
+            );
+            const d0 = yield* Effect.promise(() => store.readDiskMemory(binding));
+            const c1 = yield* Effect.promise(() =>
+              store.commitMemoryWrite({
+                binding,
+                baseRevision: d0.revision,
+                content: `${diffLine}\n- Keep normal line`,
+                actor: "user",
+                summary: "seed",
+                nowIso,
+              }),
+            );
+            yield* Effect.promise(() =>
+              store.writeClaims({
+                version: 1,
+                bindingId: binding.id,
+                claims: [
+                  {
+                    claimId: secretClaimId,
+                    kind: "preference",
+                    salience: "high",
+                    confidence: 0.9,
+                    speaker: "user",
+                    text: "Likes peaceful Japanese inns",
+                    memoryLine: diffLine,
+                    evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                    status: "active",
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                  },
+                ],
+              }),
+            );
+            // Simulate v2.16.0 forgetting only by claim text hash (not diffLine hash) while a memory-only tx is pending
+            const memStateDir = NodePath.join(dir, "pavra", "memory-state", binding.id);
+            const conflictsDir = NodePath.join(memStateDir, "conflicts");
+            yield* Effect.promise(() =>
+              NodeFSP.mkdir(conflictsDir, { recursive: true, mode: 0o700 }),
+            );
+            const orphanCid = NodeCrypto.randomUUID();
+            const orphanPath = NodePath.join(conflictsDir, `${orphanCid}.json`);
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                orphanPath,
+                JSON.stringify({
+                  version: 1,
+                  conflictId: orphanCid,
+                  currentText: diffLine,
+                  candidateText: "Discarded plaintext conflict",
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            const prevManifest = yield* Effect.promise(() =>
+              store.readManifestOrDefault(binding.id),
+            );
+            yield* Effect.promise(() =>
+              store.writeExclusions({
+                version: 1,
+                bindingId: binding.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${binding.id}`,
+                    contentHash: fingerprintMemoryContent("Likes peaceful Japanese inns"),
+                    createdAt: nowIso,
+                  },
+                ],
+              }),
+            );
+            const txId = NodeCrypto.randomUUID();
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(memStateDir, `rollback-${txId}.memory.bak`),
+                `${diffLine}\n- Keep normal line`,
+                { mode: 0o600 },
+              ),
+            );
+            const pendingManifest = {
+              ...prevManifest,
+              currentRevision: sha256Hex(`${diffLine}\n- Keep normal line\n- Pending`),
+              pendingConflicts: [
+                {
+                  conflictId: orphanCid,
+                  reason: "contradiction" as const,
+                  createdAt: nowIso,
+                  baseRevision: c1.revision,
+                  currentText: diffLine,
+                  candidateText: "Discarded plaintext conflict",
+                  summary: "Pending",
+                  observedAt: nowIso,
+                  evidenceHandles: [{ sourceKind: "memory" as const, observedAt: nowIso }],
+                  sourceFingerprint: sha256Hex("orphan-fp"),
+                  payloadExternal: true as const,
+                },
+              ],
+            };
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(memStateDir, "pending-tx-v2.json"),
+                JSON.stringify({
+                  version: 2,
+                  txId,
+                  bindingId: binding.id,
+                  expectedBaseRevision: c1.revision,
+                  policy: "rollback_unless_committed",
+                  nowIso,
+                  memoryContent: `${diffLine}\n- Keep normal line\n- Pending`,
+                  rollback: { memory: { state: "file", backupPart: "memory" } },
+                  externalConflictPayloads: [
+                    {
+                      version: 1,
+                      conflictId: orphanCid,
+                      currentText: diffLine,
+                      candidateText: "Discarded plaintext conflict",
+                    },
+                  ],
+                  manifest: pendingManifest,
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            yield* Effect.promise(() => store.recoverPendingOnly(binding));
+            // Orphan conflict payload file MUST be deleted!
+            const orphanExists = yield* Effect.promise(() =>
+              NodeFSP.lstat(orphanPath)
+                .then(() => true)
+                .catch(() => false),
+            );
+            expect(orphanExists).toBe(false);
+            // Persisted exclusions MUST now contain diffLine's hash so historical rollback cannot resurrect it!
+            const exclAfterRec = yield* Effect.promise(() => store.readExclusions(binding.id));
+            expect(
+              exclAfterRec.exclusions.some(
+                (e) => e.contentHash === fingerprintMemoryContent(diffLine),
+              ),
+            ).toBe(true);
+          }
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

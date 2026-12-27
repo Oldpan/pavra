@@ -115,6 +115,10 @@
   "19db23eb23c397fd": "Manual order",
   "38ebf5449b420f1e": "Goal activity",
   "498919a0542a5d2b": "Goal",
+  "a16afc3688423d25": "Saved result",
+  "a27e868e8a6fafe8": "Version summary",
+  "bc8a529c1f8b1e2b": "Chat recall exclusion",
+  "c850d016c919eaa4": "Exclude chat message from memory recall",
   "019717b4c58809c6": ["'", ["name"], "' jest za duży do załączenia, nawet po kompresji."],
   "01988d83c978dcb0": "Spróbuj zacytować zaznaczenie po rozwiązaniu problemu z połączeniem lub oczekującymi danymi.",
   "01a419e11bbdf6df": "Dodaj maszynę",
@@ -1164,6 +1168,8 @@
   "156fbc5f4fd7a7e1": ["Ukryj użycie ", ["label"]],
   "15702aacc3aa624e": "Wpis archiwum jest zbyt duży lub uszkodzony.",
   "1574c2bf524759f4": "Pending conflict",
+  "5286b4c7e7a4ae89": "Feed brief",
+  "ec0dbefad4f33e38": "Suggested idea",
   "157d15b1d1012d1b": ["Wszyscy, którzy używają ", ["name"], " do dyktowania w ", ["environment"], ", stracą dostęp."],
   "157f65eb61ba8724": [
     [

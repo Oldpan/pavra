@@ -11,6 +11,8 @@ import {
   memoryDreamOutcomeLabel,
   memoryEvidenceSourceLabel,
   memoryForgetLocationLabel,
+  memoryForgetTargetExcerpt,
+  memoryForgetTargetLabel,
   memoryVersionStatsLabel,
   toggleForgetTargetId,
   toRetrievalConfigInput,
@@ -49,7 +51,7 @@ import {
   Settings2Icon,
   Trash2Icon,
 } from "lucide-react";
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { armFreshSession, useFreshSessionArmed } from "~/components/chat/freshSessionArms";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Badge } from "~/components/ui/badge";
@@ -153,6 +155,9 @@ function AuthorizedMemoryPanel({
   const testInFlightRef = useRef(false);
   const retrievalDraftGenRef = useRef(0);
   const explainReqGenRef = useRef(0);
+  const forgetPlanReqGenRef = useRef(0);
+  const versionPreviewReqGenRef = useRef(0);
+  const overlayEpochRef = useRef(0);
   const isMainChat = session.threadRef.threadId === session.workspace.mainThreadId;
 
   const [forgetQuery, setForgetQuery] = useState("");
@@ -195,6 +200,40 @@ function AuthorizedMemoryPanel({
     progress.value.threadId === session.threadRef.threadId
       ? progress.value
       : null;
+
+  const [overlayEpoch, setOverlayEpoch] = useState(0);
+  const [lastHadSnapshot, setLastHadSnapshot] = useState(snapshot !== null);
+  const [lastSnapshotBindingId, setLastSnapshotBindingId] = useState<string | null>(
+    snapshot?.bindingId ?? null,
+  );
+  const [lastSnapshotExclusionCount, setLastSnapshotExclusionCount] = useState<number | null>(
+    snapshot?.exclusionCount ?? null,
+  );
+  const hadSnapshotChanged = (snapshot !== null) !== lastHadSnapshot;
+  const bindingChanged =
+    snapshot !== null &&
+    lastSnapshotBindingId !== null &&
+    snapshot.bindingId !== lastSnapshotBindingId;
+  const exclusionChanged =
+    snapshot !== null &&
+    lastSnapshotExclusionCount !== null &&
+    snapshot.exclusionCount !== lastSnapshotExclusionCount;
+  if (
+    hadSnapshotChanged ||
+    bindingChanged ||
+    exclusionChanged ||
+    (snapshot !== null && lastSnapshotBindingId === null) ||
+    (snapshot !== null && lastSnapshotExclusionCount === null)
+  ) {
+    setLastHadSnapshot(snapshot !== null);
+    if (snapshot !== null) {
+      setLastSnapshotBindingId(snapshot.bindingId);
+      setLastSnapshotExclusionCount(snapshot.exclusionCount);
+    }
+    if (hadSnapshotChanged || bindingChanged || exclusionChanged) {
+      setOverlayEpoch((epoch) => epoch + 1);
+    }
+  }
 
   const forgetPlanValid =
     forgetPlan !== null &&
@@ -251,21 +290,53 @@ function AuthorizedMemoryPanel({
       (v) => v.versionId === versionPreview.versionId && v.revision === versionPreview.revision,
     );
 
-  // Permanently dismiss invalidated private overlays so they never spontaneously reopen after
-  // transport reconnect or a subsequent snapshot update.
+  // Permanently dismiss invalidated private overlays & disconnected editors so they never remain
+  // visible after disconnect or spontaneously reopen when late RPC responses arrive.
+  let dismissedPrivateOverlay = false;
   if (explainedClaim !== null && liveExplainedClaim === null) {
     setExplainedClaim(null);
     setExplainedPredecessors([]);
     setExplainedExclusionCount(null);
+    dismissedPrivateOverlay = true;
   }
   if (versionPreview !== null && !versionPreviewValid) {
     setVersionPreview(null);
     setVersionPreviewExclusionCount(null);
+    dismissedPrivateOverlay = true;
   }
   if (forgetPlan !== null && !forgetPlanValid) {
     setForgetPlan(null);
     setForgetPlanExclusionCount(null);
+    dismissedPrivateOverlay = true;
   }
+  if (editingIndex !== null && snapshot === null) {
+    setEditingIndex(null);
+    dismissedPrivateOverlay = true;
+  }
+  if (rollbackTarget !== null && snapshot === null) {
+    setRollbackTarget(null);
+    dismissedPrivateOverlay = true;
+  }
+  if (dismissedPrivateOverlay && !(hadSnapshotChanged || bindingChanged || exclusionChanged)) {
+    setOverlayEpoch((epoch) => epoch + 1);
+  }
+
+  const latestSnapshotRef = useRef<PavraMemorySnapshot | null>(snapshot);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronously mirror snapshot and overlay invalidation epoch into refs before pending RPC microtasks settle.
+  useLayoutEffect(() => {
+    overlayEpochRef.current = overlayEpoch;
+    latestSnapshotRef.current = snapshot;
+  }, [overlayEpoch, snapshot]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Invalidate in-flight overlay requests on unmount so stale responses never settle later.
+  useEffect(() => {
+    return () => {
+      overlayEpochRef.current += 1;
+      explainReqGenRef.current += 1;
+      forgetPlanReqGenRef.current += 1;
+      versionPreviewReqGenRef.current += 1;
+    };
+  }, []);
 
   const send = async (input: PavraMemoryCommandInput) => {
     if (inFlightRef.current || busy) return null;
@@ -346,14 +417,34 @@ function AuthorizedMemoryPanel({
     });
   };
 
+  const closeForgetPlan = () => {
+    forgetPlanReqGenRef.current += 1;
+    setForgetPlan(null);
+    setForgetPlanExclusionCount(null);
+  };
+
   const openForgetPreview = async (opts: { query?: string; claimId?: string }) => {
-    const capturedExclusionCount = snapshot?.exclusionCount ?? null;
+    if (!snapshot) return;
+    const reqOverlayEpoch = overlayEpochRef.current;
+    const reqGen = ++forgetPlanReqGenRef.current;
+    const reqThreadId = session.threadRef.threadId;
+    const capturedExclusionCount = snapshot.exclusionCount;
     const res = await send({
       action: "planForget",
-      threadId: session.threadRef.threadId,
+      threadId: reqThreadId,
       ...(opts.query ? { query: opts.query } : {}),
       ...(opts.claimId ? { claimId: opts.claimId } : {}),
     });
+    const live = latestSnapshotRef.current;
+    if (
+      overlayEpochRef.current !== reqOverlayEpoch ||
+      forgetPlanReqGenRef.current !== reqGen ||
+      live === null ||
+      live.threadId !== reqThreadId ||
+      live.exclusionCount !== capturedExclusionCount
+    ) {
+      return;
+    }
     if (res?.kind === "forgetPlan") {
       setForgetReceipt(null);
       setForgetPlan(res.plan);
@@ -371,6 +462,7 @@ function AuthorizedMemoryPanel({
       targetIds: [...selectedForgetIds],
     });
     if (res?.kind === "forgetReceipt") {
+      forgetPlanReqGenRef.current += 1;
       setForgetPlan(null);
       setForgetPlanExclusionCount(null);
       setForgetReceipt(res.receipt);
@@ -379,14 +471,39 @@ function AuthorizedMemoryPanel({
     }
   };
 
+  const closeVersionPreview = () => {
+    versionPreviewReqGenRef.current += 1;
+    setVersionPreview(null);
+    setVersionPreviewExclusionCount(null);
+  };
+
   const handlePreviewVersion = async (versionId: string) => {
-    const capturedExclusionCount = snapshot?.exclusionCount ?? null;
+    if (!snapshot) return;
+    const reqOverlayEpoch = overlayEpochRef.current;
+    const reqGen = ++versionPreviewReqGenRef.current;
+    const reqThreadId = session.threadRef.threadId;
+    const capturedExclusionCount = snapshot.exclusionCount;
     const res = await send({
       action: "readVersion",
-      threadId: session.threadRef.threadId,
+      threadId: reqThreadId,
       versionId,
     });
-    if (res?.kind === "version") {
+    const live = latestSnapshotRef.current;
+    if (
+      overlayEpochRef.current !== reqOverlayEpoch ||
+      versionPreviewReqGenRef.current !== reqGen ||
+      live === null ||
+      live.threadId !== reqThreadId ||
+      live.exclusionCount !== capturedExclusionCount
+    ) {
+      return;
+    }
+    if (
+      res?.kind === "version" &&
+      live.versions.some(
+        (v) => v.versionId === res.version.versionId && v.revision === res.version.revision,
+      )
+    ) {
       setVersionPreview(res.version);
       setVersionPreviewExclusionCount(capturedExclusionCount);
     }
@@ -503,11 +620,14 @@ function AuthorizedMemoryPanel({
   };
 
   const handleExplainClaim = async (claim: PavraMemoryClaim) => {
+    if (!snapshot) return;
+    const reqOverlayEpoch = overlayEpochRef.current;
     const gen = ++explainReqGenRef.current;
     const reqThreadId = session.threadRef.threadId;
+    const capturedExclusionCount = snapshot.exclusionCount;
     setExplainedClaim(claim);
     setExplainedPredecessors([]);
-    setExplainedExclusionCount(snapshot?.exclusionCount ?? null);
+    setExplainedExclusionCount(capturedExclusionCount);
     if (!session.museSupported) return;
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
@@ -517,10 +637,20 @@ function AuthorizedMemoryPanel({
         claimId: claim.claimId,
       },
     });
-    if (explainReqGenRef.current !== gen || session.threadRef.threadId !== reqThreadId) return;
+    const live = latestSnapshotRef.current;
+    if (
+      overlayEpochRef.current !== reqOverlayEpoch ||
+      explainReqGenRef.current !== gen ||
+      live === null ||
+      live.threadId !== reqThreadId ||
+      live.exclusionCount !== capturedExclusionCount
+    ) {
+      return;
+    }
     if (outcome._tag === "Success" && outcome.value.kind === "claimDetail") {
-      if (outcome.value.claim) {
-        setExplainedClaim(outcome.value.claim);
+      const detailClaim = outcome.value.claim;
+      if (detailClaim && live.claims.some((c) => c.claimId === detailClaim.claimId)) {
+        setExplainedClaim(detailClaim);
         setExplainedPredecessors(outcome.value.predecessorChain ?? []);
       } else {
         closeExplainedClaim();
@@ -1420,8 +1550,7 @@ function AuthorizedMemoryPanel({
           open
           onOpenChange={(open) => {
             if (!busy && !open) {
-              setForgetPlan(null);
-              setForgetPlanExclusionCount(null);
+              closeForgetPlan();
             }
           }}
         >
@@ -1463,13 +1592,15 @@ function AuthorizedMemoryPanel({
                               <Badge size="sm" variant="secondary">
                                 {memoryForgetLocationLabel(target.locationKind, copy)}
                               </Badge>
-                              <span className="text-muted-foreground">{target.label}</span>
+                              <span className="text-muted-foreground">
+                                {memoryForgetTargetLabel(target.label, copy)}
+                              </span>
                             </span>
                             <span
                               dir="auto"
                               className="mt-1 block line-clamp-3 text-foreground wrap-anywhere"
                             >
-                              {target.excerpt}
+                              {memoryForgetTargetExcerpt(target.excerpt, copy)}
                             </span>
                           </span>
                         </label>
@@ -1480,7 +1611,7 @@ function AuthorizedMemoryPanel({
               )}
             </DialogPanel>
             <DialogFooter>
-              <Button variant="outline" disabled={busy} onClick={() => setForgetPlan(null)}>
+              <Button variant="outline" disabled={busy} onClick={closeForgetPlan}>
                 {wcopy.cancel}
               </Button>
               {forgetPlan.targets.length > 0 && (
@@ -1499,7 +1630,7 @@ function AuthorizedMemoryPanel({
 
       {/* Version Preview Dialog */}
       {versionPreview && versionPreviewValid && (
-        <Dialog open onOpenChange={(open) => !open && setVersionPreview(null)}>
+        <Dialog open onOpenChange={(open) => !open && closeVersionPreview()}>
           <DialogPopup className="sm:max-w-xl">
             <DialogHeader>
               <DialogTitle>
@@ -1522,7 +1653,7 @@ function AuthorizedMemoryPanel({
               </pre>
             </DialogPanel>
             <DialogFooter>
-              <Button variant="outline" onClick={() => setVersionPreview(null)}>
+              <Button variant="outline" onClick={closeVersionPreview}>
                 {wcopy.close}
               </Button>
               {snapshot && versionPreview.versionId !== snapshot.activeVersionId && (
@@ -1548,7 +1679,7 @@ function AuthorizedMemoryPanel({
       )}
 
       {/* Rollback Confirmation Dialog */}
-      {rollbackTarget && (
+      {rollbackTarget && snapshot !== null && (
         <Dialog open onOpenChange={(open) => !busy && !open && setRollbackTarget(null)}>
           <DialogPopup>
             <DialogHeader>
@@ -1585,7 +1716,7 @@ function AuthorizedMemoryPanel({
       )}
 
       {/* MEMORY.md Edit Dialog */}
-      {editingIndex && (
+      {editingIndex && snapshot !== null && (
         <Dialog open onOpenChange={(open) => !busy && !open && setEditingIndex(null)}>
           <DialogPopup className="sm:max-w-xl">
             <DialogHeader>

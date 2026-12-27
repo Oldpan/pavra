@@ -648,8 +648,12 @@ export function filterExpiredClaimLines(
     const withoutComment = trimmed.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
     const strippedBullet = withoutComment.replace(/^(?:[-*+•]\s+|\d+[.)]\s+)/u, "").trim();
     const reflectionBody = strippedBullet.replace(/^\([^)]+\)\s+/u, "").trim();
-    const dailyBody = strippedBullet.replace(/^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u, "").trim();
-    const dailyCores = extractDailyCoreCandidates(dailyBody);
+    const isTimestampedDaily = /^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u.test(strippedBullet);
+    const dailyBody = isTimestampedDaily
+      ? strippedBullet.replace(/^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u, "").trim()
+      : strippedBullet;
+    const dailyCores =
+      isTimestampedDaily && dailyBody.endsWith('"') ? extractDailyCoreCandidates(dailyBody) : [];
     const candidates = [
       trimmed,
       withoutComment,
@@ -1262,13 +1266,22 @@ export function memoryVersionStore(stateDir: string) {
     const detail = await readVersionRaw(bindingId, versionId);
     if (!detail) return null;
     const exclusionsStore = await readExclusions(bindingId);
+    const redactedContent = redactMemorySecrets(detail.content).text;
+    const redactedSummary = redactMemorySecrets(detail.summary).text;
     const filtered = filterExcludedMemoryLines(
-      detail.content,
+      redactedContent,
       buildExclusionLookup(exclusionsStore),
     );
-    if (filtered.removedCount === 0) return detail;
+    if (
+      filtered.removedCount === 0 &&
+      redactedContent === detail.content &&
+      redactedSummary === detail.summary
+    ) {
+      return detail;
+    }
     return {
       ...detail,
+      summary: redactedSummary,
       content: filtered.content,
       lineCount: countMemoryLines(filtered.content),
       charCount: filtered.content.length,
@@ -1620,9 +1633,18 @@ export function memoryVersionStore(stateDir: string) {
         cachedBackupClaims = { version: 1, bindingId: binding.id, claims: [] };
         return cachedBackupClaims;
       };
-      // Augment rollback exclusions with linked text/memoryLine/quote hashes of any forgotten
-      // claim known from backups or staged claims, so a v2.16.0 Forget that only hashed
-      // `claim:<id>` + `claim.text` NEVER resurrects differently worded bullets in MEMORY.md!
+      // Always read pre-recovery live claims and claim-meta BEFORE modifying anything so:
+      // 1. Even memory-only transactions discover linked `memoryLine`/`text`/`quote` hashes of
+      //    claims forgotten by v2.16.0 (and persist them so later rollbacks cannot resurrect them).
+      // 2. Claims rollback never clobbers claim-meta before claim-meta rollback reads live metadata.
+      const preRecoveryLiveClaimsRaw = await readPrivateFile(paths.claimsFile, {
+        maxBytes: MAX_CLAIMS_BYTES,
+        privateMode: true,
+      }).catch((cause) => (isMissingFileError(cause) ? null : Promise.reject(cause)));
+      const preRecoveryLiveClaims =
+        preRecoveryLiveClaimsRaw !== null ? decodeClaims(preRecoveryLiveClaimsRaw) : null;
+      const preRecoveryLiveMetaMap = await readClaimMetaRaw(binding.id);
+
       const augmentedContentHashes = new Set(liveExclForPrivacy.contentHashes);
       const addExcludedClaimLinkedHashes = (claim: PavraMemoryClaim) => {
         if (!isClaimExcluded(claim, liveExclForPrivacy)) return;
@@ -1640,84 +1662,101 @@ export function memoryVersionStore(stateDir: string) {
           }
         }
       };
+      for (const c of preRecoveryLiveClaims?.claims ?? []) addExcludedClaimLinkedHashes(c);
       for (const c of tx.claimsStore?.claims ?? []) addExcludedClaimLinkedHashes(c);
       for (const c of tx.conflictClaimRollback?.rolledOffClaims ?? []) {
         addExcludedClaimLinkedHashes(c);
+      }
+
+      const isRawMetaExcluded = (entry: ClaimMetaEntry) =>
+        liveExclForPrivacy.sourceHandleHashes.has(
+          fingerprintSourceHandle(`claim:${entry.claimId}`),
+        ) ||
+        (entry.textHash !== undefined && augmentedContentHashes.has(entry.textHash)) ||
+        (entry.bulletTextHash !== undefined && augmentedContentHashes.has(entry.bulletTextHash)) ||
+        (entry.memoryLine !== undefined &&
+          matchesExcludedContentHash(
+            entry.memoryLine,
+            augmentedContentHashes,
+            liveExclForPrivacy.legacyContentHashes,
+          ));
+      for (const entry of preRecoveryLiveMetaMap.values()) {
+        if (isRawMetaExcluded(entry) && entry.memoryLine) {
+          for (const h of fingerprintMemoryContentCandidates(entry.memoryLine)) {
+            augmentedContentHashes.add(h);
+          }
+        }
       }
 
       let restoredLiveClaimIds: Set<string> | null = null;
       if (rollback?.claims) {
         const backupClaimsStore = await readBackupClaimsStrict();
         for (const c of backupClaimsStore.claims) addExcludedClaimLinkedHashes(c);
-        const backupHasExcluded = backupClaimsStore.claims.some((c) =>
-          isClaimExcluded(c, liveExclForPrivacy),
-        );
-        if (privacySuperseded || backupHasExcluded) {
-          // Preserve newer Pause/Forget mutations on claims.json: strip uncommitted tx-added claims,
-          // revert ONLY uncommitted tx mutations (without clobbering newer edits on other fields),
-          // restore non-excluded rolled-off claims, and NEVER resurrect forgotten claim plaintext!
-          const liveRawClaims = await readPrivateFile(paths.claimsFile, {
-            maxBytes: MAX_CLAIMS_BYTES,
-            privateMode: true,
-          }).catch((cause) => (isMissingFileError(cause) ? null : Promise.reject(cause)));
-          if (liveRawClaims !== null) {
-            const liveClaims = decodeClaims(liveRawClaims);
-            if (liveClaims.bindingId === binding.id) {
-              const backupById = new Map(
-                backupClaimsStore.claims.map((c) => [c.claimId, c] as const),
-              );
-              const txById = new Map(
-                (tx.claimsStore?.claims ?? []).map((c) => [c.claimId, c] as const),
-              );
-              const txClaimIds = new Set(txById.keys());
-              const txAddedIds = new Set(
-                (tx.claimsStore?.claims ?? [])
-                  .map((c) => c.claimId)
-                  .filter((id) => !backupById.has(id)),
-              );
-              const keptLive = liveClaims.claims
-                .filter(
-                  (c) => !txAddedIds.has(c.claimId) && !isClaimExcluded(c, liveExclForPrivacy),
-                )
-                .map((c) => {
-                  const prev = backupById.get(c.claimId);
-                  const staged = txById.get(c.claimId);
-                  if (
-                    prev &&
-                    staged &&
-                    c.status !== "forgotten" &&
-                    !isClaimExcluded(prev, liveExclForPrivacy)
-                  ) {
-                    if (
-                      JSON.stringify(prev) !== JSON.stringify(staged) &&
-                      JSON.stringify(c) === JSON.stringify(staged)
-                    ) {
-                      return prev;
-                    }
-                    if (prev.status !== staged.status && c.status === staged.status) {
-                      return { ...c, status: prev.status };
-                    }
-                  }
-                  return c;
-                });
-              const keptIds = new Set(keptLive.map((c) => c.claimId));
-              const restoredRolledOff = backupClaimsStore.claims.filter(
-                (b) =>
-                  !keptIds.has(b.claimId) &&
-                  !txClaimIds.has(b.claimId) &&
-                  !isClaimExcluded(b, liveExclForPrivacy),
-              );
-              const mergedRestored = [...keptLive, ...restoredRolledOff].slice(
-                0,
-                PAVRA_MEMORY_CLAIMS_MAX,
-              );
-              restoredLiveClaimIds = new Set(mergedRestored.map((c) => c.claimId));
-              await writeClaimsUnlocked({
-                ...liveClaims,
-                claims: mergedRestored,
-              });
-            }
-          }
+        if (preRecoveryLiveClaims !== null && preRecoveryLiveClaims.bindingId === binding.id) {
+          // Always perform surgical rollback merge when live claims exist so newer v2.16.0 claims,
+          // edited fields, Pause, and Forget mutations are preserved while uncommitted tx mutations
+          // (added claims, status flips, rolled-off claims) are cleanly undone!
+          const backupById = new Map(backupClaimsStore.claims.map((c) => [c.claimId, c] as const));
+          const txById = new Map(
+            (tx.claimsStore?.claims ?? []).map((c) => [c.claimId, c] as const),
+          );
+          const txClaimIds = new Set(txById.keys());
+          const txAddedIds = new Set(
+            (tx.claimsStore?.claims ?? [])
+              .map((c) => c.claimId)
+              .filter((id) => !backupById.has(id)),
+          );
+          const keptLive = preRecoveryLiveClaims.claims
+            .filter((c) => !txAddedIds.has(c.claimId) && !isClaimExcluded(c, liveExclForPrivacy))
+            .map((c) => {
+              const prev = backupById.get(c.claimId);
+              const staged = txById.get(c.claimId);
+              if (
+                prev &&
+                staged &&
+                c.status !== "forgotten" &&
+                !isClaimExcluded(prev, liveExclForPrivacy)
+              ) {
+                if (
+                  JSON.stringify(prev) !== JSON.stringify(staged) &&
+                  JSON.stringify(c) === JSON.stringify(staged)
+                ) {
+                  return prev;
+                }
+                if (prev.status !== staged.status && c.status === staged.status) {
+                  return { ...c, status: prev.status };
+                }
+              }
+              return c;
+            });
+          const keptIds = new Set(keptLive.map((c) => c.claimId));
+          const restoredRolledOff = backupClaimsStore.claims.filter(
+            (b) =>
+              !keptIds.has(b.claimId) &&
+              !txClaimIds.has(b.claimId) &&
+              !isClaimExcluded(b, liveExclForPrivacy),
+          );
+          const mergedRestored = [...keptLive, ...restoredRolledOff].slice(
+            0,
+            PAVRA_MEMORY_CLAIMS_MAX,
+          );
+          restoredLiveClaimIds = new Set(mergedRestored.map((c) => c.claimId));
+          await writeClaimsUnlocked(
+            {
+              ...preRecoveryLiveClaims,
+              claims: mergedRestored,
+            },
+            rollback.claimMeta ? { skipMetaWrite: true } : undefined,
+          );
+        } else if (backupClaimsStore.claims.some((c) => isClaimExcluded(c, liveExclForPrivacy))) {
+          const keptBackup = backupClaimsStore.claims.filter(
+            (c) => !isClaimExcluded(c, liveExclForPrivacy),
+          );
+          restoredLiveClaimIds = new Set(keptBackup.map((c) => c.claimId));
+          await writeClaimsUnlocked(
+            { version: 1, bindingId: binding.id, claims: keptBackup },
+            rollback.claimMeta ? { skipMetaWrite: true } : undefined,
+          );
         } else {
           await restoreFromBackupUnlocked(
             paths,
@@ -1790,32 +1829,50 @@ export function memoryVersionStore(stateDir: string) {
           }
         }
         const backupClaimsForMeta = rollback.claims ? await readBackupClaimsStrict() : null;
-        const backupMetaHasExcluded = backupMetaEntries.some(isMetaEntryExcluded);
-        if (privacySuperseded || backupMetaHasExcluded) {
-          const backupIds = new Set((backupClaimsForMeta?.claims ?? []).map((c) => c.claimId));
-          const txAddedIds = new Set(
-            (tx.claimsStore?.claims ?? []).map((c) => c.claimId).filter((id) => !backupIds.has(id)),
+        const backupIds = new Set((backupClaimsForMeta?.claims ?? []).map((c) => c.claimId));
+        const txAddedIds = new Set(
+          (tx.claimsStore?.claims ?? []).map((c) => c.claimId).filter((id) => !backupIds.has(id)),
+        );
+        // Always reconcile against pre-recovery live metadata so newer live metadata written after
+        // staging is never overwritten by older backups, while excluded metadata is always purged.
+        const nextMetaMap = new Map<string, ClaimMetaEntry>();
+        for (const [cid, entry] of preRecoveryLiveMetaMap) {
+          if (txAddedIds.has(cid)) continue;
+          if (isMetaEntryExcluded(entry)) continue;
+          nextMetaMap.set(cid, entry);
+        }
+        for (const entry of backupMetaEntries) {
+          if (isMetaEntryExcluded(entry)) continue;
+          if (
+            !nextMetaMap.has(entry.claimId) &&
+            (!backupIds.has(entry.claimId) ||
+              (restoredLiveClaimIds !== null && restoredLiveClaimIds.has(entry.claimId)))
+          ) {
+            nextMetaMap.set(entry.claimId, entry);
+          }
+        }
+        const keptEntries = Array.from(nextMetaMap.values());
+        if (keptEntries.length === 0) {
+          await NodeFSP.rm(paths.claimMetaFile, { force: true }).catch(() => {});
+        } else {
+          await replacePrivateFile(
+            paths.claimMetaFile,
+            encodeClaimMeta({ version: 1, bindingId: binding.id, entries: keptEntries }) + "\n",
+            { syncDir: true },
           );
-          const liveMetaMap = await readClaimMetaRaw(binding.id);
-          const nextMetaMap = new Map<string, ClaimMetaEntry>();
-          for (const [cid, entry] of liveMetaMap) {
-            if (txAddedIds.has(cid)) continue;
-            if (isMetaEntryExcluded(entry)) continue;
-            nextMetaMap.set(cid, entry);
+        }
+      } else if (preRecoveryLiveMetaMap.size > 0) {
+        // Memory-only tx: still purge any claim-meta entries excluded by an older server's Forget.
+        let removedExcludedMeta = false;
+        const keptEntries: ClaimMetaEntry[] = [];
+        for (const entry of preRecoveryLiveMetaMap.values()) {
+          if (isMetaEntryExcluded(entry)) {
+            removedExcludedMeta = true;
+            continue;
           }
-          for (const entry of backupMetaEntries) {
-            if (isMetaEntryExcluded(entry)) continue;
-            // Restore missing pre-tx metadata for non-excluded entries (e.g. rolled-off or purged
-            // by this tx), without overwriting newer live metadata written after staging!
-            if (
-              !nextMetaMap.has(entry.claimId) &&
-              (!backupIds.has(entry.claimId) ||
-                (restoredLiveClaimIds !== null && restoredLiveClaimIds.has(entry.claimId)))
-            ) {
-              nextMetaMap.set(entry.claimId, entry);
-            }
-          }
-          const keptEntries = Array.from(nextMetaMap.values());
+          keptEntries.push(entry);
+        }
+        if (removedExcludedMeta) {
           if (keptEntries.length === 0) {
             await NodeFSP.rm(paths.claimMetaFile, { force: true }).catch(() => {});
           } else {
@@ -1825,14 +1882,41 @@ export function memoryVersionStore(stateDir: string) {
               { syncDir: true },
             );
           }
-        } else {
-          await restoreFromBackupUnlocked(
-            paths,
-            tx.txId,
-            paths.claimMetaFile,
-            rollback.claimMeta,
-            MAX_CLAIM_META_BYTES,
-          );
+        }
+      }
+      // Persist any newly discovered linked-claim exclusion hashes (e.g. a forgotten claim's
+      // differently worded memoryLine) into exclusions.json so subsequent historical rollbacks
+      // NEVER resurrect that forgotten line either!
+      const newlyDiscoveredLinkedHashes = Array.from(augmentedContentHashes).filter(
+        (h) => !liveExclForPrivacy.contentHashes.has(h),
+      );
+      if (newlyDiscoveredLinkedHashes.length > 0) {
+        const nowPersistIso = DateTime.formatIso(DateTime.nowUnsafe());
+        const existingMainStore = await readMainExclusionsRaw(binding.id);
+        const existingHashSet = new Set(
+          existingMainStore.exclusions.map((e) => e.contentHash).filter(Boolean),
+        );
+        const toAppend: MemoryExclusionEntry[] = [];
+        for (const h of newlyDiscoveredLinkedHashes) {
+          if (existingHashSet.has(h)) continue;
+          existingHashSet.add(h);
+          toAppend.push({
+            id: NodeCrypto.randomUUID(),
+            scopeKey: `binding:${binding.id}`,
+            contentHash: h,
+            normalizedV2: true,
+            createdAt: nowPersistIso,
+          });
+        }
+        if (toAppend.length > 0) {
+          const nextExclStore: MemoryExclusionsStore = {
+            ...existingMainStore,
+            exclusions: [...toAppend, ...existingMainStore.exclusions].slice(0, MAX_EXCLUSIONS),
+          };
+          const encodedExcl = encodeExclusions(nextExclStore) + "\n";
+          if (Buffer.byteLength(encodedExcl, "utf8") <= MAX_EXCLUSIONS_BYTES) {
+            await replacePrivateFile(paths.exclusionsFile, encodedExcl, { syncDir: true });
+          }
         }
       }
       const hasAnyLiveExclusions =
@@ -1953,6 +2037,22 @@ export function memoryVersionStore(stateDir: string) {
           currentManifest?.versions.some((v) => v.versionId === tx.versionId) ?? false;
         if (!isReferenced) {
           await NodeFSP.rm(paths.versionFile(tx.versionId), { force: true }).catch(() => {});
+        }
+      }
+      // Clean up any uncommitted external conflict payload files staged by this rolled-back tx
+      // so forgotten plaintext never lingers on disk after privacy-triggered rollback!
+      const referencedConflictIds = new Set(
+        (currentManifest?.pendingConflicts ?? []).map((c) => c.conflictId),
+      );
+      const stagedConflictIds = new Set<string>([
+        ...(tx.externalConflictPayloads ?? []).map((p) => p.conflictId),
+        ...tx.manifest.pendingConflicts
+          .filter((c) => c.payloadExternal === true)
+          .map((c) => c.conflictId),
+      ]);
+      for (const cid of stagedConflictIds) {
+        if (!referencedConflictIds.has(cid)) {
+          await NodeFSP.rm(paths.conflictFile(cid), { force: true }).catch(() => {});
         }
       }
     }
@@ -2512,13 +2612,16 @@ export function memoryVersionStore(stateDir: string) {
     options?: {
       readonly purgeClaimMetaIds?: ReadonlySet<string>;
       readonly extraMetaEntries?: readonly ClaimMetaEntry[];
+      readonly skipMetaWrite?: boolean;
     },
   ): Promise<void> {
     const { paths, encoded, encodedMeta } = await prepareClaimsAndMetaUnlocked(store, options);
-    if (encodedMeta !== null) {
-      await replacePrivateFile(paths.claimMetaFile, encodedMeta, { syncDir: true });
-    } else {
-      await NodeFSP.rm(paths.claimMetaFile, { force: true }).catch(() => {});
+    if (!options?.skipMetaWrite) {
+      if (encodedMeta !== null) {
+        await replacePrivateFile(paths.claimMetaFile, encodedMeta, { syncDir: true });
+      } else {
+        await NodeFSP.rm(paths.claimMetaFile, { force: true }).catch(() => {});
+      }
     }
     await replacePrivateFile(paths.claimsFile, encoded, { syncDir: true });
   }
@@ -2569,6 +2672,15 @@ export function memoryVersionStore(stateDir: string) {
         return { version: 1, bindingId, sideEpochs: [], exclusions: [] };
       throw cause;
     }
+  }
+
+  async function readSideExclusionIndicator(
+    bindingId: string,
+    sideThreadId: string,
+  ): Promise<number> {
+    const side = await readSideExclusionsRaw(bindingId);
+    const entry = side.sideEpochs?.find((row) => row.threadId === sideThreadId);
+    return entry?.epoch ?? 0;
   }
 
   async function readExclusions(bindingId: string): Promise<MemoryExclusionsStore> {
@@ -2922,7 +3034,8 @@ export function memoryVersionStore(stateDir: string) {
     const nextVersions: PavraMemoryVersionSummary[] = [];
     for (const summary of input.manifest.versions) {
       const detail = await readVersionRaw(input.bindingId, summary.versionId);
-      let nextSummaryText = summary.summary;
+      const redactedSummary = redactMemorySecrets(summary.summary).text;
+      let nextSummaryText = redactedSummary;
       if (
         lowerTerms.some((term) => nextSummaryText.toLowerCase().includes(term)) ||
         matchesExcludedContentHash(
@@ -2941,10 +3054,11 @@ export function memoryVersionStore(stateDir: string) {
         nextVersions.push({ ...summary, summary: nextSummaryText });
         continue;
       }
-      const filtered = filterExcludedMemoryLines(detail.content, input.exclusions);
+      const redactedDetailContent = redactMemorySecrets(detail.content).text;
+      const filtered = filterExcludedMemoryLines(redactedDetailContent, input.exclusions);
       const summaryChanged =
         nextSummaryText !== detail.summary || nextSummaryText !== summary.summary;
-      if (filtered.removedCount > 0 || summaryChanged) {
+      if (filtered.removedCount > 0 || redactedDetailContent !== detail.content || summaryChanged) {
         manifestChanged = true;
         scrubbedVersions += 1;
         const nextContent = filtered.content;
@@ -3137,7 +3251,8 @@ export function memoryVersionStore(stateDir: string) {
         ...(input.restoredFromVersionId
           ? { restoredFromVersionId: input.restoredFromVersionId }
           : {}),
-        summary: input.summary.trim().slice(0, 240) || "Updated MEMORY.md",
+        summary:
+          redactMemorySecrets(input.summary).text.trim().slice(0, 240) || "Updated MEMORY.md",
         lineCount: countMemoryLines(finalContent),
         charCount: finalContent.length,
       };
@@ -3453,7 +3568,9 @@ export function memoryVersionStore(stateDir: string) {
             createdAt: input.memoryUpdate.nowIso,
             actor: input.memoryUpdate.actor ?? "dreaming",
             operator: input.memoryUpdate.operator ?? "dreaming",
-            summary: input.memoryUpdate.summary.trim().slice(0, 240) || "Dreaming consolidation",
+            summary:
+              redactMemorySecrets(input.memoryUpdate.summary).text.trim().slice(0, 240) ||
+              "Dreaming consolidation",
             lineCount: countMemoryLines(finalMemoryContent),
             charCount: finalMemoryContent.length,
           };
@@ -4080,6 +4197,7 @@ export function memoryVersionStore(stateDir: string) {
     readClaims,
     writeClaims,
     readExclusions,
+    readSideExclusionIndicator,
     validateExclusionsCapacity,
     writeExclusions,
     bumpSideExclusionEpochUnlocked,

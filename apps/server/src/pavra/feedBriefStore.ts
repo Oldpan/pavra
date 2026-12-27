@@ -184,6 +184,7 @@ export function buildFeedGuidanceBlock(input: {
     "shipping",
     "parcel",
     "package",
+    "lives",
     "reside",
     "resides",
     "address",
@@ -199,24 +200,19 @@ export function buildFeedGuidanceBlock(input: {
     "apartment",
     "suite",
     "terrace",
+    "court",
     "parkway",
     "pkwy",
+    "circle",
+    "plaza",
+    "alley",
     "bldg",
     "postcode",
     "zipcode",
   ]);
   // Words like "live" ("Live music") or "building" ("Building a garden") are benign on their own,
   // but indicate a residential address when paired with house/unit digits in legacy signals.
-  const LEGACY_ADDR_IF_DIGIT_TERMS = new Set([
-    "live",
-    "lives",
-    "building",
-    "unit",
-    "court",
-    "circle",
-    "plaza",
-    "alley",
-  ]);
+  const LEGACY_ADDR_IF_DIGIT_TERMS = new Set(["live", "building", "unit"]);
   const LEGACY_AMBIGUOUS_MEDICAL_OR_KIN_TERMS = new Set([
     "heart",
     "murmur",
@@ -245,6 +241,9 @@ export function buildFeedGuidanceBlock(input: {
     "ulcer",
     "hernia",
     "stent",
+    "stents",
+    "rash",
+    "rashes",
     "bypass",
     "concussion",
     "fracture",
@@ -351,7 +350,7 @@ export function buildFeedGuidanceBlock(input: {
     "kid",
   ]);
   const LEGACY_ZH_AMBIGUOUS_RE =
-    /(?:寄给|寄到|送到|快递|发货|收货|住址|住在|家住|家在|地址|号楼|单元|门牌|偏头|头痛|移植|了肾|肾移|肺移|肝移|心移|换肾|换肝|换肺|换心|肝硬化|肾病|肝病|肺病|胃病|心病|血病|脑病|皮肤病|有肾|有肝|有肺|有心|有癌|心衰|肾衰|肝衰|住院|出院|急诊|看病|手术|吃药|服药|心梗|脑梗|中风|搭桥|结石|溃疡|骨折|过敏|不耐受|癌|爸爸|妈妈|爷爷|奶奶)/u;
+    /(?:寄给|寄到|送到|快递|发货|收货|住址|住在|家住|家在|地址|号楼|单元|门牌|偏头|头痛|移植|了肾|肾移|肺移|肝移|心移|换肾|换肝|换肺|换心|肝硬化|肾病|肝病|肺病|胃病|心病|血病|脑病|皮肤病|有肾|有肝|有肺|有心|有癌|心衰|肾衰|肝衰|住院|出院|急诊|看病|手术|吃药|服药|心梗|脑梗|中风|冠脉|(?:心脏|血管|放|下|装|做|植入|置入)[\p{Script=Han}0-9]{0,6}支架|支架(?:手术|植入|术后)|搭桥|结石|溃疡|骨折|过敏|不耐受|癌|爸爸|妈妈|爷爷|奶奶)/u;
   for (const signal of input.briefing?.signals ?? []) {
     const joined = signal.terms.join(" ");
     const stitchedHan = reconstructOverlappingHan(signal.terms);

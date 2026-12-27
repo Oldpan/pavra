@@ -79,6 +79,10 @@
   "19db23eb23c397fd": "Manual order",
   "38ebf5449b420f1e": "Goal activity",
   "498919a0542a5d2b": "Goal",
+  "a16afc3688423d25": "Saved result",
+  "a27e868e8a6fafe8": "Version summary",
+  "bc8a529c1f8b1e2b": "Chat recall exclusion",
+  "c850d016c919eaa4": "Exclude chat message from memory recall",
   "cbc8c349c33c0b8b": "More",
   "cd04c4ccb9803931": "Tabs",
   "ffb59caa11c05df9": "Recents",
@@ -760,6 +764,8 @@
   "1560ba9b106abab6": "Nie udało się załadować uruchomienia",
   "1569c234ac53787a": "Rozpocznij nową sesję",
   "1574c2bf524759f4": "Pending conflict",
+  "5286b4c7e7a4ae89": "Feed brief",
+  "ec0dbefad4f33e38": "Suggested idea",
   "157f65eb61ba8724": [
     [
       "count",

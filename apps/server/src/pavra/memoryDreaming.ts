@@ -1531,7 +1531,7 @@ export async function commitDreamingPlan(input: {
         reason: "concurrent_edit",
         createdAt: input.nowIso,
         baseRevision: input.snapshot.baseRevision,
-        currentText: diskExpired.content,
+        currentText: diskExpired.content.slice(0, PAVRA_MEMORY_CHARS),
         candidateText: filteredMemory,
         summary: "MEMORY.md was edited while Dreaming ran",
         observedAt: input.snapshot.nextCursorAt,

@@ -3521,5 +3521,236 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
       setTransportConnected(true);
     }
+
+    // Round 19 UI P2-1 & P3: Late RPC responses after disconnect/reconnect never reopen overlays,
+    // raw MEMORY.md editor closes on disconnect, and Chinese Forget target labels are localized!
+    {
+      const revCur = "c".repeat(64);
+      const revOld = "d".repeat(64);
+      const claimLate = {
+        claimId: "77777777-7777-4777-8777-777777777777",
+        kind: "fact" as const,
+        salience: "high" as const,
+        confidence: 0.9 as const,
+        speaker: "user" as const,
+        text: "Late RPC claim test",
+        evidenceHandles: [{ sourceKind: "memory" as const, observedAt: ISO }],
+        status: "active" as const,
+        createdAt: ISO,
+        updatedAt: ISO,
+      };
+      const lateSnap: PavraMemorySnapshot = {
+        bindingId: "11111111-1111-4111-8111-111111111111",
+        threadId: MAIN_THREAD,
+        scope: "main",
+        paused: false,
+        revision: revCur,
+        content: "- Private raw line",
+        activeVersionId: "v-cur",
+        versions: [
+          {
+            versionId: "v-cur",
+            revision: revCur,
+            createdAt: ISO,
+            actor: "user",
+            summary: "Current",
+            lineCount: 1,
+            charCount: 18,
+          },
+          {
+            versionId: "v-old",
+            revision: revOld,
+            createdAt: ISO,
+            actor: "user",
+            summary: "Old version",
+            lineCount: 1,
+            charCount: 16,
+          },
+        ],
+        claims: [claimLate],
+        conflicts: [],
+        dreaming: { running: false, lastRunAt: null, lastRunSummary: null },
+        retrieval: {
+          embedding: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+          rerank: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+          activeMode: "lexical",
+          degradedToLexical: false,
+        },
+        exclusionCount: 0,
+      };
+
+      // 0. Real Chinese Forget preview renders localized labels ("动态简报" / "推荐灵感"), not English
+      {
+        const { registry: zhReg } = createHarness({
+          initialMemory: lateSnap,
+          liveMemory: true,
+          memoryHandler: (input) => {
+            if (input.action === "planForget") {
+              return {
+                kind: "forgetPlan",
+                plan: {
+                  planId: "00000000-0000-4000-8000-0000000000f8",
+                  createdAt: ISO,
+                  expiresAt: ISO,
+                  targets: [
+                    {
+                      targetId: "t-zh-1",
+                      locationKind: "private_note",
+                      label: "Feed brief",
+                      excerpt: "中文简报摘要",
+                      contentHash: "a".repeat(64),
+                    },
+                    {
+                      targetId: "t-zh-2",
+                      locationKind: "private_note",
+                      label: "Suggested idea",
+                      excerpt: "中文灵感摘要",
+                      contentHash: "b".repeat(64),
+                    },
+                    {
+                      targetId: "t-zh-3",
+                      locationKind: "private_note",
+                      label: "Chat recall exclusion",
+                      excerpt: "Exclude chat message from memory recall",
+                      contentHash: "c".repeat(64),
+                    },
+                  ],
+                },
+              };
+            }
+            return { kind: "state", snapshot: lateSnap };
+          },
+        });
+        await using _zhScreen = await render(
+          <RegistryContext value={zhReg}>
+            <ToastProvider>
+              <AssistantMemoryPanel
+                session={makeSession()}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                initialExpanded
+              />
+            </ToastProvider>
+          </RegistryContext>,
+          { locale: "zh" },
+        );
+        await page.getByRole("button", { name: "遗忘" }).first().click();
+        await expect.element(page.getByText("动态简报")).toBeVisible();
+        await expect.element(page.getByText("推荐灵感")).toBeVisible();
+        await expect.element(page.getByText("对话召回排除")).toBeVisible();
+        await expect.element(page.getByText("在记忆召回中排除此对话消息")).toBeVisible();
+        await expect.element(page.getByText("Feed brief")).not.toBeInTheDocument();
+        await expect.element(page.getByText("Suggested idea")).not.toBeInTheDocument();
+      }
+
+      let resolvePlanForget!: (val: PavraMemoryCommandResult) => void;
+      let resolveReadVersion!: (val: PavraMemoryCommandResult) => void;
+      let resolveExplainClaim!: (val: PavraMemoryCommandResult) => void;
+      const { registry, pushMemory, setTransportConnected } = createHarness({
+        initialMemory: lateSnap,
+        liveMemory: true,
+        memoryHandler: async (input) => {
+          if (input.action === "planForget") {
+            return await new Promise<PavraMemoryCommandResult>((resolve) => {
+              resolvePlanForget = resolve;
+            });
+          }
+          if (input.action === "readVersion") {
+            return await new Promise<PavraMemoryCommandResult>((resolve) => {
+              resolveReadVersion = resolve;
+            });
+          }
+          if (input.action === "explainClaim") {
+            return await new Promise<PavraMemoryCommandResult>((resolve) => {
+              resolveExplainClaim = resolve;
+            });
+          }
+          return { kind: "state", snapshot: lateSnap };
+        },
+      });
+      await using _lateScreen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantMemoryPanel
+              session={makeSession()}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              initialExpanded
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+
+      // 1. Raw MEMORY.md editor closes immediately on disconnect
+      await page.getByRole("button", { name: /Advanced/i }).click();
+      await page.getByRole("button", { name: "Edit memory notes" }).click();
+      await expect.element(page.getByRole("dialog")).toBeVisible();
+      setTransportConnected(false);
+      await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+      setTransportConnected(true);
+      pushMemory(lateSnap);
+
+      // 2. Delayed planForget resolving after disconnect -> fresh reconnect MUST NOT reopen Forget dialog
+      await page.getByRole("button", { name: "Forget" }).first().click();
+      setTransportConnected(false);
+      setTransportConnected(true);
+      pushMemory(lateSnap);
+      resolvePlanForget({
+        kind: "forgetPlan",
+        plan: {
+          planId: "00000000-0000-4000-8000-0000000000f9",
+          createdAt: ISO,
+          expiresAt: ISO,
+          targets: [
+            {
+              targetId: "t-late",
+              locationKind: "private_note",
+              label: "Feed brief",
+              excerpt: "Stale late forget target",
+              contentHash: "e".repeat(64),
+            },
+          ],
+        },
+      });
+      await expect.element(page.getByRole("button", { name: "Forget" }).first()).toBeEnabled();
+      await expect.element(page.getByText("Stale late forget target")).not.toBeInTheDocument();
+
+      // 3. Delayed readVersion resolving after disconnect -> fresh reconnect MUST NOT reopen Version Preview
+      await page.getByRole("button", { name: /Version history/i }).click();
+      await page.getByRole("button", { name: "Preview" }).last().click();
+      setTransportConnected(false);
+      setTransportConnected(true);
+      pushMemory(lateSnap);
+      resolveReadVersion({
+        kind: "version",
+        version: {
+          versionId: "v-old",
+          revision: revOld,
+          createdAt: ISO,
+          actor: "user",
+          summary: "Old version",
+          lineCount: 1,
+          charCount: 22,
+          content: "- Stale late version content",
+        },
+      });
+      await expect.element(page.getByRole("button", { name: "Preview" }).last()).toBeEnabled();
+      await expect.element(page.getByText("- Stale late version content")).not.toBeInTheDocument();
+
+      // 4. Delayed explainClaim resolving after disconnect -> fresh reconnect MUST NOT reopen Explain dialog
+      await page.getByRole("button", { name: "Why remembered" }).click();
+      setTransportConnected(false);
+      setTransportConnected(true);
+      pushMemory(lateSnap);
+      resolveExplainClaim({
+        kind: "claimDetail",
+        claim: { ...claimLate, quote: "Stale late explain quote" },
+        relatedConflicts: [],
+        predecessorChain: [],
+        supersededByClaimIds: [],
+      });
+      await vi.waitFor(() => {
+        expect(document.body.textContent ?? "").not.toContain("Stale late explain quote");
+      });
+      await expect.element(page.getByText("Stale late explain quote")).not.toBeInTheDocument();
+    }
   });
 });

@@ -964,13 +964,15 @@ export async function buildForgetPlan(input: {
         effectiveHandles.has(srcHandle) ||
         provHandles.some((h) => effectiveHandles.has(h));
       if (hit) {
+        const feedHashes = fingerprintMemoryContentCandidates(combined);
         push({
           targetId: `feed_item:${conv.threadId}:${item.id}`,
           locationKind: "private_note",
           label: "Feed brief",
           excerpt: combined.slice(0, 400),
           sourceHandle: feedHandle,
-          contentHash: fingerprintMemoryContent(combined),
+          contentHash: feedHashes[0]!,
+          ...(feedHashes.length > 1 ? { extraContentHashes: feedHashes.slice(1) } : {}),
           journalFeedItemId: item.id,
           privateNoteThreadId: conv.threadId,
           extraSourceHandles: [feedHandle, srcHandle, ...provHandles],
@@ -999,13 +1001,15 @@ export async function buildForgetPlan(input: {
         effectiveHandles.has(srcHandle) ||
         provHandles.some((h) => effectiveHandles.has(h));
       if (hit) {
+        const ideaHashes = fingerprintMemoryContentCandidates(combined);
         push({
           targetId: `idea_item:${conv.threadId}:${item.id}`,
           locationKind: "private_note",
           label: "Suggested idea",
           excerpt: combined.slice(0, 400),
           sourceHandle: ideaHandle,
-          contentHash: fingerprintMemoryContent(combined),
+          contentHash: ideaHashes[0]!,
+          ...(ideaHashes.length > 1 ? { extraContentHashes: ideaHashes.slice(1) } : {}),
           journalIdeaItemId: item.id,
           privateNoteThreadId: conv.threadId,
           extraSourceHandles: [ideaHandle, srcHandle, ...provHandles],
@@ -1048,13 +1052,15 @@ export async function buildForgetPlan(input: {
         effectiveHandles.has(srcHandle) ||
         (effectiveQuery && matchesQuery(item.text, effectiveQuery));
       if (hit) {
+        const savedHashes = fingerprintMemoryContentCandidates(item.text);
         push({
           targetId: `saved_excerpt:${savedRef}`,
           locationKind: "shared_summary",
           label: "Saved excerpt",
           excerpt: item.text.slice(0, 400),
           sourceHandle: savedRef,
-          contentHash: fingerprintMemoryContent(item.text),
+          contentHash: savedHashes[0]!,
+          ...(savedHashes.length > 1 ? { extraContentHashes: savedHashes.slice(1) } : {}),
           workspaceSavedRef: savedRef,
           extraSourceHandles: [savedRef, srcHandle],
         });
@@ -1066,13 +1072,15 @@ export async function buildForgetPlan(input: {
       const hit =
         effectiveHandles.has(goalRef) || (effectiveQuery && matchesQuery(rawText, effectiveQuery));
       if (hit) {
+        const goalHashes = fingerprintMemoryContentCandidates(rawText);
         push({
           targetId: `goal:${goal.id}`,
           locationKind: "shared_summary",
           label: "Goal",
           excerpt: rawText.slice(0, 400),
           sourceHandle: goalRef,
-          contentHash: fingerprintMemoryContent(rawText),
+          contentHash: goalHashes[0]!,
+          ...(goalHashes.length > 1 ? { extraContentHashes: goalHashes.slice(1) } : {}),
           workspaceGoalId: goal.id,
           extraSourceHandles: [goalRef],
         });
@@ -1087,13 +1095,15 @@ export async function buildForgetPlan(input: {
       const hit =
         effectiveHandles.has(resRef) || (effectiveQuery && matchesQuery(rawText, effectiveQuery));
       if (hit) {
+        const resHashes = fingerprintMemoryContentCandidates(rawText);
         push({
           targetId: `result:${item.threadId}:${item.id}`,
           locationKind: "private_note",
           label: "Saved result",
           excerpt: rawText.slice(0, 400),
           sourceHandle: resRef,
-          contentHash: fingerprintMemoryContent(rawText),
+          contentHash: resHashes[0]!,
+          ...(resHashes.length > 1 ? { extraContentHashes: resHashes.slice(1) } : {}),
           workspaceResultId: item.id,
           workspaceResultThreadId: item.threadId,
           extraSourceHandles: [resRef],
@@ -1349,20 +1359,28 @@ export async function executeForgetSweep(input: {
           }
         }
       };
-      const addContentVariants = (raw: string) => {
+      const addContentVariants = (
+        raw: string,
+        opts?: { readonly allowDailyQuotePrefix?: boolean },
+      ) => {
         const trimmed = raw.trim();
         if (!trimmed) return;
         for (const h of fingerprintMemoryContentCandidates(trimmed)) {
           addContentHash(h);
         }
-        const stripped = trimmed
-          .replace(/\s*<!--[^>]*-->\s*$/u, "")
-          .replace(/^(?:[-*+•]\s+|\d+[.)]\s+)/u, "")
-          .replace(/^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u, "")
-          .trim();
-        if (stripped.endsWith('"')) {
-          for (const q of extractDailyQuoteCandidates(stripped)) {
-            addQuoteVariants(q);
+        // Only treat timestamped daily entries (`[HH:MM:SS] (kind) ... "quote"`) as daily quotes —
+        // NEVER interpret arbitrary quoted MEMORY.md lines as daily-quote prefixes!
+        if (opts?.allowDailyQuotePrefix) {
+          const stripped = trimmed
+            .replace(/\s*<!--[^>]*-->\s*$/u, "")
+            .replace(/^(?:[-*+•]\s+|\d+[.)]\s+)/u, "")
+            .trim();
+          const dailyMatch = /^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+(.+)$/u.exec(stripped);
+          const dailyBody = dailyMatch?.[1]?.trim() ?? "";
+          if (dailyBody.endsWith('"')) {
+            for (const q of extractDailyQuoteCandidates(dailyBody)) {
+              addQuoteVariants(q);
+            }
           }
         }
       };
@@ -1370,8 +1388,10 @@ export async function executeForgetSweep(input: {
       for (const extraHash of target.extraContentHashes ?? []) {
         addContentHash(extraHash);
       }
+      const isDailyTarget =
+        target.homeNoteSubdir === "memory" || target.homeNoteSubdir === "side_memory";
       if (target.expectedLineText) {
-        addContentVariants(target.expectedLineText);
+        addContentVariants(target.expectedLineText, { allowDailyQuotePrefix: isDailyTarget });
       }
       if (target.expectedNoteSummary) {
         addContentVariants(target.expectedNoteSummary);
@@ -1379,9 +1399,9 @@ export async function executeForgetSweep(input: {
       if (target.expectedSharedSummary) {
         addContentVariants(target.expectedSharedSummary);
       }
-      if (target.excerpt && target.excerpt !== "[REDACTED]") {
-        addContentVariants(target.excerpt);
-      }
+      // Never fingerprint truncated display excerpts (`target.excerpt`): every target already
+      // hashes its full source text via `contentHash` / `extraContentHashes` / full-text fields,
+      // so omitting `target.excerpt` guarantees a >400-char line never hides 400-char siblings!
       if (target.claimId) {
         const matchedClaim = claimsStore.claims.find((c) => c.claimId === target.claimId);
         if (matchedClaim) {
@@ -1993,23 +2013,67 @@ export async function executeForgetSweep(input: {
         readonly versionId: string | null;
       } | null = null;
 
+      const removeSelectedLinesPreservingBytes = (
+        rawContent: string,
+        indicesToRemove: ReadonlySet<number>,
+      ): { readonly content: string; readonly removedCount: number } => {
+        const tokens: Array<{ readonly text: string; readonly eol: string }> = [];
+        let cursor = 0;
+        const len = rawContent.length;
+        while (cursor < len) {
+          let lineEnd = cursor;
+          while (
+            lineEnd < len &&
+            rawContent.charCodeAt(lineEnd) !== 10 &&
+            rawContent.charCodeAt(lineEnd) !== 13
+          ) {
+            lineEnd += 1;
+          }
+          let eol = "";
+          if (lineEnd < len) {
+            if (
+              rawContent.charCodeAt(lineEnd) === 13 &&
+              lineEnd + 1 < len &&
+              rawContent.charCodeAt(lineEnd + 1) === 10
+            ) {
+              eol = "\r\n";
+            } else {
+              eol = rawContent[lineEnd]!;
+            }
+          }
+          tokens.push({ text: rawContent.slice(cursor, lineEnd), eol });
+          cursor = lineEnd + eol.length;
+        }
+        const hadTrailingNewline = tokens.length > 0 && tokens[tokens.length - 1]!.eol.length > 0;
+        const lines = rawContent.split(/\r\n?|\n/u);
+        const expandedIndices = expandPemBlockLineIndices(lines, indicesToRemove);
+        const kept: Array<{ readonly text: string; readonly eol: string }> = [];
+        let removedCount = 0;
+        for (let idx = 0; idx < tokens.length; idx += 1) {
+          if (expandedIndices.has(idx)) {
+            removedCount += 1;
+            continue;
+          }
+          kept.push(tokens[idx]!);
+        }
+        if (kept.length === 0) {
+          return { content: "", removedCount };
+        }
+        const lastIdx = kept.length - 1;
+        const assembled = kept
+          .map((tok, i) => (i === lastIdx && !hadTrailingNewline ? tok.text : tok.text + tok.eol))
+          .join("");
+        return { content: assembled, removedCount };
+      };
+
       // 1. If MEMORY.md lines are being removed, commit ONLY the explicitly selected lines first
-      // (deferring snapshot/conflict pruning until journal revalidation succeeds so a stale journal
+      // (preserving exact original line endings and trailing whitespace on retained lines, and
+      // deferring snapshot/conflict pruning until journal revalidation succeeds so a stale journal
       // conflict can roll back MEMORY.md + manifest + version snapshot atomically!).
       if (lineIndices.size > 0 && disk !== null) {
-        const lines = disk.content.split(/\r\n?|\n/u);
-        const expandedMemoryIndices = expandPemBlockLineIndices(lines, lineIndices);
-        const keptLines = lines.filter((_, idx) => {
-          if (expandedMemoryIndices.has(idx)) {
-            removedMemoryLines += 1;
-            return false;
-          }
-          return true;
-        });
-        const nextContent = keptLines
-          .join("\n")
-          .replace(/\n{3,}/gu, "\n\n")
-          .trimEnd();
+        const preserved = removeSelectedLinesPreservingBytes(disk.content, lineIndices);
+        removedMemoryLines = preserved.removedCount;
+        const nextContent = preserved.content;
         const committed = await store.commitMemoryWrite({
           binding,
           baseRevision: disk.revision,
@@ -2082,83 +2146,155 @@ export async function executeForgetSweep(input: {
             throw journalErr;
           }
         } else {
-          memoryMutationsStarted = true;
-          for (const convThreadId of allJournalThreads) {
-            const noteIds = privateByThread.get(convThreadId) ?? new Set<string>();
-            const feedIds = feedByThread.get(convThreadId) ?? new Set<string>();
-            const ideaIds = ideaByThread.get(convThreadId) ?? new Set<string>();
-            const file = conversationFile(stateDir, binding, convThreadId);
-            const conv = await file.read();
-            const keptNotes = conv.notes.filter((n) => !noteIds.has(n.id));
-            const keptFeed = conv.feed.filter((f) => !feedIds.has(f.id));
-            const keptIdeas = conv.ideas.filter((i) => !ideaIds.has(i.id));
-            const dropped =
-              conv.notes.length -
-              keptNotes.length +
-              (conv.feed.length - keptFeed.length) +
-              (conv.ideas.length - keptIdeas.length);
-            if (dropped > 0) {
-              removedPrivateNotes += dropped;
-              const removedIds = [...noteIds, ...feedIds, ...ideaIds];
-              const ignored = [
-                ...removedIds,
-                ...conv.ignored.filter((id) => !removedIds.includes(id)),
-              ].slice(0, 256);
-              await file.write({
-                ...conv,
-                sequence: conv.sequence + 1,
-                notes: keptNotes,
-                feed: keptFeed,
-                ideas: keptIdeas,
-                reminders: conv.reminders.filter((id) => !feedIds.has(id)),
-                ignored,
+          // Fallback standalone journal path (tests without PavraJournalService): pre-read all
+          // conversation, taste, and shared files before writing and roll back on write failure!
+          const preparedConvs: Array<{
+            readonly convThreadId: ThreadId;
+            readonly file: ReturnType<typeof conversationFile>;
+            readonly conv: Awaited<ReturnType<ReturnType<typeof conversationFile>["read"]>>;
+            readonly noteIds: ReadonlySet<string>;
+            readonly feedIds: ReadonlySet<string>;
+            readonly ideaIds: ReadonlySet<string>;
+            readonly tasteStore?: ReturnType<typeof feedTasteFile>;
+            readonly taste?: Awaited<ReturnType<ReturnType<typeof feedTasteFile>["read"]>>;
+          }> = [];
+          try {
+            for (const convThreadId of allJournalThreads) {
+              const noteIds = privateByThread.get(convThreadId) ?? new Set<string>();
+              const feedIds = feedByThread.get(convThreadId) ?? new Set<string>();
+              const ideaIds = ideaByThread.get(convThreadId) ?? new Set<string>();
+              const file = conversationFile(stateDir, binding, convThreadId);
+              const conv = await file.read();
+              const hasDerived = feedIds.size > 0 || ideaIds.size > 0;
+              const tasteStore = hasDerived
+                ? feedTasteFile(stateDir, binding, convThreadId)
+                : undefined;
+              const taste = tasteStore ? await tasteStore.read() : undefined;
+              preparedConvs.push({
+                convThreadId,
+                file,
+                conv,
+                noteIds,
+                feedIds,
+                ideaIds,
+                ...(tasteStore ? { tasteStore } : {}),
+                ...(taste ? { taste } : {}),
               });
             }
-          }
-          if (sharedIds.size > 0) {
-            const file = sharedFile(stateDir, binding);
-            const common = await file.read();
-            const kept = common.shared.filter((row) => !sharedIds.has(row.id));
-            removedSharedSummaries = common.shared.length - kept.length;
-            if (removedSharedSummaries > 0) {
-              await file.write({
-                ...common,
-                sequence: common.sequence + 1,
-                shared: kept,
-              });
+            const sharedFileHandle = sharedIds.size > 0 ? sharedFile(stateDir, binding) : null;
+            const commonPrev = sharedFileHandle ? await sharedFileHandle.read() : null;
+
+            const writtenFallbackConvs: Array<{
+              readonly file: ReturnType<typeof conversationFile>;
+              readonly prev: Awaited<ReturnType<ReturnType<typeof conversationFile>["read"]>>;
+            }> = [];
+            const writtenFallbackTastes: Array<{
+              readonly store: ReturnType<typeof feedTasteFile>;
+              readonly prev: Awaited<ReturnType<ReturnType<typeof feedTasteFile>["read"]>>;
+            }> = [];
+            try {
+              for (const {
+                file,
+                conv,
+                noteIds,
+                feedIds,
+                ideaIds,
+                tasteStore,
+                taste,
+              } of preparedConvs) {
+                const keptNotes = conv.notes.filter((n) => !noteIds.has(n.id));
+                const keptFeed = conv.feed.filter((f) => !feedIds.has(f.id));
+                const keptIdeas = conv.ideas.filter((i) => !ideaIds.has(i.id));
+                const dropped =
+                  conv.notes.length -
+                  keptNotes.length +
+                  (conv.feed.length - keptFeed.length) +
+                  (conv.ideas.length - keptIdeas.length);
+                if (dropped > 0) {
+                  removedPrivateNotes += dropped;
+                  const removedIds = [...noteIds, ...feedIds, ...ideaIds];
+                  const ignored = [
+                    ...removedIds,
+                    ...conv.ignored.filter((id) => !removedIds.includes(id)),
+                  ].slice(0, 256);
+                  await file.write({
+                    ...conv,
+                    sequence: conv.sequence + 1,
+                    notes: keptNotes,
+                    feed: keptFeed,
+                    ideas: keptIdeas,
+                    reminders: conv.reminders.filter((id) => !feedIds.has(id)),
+                    ignored,
+                  });
+                  writtenFallbackConvs.push({ file, prev: conv });
+                  const removedItemIds = new Set<string>([...feedIds, ...ideaIds]);
+                  if (removedItemIds.size > 0 && tasteStore && taste) {
+                    const nextProv = taste.editorialProvenance?.filter(
+                      (row) => !removedItemIds.has(row.itemId),
+                    );
+                    const nextLoved = taste.lovedIds.filter((id) => !removedItemIds.has(id));
+                    const nextOrder = taste.customOrderIds.filter((id) => !removedItemIds.has(id));
+                    const nextFb = taste.ideaFeedback.filter(
+                      (row) => !removedItemIds.has(row.itemId),
+                    );
+                    if (
+                      (nextProv?.length ?? 0) !== (taste.editorialProvenance?.length ?? 0) ||
+                      nextLoved.length !== taste.lovedIds.length ||
+                      nextOrder.length !== taste.customOrderIds.length ||
+                      nextFb.length !== taste.ideaFeedback.length
+                    ) {
+                      await tasteStore.write({
+                        ...taste,
+                        sequence: taste.sequence + 1,
+                        lovedIds: nextLoved,
+                        customOrderIds: nextOrder,
+                        ideaFeedback: nextFb,
+                        ...(nextProv !== undefined ? { editorialProvenance: nextProv } : {}),
+                        updatedAt: nowIso,
+                      });
+                      writtenFallbackTastes.push({ store: tasteStore, prev: taste });
+                    }
+                  }
+                }
+              }
+              if (sharedFileHandle && commonPrev) {
+                const kept = commonPrev.shared.filter((row) => !sharedIds.has(row.id));
+                removedSharedSummaries = commonPrev.shared.length - kept.length;
+                if (removedSharedSummaries > 0) {
+                  await sharedFileHandle.write({
+                    ...commonPrev,
+                    sequence: commonPrev.sequence + 1,
+                    shared: kept,
+                  });
+                }
+              }
+              memoryMutationsStarted = true;
+            } catch (writeErr) {
+              for (let i = writtenFallbackTastes.length - 1; i >= 0; i -= 1) {
+                await writtenFallbackTastes[i]!.store.write(writtenFallbackTastes[i]!.prev).catch(
+                  () => {},
+                );
+              }
+              for (let i = writtenFallbackConvs.length - 1; i >= 0; i -= 1) {
+                await writtenFallbackConvs[i]!.file.write(writtenFallbackConvs[i]!.prev).catch(
+                  () => {},
+                );
+              }
+              throw writeErr;
             }
-          }
-        }
-        // Clean up editorialProvenance / reaction entries for removed Feed/Idea cards in taste sidecar.
-        for (const convThreadId of allJournalThreads) {
-          const removedItemIds = new Set<string>([
-            ...(feedByThread.get(convThreadId) ?? []),
-            ...(ideaByThread.get(convThreadId) ?? []),
-          ]);
-          if (removedItemIds.size === 0) continue;
-          const tasteStore = feedTasteFile(stateDir, binding, convThreadId);
-          const taste = await tasteStore.read();
-          const nextProv = taste.editorialProvenance?.filter(
-            (row) => !removedItemIds.has(row.itemId),
-          );
-          const nextLoved = taste.lovedIds.filter((id) => !removedItemIds.has(id));
-          const nextOrder = taste.customOrderIds.filter((id) => !removedItemIds.has(id));
-          const nextFb = taste.ideaFeedback.filter((row) => !removedItemIds.has(row.itemId));
-          if (
-            (nextProv?.length ?? 0) !== (taste.editorialProvenance?.length ?? 0) ||
-            nextLoved.length !== taste.lovedIds.length ||
-            nextOrder.length !== taste.customOrderIds.length ||
-            nextFb.length !== taste.ideaFeedback.length
-          ) {
-            await tasteStore.write({
-              ...taste,
-              sequence: taste.sequence + 1,
-              lovedIds: nextLoved,
-              customOrderIds: nextOrder,
-              ideaFeedback: nextFb,
-              ...(nextProv !== undefined ? { editorialProvenance: nextProv } : {}),
-              updatedAt: nowIso,
-            });
+          } catch (fallbackErr) {
+            if (committedForgetMemory) {
+              await store
+                .revertForgetMemoryWriteUnlocked({
+                  binding,
+                  expectedRevision: committedForgetMemory.expectedRevision,
+                  previousContent: committedForgetMemory.previousContent,
+                  previousManifest: committedForgetMemory.previousManifest,
+                  versionId: committedForgetMemory.versionId,
+                })
+                .catch(() => {});
+            }
+            throw fallbackErr;
           }
         }
       }
@@ -2254,15 +2390,12 @@ export async function executeForgetSweep(input: {
       let removedHomeNotes = 0;
       if (homeNoteFiles.size > 0) {
         for (const [, { subdir, filePath, text, indices }] of homeNoteFiles) {
-          const lines = text.split(/\r\n?|\n/u);
-          const expandedIndices = expandPemBlockLineIndices(lines, indices);
-          const kept = lines.filter((_, idx) => !expandedIndices.has(idx));
-          removedHomeNotes += lines.length - kept.length;
-          const nextText = kept.join("\n").trim();
-          if (!nextText && subdir !== "standing") {
+          const preserved = removeSelectedLinesPreservingBytes(text, indices);
+          removedHomeNotes += preserved.removedCount;
+          if (!preserved.content.trim() && subdir !== "standing") {
             await NodeFSP.rm(filePath, { force: true });
           } else {
-            await replacePrivateFile(filePath, nextText ? nextText + "\n" : "", { syncDir: true });
+            await replacePrivateFile(filePath, preserved.content, { syncDir: true });
           }
         }
       }

@@ -107,6 +107,51 @@ export function memoryForgetLocationLabel(
   }
 }
 
+export function memoryForgetTargetLabel(label: string, copy: MemoryCopy): string {
+  switch (label) {
+    case "Private note":
+      return copy.locationPrivateNote;
+    case "Feed brief":
+      return copy.forgetTargetFeedBrief;
+    case "Suggested idea":
+      return copy.forgetTargetSuggestedIdea;
+    case "Shared summary":
+      return copy.locationSharedSummary;
+    case "Saved excerpt":
+      return copy.forgetTargetSavedExcerpt;
+    case "Goal":
+      return copy.forgetTargetGoal;
+    case "Saved result":
+      return copy.forgetTargetSavedResult;
+    case "Pending conflict":
+      return copy.locationConflict;
+    case "Chat recall exclusion":
+      return copy.forgetTargetChatRecall;
+    default: {
+      const claimMatch = /^Claim \((fact|event|correction|preference|boundary)\)$/u.exec(label);
+      if (claimMatch) {
+        return `${copy.locationClaim} (${memoryClaimKindLabel(claimMatch[1] as PavraMemoryClaimKind, copy)})`;
+      }
+      const verHistMatch = /^Version history \(([^)]+)\)$/u.exec(label);
+      if (verHistMatch) {
+        return `${copy.forgetTargetVersionHistory} (${verHistMatch[1]!})`;
+      }
+      const verSummaryMatch = /^Version summary \(([^)]+)\)$/u.exec(label);
+      if (verSummaryMatch) {
+        return `${copy.forgetTargetVersionSummary} (${verSummaryMatch[1]!})`;
+      }
+      return label;
+    }
+  }
+}
+
+export function memoryForgetTargetExcerpt(excerpt: string, copy: MemoryCopy): string {
+  if (excerpt === "Exclude chat message from memory recall") {
+    return copy.forgetTargetChatRecallExcerpt;
+  }
+  return excerpt;
+}
+
 export function evidenceToPavraSource(handle: PavraMemoryEvidenceHandle): PavraSource | null {
   if (handle.sourceKind === "message" && handle.threadId && handle.messageId) {
     return { kind: "message", threadId: handle.threadId, messageId: handle.messageId };

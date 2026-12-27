@@ -377,8 +377,14 @@ export const make = Effect.gen(function* () {
     const isSide = isSideConversation(binding, threadId);
     if (isSide) {
       // Side chats NEVER receive main MEMORY.md, versions, claims, conflicts, main retrieval
-      // endpoints/stats, or main exclusion counts.
-      const paused = yield* files(() => readMemoryPaused(stateDir, binding.id));
+      // endpoints/stats, or main exclusion counts. Publish ONLY this side chat's own isolated
+      // epoch so side-chat Forget invalidates open side-chat Forget previews cleanly!
+      const [paused, sideExclusionEpoch] = yield* files(() =>
+        Promise.all([
+          readMemoryPaused(stateDir, binding.id),
+          store.readSideExclusionIndicator(binding.id, threadId),
+        ]),
+      );
       const snapshot: PavraMemorySnapshot = {
         bindingId: binding.id,
         threadId,
@@ -396,7 +402,7 @@ export const make = Effect.gen(function* () {
           lastRunSummary: null,
         },
         retrieval: SCOPED_SIDE_RETRIEVAL_PUBLIC,
-        exclusionCount: 0,
+        exclusionCount: sideExclusionEpoch,
       };
       return snapshot;
     }
@@ -463,7 +469,10 @@ export const make = Effect.gen(function* () {
       ...(contentTruncated ? { contentTruncated: true } : {}),
       ...(contentReadOnly ? { contentReadOnly: true } : {}),
       activeVersionId: revision === manifest.currentRevision ? manifest.activeVersionId : null,
-      versions: manifest.versions,
+      versions: manifest.versions.map((v) => {
+        const safeSummary = redactMemorySecrets(v.summary).text;
+        return safeSummary === v.summary ? v : { ...v, summary: safeSummary };
+      }),
       claims: projectedClaims,
       conflicts: manifest.pendingConflicts
         .filter((c) => !isConflictExcluded(c, exclusions))
@@ -491,7 +500,12 @@ export const make = Effect.gen(function* () {
       dreaming: {
         running: activeDreamJobs.has(binding.id),
         lastRunAt: manifest.dreaming.lastRunAt,
-        lastRunSummary: manifest.dreaming.lastRunSummary,
+        lastRunSummary: manifest.dreaming.lastRunSummary
+          ? {
+              ...manifest.dreaming.lastRunSummary,
+              summary: redactMemorySecrets(manifest.dreaming.lastRunSummary.summary).text,
+            }
+          : null,
       },
       retrieval: toPublicRetrievalConfig(
         retrievalLoaded.config,
@@ -1620,6 +1634,9 @@ export const make = Effect.gen(function* () {
                 const existingClaim = target.existingClaimId
                   ? claimsStore.claims.find((c) => c.claimId === target.existingClaimId)
                   : undefined;
+                const existingMeta = target.existingClaimId
+                  ? claimMetaEntries.find((m) => m.claimId === target.existingClaimId)
+                  : undefined;
                 if (existingClaim && isClaimExcluded(existingClaim, liveExclusions)) {
                   return yield* failed(
                     "This proposed memory matches a forgotten item and cannot be accepted.",
@@ -1637,6 +1654,7 @@ export const make = Effect.gen(function* () {
                 for (const candidateOld of [
                   existingClaim?.memoryLine,
                   existingClaim?.text,
+                  existingMeta?.memoryLine,
                   target.currentText,
                 ]) {
                   if (!candidateOld) continue;

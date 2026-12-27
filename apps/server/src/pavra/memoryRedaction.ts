@@ -413,11 +413,14 @@ export function filterExcludedMemoryLines(
       const reflectionBody = strippedBullet.startsWith("(")
         ? strippedBullet.replace(/^\([^)]+\)\s+/u, "").trim()
         : strippedBullet;
-      const dailyBody = strippedBullet.startsWith("[")
+      const isTimestampedDaily = /^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u.test(strippedBullet);
+      const dailyBody = isTimestampedDaily
         ? strippedBullet.replace(/^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u, "").trim()
         : strippedBullet;
-      const dailyCores = dailyBody.endsWith('"') ? extractDailyCoreCandidates(dailyBody) : [];
-      const dailyQuotes = dailyBody.endsWith('"') ? extractDailyQuoteCandidates(dailyBody) : [];
+      const dailyCores =
+        isTimestampedDaily && dailyBody.endsWith('"') ? extractDailyCoreCandidates(dailyBody) : [];
+      const dailyQuotes =
+        isTimestampedDaily && dailyBody.endsWith('"') ? extractDailyQuoteCandidates(dailyBody) : [];
       const isStructuredDailyOrComment = trimmed !== withoutComment || strippedBullet !== dailyBody;
       // Always check direct O(1) contentHashes on every raw/structural variant, while limiting
       // the 202-prefix legacy v2.16.0 expansion to semantic content bodies so large daily logs

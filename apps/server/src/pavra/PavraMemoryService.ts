@@ -1536,6 +1536,9 @@ export const make = Effect.gen(function* () {
                 binding,
                 versionId: input.versionId,
                 baseRevision: input.baseRevision,
+                ...(input.expectedVersionRevision
+                  ? { expectedVersionRevision: input.expectedVersionRevision }
+                  : {}),
                 operator: "owner",
                 ...(input.summary ? { summary: input.summary } : {}),
                 nowIso,
@@ -1700,45 +1703,52 @@ export const make = Effect.gen(function* () {
                       )
                     : undefined;
                 const replacedExpiredClaimIds = new Set<string>();
-                if (bulletKey.length > 0) {
-                  for (const c of claimsStore.claims) {
-                    if (
-                      c.claimId !== matchingActiveClaim?.claimId &&
-                      !isClaimEffective(c, nowMs) &&
-                      (c.status === "expired" || c.validUntil !== undefined) &&
-                      normalizeMemoryBulletKey(c.memoryLine ?? c.text) === bulletKey
-                    ) {
-                      replacedExpiredClaimIds.add(c.claimId);
-                    }
+                const currentTextKey = normalizeMemoryBulletKey(target.currentText);
+                const matchKeys = new Set([bulletKey, currentTextKey].filter((k) => k.length > 0));
+                const matchHashes = new Set([
+                  ...fingerprintMemoryContentCandidates(bullet),
+                  ...(target.currentText.trim()
+                    ? fingerprintMemoryContentCandidates(target.currentText)
+                    : []),
+                ]);
+                for (const c of claimsStore.claims) {
+                  if (c.claimId === matchingActiveClaim?.claimId) continue;
+                  const isExpiredClaim =
+                    !isClaimEffective(c, nowMs) &&
+                    (c.status === "expired" || c.validUntil !== undefined);
+                  if (!isExpiredClaim) continue;
+                  if (
+                    c.claimId === target.existingClaimId ||
+                    matchKeys.has(normalizeMemoryBulletKey(c.memoryLine ?? c.text)) ||
+                    matchKeys.has(normalizeMemoryBulletKey(c.text))
+                  ) {
+                    replacedExpiredClaimIds.add(c.claimId);
                   }
-                  const bulletHashes = new Set(fingerprintMemoryContentCandidates(bullet));
-                  for (const meta of claimMetaEntries) {
-                    if (meta.claimId === matchingActiveClaim?.claimId) continue;
-                    const metaExpiresAt = meta.validUntil
-                      ? Date.parse(meta.validUntil)
-                      : Number.NaN;
-                    const isMetaExpired =
-                      meta.expired === true ||
-                      (Number.isFinite(metaExpiresAt) && metaExpiresAt <= nowMs);
-                    if (!isMetaExpired) continue;
-                    if (
-                      (meta.textHash !== undefined && bulletHashes.has(meta.textHash)) ||
-                      (meta.bulletTextHash !== undefined &&
-                        bulletHashes.has(meta.bulletTextHash)) ||
-                      (meta.memoryLine !== undefined &&
-                        normalizeMemoryBulletKey(meta.memoryLine) === bulletKey)
-                    ) {
-                      replacedExpiredClaimIds.add(meta.claimId);
-                    }
+                }
+                for (const meta of claimMetaEntries) {
+                  if (meta.claimId === matchingActiveClaim?.claimId) continue;
+                  const metaExpiresAt = meta.validUntil ? Date.parse(meta.validUntil) : Number.NaN;
+                  const isMetaExpired =
+                    meta.expired === true ||
+                    (Number.isFinite(metaExpiresAt) && metaExpiresAt <= nowMs);
+                  if (!isMetaExpired) continue;
+                  if (
+                    meta.claimId === target.existingClaimId ||
+                    (meta.textHash !== undefined && matchHashes.has(meta.textHash)) ||
+                    (meta.bulletTextHash !== undefined && matchHashes.has(meta.bulletTextHash)) ||
+                    (meta.memoryLine !== undefined &&
+                      matchKeys.has(normalizeMemoryBulletKey(meta.memoryLine)))
+                  ) {
+                    replacedExpiredClaimIds.add(meta.claimId);
                   }
                 }
                 const updatedExistingClaims = claimsStore.claims
                   .filter((c) => matchingActiveClaim !== undefined || c.claimId !== acceptedClaimId)
                   .map((c) => {
-                    if (c.claimId === target.existingClaimId) {
-                      return { ...c, status: "superseded" as const, updatedAt: nowIso };
-                    }
-                    if (replacedExpiredClaimIds.has(c.claimId)) {
+                    if (
+                      c.claimId === target.existingClaimId ||
+                      replacedExpiredClaimIds.has(c.claimId)
+                    ) {
                       const { validUntil: _dropExpiry, ...rest } = c;
                       return { ...rest, status: "superseded" as const, updatedAt: nowIso };
                     }

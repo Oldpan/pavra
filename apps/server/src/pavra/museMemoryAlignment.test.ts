@@ -8265,25 +8265,26 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
             }
           }).pipe(Effect.provide(svcLayer));
 
-          // 8. Legacy exclusion cache handles >64 legacy hashes and >4096 distinct candidates with LRU eviction (R15 P3-1 / UI R16 P2-4)
+          // 8. Legacy exclusion cache handles >64 legacy hashes and 5,001 quoted daily entries with fast warm reads (R15 P3-1 / UI R16 P2-4 / R17 #14)
           const sixtyFiveLegacy = new Set<string>(
             Array.from({ length: 65 }, (_, i) =>
               fingerprintMemoryContent(`• Legacy forgotten item ${i}`),
             ),
           );
-          const twoThousandLines = Array.from(
-            { length: 2_000 },
-            (_, i) => `- Ordinary memory note line ${i}`,
+          const fiveThousandQuotedDaily = Array.from(
+            { length: 5_001 },
+            (_, i) =>
+              `- [12:00:00] (preference) Daily note entry ${i} — "Quoted user sentence number ${i}" <!-- pavra-entry:d-${i} -->`,
           ).join("\n");
           // Warm across rebuilt lookup objects and verify exact matching for the 65th legacy bullet
-          filterExcludedMemoryLines(twoThousandLines, {
+          filterExcludedMemoryLines(fiveThousandQuotedDaily, {
             contentHashes: sixtyFiveLegacy,
             legacyContentHashes: sixtyFiveLegacy,
             sourceHandleHashes: new Set(),
           });
           const rebuiltSixtyFive = new Set<string>(sixtyFiveLegacy);
           const filteredWarm = filterExcludedMemoryLines(
-            `${twoThousandLines}\n- Legacy forgotten item 64`,
+            `${fiveThousandQuotedDaily}\n- [12:00:01] (preference) Legacy forgotten item 64 <!-- pavra-entry:d-hit -->`,
             {
               contentHashes: rebuiltSixtyFive,
               legacyContentHashes: rebuiltSixtyFive,
@@ -8693,6 +8694,373 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
             }),
           );
           expect(qGet.found).toBe(false);
+
+          // 10. Round 17 Backend + Round 18 UI/UX regressions:
+          //     (a) UI R18 P1-1: forgetting a 250-char MEMORY.md line MUST NOT delete an unselected
+          //         200-char or 240-char prefix-sharing MEMORY.md line!
+          const pfxDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r17-pfx-" });
+          const pfxBinding = {
+            ...binding,
+            id: NodeCrypto.randomUUID(),
+            threadId: ThreadId.make(NodeCrypto.randomUUID()),
+          };
+          const pfxHome = assistantHome(pfxDir, "personal").directory(pfxBinding);
+          yield* Effect.promise(() => NodeFSP.mkdir(pfxHome, { recursive: true, mode: 0o700 }));
+          const shared200 = `Shared prefix ${"a".repeat(186)}`;
+          expect(shared200.length).toBe(200);
+          const shared240 = `${shared200}${"b".repeat(40)}`;
+          expect(shared240.length).toBe(240);
+          const long255 = `${shared240} tail-target-255`;
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(pfxHome, "MEMORY.md"),
+              `- ${shared200}\n- ${shared240}\n- ${long255}\n`,
+              { mode: 0o600 },
+            ),
+          );
+          const pfxPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir: pfxDir,
+              binding: pfxBinding,
+              threadId: pfxBinding.threadId,
+              query: "tail-target-255",
+              nowIso,
+            }),
+          );
+          expect(pfxPlan.plan.targets).toHaveLength(1);
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir: pfxDir,
+              binding: pfxBinding,
+              storedPlan: pfxPlan,
+              targetIds: [pfxPlan.plan.targets[0]!.targetId],
+              nowIso,
+            }),
+          );
+          const pfxAfterDisk = yield* Effect.promise(() =>
+            NodeFSP.readFile(NodePath.join(pfxHome, "MEMORY.md"), "utf8"),
+          );
+          expect(pfxAfterDisk).toContain(`- ${shared200}`);
+          expect(pfxAfterDisk).toContain(`- ${shared240}`);
+          expect(pfxAfterDisk).not.toContain("tail-target-255");
+
+          //     (b) R17 #6 & UI R18 P1-2: mixed Forget (MEMORY.md + private journal) rolls back
+          //         MEMORY.md + manifest epoch + version snapshot atomically on stale journal error!
+          const mixDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r17-mix-" });
+          const mixBinding = {
+            ...binding,
+            id: NodeCrypto.randomUUID(),
+            threadId: ThreadId.make(NodeCrypto.randomUUID()),
+          };
+          const mixHome = assistantHome(mixDir, "personal").directory(mixBinding);
+          yield* Effect.promise(() => NodeFSP.mkdir(mixHome, { recursive: true, mode: 0o700 }));
+          const mixInitialMem = "- Keep atomic mixline alpha\n- Other intact line\n";
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(mixHome, "MEMORY.md"), mixInitialMem, { mode: 0o600 }),
+          );
+          const mixConvFile = conversationFile(mixDir, mixBinding, mixBinding.threadId);
+          const mixBaseConv = yield* Effect.promise(() => mixConvFile.read());
+          yield* Effect.promise(() =>
+            mixConvFile.write({
+              ...mixBaseConv,
+              sequence: 1,
+              notes: [
+                {
+                  id: sha256Hex("mix-note-1"),
+                  summary: "Keep atomic mixline alpha",
+                  source: {
+                    kind: "message",
+                    threadId: mixBinding.threadId,
+                    messageId: "m1",
+                  },
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+          const mixStore = memoryVersionStore(mixDir);
+          const mixPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir: mixDir,
+              binding: mixBinding,
+              threadId: mixBinding.threadId,
+              query: "atomic mixline alpha",
+              nowIso,
+            }),
+          );
+          expect(mixPlan.plan.targets.length).toBeGreaterThanOrEqual(2);
+          const mixErr = yield* Effect.tryPromise({
+            try: () =>
+              executeForgetSweep({
+                stateDir: mixDir,
+                binding: mixBinding,
+                storedPlan: mixPlan,
+                targetIds: mixPlan.plan.targets.map((t) => t.targetId),
+                nowIso,
+                removeJournalTargets: async () => {
+                  throw new Error("Journal changed concurrently during forget.");
+                },
+              }),
+            catch: (cause) => String(cause),
+          }).pipe(Effect.flip);
+          expect(mixErr).toContain("Journal changed concurrently");
+          expect(
+            yield* Effect.promise(() =>
+              NodeFSP.readFile(NodePath.join(mixHome, "MEMORY.md"), "utf8"),
+            ),
+          ).toBe(mixInitialMem);
+          const mixManifestAfter = yield* Effect.promise(() =>
+            mixStore.readManifestOrDefault(mixBinding.id),
+          );
+          expect(mixManifestAfter.exclusionEpoch ?? 0).toBe(0);
+          expect(
+            (yield* Effect.promise(() => mixStore.readExclusions(mixBinding.id))).exclusions,
+          ).toHaveLength(0);
+
+          //     (c) R17 #9 / UI R18 P1-2 & P3: fresh & legacy editorial privacy + zero benign false positives
+          for (const phrase of [
+            "MY daughter has severe eczema",
+            "My daughter gets hives from peanuts",
+            "I have high blood pressure",
+            "王芳上周换肾了",
+            "王芳肝硬化",
+            "我爸爸有肾病",
+          ]) {
+            expect(sanitizeSavedExcerptForEditorial(phrase)).toBeNull();
+          }
+          expect(sanitizeSavedExcerptForEditorial("手机支架选购指南")).toBe("手机支架选购指南");
+          const r18BenignGuidance = buildFeedGuidanceBlock({
+            feedBriefText: undefined,
+            briefing: {
+              focus: "",
+              read: [],
+              feedback: [],
+              signals: [
+                {
+                  itemId: "1".repeat(64),
+                  kind: "irrelevant",
+                  sourceKind: "news",
+                  reason: "topic",
+                  terms: ["live", "music"],
+                  updatedAt: nowIso,
+                },
+                {
+                  itemId: "2".repeat(64),
+                  kind: "irrelevant",
+                  sourceKind: "news",
+                  reason: "topic",
+                  terms: ["building", "garden"],
+                  updatedAt: nowIso,
+                },
+                {
+                  itemId: "3".repeat(64),
+                  kind: "irrelevant",
+                  sourceKind: "news",
+                  reason: "topic",
+                  terms: ["aunt", "alice", "eczema"],
+                  updatedAt: nowIso,
+                },
+              ],
+            },
+            savedExcerpts: ["手机支架选购指南"],
+            tasteSignals: null,
+          });
+          expect(r18BenignGuidance).toContain("live");
+          expect(r18BenignGuidance).toContain("music");
+          expect(r18BenignGuidance).toContain("building");
+          expect(r18BenignGuidance).toContain("garden");
+          expect(r18BenignGuidance).toContain("手机支架选购指南");
+          expect(r18BenignGuidance).not.toContain("eczema");
+          expect(r18BenignGuidance).not.toContain("aunt");
+
+          //     (d) R17 #10: international accented city names (Zürich, São Paulo, Montréal) cannot auto-reverse
+          const intlSnap = {
+            jobId: NodeCrypto.randomUUID(),
+            bindingId: binding.id,
+            baseRevision: sha256Hex(""),
+            exclusionEpoch: 0,
+            currentMemory: "",
+            policyVersion: 1 as const,
+            cursorAt: null,
+            cursorSeq: 0,
+            cursorLastId: null,
+            nextCursorAt: nowIso,
+            nextCursorSeq: 2,
+            nextCursorLastId: "message:intl2",
+            activeClaims: [],
+            exclusions: { contentHashes: new Set<string>(), sourceHandleHashes: new Set<string>() },
+            rejectedFingerprints: new Set<string>(),
+            signals: [
+              {
+                index: 1,
+                signalId: "message:intl1",
+                seqMs: Date.parse(nowIso),
+                observedAt: nowIso,
+                evidenceHandle: {
+                  sourceKind: "message" as const,
+                  threadId: binding.threadId,
+                  messageId: MessageId.make("intl1"),
+                  observedAt: nowIso,
+                },
+                userText: "I flew from Zürich to Montréal yesterday.",
+              },
+              {
+                index: 2,
+                signalId: "message:intl2",
+                seqMs: Date.parse(nowIso) + 1000,
+                observedAt: nowIso,
+                evidenceHandle: {
+                  sourceKind: "message" as const,
+                  threadId: binding.threadId,
+                  messageId: MessageId.make("intl2"),
+                  observedAt: nowIso,
+                },
+                userText: "I moved from São Paulo to Lisbon last month.",
+              },
+            ],
+          };
+          const parsedIntlReversed = parseDreamCandidates(intlSnap, [
+            {
+              index: 1,
+              note: "I flew to Zürich yesterday.",
+              headline: "fact|high|0.9|user",
+              update: "",
+              idea: "",
+              reason: "",
+            },
+            {
+              index: 2,
+              note: "I moved to São Paulo last month.",
+              headline: "fact|high|0.9|user",
+              update: "",
+              idea: "",
+              reason: "",
+            },
+          ]);
+          expect(parsedIntlReversed).toHaveLength(2);
+          for (const c of parsedIntlReversed) {
+            expect(c.requiresHumanReview).toBe(true);
+          }
+
+          //     (e) R17 #2 & #7: Forget removes indirectly excluded multiline conflicts on disk,
+          //         and rollback recovery does not resurrect differently worded forgotten bullets.
+          const indDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r17-ind-" });
+          const indBinding = {
+            ...binding,
+            id: NodeCrypto.randomUUID(),
+            threadId: ThreadId.make(NodeCrypto.randomUUID()),
+          };
+          const indHome = assistantHome(indDir, "personal").directory(indBinding);
+          yield* Effect.promise(() => NodeFSP.mkdir(indHome, { recursive: true, mode: 0o700 }));
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(indHome, "MEMORY.md"),
+              "- Keep line one\n- Secret line two to forget\n",
+              { mode: 0o600 },
+            ),
+          );
+          const indStore = memoryVersionStore(indDir);
+          const indManifest0 = yield* Effect.promise(() =>
+            indStore.readManifestOrDefault(indBinding.id),
+          );
+          const indConflictId = NodeCrypto.randomUUID();
+          yield* Effect.promise(() =>
+            indStore.writeManifest({
+              ...indManifest0,
+              pendingConflicts: [
+                {
+                  conflictId: indConflictId,
+                  reason: "concurrent_edit",
+                  createdAt: nowIso,
+                  baseRevision: sha256Hex("- Keep line one\n- Secret line two to forget\n"),
+                  currentText: "- Keep line one\n- Secret line two to forget",
+                  candidateText: "- Keep line one\n- Secret line two to forget\n- New line three",
+                  summary: "Concurrent edit",
+                  observedAt: nowIso,
+                  evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                  sourceFingerprint: sha256Hex("ind-conflict-fp"),
+                  candidateMemoryContent:
+                    "- Keep line one\n- Secret line two to forget\n- New line three",
+                },
+              ],
+            }),
+          );
+          const indPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir: indDir,
+              binding: indBinding,
+              threadId: indBinding.threadId,
+              query: "Secret line two to forget",
+              nowIso,
+            }),
+          );
+          const memOnlyTargets = indPlan.plan.targets.filter(
+            (t) => t.locationKind === "memory_line",
+          );
+          expect(memOnlyTargets.length).toBeGreaterThanOrEqual(1);
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir: indDir,
+              binding: indBinding,
+              storedPlan: indPlan,
+              targetIds: memOnlyTargets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          const indManifestAfter = yield* Effect.promise(() =>
+            indStore.readManifestOrDefault(indBinding.id),
+          );
+          expect(indManifestAfter.pendingConflicts).toHaveLength(0);
+
+          //     (f) UI R18 P2-2: rollback rejects stale expectedVersionRevision (historical-only Forget)
+          const rbDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r18-rb-" });
+          const rbBinding = {
+            ...binding,
+            id: NodeCrypto.randomUUID(),
+            threadId: ThreadId.make(NodeCrypto.randomUUID()),
+          };
+          const rbHome = assistantHome(rbDir, "personal").directory(rbBinding);
+          yield* Effect.promise(() => NodeFSP.mkdir(rbHome, { recursive: true, mode: 0o700 }));
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(rbHome, "MEMORY.md"), "- Initial v1\n", {
+              mode: 0o600,
+            }),
+          );
+          const rbStore = memoryVersionStore(rbDir);
+          const rbDisk0 = yield* Effect.promise(() => rbStore.readDiskMemory(rbBinding));
+          const v1Commit = yield* Effect.promise(() =>
+            rbStore.commitMemoryWrite({
+              binding: rbBinding,
+              baseRevision: rbDisk0.revision,
+              content: "- Old historical line",
+              actor: "user",
+              summary: "v1",
+              nowIso,
+            }),
+          );
+          const v2Commit = yield* Effect.promise(() =>
+            rbStore.commitMemoryWrite({
+              binding: rbBinding,
+              baseRevision: v1Commit.revision,
+              content: "- Current intact line",
+              actor: "user",
+              summary: "v2",
+              nowIso,
+            }),
+          );
+          const staleRb = yield* Effect.promise(() =>
+            rbStore.rollbackMemoryVersion({
+              binding: rbBinding,
+              versionId: v1Commit.versionId!,
+              baseRevision: v2Commit.revision,
+              expectedVersionRevision: "f".repeat(64),
+              nowIso,
+            }),
+          );
+          expect(staleRb.conflict).toBe(true);
+          expect(
+            (yield* Effect.promise(() => rbStore.readDiskMemory(rbBinding))).content,
+          ).toContain("- Current intact line");
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

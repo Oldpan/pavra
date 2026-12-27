@@ -313,8 +313,10 @@ function createHarness(options: {
     },
   };
 
+  const transportListeners = new Set<(connected: boolean) => void>();
+  let transportConnected = true;
   const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (_envId, effect) =>
-    SubscriptionRef.make(Option.some(rpcSession)).pipe(
+    SubscriptionRef.make(transportConnected ? Option.some(rpcSession) : Option.none()).pipe(
       Effect.flatMap((sessionRef) =>
         Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, {
           target,
@@ -327,14 +329,36 @@ function createHarness(options: {
     stream,
   ) =>
     Stream.unwrap(
-      SubscriptionRef.make(Option.some(rpcSession)).pipe(
-        Effect.map((sessionRef) =>
-          Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, {
-            target,
-            session: sessionRef,
-          } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"]),
-        ),
-      ),
+      Effect.gen(function* () {
+        const sessionRef = yield* SubscriptionRef.make(
+          transportConnected ? Option.some(rpcSession) : Option.none(),
+        );
+        yield* Effect.forkScoped(
+          Stream.callback<boolean>((queue) =>
+            Effect.acquireRelease(
+              Effect.sync(() => {
+                const listener = (connected: boolean) => {
+                  Queue.offerUnsafe(queue, connected);
+                };
+                transportListeners.add(listener);
+                return listener;
+              }),
+              (listener) =>
+                Effect.sync(() => {
+                  transportListeners.delete(listener);
+                }),
+            ),
+          ).pipe(
+            Stream.runForEach((connected) =>
+              SubscriptionRef.set(sessionRef, connected ? Option.some(rpcSession) : Option.none()),
+            ),
+          ),
+        );
+        return Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, {
+          target,
+          session: sessionRef,
+        } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+      }),
     );
   const envRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
     run,
@@ -501,7 +525,11 @@ function createHarness(options: {
     };
     for (const listener of configListeners) listener(event);
   };
-  return { registry, pushMemory, pushWorkspace, setMuseSupported };
+  const setTransportConnected = (connected: boolean) => {
+    transportConnected = connected;
+    for (const listener of transportListeners) listener(connected);
+  };
+  return { registry, pushMemory, pushWorkspace, setMuseSupported, setTransportConnected };
 }
 
 describe("Muse 16.1 strict alignment (Web browser)", () => {
@@ -3376,7 +3404,7 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
         },
         exclusionCount: 0,
       };
-      const { registry, pushMemory } = createHarness({
+      const { registry, pushMemory, setTransportConnected } = createHarness({
         initialMemory: r17Snap,
         liveMemory: true,
         memoryHandler: (input) => {
@@ -3400,6 +3428,26 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
                 lineCount: 1,
                 charCount: 28,
                 content: "- Secret historical line to scrub",
+              },
+            };
+          }
+          if (input.action === "planForget") {
+            return {
+              kind: "forgetPlan",
+              plan: {
+                planId: "00000000-0000-4000-8000-0000000000f1",
+                query: "oolong",
+                createdAt: ISO,
+                expiresAt: ISO,
+                targets: [
+                  {
+                    targetId: "t-1",
+                    locationKind: "memory_line" as const,
+                    label: "MEMORY.md",
+                    excerpt: "Sensitive forgotten preview excerpt",
+                    contentHash: "a".repeat(64),
+                  },
+                ],
               },
             };
           }
@@ -3428,20 +3476,50 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       pushMemory({ ...r17Snap, claims: [] });
       await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
 
-      // 2. Scrubbed version preview closes immediately when version revision changes after Forget
+      // 2. Round 18 UI P2-3: Forget preview dismisses immediately when exclusionCount increments
+      pushMemory(r17Snap);
+      await page.getByRole("button", { name: "Forget" }).first().click();
+      await expect.element(page.getByText("Sensitive forgotten preview excerpt")).toBeVisible();
+      pushMemory({ ...r17Snap, exclusionCount: 1 });
+      await expect
+        .element(page.getByText("Sensitive forgotten preview excerpt"))
+        .not.toBeInTheDocument();
+
+      // 3. Round 18 UI P2-2: Historical-only Forget scrubbing target version disables Restore confirm
+      pushMemory(r17Snap);
       await page.getByRole("button", { name: /Advanced/i }).click();
       await page.getByRole("button", { name: /Version history/i }).click();
       await page.getByRole("button", { name: "Preview" }).last().click();
       await expect.element(page.getByText("- Secret historical line to scrub")).toBeVisible();
+      // Open Restore confirmation while v1 has rev1
+      await page.getByRole("dialog").getByRole("button", { name: "Restore" }).click();
+      const confirmRestoreBtn = page
+        .getByRole("dialog")
+        .last()
+        .getByRole("button", { name: "Restore" });
+      await expect.element(confirmRestoreBtn).toBeEnabled();
+      // Historical-only Forget scrubs v1 (changes v1.revision & exclusionCount, leaves current revision untouched!)
       pushMemory({
         ...r17Snap,
-        claims: [],
         exclusionCount: 1,
         versions: [r17Snap.versions[0]!, { ...r17Snap.versions[1]!, revision: revScrubbed }],
       });
       await expect
         .element(page.getByText("- Secret historical line to scrub"))
         .not.toBeInTheDocument();
+      await expect.element(confirmRestoreBtn).toBeDisabled();
+      await page.getByRole("dialog").last().getByRole("button", { name: "Cancel" }).click();
+
+      // 4. Round 18 UI P2-1: Transport disconnect clears cached snapshot, dismisses Explain, and disables Restore
+      pushMemory(r17Snap);
+      await page.getByRole("button", { name: "Why remembered" }).click();
+      await expect.element(page.getByText("Old forgotten predecessor claim")).toBeVisible();
+      setTransportConnected(false);
+      await expect
+        .element(page.getByText("Old forgotten predecessor claim"))
+        .not.toBeInTheDocument();
+      await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+      setTransportConnected(true);
     }
   });
 });

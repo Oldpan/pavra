@@ -4,6 +4,7 @@ import { type EnvironmentId, ProjectId, type ThreadId } from "@t3tools/contracts
 import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
 import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
+import type { PavraMemorySnapshot } from "@t3tools/contracts/pavraMemory";
 import type { PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
 import type { ProjectReadFileResult } from "@t3tools/contracts/project";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
@@ -14,6 +15,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
@@ -36,6 +38,7 @@ import {
 } from "./runtime.ts";
 import { createProject, deleteProject, updateProject } from "../operations/commands.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
+import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { createFileMetadataAtoms } from "./fileMetadata.ts";
 import { normalizeProjectPathForComparison, resolveWorkspaceFilePath } from "@t3tools/shared/path";
 import { applyWorkspaceFrame } from "@t3tools/shared/pavra/workspaceFrames";
@@ -203,6 +206,29 @@ export function createProjectEnvironmentAtoms<R, E>(
     label: "environment-data:pavra:memory",
     tag: WS_METHODS.pavraSubscribeMemory,
     idleTtlMs: 0,
+    // Clear cached memory snapshots immediately when transport disconnects or switches sessions
+    // so private overlays (Explain, Version Preview, Forget Preview) and Restore never linger.
+    transform: (stream) =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+          return SubscriptionRef.changes(supervisor.session).pipe(
+            Stream.changesWith(
+              (previous, next) => Option.getOrNull(previous) === Option.getOrNull(next),
+            ),
+            Stream.switchMap(
+              Option.match({
+                onNone: () => Stream.make(null as PavraMemorySnapshot | null),
+                onSome: () =>
+                  Stream.concat(
+                    Stream.make(null as PavraMemorySnapshot | null),
+                    Stream.map(stream, (snapshot): PavraMemorySnapshot | null => snapshot),
+                  ),
+              }),
+            ),
+          );
+        }),
+      ),
   });
   const pavraSpacePage = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
     label: "environment-data:pavra:space-page",

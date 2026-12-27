@@ -157,6 +157,7 @@ function AuthorizedMemoryPanel({
 
   const [forgetQuery, setForgetQuery] = useState("");
   const [forgetPlan, setForgetPlan] = useState<PavraMemoryForgetPlan | null>(null);
+  const [forgetPlanExclusionCount, setForgetPlanExclusionCount] = useState<number | null>(null);
   const [selectedForgetIds, setSelectedForgetIds] = useState<readonly string[]>([]);
   const [forgetReceipt, setForgetReceipt] = useState<PavraMemoryForgetReceipt | null>(null);
 
@@ -172,7 +173,9 @@ function AuthorizedMemoryPanel({
   );
   const [rollbackTarget, setRollbackTarget] = useState<{
     readonly versionId: string;
+    readonly versionRevision: string;
     readonly baseRevision: string;
+    readonly exclusionCount: number;
   } | null>(null);
   const [editingIndex, setEditingIndex] = useState<{
     readonly baseRevision: string;
@@ -187,9 +190,27 @@ function AuthorizedMemoryPanel({
   const [retrievalTest, setRetrievalTest] = useState<PavraRetrievalTestResult | null>(null);
 
   const snapshot: PavraMemorySnapshot | null =
-    progress._tag === "Success" && progress.value.threadId === session.threadRef.threadId
+    progress._tag === "Success" &&
+    progress.value !== null &&
+    progress.value.threadId === session.threadRef.threadId
       ? progress.value
       : null;
+
+  const forgetPlanValid =
+    forgetPlan !== null &&
+    snapshot !== null &&
+    (forgetPlanExclusionCount === null || snapshot.exclusionCount === forgetPlanExclusionCount);
+  const rollbackTargetValid =
+    rollbackTarget !== null &&
+    snapshot !== null &&
+    snapshot.contentTruncated !== true &&
+    snapshot.contentReadOnly !== true &&
+    snapshot.revision === rollbackTarget.baseRevision &&
+    snapshot.exclusionCount === rollbackTarget.exclusionCount &&
+    snapshot.versions.some(
+      (v) =>
+        v.versionId === rollbackTarget.versionId && v.revision === rollbackTarget.versionRevision,
+    );
 
   const liveSnapshotClaim =
     explainedClaim !== null &&
@@ -229,6 +250,22 @@ function AuthorizedMemoryPanel({
     snapshot.versions.some(
       (v) => v.versionId === versionPreview.versionId && v.revision === versionPreview.revision,
     );
+
+  // Permanently dismiss invalidated private overlays so they never spontaneously reopen after
+  // transport reconnect or a subsequent snapshot update.
+  if (explainedClaim !== null && liveExplainedClaim === null) {
+    setExplainedClaim(null);
+    setExplainedPredecessors([]);
+    setExplainedExclusionCount(null);
+  }
+  if (versionPreview !== null && !versionPreviewValid) {
+    setVersionPreview(null);
+    setVersionPreviewExclusionCount(null);
+  }
+  if (forgetPlan !== null && !forgetPlanValid) {
+    setForgetPlan(null);
+    setForgetPlanExclusionCount(null);
+  }
 
   const send = async (input: PavraMemoryCommandInput) => {
     if (inFlightRef.current || busy) return null;
@@ -310,6 +347,7 @@ function AuthorizedMemoryPanel({
   };
 
   const openForgetPreview = async (opts: { query?: string; claimId?: string }) => {
+    const capturedExclusionCount = snapshot?.exclusionCount ?? null;
     const res = await send({
       action: "planForget",
       threadId: session.threadRef.threadId,
@@ -319,12 +357,13 @@ function AuthorizedMemoryPanel({
     if (res?.kind === "forgetPlan") {
       setForgetReceipt(null);
       setForgetPlan(res.plan);
+      setForgetPlanExclusionCount(capturedExclusionCount);
       setSelectedForgetIds(res.plan.targets.map((t) => t.targetId));
     }
   };
 
   const executeForget = async () => {
-    if (!forgetPlan || selectedForgetIds.length === 0) return;
+    if (!forgetPlan || !forgetPlanValid || selectedForgetIds.length === 0) return;
     const res = await send({
       action: "executeForget",
       threadId: session.threadRef.threadId,
@@ -333,6 +372,7 @@ function AuthorizedMemoryPanel({
     });
     if (res?.kind === "forgetReceipt") {
       setForgetPlan(null);
+      setForgetPlanExclusionCount(null);
       setForgetReceipt(res.receipt);
       setForgetQuery("");
       toastManager.add({ type: "success", title: copy.forgetReceiptTitle });
@@ -353,13 +393,7 @@ function AuthorizedMemoryPanel({
   };
 
   const handleConfirmRollback = async () => {
-    if (
-      !snapshot ||
-      !rollbackTarget ||
-      snapshot.contentTruncated === true ||
-      snapshot.contentReadOnly === true ||
-      snapshot.revision !== rollbackTarget.baseRevision
-    ) {
+    if (!rollbackTarget || !rollbackTargetValid) {
       return;
     }
     const res = await send({
@@ -367,6 +401,7 @@ function AuthorizedMemoryPanel({
       threadId: session.threadRef.threadId,
       versionId: rollbackTarget.versionId,
       baseRevision: rollbackTarget.baseRevision,
+      ...(session.museSupported ? { expectedVersionRevision: rollbackTarget.versionRevision } : {}),
     });
     if (res?.kind === "rollback") {
       if (res.conflict) {
@@ -999,7 +1034,9 @@ function AuthorizedMemoryPanel({
                                     onClick={() =>
                                       setRollbackTarget({
                                         versionId: ver.versionId,
+                                        versionRevision: ver.revision,
                                         baseRevision: snapshot.revision,
+                                        exclusionCount: snapshot.exclusionCount,
                                       })
                                     }
                                   >
@@ -1378,8 +1415,16 @@ function AuthorizedMemoryPanel({
       )}
 
       {/* Forget Plan Preview Dialog */}
-      {forgetPlan && (
-        <Dialog open onOpenChange={(open) => !busy && !open && setForgetPlan(null)}>
+      {forgetPlan && forgetPlanValid && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!busy && !open) {
+              setForgetPlan(null);
+              setForgetPlanExclusionCount(null);
+            }
+          }}
+        >
           <DialogPopup className="sm:max-w-xl">
             <DialogHeader>
               <DialogTitle>{copy.forgetPlanTitle}</DialogTitle>
@@ -1488,7 +1533,9 @@ function AuthorizedMemoryPanel({
                   onClick={() =>
                     setRollbackTarget({
                       versionId: versionPreview.versionId,
+                      versionRevision: versionPreview.revision,
                       baseRevision: snapshot.revision,
+                      exclusionCount: snapshot.exclusionCount,
                     })
                   }
                 >
@@ -1508,35 +1555,26 @@ function AuthorizedMemoryPanel({
               <DialogTitle>{copy.rollbackConfirmTitle}</DialogTitle>
               <DialogDescription>{copy.rollbackConfirmHint}</DialogDescription>
             </DialogHeader>
-            {snapshot &&
-              (snapshot.contentTruncated ||
-                snapshot.contentReadOnly ||
-                snapshot.revision !== rollbackTarget.baseRevision) && (
-                <DialogPanel>
-                  <div
-                    role="status"
-                    className="rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
-                  >
-                    {snapshot.contentTruncated
-                      ? pcopy.identityTruncatedReadOnly
-                      : snapshot.contentReadOnly
-                        ? pcopy.identityFilteredReadOnly
-                        : pcopy.identityConflictWarning}
-                  </div>
-                </DialogPanel>
-              )}
+            {snapshot && !rollbackTargetValid && (
+              <DialogPanel>
+                <div
+                  role="status"
+                  className="rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
+                >
+                  {snapshot.contentTruncated
+                    ? pcopy.identityTruncatedReadOnly
+                    : snapshot.contentReadOnly
+                      ? pcopy.identityFilteredReadOnly
+                      : pcopy.identityConflictWarning}
+                </div>
+              </DialogPanel>
+            )}
             <DialogFooter>
               <Button variant="outline" disabled={busy} onClick={() => setRollbackTarget(null)}>
                 {wcopy.cancel}
               </Button>
               <Button
-                disabled={
-                  busy ||
-                  !snapshot ||
-                  snapshot.contentTruncated === true ||
-                  snapshot.contentReadOnly === true ||
-                  snapshot.revision !== rollbackTarget.baseRevision
-                }
+                disabled={busy || !rollbackTargetValid}
                 onClick={() => void handleConfirmRollback()}
               >
                 {copy.rollbackAction}

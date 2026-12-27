@@ -345,6 +345,14 @@ export function fingerprintSourceHandle(rawHandle: string): string {
   return sha256Hex("pavra-memory-handle:" + rawHandle.trim());
 }
 
+/**
+ * Domain-separated fingerprint for 200-char legacy daily quote prefixes so forgetting a 201–240-char
+ * claim quote excludes legacy 200-char daily logs WITHOUT ever matching unselected MEMORY.md lines.
+ */
+export function fingerprintDailyQuotePrefix(quotePrefix: string): string {
+  return sha256Hex("pavra-daily-quote-prefix:" + normalizeMemoryMatchText(quotePrefix));
+}
+
 export interface ExclusionLookup {
   readonly contentHashes: ReadonlySet<string>;
   readonly legacyContentHashes?: ReadonlySet<string>;
@@ -414,7 +422,11 @@ export function filterExcludedMemoryLines(
       // Always check direct O(1) contentHashes on every raw/structural variant, while limiting
       // the 202-prefix legacy v2.16.0 expansion to semantic content bodies so large daily logs
       // never thrash the legacy cache with timestamp/comment wrapper variants.
-      const candidateSpecs: Array<{ readonly text: string; readonly allowLegacyScan: boolean }> =
+      const candidateSpecs: Array<{
+        readonly text: string;
+        readonly allowLegacyScan: boolean;
+        readonly isDailyQuote?: boolean;
+      }> =
         dailyCores.length > 0 || dailyQuotes.length > 0
           ? [
               { text: trimmed, allowLegacyScan: !isStructuredDailyOrComment },
@@ -423,7 +435,7 @@ export function filterExcludedMemoryLines(
               { text: reflectionBody, allowLegacyScan: strippedBullet === dailyBody },
               { text: dailyBody, allowLegacyScan: true },
               ...dailyCores.map((text) => ({ text, allowLegacyScan: true })),
-              ...dailyQuotes.map((text) => ({ text, allowLegacyScan: true })),
+              ...dailyQuotes.map((text) => ({ text, allowLegacyScan: true, isDailyQuote: true })),
             ]
           : [
               { text: trimmed, allowLegacyScan: !isStructuredDailyOrComment },
@@ -438,7 +450,7 @@ export function filterExcludedMemoryLines(
         if (!cand) continue;
         const legacyKey = normalizeMemoryMatchText(cand);
         const coreKey = normalizeMemoryBulletKey(cand);
-        const dedupeKey = `${legacyKey}\0${coreKey}\0${spec.allowLegacyScan ? "1" : "0"}`;
+        const dedupeKey = `${legacyKey}\0${coreKey}\0${spec.allowLegacyScan ? "1" : "0"}\0${spec.isDailyQuote ? "q" : ""}`;
         if (seenKeys.has(dedupeKey)) continue;
         seenKeys.add(dedupeKey);
         if (
@@ -446,7 +458,9 @@ export function filterExcludedMemoryLines(
             cand,
             exclusions.contentHashes,
             spec.allowLegacyScan ? exclusions.legacyContentHashes : EMPTY_STRING_SET,
-          )
+          ) ||
+          (spec.isDailyQuote === true &&
+            exclusions.contentHashes.has(fingerprintDailyQuotePrefix(cand)))
         ) {
           excluded = true;
           break;

@@ -496,10 +496,10 @@ function tokenSet(text: string): Set<string> {
     .replace(/\u2212/gu, "-")
     .replace(/(?<=^|[^a-z0-9.])-[$£€¥](?=\d)/gu, "-");
   const tokens = new Set<string>();
-  // Preserve signed and decimal numeric literals (e.g. `-23.75`, `3.5`, `2.16.0`) as atomic
-  // values across Latin, punctuation, and Han boundaries so `23.75` cannot match `-23.75`.
+  // Preserve signed and decimal numeric literals (e.g. `-23.75`, `3.5`, `2.16.0`) and Unicode
+  // Latin words with diacritics (e.g. `zürich`, `são`, `montréal`) as atomic tokens.
   for (const m of norm.matchAll(
-    /(?:(?<=^|[^a-z0-9.])-\d+(?:\.\d+)*)|\d+(?:\.\d+)+|[a-z0-9]{2,}|\d+/gu,
+    /(?:(?<=^|\p{Script=Han}|[^\p{L}\p{N}.])-\d+(?:\.\d+)*)|\d+(?:\.\d+)+|(?:(?!\p{Script=Han})[\p{L}\p{N}]){2,}|\d+/gu,
   )) {
     const tok = m[0];
     if (DREAM_GROUNDING_STOPWORDS.has(tok)) continue;
@@ -675,25 +675,25 @@ const EVIDENCE_CLAUSE_SPLIT_RE =
 const THIRD_PARTY_CLAUSE_SUBJECT_RE =
   /^\s*(?:(?:my|our)\s+(?:friend|partner|wife|husband|sister|brother|mom|mother|dad|father|colleague|coworker|boss|roommate|neighbor|son|daughter|uncle|aunt|cousin|team|manager)\b|(?:he|she|they)\b)/iu;
 const COMPARATIVE_PREF_RE =
-  /\b(?:prefer|prefers|preferred|choose|chooses|chose|favor|favors|favored|like|likes)\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,36}?)\s+(?:over|to|rather\s+than|instead\s+of|more\s+than)\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,36}?)(?=$|[.,;!?]|\s+(?:and|but|while|for|in|on|at|every|during|when)\b)/giu;
+  /\b(?:prefer|prefers|preferred|choose|chooses|chose|favor|favors|favored|like|likes)\s+([\p{L}\p{N}][\p{L}\p{N}\s'’/-]{0,36}?)\s+(?:over|to|rather\s+than|instead\s+of|more\s+than)\s+([\p{L}\p{N}][\p{L}\p{N}\s'’/-]{0,36}?)(?=$|[.,;!?]|\s+(?:and|but|while|for|in|on|at|every|during|when)\b)/giu;
 const SIMPLE_PREF_RE =
-  /\b(?:prefer|prefers|preferred|choose|chooses|chose|favor|favors|favored|like|likes)\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,36}?)(?=$|[.,;!?]|\s+(?:over|to|rather\s+than|instead\s+of|more\s+than|and|but|while|for|in|on|at|every|during|when)\b)/giu;
+  /\b(?:prefer|prefers|preferred|choose|chooses|chose|favor|favors|favored|like|likes)\s+([\p{L}\p{N}][\p{L}\p{N}\s'’/-]{0,36}?)(?=$|[.,;!?]|\s+(?:over|to|rather\s+than|instead\s+of|more\s+than|and|but|while|for|in|on|at|every|during|when)\b)/giu;
 const DIRECTION_TAIL_BOUNDARY =
   "(?:and|but|alone|together|nonstop|directly|straight|quickly|slowly|fast|back|home|out|away|here|there|solo|barefoot|uphill|downhill|indoors|outdoors|first|then|instead|too|also|either|only|still|even|well|hard|far|long|often|always|never|sometimes|usually|early|late|just|around|about|roughly|nearly|almost|shortly|right|yesterday|today|tomorrow|tonight|now|recently|earlier|later|again|already|once|twice|daily|weekly|monthly|ago|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|night|next|this|last|on|in|at|for|with|by|during|before|after|since|until|every|(?:\\d+|one|two|three|four|five|six|seven|eight|nine|ten|a|an|several|few|many|couple)\\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?))";
 const FROM_TO_DIRECTION_RE = new RegExp(
-  `\\bfrom\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s'’/-]{0,180}?)\\s+to\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s'’/-]{0,180}?)(?=$|[.,;!?]|\\s+${DIRECTION_TAIL_BOUNDARY}\\b)`,
+  `\\bfrom\\s+([\\p{L}\\p{N}][\\p{L}\\p{N}\\s'’/-]{0,180}?)\\s+to\\s+([\\p{L}\\p{N}][\\p{L}\\p{N}\\s'’/-]{0,180}?)(?=$|[.,;!?]|\\s+${DIRECTION_TAIL_BOUNDARY}\\b)`,
   "giu",
 );
 const TO_FROM_DIRECTION_RE = new RegExp(
-  `\\bto\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s'’/-]{0,180}?)\\s+from\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s'’/-]{0,180}?)(?=$|[.,;!?]|\\s+${DIRECTION_TAIL_BOUNDARY}\\b)`,
+  `\\bto\\s+([\\p{L}\\p{N}][\\p{L}\\p{N}\\s'’/-]{0,180}?)\\s+from\\s+([\\p{L}\\p{N}][\\p{L}\\p{N}\\s'’/-]{0,180}?)(?=$|[.,;!?]|\\s+${DIRECTION_TAIL_BOUNDARY}\\b)`,
   "giu",
 );
 const SIMPLE_TO_DEST_RE = new RegExp(
-  `\\bto\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s'’/-]{0,180}?)(?=$|[.,;!?]|\\s+(?:from|${DIRECTION_TAIL_BOUNDARY})\\b)`,
+  `\\bto\\s+([\\p{L}\\p{N}][\\p{L}\\p{N}\\s'’/-]{0,180}?)(?=$|[.,;!?]|\\s+(?:from|${DIRECTION_TAIL_BOUNDARY})\\b)`,
   "giu",
 );
 const SIMPLE_FROM_ORIGIN_RE = new RegExp(
-  `\\bfrom\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s'’/-]{0,180}?)(?=$|[.,;!?]|\\s+(?:to|${DIRECTION_TAIL_BOUNDARY})\\b)`,
+  `\\bfrom\\s+([\\p{L}\\p{N}][\\p{L}\\p{N}\\s'’/-]{0,180}?)(?=$|[.,;!?]|\\s+(?:to|${DIRECTION_TAIL_BOUNDARY})\\b)`,
   "giu",
 );
 
@@ -1755,7 +1755,7 @@ export async function commitDreamingPlan(input: {
         if (!isAssistantFileError(cause)) throw cause;
         liveDiskContent = null;
       }
-      const safeCurrentText =
+      const safeCurrentFull =
         liveDiskContent !== null
           ? filterExpiredClaimLines(
               filterExcludedMemoryLines(redactMemorySecrets(liveDiskContent).text, liveExclusions)
@@ -1765,10 +1765,13 @@ export async function commitDreamingPlan(input: {
               claimMetaEntries,
             ).content
           : "";
+      // Redaction replacements (e.g. `[REDACTED:credential]`) can expand a valid 15,999-char edit
+      // slightly past PAVRA_MEMORY_CHARS; cap conflict preview cleanly so serialization never throws.
+      const safeCurrentText = safeCurrentFull.slice(0, PAVRA_MEMORY_CHARS);
       const fallbackFingerprint = sha256Hex(
         JSON.stringify(["concurrent", input.snapshot.baseRevision, filteredMemory]),
       );
-      const isNoOpFallback = liveDiskContent !== null && filteredMemory === safeCurrentText;
+      const isNoOpFallback = liveDiskContent !== null && filteredMemory === safeCurrentFull;
       const alreadyHasFallback = mergedConflicts.some(
         (c) => c.sourceFingerprint === fallbackFingerprint,
       );
@@ -1796,6 +1799,8 @@ export async function commitDreamingPlan(input: {
       const conflictSummary: PavraDreamRunSummary = {
         ...summary,
         outcome: totalQueued > 0 ? "conflict_queued" : "no_signal",
+        claimsAdded: 0,
+        claimsSuperseded: 0,
         conflictsQueued: totalQueued,
         summary:
           totalQueued > 0

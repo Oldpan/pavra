@@ -137,6 +137,7 @@ function AuthorizedMobileMemorySection({
 
   const [forgetQuery, setForgetQuery] = useState("");
   const [forgetPlan, setForgetPlan] = useState<PavraMemoryForgetPlan | null>(null);
+  const [forgetPlanExclusionCount, setForgetPlanExclusionCount] = useState<number | null>(null);
   const [selectedForgetIds, setSelectedForgetIds] = useState<readonly string[]>([]);
   const [forgetReceipt, setForgetReceipt] = useState<PavraMemoryForgetReceipt | null>(null);
 
@@ -166,9 +167,15 @@ function AuthorizedMobileMemorySection({
   const [retrievalTest, setRetrievalTest] = useState<PavraRetrievalTestResult | null>(null);
 
   const snapshot: PavraMemorySnapshot | null =
-    progress._tag === "Success" && progress.value.threadId === session.threadRef.threadId
+    progress._tag === "Success" &&
+    progress.value !== null &&
+    progress.value.threadId === session.threadRef.threadId
       ? progress.value
       : null;
+  const forgetPlanValid =
+    forgetPlan !== null &&
+    snapshot !== null &&
+    (forgetPlanExclusionCount === null || snapshot.exclusionCount === forgetPlanExclusionCount);
   const liveSnapshotClaim =
     explainedClaim !== null &&
     snapshot !== null &&
@@ -207,6 +214,23 @@ function AuthorizedMobileMemorySection({
     snapshot.versions.some(
       (v) => v.versionId === versionPreview.versionId && v.revision === versionPreview.revision,
     );
+
+  // Permanently dismiss invalidated private overlays so they never spontaneously reopen after
+  // transport reconnect or a subsequent snapshot update.
+  if (explainedClaim !== null && liveExplainedClaim === null) {
+    setExplainedClaim(null);
+    setExplainedPredecessors([]);
+    setExplainedSourceRef(null);
+    setExplainedExclusionCount(null);
+  }
+  if (versionPreview !== null && !versionPreviewValid) {
+    setVersionPreview(null);
+    setVersionPreviewExclusionCount(null);
+  }
+  if (forgetPlan !== null && !forgetPlanValid) {
+    setForgetPlan(null);
+    setForgetPlanExclusionCount(null);
+  }
   const latestSnapshotRef = useRef<PavraMemorySnapshot | null>(snapshot);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keep latest snapshot in a ref so native confirmation callbacks validate live revision and read-only state.
   useEffect(() => {
@@ -396,6 +420,7 @@ function AuthorizedMobileMemorySection({
   };
 
   const openForgetPreview = async (opts: { query?: string; claimId?: string }) => {
+    const capturedExclusionCount = snapshot?.exclusionCount ?? null;
     const res = await send({
       action: "planForget",
       threadId: session.threadRef.threadId,
@@ -405,12 +430,13 @@ function AuthorizedMobileMemorySection({
     if (res?.kind === "forgetPlan") {
       setForgetReceipt(null);
       setForgetPlan(res.plan);
+      setForgetPlanExclusionCount(capturedExclusionCount);
       setSelectedForgetIds(res.plan.targets.map((t) => t.targetId));
     }
   };
 
   const executeForget = async () => {
-    if (!forgetPlan || selectedForgetIds.length === 0) return;
+    if (!forgetPlan || !forgetPlanValid || selectedForgetIds.length === 0) return;
     const res = await send({
       action: "executeForget",
       threadId: session.threadRef.threadId,
@@ -419,16 +445,18 @@ function AuthorizedMobileMemorySection({
     });
     if (res?.kind === "forgetReceipt") {
       setForgetPlan(null);
+      setForgetPlanExclusionCount(null);
       setForgetReceipt(res.receipt);
       setForgetQuery("");
     }
   };
 
-  const confirmRollback = (versionId: string) => {
+  const confirmRollback = (versionId: string, versionRevision: string) => {
     if (!snapshot || snapshot.contentTruncated === true || snapshot.contentReadOnly === true) {
       return;
     }
     const capturedBaseRevision = snapshot.revision;
+    const capturedExclusionCount = snapshot.exclusionCount;
     void Dialog.confirm({
       title: copy.rollbackConfirmTitle,
       message: copy.rollbackConfirmHint,
@@ -436,11 +464,16 @@ function AuthorizedMobileMemorySection({
       cancelText: wcopy.cancel,
       onConfirm: () => {
         const live = latestSnapshotRef.current;
+        const targetStillMatches =
+          live !== null &&
+          live.versions.some((v) => v.versionId === versionId && v.revision === versionRevision);
         if (
           !live ||
           live.contentTruncated === true ||
           live.contentReadOnly === true ||
-          live.revision !== capturedBaseRevision
+          live.revision !== capturedBaseRevision ||
+          live.exclusionCount !== capturedExclusionCount ||
+          !targetStillMatches
         ) {
           Dialog.alert(
             live?.contentTruncated === true
@@ -457,6 +490,7 @@ function AuthorizedMobileMemorySection({
           threadId: session.threadRef.threadId,
           versionId,
           baseRevision: capturedBaseRevision,
+          ...(session.museSupported ? { expectedVersionRevision: versionRevision } : {}),
         }).then((res) => {
           if (res?.kind !== "rollback") return;
           if (res.conflict) {
@@ -849,7 +883,7 @@ function AuthorizedMobileMemorySection({
                                     snapshot.contentReadOnly === true
                                   }
                                   label={copy.rollbackAction}
-                                  onPress={() => confirmRollback(ver.versionId)}
+                                  onPress={() => confirmRollback(ver.versionId, ver.revision)}
                                 />
                               ) : null}
                             </View>
@@ -1172,11 +1206,14 @@ function AuthorizedMobileMemorySection({
       ) : null}
 
       {/* Forget Plan Sheet */}
-      {forgetPlan ? (
+      {forgetPlan && forgetPlanValid ? (
         <Sheet
           title={copy.forgetPlanTitle}
           dismissDisabled={busy}
-          onClose={() => setForgetPlan(null)}
+          onClose={() => {
+            setForgetPlan(null);
+            setForgetPlanExclusionCount(null);
+          }}
         >
           <SheetScrollView className="px-4 pb-6">
             <View className="gap-3">
@@ -1267,7 +1304,7 @@ function AuthorizedMobileMemorySection({
                     busy || snapshot.contentTruncated === true || snapshot.contentReadOnly === true
                   }
                   label={copy.rollbackAction}
-                  onPress={() => confirmRollback(versionPreview.versionId)}
+                  onPress={() => confirmRollback(versionPreview.versionId, versionPreview.revision)}
                 />
               ) : null}
             </View>

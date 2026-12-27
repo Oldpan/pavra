@@ -184,8 +184,6 @@ export function buildFeedGuidanceBlock(input: {
     "shipping",
     "parcel",
     "package",
-    "live",
-    "lives",
     "reside",
     "resides",
     "address",
@@ -201,17 +199,23 @@ export function buildFeedGuidanceBlock(input: {
     "apartment",
     "suite",
     "terrace",
-    "court",
     "parkway",
     "pkwy",
-    "circle",
-    "plaza",
-    "alley",
-    "unit",
-    "building",
     "bldg",
     "postcode",
     "zipcode",
+  ]);
+  // Words like "live" ("Live music") or "building" ("Building a garden") are benign on their own,
+  // but indicate a residential address when paired with house/unit digits in legacy signals.
+  const LEGACY_ADDR_IF_DIGIT_TERMS = new Set([
+    "live",
+    "lives",
+    "building",
+    "unit",
+    "court",
+    "circle",
+    "plaza",
+    "alley",
   ]);
   const LEGACY_AMBIGUOUS_MEDICAL_OR_KIN_TERMS = new Set([
     "heart",
@@ -250,6 +254,50 @@ export function buildFeedGuidanceBlock(input: {
     "allergy",
     "allergies",
     "allergic",
+    "hives",
+    "eczema",
+    "dermatitis",
+    "psoriasis",
+    "arthritis",
+    "lupus",
+    "epilepsy",
+    "dementia",
+    "autism",
+    "adhd",
+    "ptsd",
+    "ocd",
+    "insomnia",
+    "anemia",
+    "gout",
+    "colitis",
+    "celiac",
+    "cirrhosis",
+    "pneumonia",
+    "bronchitis",
+    "gastritis",
+    "sinusitis",
+    "cataract",
+    "glaucoma",
+    "osteoporosis",
+    "scoliosis",
+    "neuropathy",
+    "vertigo",
+    "tinnitus",
+    "sciatica",
+    "anorexia",
+    "bulimia",
+    "depression",
+    "bipolar",
+    "anxiety",
+    "schizophrenia",
+    "fibromyalgia",
+    "endometriosis",
+    "hepatitis",
+    "tuberculosis",
+    "hiv",
+    "aids",
+    "shingles",
+    "herpes",
     "migraine",
     "migraines",
     "asthma",
@@ -290,17 +338,25 @@ export function buildFeedGuidanceBlock(input: {
     "sister",
     "brother",
     "partner",
+    "aunt",
+    "uncle",
+    "cousin",
+    "niece",
+    "nephew",
     "grandma",
     "grandpa",
+    "grandmother",
+    "grandfather",
     "child",
     "kid",
   ]);
   const LEGACY_ZH_AMBIGUOUS_RE =
-    /(?:寄给|寄到|送到|快递|发货|收货|住址|住在|家住|家在|地址|号楼|单元|门牌|偏头|头痛|移植|了肾|肾移|肺移|肝移|心移|心衰|肾衰|肝衰|住院|出院|急诊|看病|手术|吃药|服药|心梗|脑梗|中风|搭桥|支架|结石|溃疡|骨折|过敏|不耐受|癌)/u;
+    /(?:寄给|寄到|送到|快递|发货|收货|住址|住在|家住|家在|地址|号楼|单元|门牌|偏头|头痛|移植|了肾|肾移|肺移|肝移|心移|换肾|换肝|换肺|换心|肝硬化|肾病|肝病|肺病|胃病|心病|血病|脑病|皮肤病|有肾|有肝|有肺|有心|有癌|心衰|肾衰|肝衰|住院|出院|急诊|看病|手术|吃药|服药|心梗|脑梗|中风|搭桥|结石|溃疡|骨折|过敏|不耐受|癌|爸爸|妈妈|爷爷|奶奶)/u;
   for (const signal of input.briefing?.signals ?? []) {
     const joined = signal.terms.join(" ");
     const stitchedHan = reconstructOverlappingHan(signal.terms);
     const termSet = new Set(signal.terms.map((t) => t.trim().toLowerCase()).filter(Boolean));
+    const hasDigit = /\d/u.test(joined);
     const isCulinaryKidney =
       (termSet.has("bean") ||
         termSet.has("beans") ||
@@ -323,6 +379,7 @@ export function buildFeedGuidanceBlock(input: {
         Array.from(termSet).some(
           (t) =>
             LEGACY_AMBIGUOUS_DELIVERY_OR_ADDR_TERMS.has(t) ||
+            (hasDigit && LEGACY_ADDR_IF_DIGIT_TERMS.has(t)) ||
             (LEGACY_AMBIGUOUS_MEDICAL_OR_KIN_TERMS.has(t) && !(t === "kidney" && isCulinaryKidney)),
         ) ||
         (stitchedHan.length > 0 && LEGACY_ZH_AMBIGUOUS_RE.test(stitchedHan)));

@@ -251,9 +251,13 @@ export function mergeWorkspaceForgetRollback(
   const detachedParentById = new Map(
     rollback.detachedChildParents.map((entry) => [entry.id, entry] as const),
   );
+  const liveGoalsWithChildren = new Set<string>();
+  for (const g of liveWs.goals) {
+    if (g.parentId) liveGoalsWithChildren.add(g.parentId);
+  }
   const reattachedLiveGoals = liveWs.goals.map((g) => {
     const detached = detachedParentById.get(g.id);
-    if (!detached || g.parentId) return g;
+    if (!detached || g.parentId || liveGoalsWithChildren.has(g.id)) return g;
     const parent = restoredGoalById.get(detached.parentId);
     if (
       !parent ||
@@ -265,7 +269,22 @@ export function mergeWorkspaceForgetRollback(
     }
     return { ...g, parentId: detached.parentId, updatedAt: detached.updatedAt };
   });
-  const restoredGoals = [...newlyRestoredGoals, ...reattachedLiveGoals];
+  const combinedGoals = [...newlyRestoredGoals, ...reattachedLiveGoals];
+  const combinedById = new Map(combinedGoals.map((g) => [g.id, g] as const));
+  const restoredGoals = combinedGoals.map((g) => {
+    if (!g.parentId) return g;
+    const parent = combinedById.get(g.parentId);
+    if (
+      !parent ||
+      parent.parentId ||
+      parent.spaceId !== g.spaceId ||
+      (parent.completed && !g.completed)
+    ) {
+      const { parentId: _detached, ...rest } = g;
+      return rest;
+    }
+    return g;
+  });
   const finalGoalById = new Map(restoredGoals.map((g) => [g.id, g] as const));
 
   const existingResKeys = new Set((liveWs.results ?? []).map((r) => `${r.threadId}:${r.id}`));

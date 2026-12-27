@@ -156,7 +156,7 @@ export function pavraMemoryCopy(resolve: M = mSource) {
       msg("This proposed memory matches a forgotten item and cannot be accepted."),
     ),
     memoryConflictChangedError: resolve(
-      msg("MEMORY.md changed while resolving this conflict. Reload and try again."),
+      msg("MEMORY.md has newer edits. Keep current memory or dismiss this outdated proposal."),
     ),
   };
 }

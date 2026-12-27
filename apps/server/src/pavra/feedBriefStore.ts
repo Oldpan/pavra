@@ -139,7 +139,7 @@ export function buildFeedGuidanceBlock(input: {
   for (const signal of input.briefing?.signals ?? []) {
     for (const term of signal.terms) {
       const clean = term.trim();
-      if (!clean) continue;
+      if (!clean || isSensitivePersonalClause(clean)) continue;
       if (signal.kind === "irrelevant") avoidTerms.add(clean);
       else if (signal.kind === "repetitive") repetitiveTerms.add(clean);
     }

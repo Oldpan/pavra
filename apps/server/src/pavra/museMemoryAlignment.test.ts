@@ -25,7 +25,12 @@ import {
 import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
 import { chatPinStore } from "./chatPinStore.ts";
 import { feedTasteFile, projectMuseFeedAndIdeas } from "./feedTasteStore.ts";
-import { goalMetaStore, goalSnapshotFingerprint, workspaceSnapshotHash } from "./goalMetaStore.ts";
+import {
+  goalEventsHash,
+  goalMetaStore,
+  goalSnapshotFingerprint,
+  workspaceSnapshotHash,
+} from "./goalMetaStore.ts";
 import {
   appendDigests,
   digestBatch,
@@ -5324,17 +5329,183 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
               .content,
           ).toBe("- Keep");
 
-          // R10/R11 regressions:
-          // 1) Editorial privacy blocks medications & unpunctuated Chinese third-party addresses
+          // R10/R11/R12 regressions:
+          // 1) Editorial privacy blocks medications & Chinese building/third-party addresses
+          // while allowing benign preferences ("I use Ubuntu daily", "周末买2袋咖啡豆")
           expect(sanitizeSavedExcerptForEditorial("I take paracetamol every night")).toBeNull();
+          expect(sanitizeSavedExcerptForEditorial("I take losartan")).toBeNull();
+          expect(sanitizeSavedExcerptForEditorial("I take clopidogrel")).toBeNull();
           expect(sanitizeSavedExcerptForEditorial("Refill my sleeping pills")).toBeNull();
           expect(sanitizeSavedExcerptForEditorial("帮我记一下李明住在朝阳区")).toBeNull();
           expect(sanitizeSavedExcerptForEditorial("李明的地址是北京市朝阳区建国路88号")).toBeNull();
           expect(sanitizeSavedExcerptForEditorial("王阿姨家在杭州西湖区文三路20号")).toBeNull();
+          expect(sanitizeSavedExcerptForEditorial("请寄给王明万科城5号楼301室")).toBeNull();
           expect(sanitizeSavedExcerptForEditorial("I take notes every day")).toBe(
             "I take notes every day",
           );
+          expect(sanitizeSavedExcerptForEditorial("I use Ubuntu daily")).toBe("I use Ubuntu daily");
+          expect(sanitizeSavedExcerptForEditorial("I use Vim every day")).toBe(
+            "I use Vim every day",
+          );
+          expect(sanitizeSavedExcerptForEditorial("周末买2袋咖啡豆")).toBe("周末买2袋咖啡豆");
           expect(sanitizeSavedExcerptForEditorial("北京周末咖啡探店")).toBe("北京周末咖啡探店");
+
+          // 1b) Dreaming numeric substring rejection & verb-agnostic direction
+          const dreamEdgeSnap = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir,
+              binding: launched,
+              mainThreadId: launched.threadId,
+              exchanges: [
+                {
+                  request: {
+                    threadId: launched.threadId,
+                    messageId: "m-walk-u",
+                    text: "I walked from Paris to Berlin on my summer trip.",
+                    updatedAt: "2026-12-27T07:45:00.000Z",
+                  },
+                  answer: {
+                    threadId: launched.threadId,
+                    messageId: "m-walk-a",
+                    text: "Sounds amazing!",
+                    updatedAt: "2026-12-27T07:45:05.000Z",
+                  },
+                },
+                {
+                  request: {
+                    threadId: launched.threadId,
+                    messageId: "m-num-u",
+                    text: "The invoice total was 23.75 dollars and shipping was 10.25 dollars.",
+                    updatedAt: "2026-12-27T07:46:00.000Z",
+                  },
+                  answer: {
+                    threadId: launched.threadId,
+                    messageId: "m-num-a",
+                    text: "Got it.",
+                    updatedAt: "2026-12-27T07:46:05.000Z",
+                  },
+                },
+              ],
+              nowIso,
+            }),
+          );
+          expect(dreamEdgeSnap).not.toBeNull();
+          expect(
+            parseDreamCandidates(dreamEdgeSnap!, [
+              {
+                index: 0,
+                note: "I walked to Paris",
+                headline: "fact|high|0.9|user",
+                update: "I walked to Paris",
+                idea: "",
+                reason: "walked from Paris to Berlin",
+              },
+            ])[0]?.requiresHumanReview,
+          ).toBe(true);
+          expect(
+            parseDreamCandidates(dreamEdgeSnap!, [
+              {
+                index: 1,
+                note: "The invoice total was 3.75 dollars",
+                headline: "fact|high|0.9|user",
+                update: "The invoice total was 3.75 dollars",
+                idea: "",
+                reason: "23.75 dollars",
+              },
+            ])[0]?.requiresHumanReview,
+          ).toBe(true);
+          expect(
+            parseDreamCandidates(dreamEdgeSnap!, [
+              {
+                index: 1,
+                note: "Shipping was 10.2 dollars",
+                headline: "fact|high|0.9|user",
+                update: "Shipping was 10.2 dollars",
+                idea: "",
+                reason: "10.25 dollars",
+              },
+            ])[0]?.requiresHumanReview,
+          ).toBe(true);
+
+          // 1c) v2.16.0 Forget exclusions for `•` and `3)` lines stay blocked after upgrade
+          const legacyBulletExcl = buildExclusionLookup({
+            version: 1,
+            bindingId: launched.id,
+            exclusions: [
+              {
+                id: NodeCrypto.randomUUID(),
+                scopeKey: `binding:${launched.id}`,
+                contentHash: fingerprintMemoryContent("• Example to forget"),
+                createdAt: nowIso,
+              },
+              {
+                id: NodeCrypto.randomUUID(),
+                scopeKey: `binding:${launched.id}`,
+                contentHash: fingerprintMemoryContent("3) Example to forget"),
+                createdAt: nowIso,
+              },
+            ],
+          });
+          expect(
+            filterExcludedMemoryLines(
+              "• Example to forget\n3) Example to forget\n- Keep",
+              legacyBulletExcl,
+            ).content,
+          ).toBe("- Keep");
+
+          // 1d) Aborted Forget rollback does NOT create invalid 3-level goal tree when B gained child C
+          const gA = NodeCrypto.randomUUID();
+          const gB = NodeCrypto.randomUUID();
+          const gC = NodeCrypto.randomUUID();
+          const mergedNo3Level = mergeWorkspaceForgetRollback(
+            {
+              ...wsLive,
+              goals: [
+                {
+                  id: gB,
+                  title: "Child B now top-level",
+                  detail: "",
+                  spaceId: null,
+                  completed: false,
+                  source: null,
+                  updatedAt: nowIso,
+                },
+                {
+                  id: gC,
+                  title: "Grandchild C under B",
+                  detail: "",
+                  spaceId: null,
+                  completed: false,
+                  source: null,
+                  parentId: gB,
+                  updatedAt: nowIso,
+                },
+              ],
+            },
+            {
+              removedSaved: [],
+              removedGoals: [
+                {
+                  id: gA,
+                  title: "Restored parent A",
+                  detail: "",
+                  spaceId: null,
+                  completed: false,
+                  source: null,
+                  updatedAt: nowIso,
+                },
+              ],
+              detachedChildParents: [{ id: gB, parentId: gA, updatedAt: nowIso }],
+              removedResults: [],
+              unlinkedResultGoals: [],
+              removedTrackingWatches: [],
+              removedTrackingChecks: [],
+              removedGoalMeta: [],
+              removedRoutineLinks: [],
+              removedProposalLinks: [],
+            },
+          );
+          expect(mergedNo3Level.goals.find((g) => g.id === gB)?.parentId).toBeUndefined();
 
           // 2) Equal-clock v2.16.0 planGoal write (adds followUp at identical timestamp) NEVER
           // falsely promotes an uncommitted setGoalMeta({ status: "paused" }) patch!
@@ -5467,6 +5638,245 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           const claimsAfter201 = yield* Effect.promise(() => store.readClaims(launched.id));
           expect(claimsAfter201.claims.length).toBe(200);
           expect(claimsAfter201.claims[0]?.memoryLine).toBe(longBullet);
+
+          // 4) Multi-write v2.16.0 reminder add+cancel at rev 124 NEVER falsely promotes rev 123 pause!
+          yield* Effect.promise(() => wsStore.write(launched, { ...wsEqBase, revision: 122 }));
+          const wsEq123 = { ...wsEqExpectedMeta, revision: 123 };
+          yield* Effect.promise(() =>
+            gMeta.stagePending(
+              launched.id,
+              123,
+              "upsert",
+              gEqId,
+              { status: "paused", lastEventAt: nowIso },
+              122,
+              {
+                previousGoalUpdatedAt: "2026-12-27T07:00:00.000Z",
+                expectedGoalUpdatedAt: nowIso,
+                expectedGoalCompleted: false,
+                expectedGoalFingerprint: goalSnapshotFingerprint(wsEq123.goals[0]!),
+                expectedWorkspaceHash: workspaceSnapshotHash(wsEq123),
+                expectedGoalEventsHash: goalEventsHash(wsEq123, gEqId),
+              },
+            ),
+          );
+          yield* Effect.promise(() =>
+            wsStore.write(launched, {
+              ...wsEq123,
+              revision: 124,
+              planning: {
+                pending: [],
+                receipts: [],
+                links: [],
+                events: [
+                  {
+                    revision: 124,
+                    goalId: gEqId,
+                    action: "setReminder" as const,
+                    at: nowIso,
+                    threadId: launched.threadId,
+                  },
+                ],
+              },
+            }),
+          );
+          const eqRead124 = yield* Effect.promise(() => gMeta.read(launched.id, 124));
+          expect(eqRead124.entries.some((e) => e.goalId === gEqId)).toBe(false);
+
+          // 5) Real divergent-disk crash recovery restores all 200 claims before manifest commit
+          // while preserving committed acceptance + full 240-char memoryLine after manifest commit!
+          const long240Bullet = "- " + "b".repeat(233) + " at 8pm";
+          const divAddId = NodeCrypto.randomUUID();
+          const divPrevId = NodeCrypto.randomUUID();
+          const divTwoHundred = Array.from({ length: 200 }, (_, i) => ({
+            claimId: i === 0 ? divPrevId : NodeCrypto.randomUUID(),
+            kind: "fact" as const,
+            salience: "high" as const,
+            confidence: 0.9 as const,
+            speaker: "user" as const,
+            text: `Div claim ${i}`,
+            evidenceHandles: [{ sourceKind: "memory" as const, observedAt: nowIso }],
+            status: "active" as const,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          }));
+          yield* Effect.promise(() =>
+            store.writeClaims({ version: 1, bindingId: launched.id, claims: divTwoHundred }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(homeDir, "MEMORY.md"), "- Start\n", { mode: 0o600 }),
+          );
+          const diskDiv0 = yield* Effect.promise(() => store.readDiskMemory(launched));
+          const conflictIdDiv = NodeCrypto.randomUUID();
+          const mDiv = yield* Effect.promise(() => store.readManifestRaw(launched.id));
+          yield* Effect.promise(() =>
+            store.writeManifest({
+              ...mDiv!,
+              pendingConflicts: [
+                {
+                  conflictId: conflictIdDiv,
+                  reason: "contradiction",
+                  createdAt: nowIso,
+                  baseRevision: diskDiv0.revision,
+                  currentText: "- Div claim 0",
+                  candidateText: "b".repeat(233) + " at 8pm",
+                  summary: "Divergent test",
+                  observedAt: nowIso,
+                  evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                  sourceFingerprint: NodeCrypto.createHash("sha256").update("div-1").digest("hex"),
+                  existingClaimId: divPrevId,
+                },
+              ],
+            }),
+          );
+          const divAllClaims = [
+            {
+              claimId: divAddId,
+              kind: "preference" as const,
+              salience: "high" as const,
+              confidence: 0.9 as const,
+              speaker: "user" as const,
+              text: "b".repeat(233) + " at 8pm",
+              memoryLine: long240Bullet,
+              evidenceHandles: [{ sourceKind: "memory" as const, observedAt: nowIso }],
+              status: "active" as const,
+              supersedesClaimId: divPrevId,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            },
+            ...divTwoHundred.map((c) =>
+              c.claimId === divPrevId ? { ...c, status: "superseded" as const } : c,
+            ),
+          ];
+          const crashedPre = yield* Effect.promise(() =>
+            store
+              .commitDreamingTransaction({
+                binding: launched,
+                expectedBaseRevision: diskDiv0.revision,
+                requireBaseRevisionMatch: true,
+                nowIso,
+                memoryUpdate: {
+                  content: `- Start\n${long240Bullet}`,
+                  summary: "Divergent crash test",
+                  nowIso,
+                  actor: "user",
+                  operator: "owner",
+                },
+                claimsStore: {
+                  version: 1,
+                  bindingId: launched.id,
+                  claims: divAllClaims.slice(0, 200),
+                },
+                conflictClaimRollback: {
+                  resolvedConflictId: conflictIdDiv,
+                  addedClaimId: divAddId,
+                  supersededClaimId: divPrevId,
+                  rolledOffClaims: divAllClaims.slice(200, 204),
+                },
+                buildNextManifest: (m) => ({
+                  ...m,
+                  pendingConflicts: m.pendingConflicts.filter(
+                    (c) => c.conflictId !== conflictIdDiv,
+                  ),
+                }),
+                simulateCrashAfterStage: async () => {
+                  await store.writeClaims({
+                    version: 1,
+                    bindingId: launched.id,
+                    claims: divAllClaims.slice(0, 200),
+                  });
+                  await NodeFSP.writeFile(
+                    NodePath.join(homeDir, "MEMORY.md"),
+                    "- External edit after crash\n",
+                    { mode: 0o600 },
+                  );
+                  throw new Error("SIMULATED_HARD_CRASH");
+                },
+              })
+              .then(
+                () => false,
+                () => true,
+              ),
+          );
+          expect(crashedPre).toBe(true);
+          yield* Effect.promise(() => store.recoverPendingOnly(launched));
+          const recPre = yield* Effect.promise(() => store.readClaims(launched.id));
+          expect(recPre.claims.length).toBe(200);
+          expect(recPre.claims.some((c) => c.claimId === divAddId)).toBe(false);
+          expect(recPre.claims.find((c) => c.claimId === divPrevId)?.status).toBe("active");
+          expect(recPre.claims.some((c) => c.claimId === divTwoHundred[199]!.claimId)).toBe(true);
+
+          const diskDiv1 = yield* Effect.promise(() => store.readDiskMemory(launched));
+          const txDivCommit = yield* Effect.promise(() =>
+            store.commitDreamingTransaction({
+              binding: launched,
+              expectedBaseRevision: diskDiv1.revision,
+              requireBaseRevisionMatch: true,
+              nowIso,
+              memoryUpdate: {
+                content: `${diskDiv1.content}\n${long240Bullet}`,
+                summary: "Accept 240-char after recovery",
+                nowIso,
+                actor: "user",
+                operator: "owner",
+              },
+              claimsStore: {
+                version: 1,
+                bindingId: launched.id,
+                claims: divAllClaims.slice(0, 200),
+              },
+              conflictClaimRollback: {
+                resolvedConflictId: conflictIdDiv,
+                addedClaimId: divAddId,
+                supersededClaimId: divPrevId,
+                rolledOffClaims: divAllClaims.slice(200, 204),
+              },
+              buildNextManifest: (m) => ({
+                ...m,
+                pendingConflicts: m.pendingConflicts.filter((c) => c.conflictId !== conflictIdDiv),
+              }),
+            }),
+          );
+          expect(txDivCommit.conflict).toBe(false);
+          const committedM = yield* Effect.promise(() => store.readManifestRaw(launched.id));
+          const pendingTxPath = NodePath.join(
+            stateDir,
+            "pavra",
+            "memory-state",
+            launched.id,
+            "pending-tx.json",
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              pendingTxPath,
+              JSON.stringify({
+                version: 1,
+                txId: NodeCrypto.randomUUID(),
+                bindingId: launched.id,
+                expectedBaseRevision: diskDiv1.revision,
+                versionId: committedM!.activeVersionId,
+                conflictClaimRollback: {
+                  resolvedConflictId: conflictIdDiv,
+                  addedClaimId: divAddId,
+                  supersededClaimId: divPrevId,
+                  rolledOffClaims: divAllClaims.slice(200, 204),
+                },
+                manifest: committedM!,
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(homeDir, "MEMORY.md"),
+              "- External edit after manifest commit\n",
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() => store.recoverPendingOnly(launched));
+          const recPost = yield* Effect.promise(() => store.readClaims(launched.id));
+          expect(recPost.claims.some((c) => c.claimId === divAddId)).toBe(true);
+          expect(recPost.claims.find((c) => c.claimId === divPrevId)?.status).toBe("superseded");
           void nowMs;
         }),
       ).pipe(Effect.provide(NodeServices.layer)),

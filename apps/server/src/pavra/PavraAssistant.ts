@@ -102,7 +102,12 @@ import { chatPinStore, isDeletedSideChat } from "./chatPinStore.ts";
 import { buildChatSeenMap, chatSeenStore, computeSideChatUnread } from "./chatSeenStore.ts";
 import { feedBriefFile } from "./feedBriefStore.ts";
 import { feedTasteFile } from "./feedTasteStore.ts";
-import { goalMetaStore, goalSnapshotFingerprint, workspaceSnapshotHash } from "./goalMetaStore.ts";
+import {
+  goalEventsHash,
+  goalMetaStore,
+  goalSnapshotFingerprint,
+  workspaceSnapshotHash,
+} from "./goalMetaStore.ts";
 import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
 import { readStandingIdentityFile } from "./memoryStandingFiles.ts";
 import {
@@ -1517,6 +1522,7 @@ export const make = Effect.gen(function* () {
                   previousGoalUpdatedAt: target.updatedAt,
                   expectedGoalUpdatedAt: goalUpdatedAt,
                   expectedWorkspaceHash: workspaceSnapshotHash(nextWorkspace),
+                  expectedGoalEventsHash: goalEventsHash(nextWorkspace, change.id),
                   ...(nextTargetGoal
                     ? {
                         expectedGoalCompleted: nextTargetGoal.completed,
@@ -1855,6 +1861,7 @@ export const make = Effect.gen(function* () {
                     ? { expectedGoalFingerprint: goalMetaPatch.expectedGoalFingerprint }
                     : {}),
                   expectedWorkspaceHash: workspaceSnapshotHash(outcome.next),
+                  expectedGoalEventsHash: goalEventsHash(outcome.next, goalMetaPatch.goalId),
                   ...(goalMetaPatch.expectCreated ? { expectCreated: true } : {}),
                 },
               ),
@@ -1976,11 +1983,10 @@ export const make = Effect.gen(function* () {
             ? home.saveMemory(binding, input.revision, input.content)
             : home.readMemory(binding);
         }
-        // Recover any staged pending Dreaming transaction FIRST so reads and saves both observe
-        // committed claims & claim-meta before filtering Forget exclusions + expired claims.
-        // Guard lossy/oversized previews uniformly on save AND filter conflict responses!
+        // Recover staged pending transactions WITHOUT destructively rewriting externally edited
+        // MEMORY.md before optimistic revision validation!
         const memStore = memoryVersionStore(config.stateDir);
-        await memStore.recover(binding, nowIso);
+        await memStore.recoverPendingOnly(binding);
         const [exclusionsStore, claimsStore, claimMetaEntries] = await Promise.all([
           memStore.readExclusions(binding.id),
           memStore.readClaims(binding.id),

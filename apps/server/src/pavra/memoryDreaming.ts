@@ -642,7 +642,7 @@ const FROM_TO_DIRECTION_RE =
 const TO_FROM_DIRECTION_RE =
   /\bto\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)\s+from\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
 const SIMPLE_TO_DEST_RE =
-  /\b(?:went|go|goes|going|came|come|coming|return(?:ed|ing|s)?|moved|moving|relocat(?:ed|ing|es)|head(?:ed|ing|s)?|travel(?:ed|led|ing|ling|s)?|flew|fly(?:ing)?|commut(?:e|es|ed|ing)|driv(?:e|es|ing)|drove|switch(?:ed|ing|es)?|transfer(?:red|ring|s)?|shift(?:ed|ing|s)?)\s+to\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:from|and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
+  /\bto\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:from|and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
 
 function filterSourceClausesForActor(sourceText: string, claimText: string): string {
   const claimMentionsThirdParty =
@@ -844,8 +844,8 @@ function overlapsSource(
       if (sourceTokens.has(token)) continue;
       const stem = stemEnglishToken(token);
       if (sourceStems.has(stem)) continue;
-      if (token.length >= 4 && normSource.includes(token)) continue;
-      if (stem.length >= 4 && normSource.includes(stem)) continue;
+      if (token.length >= 4 && !/\d/u.test(token) && normSource.includes(token)) continue;
+      if (stem.length >= 4 && !/\d/u.test(stem) && normSource.includes(stem)) continue;
       return false;
     }
   }

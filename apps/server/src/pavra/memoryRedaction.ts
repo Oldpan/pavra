@@ -198,6 +198,15 @@ export function isSensitiveBehaviorOrAuthorityEdit(text: string): boolean {
 export function normalizeMemoryMatchText(text: string): string {
   return text
     .normalize("NFKC")
+    .replace(/^\s*(?:[-*+]\s+|\d+\.\s+|#{1,6}\s+)/u, "")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .toLowerCase();
+}
+
+export function normalizeMemoryBulletKey(text: string): string {
+  return text
+    .normalize("NFKC")
     .replace(/^\s*(?:[-*+•]\s+|\d+[.)]\s+|#{1,6}\s+)/u, "")
     .replace(/\s+/gu, " ")
     .trim()
@@ -211,6 +220,16 @@ export function sha256Hex(value: string): string {
 /** Opaque SHA-256 fingerprint of normalized memory text; never stores forgotten plaintext. */
 export function fingerprintMemoryContent(text: string): string {
   return sha256Hex("pavra-memory-content:" + normalizeMemoryMatchText(text));
+}
+
+/**
+ * Returns both the v2.16.0-compatible content fingerprint and the extended bullet-core
+ * fingerprint so persisted exclusions match across upgrades and Markdown list variants.
+ */
+export function fingerprintMemoryContentCandidates(text: string): readonly string[] {
+  const legacy = fingerprintMemoryContent(text);
+  const bulletCore = sha256Hex("pavra-memory-content:" + normalizeMemoryBulletKey(text));
+  return bulletCore === legacy ? [legacy] : [legacy, bulletCore];
 }
 
 export function stableSavedExcerptRef(
@@ -298,7 +317,10 @@ export function filterExcludedMemoryLines(
         dailyBody,
         ...dailyCores,
       ]) {
-        if (cand.length > 0 && exclusions.contentHashes.has(fingerprintMemoryContent(cand))) {
+        if (
+          cand.length > 0 &&
+          fingerprintMemoryContentCandidates(cand).some((h) => exclusions.contentHashes.has(h))
+        ) {
           excluded = true;
           break;
         }

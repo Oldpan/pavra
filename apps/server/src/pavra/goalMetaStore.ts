@@ -52,6 +52,7 @@ const PendingGoalMetaPatchSchema = Schema.Struct({
   expectedGoalCompleted: Schema.optionalKey(Schema.Boolean),
   expectedGoalFingerprint: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
   expectedWorkspaceHash: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
+  expectedGoalEventsHash: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
   expectCreated: Schema.optionalKey(Schema.Boolean),
 });
 
@@ -71,6 +72,20 @@ function canonicalJson(value: unknown): string {
 
 export function workspaceSnapshotHash(workspace: unknown): string {
   return NodeCrypto.createHash("sha256").update(canonicalJson(workspace), "utf8").digest("hex");
+}
+
+export function goalEventsHash(
+  workspace: {
+    readonly planning?: {
+      readonly events?: ReadonlyArray<{ readonly goalId?: unknown }>;
+    };
+  },
+  goalId: string,
+): string {
+  const events = Array.isArray(workspace.planning?.events)
+    ? workspace.planning.events.filter((e) => e?.goalId === goalId)
+    : [];
+  return NodeCrypto.createHash("sha256").update(canonicalJson(events), "utf8").digest("hex");
 }
 
 export function goalSnapshotFingerprint(goal: {
@@ -205,6 +220,7 @@ export function goalMetaStore(stateDir: string) {
     readonly available: boolean;
     readonly exists: boolean;
     readonly workspaceHash?: string;
+    readonly goalEventsHash?: string;
     readonly updatedAt?: string;
     readonly completed?: boolean;
     readonly fingerprint?: string;
@@ -226,6 +242,9 @@ export function goalMetaStore(stateDir: string) {
           readonly suggested?: unknown;
           readonly updatedAt?: unknown;
         }>;
+        readonly planning?: {
+          readonly events?: ReadonlyArray<{ readonly goalId?: unknown }>;
+        };
       };
       if (!Array.isArray(parsed.goals)) {
         return { available: false, exists: false };
@@ -235,6 +254,7 @@ export function goalMetaStore(stateDir: string) {
         available: true,
         exists: match !== undefined,
         workspaceHash: workspaceSnapshotHash(parsed),
+        goalEventsHash: goalEventsHash(parsed, goalId),
         ...(typeof match?.updatedAt === "string" ? { updatedAt: match.updatedAt } : {}),
         ...(typeof match?.completed === "boolean" ? { completed: match.completed } : {}),
         ...(match ? { fingerprint: goalSnapshotFingerprint(match) } : {}),
@@ -279,6 +299,9 @@ export function goalMetaStore(stateDir: string) {
             return readRaw(bindingId);
           }
           let committed = false;
+          const goalEventsMatch =
+            pending.expectedGoalEventsHash === undefined ||
+            liveGoal.goalEventsHash === pending.expectedGoalEventsHash;
           if (
             pending.expectedWorkspaceHash !== undefined &&
             workspaceRevision === pending.expectedWorkspaceRevision
@@ -286,7 +309,7 @@ export function goalMetaStore(stateDir: string) {
             committed = liveGoal.workspaceHash === pending.expectedWorkspaceHash;
           } else if (pending.action === "remove") {
             committed = !liveGoal.exists;
-          } else if (liveGoal.exists) {
+          } else if (liveGoal.exists && goalEventsMatch) {
             if (pending.expectedGoalFingerprint !== undefined) {
               committed = liveGoal.fingerprint === pending.expectedGoalFingerprint;
             } else if (pending.expectedGoalUpdatedAt !== undefined) {
@@ -352,6 +375,7 @@ export function goalMetaStore(stateDir: string) {
         readonly expectedGoalCompleted?: boolean;
         readonly expectedGoalFingerprint?: string;
         readonly expectedWorkspaceHash?: string;
+        readonly expectedGoalEventsHash?: string;
         readonly expectCreated?: boolean;
       },
     ): Promise<void> {
@@ -408,6 +432,9 @@ export function goalMetaStore(stateDir: string) {
           : {}),
         ...(options?.expectedWorkspaceHash !== undefined
           ? { expectedWorkspaceHash: options.expectedWorkspaceHash }
+          : {}),
+        ...(options?.expectedGoalEventsHash !== undefined
+          ? { expectedGoalEventsHash: options.expectedGoalEventsHash }
           : {}),
         ...(expectCreated ? { expectCreated: true } : {}),
       });

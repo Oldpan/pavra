@@ -54,7 +54,7 @@ import {
   filterExcludedMemoryLines,
   fingerprintMemoryContent,
   fingerprintSourceHandle,
-  normalizeMemoryMatchText,
+  normalizeMemoryBulletKey,
   redactMemorySecrets,
   sha256Hex,
 } from "./memoryRedaction.ts";
@@ -1381,7 +1381,9 @@ export const make = Effect.gen(function* () {
             return { kind: "state" as const, snapshot: yield* buildSnapshot(input.threadId) };
           }
           case "saveMemory": {
-            yield* files(() => store.recover(binding, nowIso));
+            // Recover pending staged transactions WITHOUT destructively rewriting externally
+            // edited MEMORY.md before optimistic revision validation!
+            yield* files(() => store.recoverPendingOnly(binding));
             const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
               Promise.all([
                 store.readExclusions(binding.id),
@@ -1401,19 +1403,16 @@ export const make = Effect.gen(function* () {
                 nowMs,
               }),
             );
-            if (input.baseRevision !== currentDetail.revision) {
+            if (
+              input.baseRevision !== currentDetail.revision ||
+              currentDetail.truncated === true ||
+              currentDetail.readOnly === true
+            ) {
               return {
                 kind: "save" as const,
                 conflict: true,
                 snapshot: yield* buildSnapshot(input.threadId),
               };
-            }
-            if (currentDetail.truncated === true || currentDetail.readOnly === true) {
-              return yield* failed(
-                currentDetail.truncated === true
-                  ? "MEMORY.md exceeds the safe in-place edit limit and is read-only."
-                  : "MEMORY.md contains hidden or filtered content and is read-only.",
-              );
             }
             const outcome = yield* files(async () => {
               try {
@@ -1490,10 +1489,12 @@ export const make = Effect.gen(function* () {
                   "This proposed memory matches a forgotten item and cannot be accepted.",
                 );
               }
-              if (
-                target.reason === "concurrent_edit" &&
-                target.candidateMemoryContent !== undefined
-              ) {
+              if (target.reason === "concurrent_edit") {
+                if (target.candidateMemoryContent === undefined) {
+                  return yield* failed(
+                    "MEMORY.md changed while resolving this conflict. Keep current memory or dismiss this outdated proposal.",
+                  );
+                }
                 if (
                   filterExcludedMemoryLines(target.candidateMemoryContent, liveExclusions)
                     .removedCount > 0
@@ -1504,24 +1505,34 @@ export const make = Effect.gen(function* () {
                 }
                 const reviewedRevision = sha256Hex(target.currentText);
                 const concurrentOutcome = yield* files(() =>
-                  store.commitMemoryWrite({
+                  store.commitDreamingTransaction({
                     binding,
-                    baseRevision: reviewedRevision,
-                    content: target.candidateMemoryContent!,
-                    actor: "user",
-                    operator: "owner",
-                    summary: "Accepted Dreaming proposal after conflict review",
+                    expectedBaseRevision: reviewedRevision,
+                    requireBaseRevisionMatch: true,
                     nowIso,
-                    enforceExclusions: true,
-                    manifestTransform: (m) => ({ ...m, pendingConflicts: remaining }),
+                    memoryUpdate: {
+                      content: target.candidateMemoryContent!,
+                      summary: "Accepted Dreaming proposal after conflict review",
+                      nowIso,
+                      actor: "user",
+                      operator: "owner",
+                    },
+                    buildNextManifest: (m) => ({
+                      ...m,
+                      pendingConflicts: m.pendingConflicts.filter(
+                        (c) => c.conflictId !== input.conflictId,
+                      ),
+                    }),
                   }),
                 );
                 if (concurrentOutcome.conflict) {
-                  return yield* failed("MEMORY.md changed while resolving this conflict. Retry.");
+                  return yield* failed(
+                    "MEMORY.md changed while resolving this conflict. Keep current memory or dismiss this outdated proposal.",
+                  );
                 }
               } else {
-                // Validate disk MEMORY.md & exclusions first, normalize Markdown bullets to
-                // replace/deduplicate contradictions, enforce capacity, and commit atomically.
+                // Validate disk MEMORY.md & exclusions first, strip any existing list marker
+                // before building the canonical bullet, deduplicate, and commit atomically.
                 const disk = yield* files(() => store.readDiskMemory(binding));
                 const claimsStore = yield* files(() => store.readClaims(binding.id));
                 const existingClaim = target.existingClaimId
@@ -1533,16 +1544,16 @@ export const make = Effect.gen(function* () {
                   );
                 }
                 const cleanCandidateText = target.candidateText.replace(/\r?\n/gu, " ").trim();
-                const rawBullet = cleanCandidateText.startsWith("- ")
-                  ? cleanCandidateText
-                  : `- ${cleanCandidateText}`;
-                const bullet = rawBullet.slice(0, 240);
+                const strippedBody = cleanCandidateText
+                  .replace(/^(?:[-*+•]\s+|\d+[.)]\s+)/u, "")
+                  .trim();
+                const bullet = `- ${strippedBody || cleanCandidateText}`.slice(0, 512);
                 if (filterExcludedMemoryLines(bullet, liveExclusions).removedCount > 0) {
                   return yield* failed(
                     "This proposed memory matches a forgotten item and cannot be accepted.",
                   );
                 }
-                const bulletKey = normalizeMemoryMatchText(bullet);
+                const bulletKey = normalizeMemoryBulletKey(bullet);
                 const contradictedKeys = new Set<string>();
                 for (const candidateOld of [
                   existingClaim?.memoryLine,
@@ -1550,21 +1561,21 @@ export const make = Effect.gen(function* () {
                   target.currentText,
                 ]) {
                   if (!candidateOld) continue;
-                  const norm = normalizeMemoryMatchText(candidateOld);
+                  const norm = normalizeMemoryBulletKey(candidateOld);
                   if (norm && norm !== bulletKey) contradictedKeys.add(norm);
                 }
                 const lines = disk.content ? disk.content.split(/\r\n?|\n/u) : [];
                 const candidateAlreadyExists =
                   bulletKey.length > 0 &&
                   lines.some((line) => {
-                    const k = normalizeMemoryMatchText(line);
+                    const k = normalizeMemoryBulletKey(line);
                     return k === bulletKey && !contradictedKeys.has(k);
                   });
                 const nextLines: string[] = [];
                 let inserted = candidateAlreadyExists;
                 let keptCandidateOnce = false;
                 for (const line of lines) {
-                  const k = normalizeMemoryMatchText(line);
+                  const k = normalizeMemoryBulletKey(line);
                   if (k && contradictedKeys.has(k)) {
                     if (!inserted) {
                       nextLines.push(bullet);
@@ -1632,6 +1643,10 @@ export const make = Effect.gen(function* () {
                     ),
                 ];
                 const boundedClaims = allNextClaims.slice(0, PAVRA_MEMORY_CLAIMS_MAX);
+                const rolledOffClaims = allNextClaims.slice(
+                  PAVRA_MEMORY_CLAIMS_MAX,
+                  PAVRA_MEMORY_CLAIMS_MAX + 4,
+                );
                 const rolledOffMeta = allNextClaims
                   .slice(PAVRA_MEMORY_CLAIMS_MAX)
                   .filter((c) => c.validUntil !== undefined || c.status === "expired")
@@ -1662,10 +1677,12 @@ export const make = Effect.gen(function* () {
                     claimsStore: { ...claimsStore, claims: boundedClaims },
                     ...(rolledOffMeta.length > 0 ? { rolledOffClaimMeta: rolledOffMeta } : {}),
                     conflictClaimRollback: {
+                      resolvedConflictId: target.conflictId,
                       addedClaimId: acceptedClaimId,
                       ...(target.existingClaimId
                         ? { supersededClaimId: target.existingClaimId }
                         : {}),
+                      ...(rolledOffClaims.length > 0 ? { rolledOffClaims } : {}),
                     },
                     buildNextManifest: (m) => ({
                       ...m,
@@ -1676,7 +1693,9 @@ export const make = Effect.gen(function* () {
                   }),
                 );
                 if (txOutcome.conflict) {
-                  return yield* failed("MEMORY.md changed while resolving this conflict. Retry.");
+                  return yield* failed(
+                    "MEMORY.md changed while resolving this conflict. Keep current memory or dismiss this outdated proposal.",
+                  );
                 }
               }
             } else {

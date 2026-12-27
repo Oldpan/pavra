@@ -412,6 +412,48 @@ export async function sideChatDailyMemoryDir(
   return threadDir;
 }
 
+export function formatDailyMemoryLine(input: {
+  readonly threadId: ThreadId;
+  readonly observedAt: string;
+  readonly speaker: "user" | "observed";
+  readonly kind: string;
+  readonly text: string;
+  readonly quote?: string;
+  readonly handleKey: string;
+  readonly claimId?: string;
+  readonly entryId?: string;
+}): { readonly line: string; readonly entryId: string; readonly sanitizedText: string } {
+  const sanitizedText = redactMemorySecrets(input.text.replace(/\r?\n/gu, " ").trim()).text.slice(
+    0,
+    500,
+  );
+  const sanitizedQuote = input.quote
+    ? redactMemorySecrets(input.quote.replace(/\r?\n/gu, " ").trim()).text.slice(0, 200)
+    : "";
+  const timeTag = input.observedAt.slice(11, 19) || "00:00:00";
+  const entryId =
+    input.entryId ??
+    sha256Hex(`${input.threadId}|${input.handleKey}|${input.claimId ?? ""}|${sanitizedText}`).slice(
+      0,
+      16,
+    );
+  const metaTag = input.claimId
+    ? `<!-- entry:${entryId} | claim:${input.claimId} | ${input.handleKey} -->`
+    : `<!-- entry:${entryId} | ${input.handleKey} -->`;
+  const line = sanitizedQuote
+    ? `- [${timeTag}] (${input.speaker}/${input.kind}) ${sanitizedText}: "${sanitizedQuote}" ${metaTag}`
+    : `- [${timeTag}] (${input.speaker}/${input.kind}) ${sanitizedText} ${metaTag}`;
+  return { line, entryId, sanitizedText };
+}
+
+export function dailyLogFileName(observedAt: string): string {
+  return `${localDateSlug(observedAt)}.md`;
+}
+
+export function dreamReflectionFileName(nowIso: string): string {
+  return `${localDateSlug(nowIso)}.md`;
+}
+
 export async function appendDailyMemoryEntry(input: {
   readonly stateDir: string;
   readonly binding: Binding;
@@ -448,26 +490,7 @@ export async function appendDailyMemoryEntry(input: {
     if (!isMissingFileError(cause)) throw cause;
   }
 
-  const sanitizedText = redactMemorySecrets(input.text.replace(/\r?\n/gu, " ").trim()).text.slice(
-    0,
-    500,
-  );
-  const sanitizedQuote = input.quote
-    ? redactMemorySecrets(input.quote.replace(/\r?\n/gu, " ").trim()).text.slice(0, 200)
-    : "";
-  const timeTag = input.observedAt.slice(11, 19) || "00:00:00";
-  const entryId =
-    input.entryId ??
-    sha256Hex(`${input.threadId}|${input.handleKey}|${input.claimId ?? ""}|${sanitizedText}`).slice(
-      0,
-      16,
-    );
-  const metaTag = input.claimId
-    ? `<!-- entry:${entryId} | claim:${input.claimId} | ${input.handleKey} -->`
-    : `<!-- entry:${entryId} | ${input.handleKey} -->`;
-  const line = sanitizedQuote
-    ? `- [${timeTag}] (${input.speaker}/${input.kind}) ${sanitizedText}: "${sanitizedQuote}" ${metaTag}`
-    : `- [${timeTag}] (${input.speaker}/${input.kind}) ${sanitizedText} ${metaTag}`;
+  const { line, entryId, sanitizedText } = formatDailyMemoryLine(input);
 
   const existingLines = existing ? existing.trimEnd().split(/\r\n?|\n/u) : [`# ${dateSlug}`];
   // Idempotent deduplication across crash recovery and repeat runs.

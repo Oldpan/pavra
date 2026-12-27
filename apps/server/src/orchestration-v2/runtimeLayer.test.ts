@@ -5528,7 +5528,7 @@ it.layer(layerJournalTest)("Pavra private journal", (it) => {
         assert.isEmpty(calls);
         yield* TestClock.adjust("5 minutes");
         yield* journal.tick;
-        assert.deepEqual(calls, [main.projectId]);
+        assert.deepEqual(calls, [main.projectId, main.projectId]);
         const view = (thread: ThreadId) =>
           journal.subscribe(thread).pipe(Stream.runHead, Effect.map(Option.getOrThrow));
         const side = yield* view(threadId);
@@ -5536,7 +5536,15 @@ it.layer(layerJournalTest)("Pavra private journal", (it) => {
           side.notes.map((note) => note.summary),
           ["偏好火车"],
         );
-        assert.deepEqual(side.feed[0]?.source, { kind: "message", threadId, messageId: answerId });
+        assert.strictEqual(side.feed[0]?.source.kind, "message");
+        assert.strictEqual(
+          side.feed[0]?.source.kind === "message" ? side.feed[0].source.threadId : null,
+          threadId,
+        );
+        assert.isTrue(
+          side.feed[0]?.source.kind === "message" &&
+            side.feed[0].source.messageId.startsWith("pavra-edition:"),
+        );
         assert.isEmpty((yield* view(main.threadId)).notes);
         assert.lengthOf((yield* threads.getThreadProjection(threadId)).runs, 1);
       }).pipe(

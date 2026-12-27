@@ -156,12 +156,14 @@ export function feedTasteFile(stateDir: string, binding: Binding, threadId: Thre
 }
 
 function extractPositiveTasteTerms(text: string): readonly string[] {
+  if (isSensitivePersonalClause(text)) return [];
   const clean = stripSensitiveInput(text).toLowerCase();
+  if (isSensitivePersonalClause(clean)) return [];
   const terms: string[] = [];
   const seen = new Set<string>();
   for (const match of clean.matchAll(/[a-z0-9][a-z0-9._+-]{2,28}|\p{Script=Han}{2,6}/gu)) {
     const token = match[0].trim();
-    if (!token || seen.has(token)) continue;
+    if (!token || seen.has(token) || isSensitivePersonalClause(token)) continue;
     seen.add(token);
     terms.push(token);
     if (terms.length >= 6) break;
@@ -701,7 +703,24 @@ export function projectMuseFeedAndIdeas(input: {
  */
 export function buildTasteSignalsBlock(taste: StoredFeedTaste): string | null {
   const parts: string[] = [];
-  const safeTerms = taste.tasteTerms.filter((term) => !isSensitivePersonalClause(term));
+  const safeTerms: string[] = [];
+  for (const row of taste.lovedTermsByItem ?? []) {
+    const joined = row.terms.join(" ");
+    if (isSensitivePersonalClause(joined)) continue;
+    for (const term of row.terms) {
+      if (!isSensitivePersonalClause(term) && !safeTerms.includes(term)) {
+        safeTerms.push(term);
+      }
+    }
+  }
+  if (safeTerms.length === 0 && taste.tasteTerms.length > 0) {
+    const joined = taste.tasteTerms.join(" ");
+    if (!isSensitivePersonalClause(joined)) {
+      for (const term of taste.tasteTerms) {
+        if (!isSensitivePersonalClause(term)) safeTerms.push(term);
+      }
+    }
+  }
   if (safeTerms.length > 0) {
     parts.push(`Topics user loved in Feed: ${safeTerms.slice(0, 12).join(", ")}`);
   }

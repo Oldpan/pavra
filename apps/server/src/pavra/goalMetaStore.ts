@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Private 0o600 sidecar storing Muse goal taxonomy (origin: user_goal vs assistant_tracking, status, category, completedAt, lastEventAt) with crash-safe two-phase pending recovery so 2.16.0 workspace files stay rollback-safe.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { IsoDateTime, NonNegativeInt } from "@t3tools/contracts/baseSchemas";
@@ -48,8 +49,33 @@ const PendingGoalMetaPatchSchema = Schema.Struct({
   lastEventAt: Schema.optionalKey(IsoDateTime),
   previousGoalUpdatedAt: Schema.optionalKey(IsoDateTime),
   expectedGoalUpdatedAt: Schema.optionalKey(IsoDateTime),
+  expectedGoalCompleted: Schema.optionalKey(Schema.Boolean),
+  expectedGoalFingerprint: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
   expectCreated: Schema.optionalKey(Schema.Boolean),
 });
+
+export function goalSnapshotFingerprint(goal: {
+  readonly title?: unknown;
+  readonly detail?: unknown;
+  readonly completed?: unknown;
+  readonly spaceId?: unknown;
+  readonly parentId?: unknown;
+  readonly updatedAt?: unknown;
+}): string {
+  return NodeCrypto.createHash("sha256")
+    .update(
+      JSON.stringify([
+        typeof goal.title === "string" ? goal.title : "",
+        typeof goal.detail === "string" ? goal.detail : "",
+        Boolean(goal.completed),
+        typeof goal.spaceId === "string" ? goal.spaceId : null,
+        typeof goal.parentId === "string" ? goal.parentId : null,
+        typeof goal.updatedAt === "string" ? goal.updatedAt : "",
+      ]),
+      "utf8",
+    )
+    .digest("hex");
+}
 
 const codec = Schema.fromJsonString(StoredGoalMetaSchema);
 const decode = Schema.decodeUnknownSync(codec);
@@ -154,13 +180,23 @@ export function goalMetaStore(stateDir: string) {
     readonly available: boolean;
     readonly exists: boolean;
     readonly updatedAt?: string;
+    readonly completed?: boolean;
+    readonly fingerprint?: string;
   }> => {
     try {
       const raw = await readPrivateFile(workspacePaths(stateDir, bindingId).file, {
         maxBytes: 2 * 1024 * 1024,
       });
       const parsed = JSON.parse(raw) as {
-        readonly goals?: ReadonlyArray<{ readonly id?: unknown; readonly updatedAt?: unknown }>;
+        readonly goals?: ReadonlyArray<{
+          readonly id?: unknown;
+          readonly title?: unknown;
+          readonly detail?: unknown;
+          readonly completed?: unknown;
+          readonly spaceId?: unknown;
+          readonly parentId?: unknown;
+          readonly updatedAt?: unknown;
+        }>;
       };
       if (!Array.isArray(parsed.goals)) {
         return { available: false, exists: false };
@@ -170,6 +206,8 @@ export function goalMetaStore(stateDir: string) {
         available: true,
         exists: match !== undefined,
         ...(typeof match?.updatedAt === "string" ? { updatedAt: match.updatedAt } : {}),
+        ...(typeof match?.completed === "boolean" ? { completed: match.completed } : {}),
+        ...(match ? { fingerprint: goalSnapshotFingerprint(match) } : {}),
       };
     } catch {
       return { available: false, exists: false };
@@ -214,16 +252,27 @@ export function goalMetaStore(stateDir: string) {
           if (pending.action === "remove") {
             committed = !liveGoal.exists;
           } else if (liveGoal.exists) {
-            if (pending.expectedGoalUpdatedAt !== undefined) {
-              committed = liveGoal.updatedAt === pending.expectedGoalUpdatedAt;
+            if (pending.expectedGoalFingerprint !== undefined) {
+              committed = liveGoal.fingerprint === pending.expectedGoalFingerprint;
+            } else if (pending.expectedGoalUpdatedAt !== undefined) {
+              committed =
+                liveGoal.updatedAt === pending.expectedGoalUpdatedAt &&
+                (pending.expectedGoalCompleted === undefined ||
+                  liveGoal.completed === pending.expectedGoalCompleted);
             } else if (pending.expectCreated === true) {
-              committed = true;
+              committed =
+                pending.expectedGoalCompleted === undefined ||
+                liveGoal.completed === pending.expectedGoalCompleted;
             } else if (pending.previousGoalUpdatedAt !== undefined) {
               committed =
                 liveGoal.updatedAt !== undefined &&
-                liveGoal.updatedAt !== pending.previousGoalUpdatedAt;
+                liveGoal.updatedAt !== pending.previousGoalUpdatedAt &&
+                (pending.expectedGoalCompleted === undefined ||
+                  liveGoal.completed === pending.expectedGoalCompleted);
             } else {
-              committed = true;
+              committed =
+                pending.expectedGoalCompleted === undefined ||
+                liveGoal.completed === pending.expectedGoalCompleted;
             }
           }
           if (!committed) {
@@ -265,6 +314,9 @@ export function goalMetaStore(stateDir: string) {
       options?: {
         readonly previousGoalUpdatedAt?: string;
         readonly expectedGoalUpdatedAt?: string;
+        readonly expectedGoalCompleted?: boolean;
+        readonly expectedGoalFingerprint?: string;
+        readonly expectCreated?: boolean;
       },
     ): Promise<void> {
       if (currentWorkspaceRevision !== undefined) {
@@ -282,8 +334,12 @@ export function goalMetaStore(stateDir: string) {
         }
       }
       let previousGoalUpdatedAt = options?.previousGoalUpdatedAt;
-      let expectCreated = false;
-      if (action === "upsert" && previousGoalUpdatedAt === undefined) {
+      let expectCreated = options?.expectCreated === true;
+      if (
+        action === "upsert" &&
+        previousGoalUpdatedAt === undefined &&
+        options?.expectCreated === undefined
+      ) {
         const snap = await readWorkspaceGoalSnapshot(bindingId, goalId);
         if (snap.available) {
           if (snap.exists && snap.updatedAt) {
@@ -307,6 +363,12 @@ export function goalMetaStore(stateDir: string) {
         ...(previousGoalUpdatedAt !== undefined ? { previousGoalUpdatedAt } : {}),
         ...(options?.expectedGoalUpdatedAt !== undefined
           ? { expectedGoalUpdatedAt: options.expectedGoalUpdatedAt }
+          : {}),
+        ...(options?.expectedGoalCompleted !== undefined
+          ? { expectedGoalCompleted: options.expectedGoalCompleted }
+          : {}),
+        ...(options?.expectedGoalFingerprint !== undefined
+          ? { expectedGoalFingerprint: options.expectedGoalFingerprint }
           : {}),
         ...(expectCreated ? { expectCreated: true } : {}),
       });

@@ -253,6 +253,21 @@ export interface ExclusionLookup {
   readonly sourceHandleHashes: ReadonlySet<string>;
 }
 
+/**
+ * Extracts candidate core statement texts from a generated daily memory body (`text: "quote"`
+ * or `text — "quote"`), supporting arbitrary embedded quotation marks inside the quote suffix.
+ */
+export function extractDailyCoreCandidates(dailyBody: string): readonly string[] {
+  const trimmed = dailyBody.trim();
+  if (!trimmed.endsWith('"')) return [];
+  const out: string[] = [];
+  for (const match of trimmed.matchAll(/(?:\s+[—-]\s+|:\s+)"/gu)) {
+    const prefix = trimmed.slice(0, match.index).trim();
+    if (prefix.length > 0) out.push(prefix);
+  }
+  return out;
+}
+
 export function filterExcludedMemoryLines(
   content: string,
   exclusions: ExclusionLookup,
@@ -274,14 +289,14 @@ export function filterExcludedMemoryLines(
       const strippedBullet = withoutComment.replace(/^[-*•]\s+/u, "").trim();
       const reflectionBody = strippedBullet.replace(/^\([^)]+\)\s+/u, "").trim();
       const dailyBody = strippedBullet.replace(/^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u, "").trim();
-      const dailyCore = dailyBody.replace(/(?:\s+[—-]\s+|:\s+)"[^"]*"\s*$/u, "").trim();
+      const dailyCores = extractDailyCoreCandidates(dailyBody);
       for (const cand of [
         trimmed,
         withoutComment,
         strippedBullet,
         reflectionBody,
         dailyBody,
-        dailyCore,
+        ...dailyCores,
       ]) {
         if (cand.length > 0 && exclusions.contentHashes.has(fingerprintMemoryContent(cand))) {
           excluded = true;

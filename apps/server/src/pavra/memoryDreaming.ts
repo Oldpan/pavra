@@ -457,7 +457,9 @@ const DREAM_GROUNDING_STOPWORDS = new Set([
 function tokenSet(text: string): Set<string> {
   const norm = normalizeMemoryMatchText(text);
   const tokens = new Set<string>();
-  for (const m of norm.matchAll(/[a-z0-9]{2,}|\d+/gu)) {
+  // Preserve decimal literals (e.g. `3.5`, `2.16.0`) as atomic values so `5.3` or `5` cannot
+  // falsely match `3.5` by splitting on `.`!
+  for (const m of norm.matchAll(/\d+(?:\.\d+)+|[a-z0-9]{2,}|\d+/gu)) {
     const tok = m[0];
     if (DREAM_GROUNDING_STOPWORDS.has(tok)) continue;
     tokens.add(tok);
@@ -638,9 +640,9 @@ const SIMPLE_PREF_RE =
 const FROM_TO_DIRECTION_RE =
   /\bfrom\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)\s+to\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
 const TO_FROM_DIRECTION_RE =
-  /\b(?:moved|relocated|moving|relocating|headed|heading|traveling|travelling|going|flew|flying|commut(?:e|es|ed|ing)|driv(?:e|es|ing)|drove|switched|switching)\s+to\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)\s+from\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
+  /\bto\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)\s+from\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
 const SIMPLE_TO_DEST_RE =
-  /\b(?:moved|relocated|moving|relocating|headed|heading|traveling|travelling|going|flew|flying|commut(?:e|es|ed|ing)|driv(?:e|es|ing)|drove|switched|switching)\s+to\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:from|and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
+  /\b(?:went|go|goes|going|came|come|coming|return(?:ed|ing|s)?|moved|moving|relocat(?:ed|ing|es)|head(?:ed|ing|s)?|travel(?:ed|led|ing|ling|s)?|flew|fly(?:ing)?|commut(?:e|es|ed|ing)|driv(?:e|es|ing)|drove|switch(?:ed|ing|es)?|transfer(?:red|ring|s)?|shift(?:ed|ing|s)?)\s+to\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:from|and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
 
 function filterSourceClausesForActor(sourceText: string, claimText: string): string {
   const claimMentionsThirdParty =

@@ -1,6 +1,7 @@
 import { StackActions, useNavigation } from "@react-navigation/native";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { pavraFamilyChatCopy } from "@t3tools/shared/pavra/familyChatCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -354,13 +355,18 @@ export function useAssistantMemory(target: MobilePavraThreadMemoryTarget | null)
 
 function MemorySheet({ editor, close }: { readonly editor: Editor; readonly close: () => void }) {
   const gt = useGT();
+  const m = useMessages();
+  const pcopy = pavraProactiveCopy(m);
   const { request, busy } = useAssistantCommand();
   const [snapshot, setSnapshot] = useState(editor.snapshot);
   const [content, setContent] = useState(snapshot.content);
   const [changed, setChanged] = useState<PavraAssistantSnapshot | null>(null);
   const tooLong = content.trimEnd().split(/\r\n?|\n/).length > PAVRA_MEMORY_LINES;
   const isSupervisor = editor.role === "supervisor";
+  const isTruncated = snapshot.truncated === true || changed?.truncated === true;
+  const isReadOnly = isTruncated || snapshot.readOnly === true || changed?.readOnly === true;
   const save = async () => {
+    if (isReadOnly) return;
     const result = await request(
       editor.environmentId,
       buildMemorySaveRequest({ role: editor.role, snapshot, content }),
@@ -400,6 +406,11 @@ function MemorySheet({ editor, close }: { readonly editor: Editor; readonly clos
             ? gt`Saved on ${{ computer: editor.label }}. Pavra shares these notes with this machine's supervisor on your next message.`
             : gt`Saved on ${{ computer: editor.label }}. Pavra shares these notes with the selected model on your next message.`}
         </AppText>
+        {isReadOnly ? (
+          <AppText textRole="footnote" className="text-warning-foreground">
+            {isTruncated ? pcopy.identityTruncatedReadOnly : pcopy.identityFilteredReadOnly}
+          </AppText>
+        ) : null}
         <AppTextInput
           multiline
           className="min-h-36 max-h-72"
@@ -407,14 +418,17 @@ function MemorySheet({ editor, close }: { readonly editor: Editor; readonly clos
           textAlignVertical="top"
           maxLength={PAVRA_MEMORY_CHARS}
           value={content}
-          editable={!busy}
+          editable={!busy && !isReadOnly}
           accessibilityLabel={isSupervisor ? gt`Supervisor memory` : gt`Assistant memory`}
           placeholder={
             isSupervisor
               ? gt`What should this machine supervisor remember?`
               : gt`What should Pavra remember about you?`
           }
-          onChangeText={setContent}
+          onChangeText={(next) => {
+            if (isReadOnly) return;
+            setContent(next);
+          }}
         />
         <AppText
           textRole="footnote"
@@ -441,24 +455,28 @@ function MemorySheet({ editor, close }: { readonly editor: Editor; readonly clos
                 setChanged(null);
               }}
             />
-            <Button
-              tone="secondary"
-              label={gt`Keep my draft`}
-              onPress={() => {
-                setSnapshot(changed);
-                setChanged(null);
-              }}
-            />
+            {!changed.readOnly && !changed.truncated ? (
+              <Button
+                tone="secondary"
+                label={gt`Keep my draft`}
+                onPress={() => {
+                  setSnapshot(changed);
+                  setChanged(null);
+                }}
+              />
+            ) : null}
           </View>
         ) : null}
-        <Button
-          fullWidth
-          tone="primary"
-          label={gt`Save memory`}
-          loading={busy}
-          disabled={!!changed || tooLong || content === snapshot.content}
-          onPress={() => void save()}
-        />
+        {!isReadOnly ? (
+          <Button
+            fullWidth
+            tone="primary"
+            label={gt`Save memory`}
+            loading={busy}
+            disabled={!!changed || tooLong || content === snapshot.content}
+            onPress={() => void save()}
+          />
+        ) : null}
       </SheetScrollView>
     </Sheet>
   );

@@ -1203,8 +1203,8 @@ export async function readAssistantLibraryFile(input: {
   let filtered = exclRes.content;
   let expiredRemovedCount = 0;
   const isClaimBackedMemoryPath = isClaimBackedSystemLibraryPath(parts);
-  const hasExplicitClaimTags = /<!--[^>]*\bclaim:[0-9a-f-]{36}\b[^>]*-->/iu.test(filtered);
-  if (isClaimBackedMemoryPath || hasExplicitClaimTags) {
+  const hasExplicitClaimRefs = /\bclaim:[0-9a-f-]{36}\b/iu.test(filtered);
+  if (isClaimBackedMemoryPath || hasExplicitClaimRefs) {
     const versionStore = memoryVersionStore(input.stateDir);
     const [claimsStore, claimMetaEntries] = await Promise.all([
       versionStore.readClaims(input.binding.id),
@@ -1221,13 +1221,14 @@ export async function readAssistantLibraryFile(input: {
         filtered = expRes.content;
         expiredRemovedCount = expRes.removedCount;
       } else {
-        // For renamed/copied logs outside system paths, filter ONLY lines carrying explicit
-        // generated `<!-- ... claim:<uuid> ... -->` tags so plain user notes stay untouched.
+        // For copied/custom notes outside system paths, filter ONLY lines carrying explicit
+        // `claim:<uuid>` references (whether wrapped in HTML comments or bare) so plain user
+        // notes like packing lists stay untouched.
         const lines = filtered.split(/\r\n?|\n/u);
         const nowMs = DateTime.toEpochMillis(DateTime.nowUnsafe());
         const keptLines: string[] = [];
         for (const line of lines) {
-          if (/<!--[^>]*\bclaim:[0-9a-f-]{36}\b[^>]*-->/iu.test(line)) {
+          if (/\bclaim:[0-9a-f-]{36}\b/iu.test(line)) {
             const lineRes = filterExpiredClaimLines(
               line,
               claimsStore.claims,
@@ -1340,7 +1341,7 @@ export async function writeAssistantLibraryFile(input: {
       const existingRedacted = redactMemorySecretsPreservingLines(existingRaw);
       const existingExcl = filterExcludedMemoryLines(existingRedacted.text, input.exclusions);
       let existingExpiredRemoved = 0;
-      if (/<!--[^>]*\bclaim:[0-9a-f-]{36}\b[^>]*-->/iu.test(existingExcl.content)) {
+      if (/\bclaim:[0-9a-f-]{36}\b/iu.test(existingExcl.content)) {
         const versionStore = memoryVersionStore(input.stateDir);
         const [claimsStore, claimMetaEntries] = await Promise.all([
           versionStore.readClaims(input.binding.id),
@@ -1349,7 +1350,7 @@ export async function writeAssistantLibraryFile(input: {
         if (claimsStore.claims.length > 0 || claimMetaEntries.length > 0) {
           const nowMs = DateTime.toEpochMillis(DateTime.nowUnsafe());
           for (const line of existingExcl.content.split(/\r\n?|\n/u)) {
-            if (/<!--[^>]*\bclaim:[0-9a-f-]{36}\b[^>]*-->/iu.test(line)) {
+            if (/\bclaim:[0-9a-f-]{36}\b/iu.test(line)) {
               existingExpiredRemoved += filterExpiredClaimLines(
                 line,
                 claimsStore.claims,

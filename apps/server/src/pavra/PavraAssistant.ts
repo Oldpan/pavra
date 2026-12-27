@@ -53,6 +53,7 @@ import * as DueHint from "../scheduling/DueHint.ts";
 import { Scheduler } from "../scheduling/Scheduler.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import {
+  AssistantFileError,
   isAssistantFileError,
   assistantHome,
   type AgentRole,
@@ -102,7 +103,7 @@ import { chatPinStore, isDeletedSideChat } from "./chatPinStore.ts";
 import { buildChatSeenMap, chatSeenStore, computeSideChatUnread } from "./chatSeenStore.ts";
 import { feedBriefFile } from "./feedBriefStore.ts";
 import { feedTasteFile } from "./feedTasteStore.ts";
-import { goalMetaStore } from "./goalMetaStore.ts";
+import { goalMetaStore, goalSnapshotFingerprint } from "./goalMetaStore.ts";
 import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
 import { readStandingIdentityFile } from "./memoryStandingFiles.ts";
 import {
@@ -112,13 +113,9 @@ import {
   type WorkspaceForgetRollback,
 } from "./memoryForget.ts";
 import { routineGoalLinksStore } from "./routinesStore.ts";
-import { filterExcludedMemoryLines, stableSavedExcerptRef } from "./memoryRedaction.ts";
+import { stableSavedExcerptRef } from "./memoryRedaction.ts";
 import { removeSideChatMemoryDir } from "./memoryStandingFiles.ts";
-import {
-  buildExclusionLookup,
-  filterExpiredClaimLines,
-  memoryVersionStore,
-} from "./memoryVersioning.ts";
+import { buildExclusionLookup, memoryVersionStore } from "./memoryVersioning.ts";
 import { readNetwork, type PavraNetwork } from "./network.ts";
 import { proactiveEditionsStore } from "./proactiveEditions.ts";
 import { taskHandoffStore } from "./taskHandoffStore.ts";
@@ -1503,11 +1500,12 @@ export const make = Effect.gen(function* () {
             : {}),
           lastEventAt: goalUpdatedAt,
         };
+        const nextTargetGoal = nextWorkspace.goals.find((row) => row.id === change.id);
         return yield* Effect.uninterruptible(
           Effect.gen(function* () {
             // Reconcile any previously committed pending goal metadata and stage the new pending
             // patch BEFORE writing workspace so a second goal edit never clobbers a committed one,
-            // recording the exact expected goal updatedAt timestamp as 2.16.0-safe commit proof!
+            // recording the exact expected goal fingerprint & completed state as 2.16.0-safe proof!
             yield* files(() =>
               goalMeta.stagePending(
                 binding.id,
@@ -1519,6 +1517,12 @@ export const make = Effect.gen(function* () {
                 {
                   previousGoalUpdatedAt: target.updatedAt,
                   expectedGoalUpdatedAt: goalUpdatedAt,
+                  ...(nextTargetGoal
+                    ? {
+                        expectedGoalCompleted: nextTargetGoal.completed,
+                        expectedGoalFingerprint: goalSnapshotFingerprint(nextTargetGoal),
+                      }
+                    : {}),
                 },
               ),
             );
@@ -1811,6 +1815,10 @@ export const make = Effect.gen(function* () {
                     goalId: change.id,
                     previousGoalUpdatedAt: prevGoal?.updatedAt,
                     expectedGoalUpdatedAt: nextGoal?.updatedAt,
+                    expectedGoalCompleted: nextGoal?.completed,
+                    expectedGoalFingerprint: nextGoal
+                      ? goalSnapshotFingerprint(nextGoal)
+                      : undefined,
                     expectCreated: !prevGoal,
                     patch: {
                       ...(change.origin !== undefined ? { origin: change.origin } : {}),
@@ -1839,6 +1847,12 @@ export const make = Effect.gen(function* () {
                     : {}),
                   ...(goalMetaPatch.expectedGoalUpdatedAt !== undefined
                     ? { expectedGoalUpdatedAt: goalMetaPatch.expectedGoalUpdatedAt }
+                    : {}),
+                  ...(goalMetaPatch.expectedGoalCompleted !== undefined
+                    ? { expectedGoalCompleted: goalMetaPatch.expectedGoalCompleted }
+                    : {}),
+                  ...(goalMetaPatch.expectedGoalFingerprint !== undefined
+                    ? { expectedGoalFingerprint: goalMetaPatch.expectedGoalFingerprint }
                     : {}),
                   ...(goalMetaPatch.expectCreated ? { expectCreated: true } : {}),
                 },
@@ -1955,29 +1969,14 @@ export const make = Effect.gen(function* () {
       const nowIso = DateTime.formatIso(now);
       const nowMs = DateTime.toEpochMillis(now);
       const memory = yield* files(async () => {
-        if (input.action === "save") {
-          return role === "personal"
-            ? memoryVersionStore(config.stateDir)
-                .commitMemoryWrite({
-                  binding,
-                  baseRevision: input.revision,
-                  content: input.content,
-                  actor: "user",
-                  operator: "owner",
-                  summary: "Manual MEMORY.md edit",
-                  nowIso,
-                  enforceExclusions: true,
-                })
-                .then(({ content, revision, conflict }) => ({ content, revision, conflict }))
-            : home.saveMemory(binding, input.revision, input.content);
-        }
         if (role !== "personal") {
-          return home.readMemory(binding);
+          return input.action === "save"
+            ? home.saveMemory(binding, input.revision, input.content)
+            : home.readMemory(binding);
         }
-        // Recover any staged pending Dreaming transaction FIRST so the first read after a crash
-        // sees committed claims & claim-meta before filtering Forget exclusions + expired claims!
-        // Preserve required `conflict: false` to satisfy PavraAssistantSnapshot contract, and
-        // support externally overgrown MEMORY.md via bounded read-only standing-file preview.
+        // Recover any staged pending Dreaming transaction FIRST so reads and saves both observe
+        // committed claims & claim-meta before filtering Forget exclusions + expired claims.
+        // Guard lossy/oversized previews uniformly on save AND filter conflict responses!
         const memStore = memoryVersionStore(config.stateDir);
         await memStore.recover(binding, nowIso);
         const [exclusionsStore, claimsStore, claimMetaEntries] = await Promise.all([
@@ -1986,23 +1985,8 @@ export const make = Effect.gen(function* () {
           memStore.readClaimMetaEntries(binding.id),
         ]);
         const exclusions = buildExclusionLookup(exclusionsStore, binding.threadId);
-        try {
-          const disk = await home.readMemory(binding);
-          const exclusionFiltered = filterExcludedMemoryLines(disk.content, exclusions).content;
-          const content = filterExpiredClaimLines(
-            exclusionFiltered,
-            claimsStore.claims,
-            nowMs,
-            claimMetaEntries,
-          ).content;
-          return {
-            content,
-            revision: disk.revision,
-            conflict: false,
-          };
-        } catch (cause) {
-          if (!isAssistantFileError(cause)) throw cause;
-          const detail = await readStandingIdentityFile({
+        const readProtectedDetail = () =>
+          readStandingIdentityFile({
             stateDir: config.stateDir,
             binding,
             fileName: "MEMORY.md",
@@ -2011,13 +1995,77 @@ export const make = Effect.gen(function* () {
             claimMetaEntries,
             nowMs,
           });
-          if (detail.truncated !== true) throw cause;
+        if (input.action === "save") {
+          const currentDetail = await readProtectedDetail();
+          if (input.revision !== currentDetail.revision) {
+            return {
+              content: currentDetail.content,
+              revision: currentDetail.revision,
+              conflict: true,
+              ...(currentDetail.truncated ? { truncated: true } : {}),
+              ...(currentDetail.readOnly ? { readOnly: true } : {}),
+            };
+          }
+          if (currentDetail.truncated === true || currentDetail.readOnly === true) {
+            throw new AssistantFileError({
+              message:
+                currentDetail.truncated === true
+                  ? "MEMORY.md exceeds the safe in-place edit limit and is read-only."
+                  : "MEMORY.md contains hidden or filtered content and is read-only.",
+            });
+          }
+          let committed: Awaited<ReturnType<typeof memStore.commitMemoryWrite>>;
+          try {
+            committed = await memStore.commitMemoryWrite({
+              binding,
+              baseRevision: input.revision,
+              content: input.content,
+              actor: "user",
+              operator: "owner",
+              summary: "Manual MEMORY.md edit",
+              nowIso,
+              enforceExclusions: true,
+            });
+          } catch (cause) {
+            const refreshed = await readProtectedDetail().catch(() => null);
+            if (refreshed && refreshed.revision !== input.revision) {
+              return {
+                content: refreshed.content,
+                revision: refreshed.revision,
+                conflict: true,
+                ...(refreshed.truncated ? { truncated: true } : {}),
+                ...(refreshed.readOnly ? { readOnly: true } : {}),
+              };
+            }
+            throw cause;
+          }
+          if (committed.conflict) {
+            const refreshed = await readProtectedDetail();
+            return {
+              content: refreshed.content,
+              revision: refreshed.revision,
+              conflict: true,
+              ...(refreshed.truncated ? { truncated: true } : {}),
+              ...(refreshed.readOnly ? { readOnly: true } : {}),
+            };
+          }
+          const savedDetail = await readProtectedDetail();
           return {
-            content: detail.content,
-            revision: detail.revision,
+            content: savedDetail.content,
+            revision: savedDetail.revision,
             conflict: false,
+            ...(savedDetail.truncated ? { truncated: true } : {}),
+            ...(savedDetail.readOnly ? { readOnly: true } : {}),
           };
         }
+        const detail = await readProtectedDetail();
+        return {
+          content: detail.content,
+          revision: detail.revision,
+          conflict: false,
+          ...(detail.truncated ? { truncated: true } : {}),
+          ...(detail.readOnly ? { readOnly: true } : {}),
+        };
       });
       return {
         id: binding.id,

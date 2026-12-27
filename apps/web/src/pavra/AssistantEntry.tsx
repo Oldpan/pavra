@@ -15,6 +15,7 @@ import {
   type PavraAssistantRequest,
   type PavraAssistantSnapshot,
 } from "@t3tools/contracts/pavraAssistant";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { T, useGT, useMessages } from "gt-react";
 import { BookOpenIcon, ChevronDownIcon } from "lucide-react";
 import { useContext, useRef, useState } from "react";
@@ -109,12 +110,17 @@ interface Editor {
 
 function MemoryDialog({ editor, close }: { readonly editor: Editor; readonly close: () => void }) {
   const gt = useGT();
+  const m = useMessages();
+  const pcopy = pavraProactiveCopy(m);
   const { request, busy } = useAssistantCommand();
   const [snapshot, setSnapshot] = useState(editor.snapshot);
   const [content, setContent] = useState(snapshot.content);
   const [changed, setChanged] = useState<PavraAssistantSnapshot | null>(null);
   const lines = content.trimEnd().split(/\r\n?|\n/).length;
+  const isTruncated = snapshot.truncated === true || changed?.truncated === true;
+  const isReadOnly = isTruncated || snapshot.readOnly === true || changed?.readOnly === true;
   const save = async () => {
+    if (isReadOnly) return;
     const result = await request(
       editor.environmentId,
       buildMemorySaveRequest({ role: "personal", snapshot, content }),
@@ -159,14 +165,26 @@ function MemoryDialog({ editor, close }: { readonly editor: Editor; readonly clo
         </DialogHeader>
         <DialogPanel>
           <div className="grid gap-2">
+            {isReadOnly ? (
+              <div
+                role="status"
+                className="rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
+              >
+                {isTruncated ? pcopy.identityTruncatedReadOnly : pcopy.identityFilteredReadOnly}
+              </div>
+            ) : null}
             <Textarea
               rows={9}
               value={content}
+              readOnly={isReadOnly}
               disabled={busy}
               maxLength={PAVRA_MEMORY_CHARS}
               placeholder={gt`What should Pavra remember about you?`}
               aria-label={gt`Assistant memory`}
-              onChange={(event) => setContent(event.target.value)}
+              onChange={(event) => {
+                if (isReadOnly) return;
+                setContent(event.target.value);
+              }}
             />
             <div className="flex justify-between gap-2 text-xs text-muted-foreground">
               <T>Leave out passwords and keys.</T>
@@ -197,16 +215,18 @@ function MemoryDialog({ editor, close }: { readonly editor: Editor; readonly clo
                   >
                     <T>Load latest</T>
                   </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => {
-                      setSnapshot(changed);
-                      setChanged(null);
-                    }}
-                  >
-                    <T>Keep my draft</T>
-                  </Button>
+                  {!changed.readOnly && !changed.truncated ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setSnapshot(changed);
+                        setChanged(null);
+                      }}
+                    >
+                      <T>Keep my draft</T>
+                    </Button>
+                  ) : null}
                 </div>
               </div>
             ) : null}
@@ -214,16 +234,18 @@ function MemoryDialog({ editor, close }: { readonly editor: Editor; readonly clo
         </DialogPanel>
         <DialogFooter>
           <Button variant="outline" onClick={close} disabled={busy}>
-            <T>Cancel</T>
+            {isReadOnly ? <T>Close</T> : <T>Cancel</T>}
           </Button>
-          <Button
-            disabled={
-              busy || !!changed || lines > PAVRA_MEMORY_LINES || content === snapshot.content
-            }
-            onClick={() => void save()}
-          >
-            {busy ? gt`Saving…` : gt`Save memory`}
-          </Button>
+          {!isReadOnly ? (
+            <Button
+              disabled={
+                busy || !!changed || lines > PAVRA_MEMORY_LINES || content === snapshot.content
+              }
+              onClick={() => void save()}
+            >
+              {busy ? gt`Saving…` : gt`Save memory`}
+            </Button>
+          ) : null}
         </DialogFooter>
       </DialogPopup>
     </Dialog>

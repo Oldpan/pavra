@@ -1240,14 +1240,25 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 file(localFile.read),
                 loadLiveEditorialContext(preRegenExcl),
               ]);
-              const liveRegenBatch = regenerateDigestBatch(
-                liveLocalForRegen,
-                pairs,
-                liveRegenCtx.guidance,
-                pausedRanges,
-                preRegenExcl,
-                { activeGoalTitles: liveRegenCtx.activeGoalTitles },
+              const preRegenNowIso = DateTime.formatIso(yield* DateTime.now);
+              const preRegenCadence = yield* file(() =>
+                proactiveStore.canEmitEdition({
+                  nowIso: preRegenNowIso,
+                  urgent: false,
+                  manual: manualRegenerate,
+                  convSequence: liveLocalForRegen.sequence,
+                }),
               );
+              const liveRegenBatch = preRegenCadence.allowed
+                ? regenerateDigestBatch(
+                    liveLocalForRegen,
+                    pairs,
+                    liveRegenCtx.guidance,
+                    pausedRanges,
+                    preRegenExcl,
+                    { activeGoalTitles: liveRegenCtx.activeGoalTitles },
+                  )
+                : null;
               if (liveRegenBatch) {
                 const rawEntries = yield* input.writer.write(
                   binding.projectId,

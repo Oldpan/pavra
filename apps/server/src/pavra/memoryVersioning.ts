@@ -34,6 +34,7 @@ import {
 } from "./assistantHome.ts";
 import {
   canonicalEvidenceHandleKey,
+  extractDailyCoreCandidates,
   filterExcludedMemoryLines,
   fingerprintMemoryContent,
   fingerprintSourceHandle,
@@ -575,14 +576,14 @@ export function filterExpiredClaimLines(
     const strippedBullet = withoutComment.replace(/^[-*•]\s+/u, "").trim();
     const reflectionBody = strippedBullet.replace(/^\([^)]+\)\s+/u, "").trim();
     const dailyBody = strippedBullet.replace(/^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u, "").trim();
-    const dailyCore = dailyBody.replace(/(?:\s+[—-]\s+|:\s+)"[^"]*"\s*$/u, "").trim();
+    const dailyCores = extractDailyCoreCandidates(dailyBody);
     const candidates = [
       trimmed,
       withoutComment,
       strippedBullet,
       reflectionBody,
       dailyBody,
-      dailyCore,
+      ...dailyCores,
     ];
     if (
       matchedClaimId ||
@@ -1105,6 +1106,29 @@ export function memoryVersionStore(stateDir: string) {
           });
           if (entry.claimId) anchors.set(entry.claimId, anchored);
         }
+        if (tx.reflectionLines && tx.reflectionLines.length > 0) {
+          await writeDreamReflectionFiles({
+            stateDir,
+            binding,
+            nowIso:
+              tx.nowIso ??
+              tx.manifest.dreaming.lastRunAt ??
+              DateTime.formatIso(DateTime.nowUnsafe()),
+            reflectionLines: tx.reflectionLines,
+            synthesisLines: [],
+          });
+        }
+        if (tx.synthesisLines !== undefined) {
+          await rebuildAlignmentSynthesis({
+            stateDir,
+            binding,
+            nowIso:
+              tx.nowIso ??
+              tx.manifest.dreaming.lastRunAt ??
+              DateTime.formatIso(DateTime.nowUnsafe()),
+            synthesisLines: tx.synthesisLines,
+          });
+        }
         if (tx.claimsStore !== undefined) {
           const anchoredClaims: MemoryClaimsStore = {
             ...tx.claimsStore,
@@ -1120,30 +1144,36 @@ export function memoryVersionStore(stateDir: string) {
             tx.rolledOffClaimMeta ? { extraMetaEntries: tx.rolledOffClaimMeta } : undefined,
           );
         }
-      } else if (tx.claimsStore !== undefined) {
-        await writeClaimsUnlocked(
-          tx.claimsStore,
-          tx.rolledOffClaimMeta ? { extraMetaEntries: tx.rolledOffClaimMeta } : undefined,
-        );
-      }
-      if (tx.reflectionLines && tx.reflectionLines.length > 0) {
-        await writeDreamReflectionFiles({
-          stateDir,
-          binding,
-          nowIso:
-            tx.nowIso ?? tx.manifest.dreaming.lastRunAt ?? DateTime.formatIso(DateTime.nowUnsafe()),
-          reflectionLines: tx.reflectionLines,
-          synthesisLines: [],
-        });
-      }
-      if (tx.synthesisLines !== undefined) {
-        await rebuildAlignmentSynthesis({
-          stateDir,
-          binding,
-          nowIso:
-            tx.nowIso ?? tx.manifest.dreaming.lastRunAt ?? DateTime.formatIso(DateTime.nowUnsafe()),
-          synthesisLines: tx.synthesisLines,
-        });
+      } else {
+        if (tx.reflectionLines && tx.reflectionLines.length > 0) {
+          await writeDreamReflectionFiles({
+            stateDir,
+            binding,
+            nowIso:
+              tx.nowIso ??
+              tx.manifest.dreaming.lastRunAt ??
+              DateTime.formatIso(DateTime.nowUnsafe()),
+            reflectionLines: tx.reflectionLines,
+            synthesisLines: [],
+          });
+        }
+        if (tx.synthesisLines !== undefined) {
+          await rebuildAlignmentSynthesis({
+            stateDir,
+            binding,
+            nowIso:
+              tx.nowIso ??
+              tx.manifest.dreaming.lastRunAt ??
+              DateTime.formatIso(DateTime.nowUnsafe()),
+            synthesisLines: tx.synthesisLines,
+          });
+        }
+        if (tx.claimsStore !== undefined) {
+          await writeClaimsUnlocked(
+            tx.claimsStore,
+            tx.rolledOffClaimMeta ? { extraMetaEntries: tx.rolledOffClaimMeta } : undefined,
+          );
+        }
       }
       const encoded = encodeManifest(tx.manifest) + "\n";
       await replacePrivateFile(paths.manifestFile, encoded, { syncDir: true });
@@ -1364,6 +1394,10 @@ export function memoryVersionStore(stateDir: string) {
       readonly purgeClaimMetaIds?: ReadonlySet<string>;
       readonly extraMetaEntries?: readonly ClaimMetaEntry[];
       readonly reserveClaimsAnchorBytes?: number;
+      readonly projectedMemoryContent?: string;
+      readonly projectedDailyEntries?: readonly PendingDailyEntry[];
+      readonly projectedReflectionLines?: readonly string[];
+      readonly projectedSynthesisLines?: readonly string[];
     },
   ): Promise<{
     readonly paths: ReturnType<typeof memoryStatePaths>;
@@ -1444,7 +1478,6 @@ export function memoryVersionStore(stateDir: string) {
           }) + "\n"
         : null;
 
-    let metaEntries = allMetaEntries;
     let encodedMeta =
       allMetaEntries.length <= MAX_CLAIM_META_ENTRIES ? encodeMeta(allMetaEntries) : null;
     const needsCompaction =
@@ -1475,9 +1508,10 @@ export function memoryVersionStore(stateDir: string) {
           if (bulletStripped && bulletStripped !== stripped) {
             hashTarget.add(fingerprintMemoryContent(bulletStripped));
           }
-          const dailyCore = bulletStripped.replace(/(?:\s+[—-]\s+|:\s+)"[^"]*"\s*$/u, "").trim();
-          if (dailyCore && dailyCore !== bulletStripped) {
-            hashTarget.add(fingerprintMemoryContent(dailyCore));
+          for (const dailyCore of extractDailyCoreCandidates(bulletStripped)) {
+            if (dailyCore !== bulletStripped) {
+              hashTarget.add(fingerprintMemoryContent(dailyCore));
+            }
           }
           for (const match of trimmed.matchAll(/claim:([0-9a-f-]{36})/giu)) {
             idTarget.add(match[1]!.toLowerCase());
@@ -1485,10 +1519,15 @@ export function memoryVersionStore(stateDir: string) {
         }
       };
       const assistantDir = NodePath.join(stateDir, "pavra", "assistants", store.bindingId);
-      const standingFilesToScan = [
-        NodePath.join(assistantDir, "MEMORY.md"),
-        NodePath.join(assistantDir, "dreams", "alignment", "derived", "ALIGNMENT_SYNTHESIS.md"),
-      ];
+      const standingFilesToScan: string[] = [];
+      if (options?.projectedMemoryContent === undefined) {
+        standingFilesToScan.push(NodePath.join(assistantDir, "MEMORY.md"));
+      }
+      if (options?.projectedSynthesisLines === undefined) {
+        standingFilesToScan.push(
+          NodePath.join(assistantDir, "dreams", "alignment", "derived", "ALIGNMENT_SYNTHESIS.md"),
+        );
+      }
       for (const dreamsSubdir of [
         NodePath.join(assistantDir, "dreams"),
         NodePath.join(assistantDir, "dreams", "reflections"),
@@ -1512,13 +1551,33 @@ export function memoryVersionStore(stateDir: string) {
           // Ignore missing or oversized file safely.
         }
       }
+      if (options?.projectedMemoryContent !== undefined) {
+        scanDiskText(options.projectedMemoryContent, standingDiskHashes, standingDiskClaimIds);
+      }
+      if (options?.projectedReflectionLines && options.projectedReflectionLines.length > 0) {
+        scanDiskText(
+          options.projectedReflectionLines.join("\n"),
+          standingDiskHashes,
+          standingDiskClaimIds,
+        );
+      }
+      if (
+        options?.projectedSynthesisLines !== undefined &&
+        options.projectedSynthesisLines.length > 0
+      ) {
+        scanDiskText(
+          options.projectedSynthesisLines.join("\n"),
+          standingDiskHashes,
+          standingDiskClaimIds,
+        );
+      }
       const dailyFilesToScan: string[] = [];
       try {
         const memEntries = await NodeFSP.readdir(NodePath.join(assistantDir, "memory"), {
           withFileTypes: true,
         });
         for (const ent of memEntries) {
-          if (ent.isFile() && ent.name.endsWith(".md")) {
+          if (ent.isFile() && ent.name.toLowerCase().endsWith(".md")) {
             dailyFilesToScan.push(NodePath.join(assistantDir, "memory", ent.name));
           }
         }
@@ -1532,6 +1591,19 @@ export function memoryVersionStore(stateDir: string) {
         } catch {
           // Ignore missing or oversized file safely.
         }
+      }
+      if (options?.projectedDailyEntries && options.projectedDailyEntries.length > 0) {
+        const projectedDailyText = options.projectedDailyEntries
+          .map((e) =>
+            [
+              `- [00:00:00] (${e.speaker}/${e.kind}) ${e.text}`,
+              e.claimId ? `<!-- claim:${e.claimId} -->` : "",
+            ]
+              .filter(Boolean)
+              .join(" "),
+          )
+          .join("\n");
+        scanDiskText(projectedDailyText, dailyDiskHashes, dailyDiskClaimIds);
       }
       const activeClaimIds = new Set(boundedClaims.map((c) => c.claimId));
       const tier1Standing: ClaimMetaEntry[] = [];
@@ -1561,20 +1633,21 @@ export function memoryVersionStore(stateDir: string) {
       if (requiredBacked.length > MAX_CLAIM_META_ENTRIES) {
         throw new AssistantFileError({ message: "Claim metadata store exceeds size limit." });
       }
-      const shellOverhead = Buffer.byteLength(
-        JSON.stringify({ version: 1, bindingId: store.bindingId, entries: [] }) + "\n",
-        "utf8",
-      );
-      const packed: ClaimMetaEntry[] = [];
-      let usedBytes = shellOverhead;
-      for (const entry of requiredBacked) {
-        const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 1;
-        if (usedBytes + entryBytes > MAX_CLAIM_META_BYTES) {
-          throw new AssistantFileError({ message: "Claim metadata store exceeds size limit." });
-        }
-        packed.push(entry);
-        usedBytes += entryBytes;
+      const encodedRequired = encodeMeta(requiredBacked);
+      if (
+        encodedRequired !== null &&
+        Buffer.byteLength(encodedRequired, "utf8") > MAX_CLAIM_META_BYTES
+      ) {
+        throw new AssistantFileError({ message: "Claim metadata store exceeds size limit." });
       }
+      const packed: ClaimMetaEntry[] = [...requiredBacked];
+      let usedBytes =
+        encodedRequired !== null
+          ? Buffer.byteLength(encodedRequired, "utf8")
+          : Buffer.byteLength(
+              JSON.stringify({ version: 1, bindingId: store.bindingId, entries: [] }) + "\n",
+              "utf8",
+            );
       // Pack unbacked historical entries (tier3Rest) only while BOTH count and byte limits hold.
       for (const entry of tier3Rest) {
         if (packed.length >= MAX_CLAIM_META_ENTRIES) break;
@@ -1583,8 +1656,16 @@ export function memoryVersionStore(stateDir: string) {
         packed.push(entry);
         usedBytes += entryBytes;
       }
-      metaEntries = packed;
-      encodedMeta = encodeMeta(metaEntries);
+      let candidateEncoded = encodeMeta(packed);
+      while (
+        candidateEncoded !== null &&
+        Buffer.byteLength(candidateEncoded, "utf8") > MAX_CLAIM_META_BYTES &&
+        packed.length > requiredBacked.length
+      ) {
+        packed.pop();
+        candidateEncoded = encodeMeta(packed);
+      }
+      encodedMeta = candidateEncoded;
     }
     if (encodedMeta !== null && Buffer.byteLength(encodedMeta, "utf8") > MAX_CLAIM_META_BYTES) {
       throw new AssistantFileError({ message: "Claim metadata store exceeds size limit." });
@@ -2222,11 +2303,14 @@ export function memoryVersionStore(stateDir: string) {
   async function commitDreamingTransaction(input: {
     readonly binding: Binding;
     readonly expectedBaseRevision: string;
+    readonly requireBaseRevisionMatch?: boolean;
     readonly nowIso?: string;
     readonly memoryUpdate?: {
       readonly content: string;
       readonly summary: string;
       readonly nowIso: string;
+      readonly actor?: PavraMemoryVersionSummary["actor"];
+      readonly operator?: string;
     };
     readonly claimsStore?: MemoryClaimsStore;
     readonly rolledOffClaimMeta?: readonly ClaimMetaEntry[];
@@ -2247,14 +2331,18 @@ export function memoryVersionStore(stateDir: string) {
           defaultManifest(input.binding.id, (await readDiskMemory(input.binding)).revision));
       const disk = await readDiskMemory(input.binding);
 
+      if (
+        (input.memoryUpdate || input.requireBaseRevisionMatch) &&
+        disk.revision !== input.expectedBaseRevision
+      ) {
+        return { conflict: true, manifest };
+      }
+
       let finalMemoryContent: string | undefined;
       let versionSummary: PavraMemoryVersionSummary | undefined;
       let baseForManifest = manifest;
 
       if (input.memoryUpdate) {
-        if (disk.revision !== input.expectedBaseRevision) {
-          return { conflict: true, manifest };
-        }
         const redacted = redactMemorySecrets(input.memoryUpdate.content);
         const exclusions = await readExclusions(input.binding.id);
         const filtered = filterExcludedMemoryLines(redacted.text, buildExclusionLookup(exclusions));
@@ -2267,8 +2355,8 @@ export function memoryVersionStore(stateDir: string) {
             versionId,
             revision: nextRevision,
             createdAt: input.memoryUpdate.nowIso,
-            actor: "dreaming",
-            operator: "dreaming",
+            actor: input.memoryUpdate.actor ?? "dreaming",
+            operator: input.memoryUpdate.operator ?? "dreaming",
             summary: input.memoryUpdate.summary.trim().slice(0, 240) || "Dreaming consolidation",
             lineCount: countMemoryLines(finalMemoryContent),
             charCount: finalMemoryContent.length,
@@ -2290,13 +2378,25 @@ export function memoryVersionStore(stateDir: string) {
         externalPayloads.length > 0 ? ["versions", "conflicts"] : ["versions"];
       const paths = await ensureMemoryDirectoryChain(stateDir, input.binding.id, true, subdirs);
 
-      // 0. Pre-validate claims & claim-meta count and UTF-8 byte limits BEFORE staging
-      // `pending-tx.json` or writing `MEMORY.md`, so oversized stores fail cleanly with zero
-      // disk mutations and never leave a stuck unrecoverable `pending-tx.json`!
+      // 0. Pre-validate claims & claim-meta count and UTF-8 byte limits against the PROJECTED
+      // post-write file contents BEFORE staging `pending-tx.json` or writing `MEMORY.md`, so
+      // oversized stores fail cleanly with zero disk mutations and never leave a stuck pending tx!
       if (input.claimsStore) {
         await prepareClaimsAndMetaUnlocked(input.claimsStore, {
           ...(input.rolledOffClaimMeta ? { extraMetaEntries: input.rolledOffClaimMeta } : {}),
           reserveClaimsAnchorBytes: (input.dailyEntries?.length ?? 0) * 160,
+          ...(finalMemoryContent !== undefined
+            ? { projectedMemoryContent: finalMemoryContent }
+            : {}),
+          ...(input.dailyEntries && input.dailyEntries.length > 0
+            ? { projectedDailyEntries: input.dailyEntries }
+            : {}),
+          ...(input.reflectionLines && input.reflectionLines.length > 0
+            ? { projectedReflectionLines: input.reflectionLines }
+            : {}),
+          ...(input.synthesisLines !== undefined
+            ? { projectedSynthesisLines: input.synthesisLines }
+            : {}),
         });
       }
 
@@ -2377,6 +2477,23 @@ export function memoryVersionStore(stateDir: string) {
           if (entry.claimId) anchors.set(entry.claimId, anchored);
         }
       }
+      if (input.reflectionLines && input.reflectionLines.length > 0) {
+        await writeDreamReflectionFiles({
+          stateDir,
+          binding: input.binding,
+          nowIso: nowIso || DateTime.formatIso(DateTime.nowUnsafe()),
+          reflectionLines: input.reflectionLines,
+          synthesisLines: [],
+        });
+      }
+      if (input.synthesisLines !== undefined) {
+        await rebuildAlignmentSynthesis({
+          stateDir,
+          binding: input.binding,
+          nowIso: nowIso || DateTime.formatIso(DateTime.nowUnsafe()),
+          synthesisLines: input.synthesisLines,
+        });
+      }
       if (input.claimsStore) {
         const anchoredClaims: MemoryClaimsStore =
           anchors.size > 0
@@ -2394,23 +2511,6 @@ export function memoryVersionStore(stateDir: string) {
           anchoredClaims,
           input.rolledOffClaimMeta ? { extraMetaEntries: input.rolledOffClaimMeta } : undefined,
         );
-      }
-      if (input.reflectionLines && input.reflectionLines.length > 0) {
-        await writeDreamReflectionFiles({
-          stateDir,
-          binding: input.binding,
-          nowIso: nowIso || DateTime.formatIso(DateTime.nowUnsafe()),
-          reflectionLines: input.reflectionLines,
-          synthesisLines: [],
-        });
-      }
-      if (input.synthesisLines !== undefined) {
-        await rebuildAlignmentSynthesis({
-          stateDir,
-          binding: input.binding,
-          nowIso: nowIso || DateTime.formatIso(DateTime.nowUnsafe()),
-          synthesisLines: input.synthesisLines,
-        });
       }
       await replacePrivateFile(paths.manifestFile, encoded, { syncDir: true });
 

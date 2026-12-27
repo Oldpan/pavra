@@ -57,6 +57,8 @@ export const PavraAssistantSnapshot = Schema.Struct({
   revision: Schema.String,
   // A stale edit returns the current version without overwriting either editor.
   conflict: Schema.Boolean,
+  truncated: Schema.optionalKey(Schema.Boolean),
+  readOnly: Schema.optionalKey(Schema.Boolean),
 });
 export type PavraAssistantSnapshot = typeof PavraAssistantSnapshot.Type;
 

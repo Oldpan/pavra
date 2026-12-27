@@ -1485,7 +1485,7 @@ export const make = Effect.gen(function* () {
                 target.candidateMemoryContent !== undefined
               ) {
                 const disk = yield* files(() => store.readDiskMemory(binding));
-                yield* files(() =>
+                const concurrentOutcome = yield* files(() =>
                   store.commitMemoryWrite({
                     binding,
                     baseRevision: disk.revision,
@@ -1498,40 +1498,80 @@ export const make = Effect.gen(function* () {
                     manifestTransform: (m) => ({ ...m, pendingConflicts: remaining }),
                   }),
                 );
+                if (concurrentOutcome.conflict) {
+                  return yield* failed("MEMORY.md changed while resolving this conflict. Retry.");
+                }
               } else {
-                // Validate disk MEMORY.md FIRST (before mutating claims.json!) so an oversized
-                // or unreadable MEMORY.md fails atomically with ZERO partial claim writes or
-                // duplicate claims on retry!
+                // Validate disk MEMORY.md & exclusions first, replace matching bullet in-place,
+                // enforce capacity explicitly, and commit MEMORY.md + claims + manifest atomically.
                 const disk = yield* files(() => store.readDiskMemory(binding));
-                const claimsStore = yield* files(() => store.readClaims(binding.id));
+                const [claimsStore, exclusionsStore] = yield* files(() =>
+                  Promise.all([store.readClaims(binding.id), store.readExclusions(binding.id)]),
+                );
+                const existingClaim = target.existingClaimId
+                  ? claimsStore.claims.find((c) => c.claimId === target.existingClaimId)
+                  : undefined;
                 const lines = disk.content ? disk.content.split(/\r\n?|\n/u) : [];
-                const bullet = target.candidateText.startsWith("- ")
-                  ? target.candidateText
-                  : `- ${target.candidateText}`;
-                const matchIdx = target.currentText.trim()
-                  ? lines.findIndex((line) => line.trim() === target.currentText.trim())
-                  : -1;
+                const stripBullet = (value: string) =>
+                  value
+                    .trim()
+                    .replace(/^[-*•]\s+/u, "")
+                    .trim();
+                const cleanCandidateText = target.candidateText.replace(/\r?\n/gu, " ").trim();
+                const bullet = cleanCandidateText.startsWith("- ")
+                  ? cleanCandidateText
+                  : `- ${cleanCandidateText}`;
+                const candidateExclusions = buildExclusionLookup(exclusionsStore, binding.threadId);
+                if (filterExcludedMemoryLines(bullet, candidateExclusions).removedCount > 0) {
+                  return yield* failed(
+                    "This proposed memory matches a forgotten item and cannot be accepted.",
+                  );
+                }
+                const existingMemoryLine = existingClaim?.memoryLine?.trim();
+                const currentTextTrimmed = target.currentText.trim();
+                const currentTextNorm = stripBullet(currentTextTrimmed);
+                const matchIdx = lines.findIndex((line) => {
+                  const trimmed = line.trim();
+                  if (!trimmed) return false;
+                  if (existingMemoryLine && trimmed === existingMemoryLine) return true;
+                  if (currentTextTrimmed && trimmed === currentTextTrimmed) return true;
+                  if (currentTextNorm && stripBullet(trimmed) === currentTextNorm) return true;
+                  return false;
+                });
                 let nextMemoryContent: string | null = null;
                 if (matchIdx >= 0) {
                   lines[matchIdx] = bullet;
-                  nextMemoryContent = lines.join("\n");
+                  const joined = lines.join("\n");
+                  const lineCount = joined.trimEnd().split(/\r\n?|\n/u).length;
+                  if (lineCount > PAVRA_MEMORY_LINES || joined.length > PAVRA_MEMORY_CHARS) {
+                    return yield* failed(
+                      `MEMORY.md exceeds the ${PAVRA_MEMORY_LINES}-line / ${PAVRA_MEMORY_CHARS}-character limit. Free space before accepting this update.`,
+                    );
+                  }
+                  nextMemoryContent = joined;
                 } else {
-                  const alreadyPresent = lines.some(
-                    (line) =>
-                      line.trim() === bullet.trim() || line.trim() === target.candidateText.trim(),
-                  );
+                  const bulletNorm = stripBullet(bullet);
+                  const alreadyPresent = lines.some((line) => {
+                    const trimmed = line.trim();
+                    return (
+                      trimmed === bullet.trim() ||
+                      trimmed === cleanCandidateText ||
+                      (bulletNorm.length > 0 && stripBullet(trimmed) === bulletNorm)
+                    );
+                  });
                   if (!alreadyPresent) {
                     const candidateLines = [
                       ...lines.filter((l, i) => l.length > 0 || i < lines.length - 1),
                       bullet,
                     ];
                     const joined = candidateLines.join("\n");
-                    if (
-                      candidateLines.length <= PAVRA_MEMORY_LINES &&
-                      joined.length <= PAVRA_MEMORY_CHARS
-                    ) {
-                      nextMemoryContent = joined;
+                    const lineCount = joined.trimEnd().split(/\r\n?|\n/u).length;
+                    if (lineCount > PAVRA_MEMORY_LINES || joined.length > PAVRA_MEMORY_CHARS) {
+                      return yield* failed(
+                        `MEMORY.md is at the ${PAVRA_MEMORY_LINES}-line / ${PAVRA_MEMORY_CHARS}-character limit. Free space before accepting this update.`,
+                      );
                     }
+                    nextMemoryContent = joined;
                   }
                 }
                 const nextClaims: PavraMemoryClaim[] = [
@@ -1541,7 +1581,8 @@ export const make = Effect.gen(function* () {
                     salience: "high",
                     confidence: 0.9,
                     speaker: "user",
-                    text: target.candidateText.slice(0, 500),
+                    text: cleanCandidateText.slice(0, 500),
+                    memoryLine: bullet,
                     evidenceHandles:
                       target.evidenceHandles.length > 0
                         ? target.evidenceHandles
@@ -1559,29 +1600,34 @@ export const make = Effect.gen(function* () {
                       : c,
                   ),
                 ];
-                if (nextMemoryContent !== null) {
-                  const writeOutcome = yield* files(() =>
-                    store.commitMemoryWrite({
-                      binding,
-                      baseRevision: disk.revision,
-                      content: nextMemoryContent!,
-                      actor: "user",
-                      operator: "owner",
-                      summary: "Accepted proposed memory update",
-                      nowIso,
-                      enforceExclusions: true,
-                      manifestTransform: (m) => ({ ...m, pendingConflicts: remaining }),
+                const txOutcome = yield* files(() =>
+                  store.commitDreamingTransaction({
+                    binding,
+                    expectedBaseRevision: disk.revision,
+                    requireBaseRevisionMatch: true,
+                    nowIso,
+                    ...(nextMemoryContent !== null
+                      ? {
+                          memoryUpdate: {
+                            content: nextMemoryContent,
+                            summary: "Accepted proposed memory update",
+                            nowIso,
+                            actor: "user",
+                            operator: "owner",
+                          },
+                        }
+                      : {}),
+                    claimsStore: { ...claimsStore, claims: nextClaims },
+                    buildNextManifest: (m) => ({
+                      ...m,
+                      pendingConflicts: m.pendingConflicts.filter(
+                        (c) => c.conflictId !== input.conflictId,
+                      ),
                     }),
-                  );
-                  if (writeOutcome.conflict) {
-                    return yield* failed("MEMORY.md changed while resolving this conflict. Retry.");
-                  }
-                  yield* files(() => store.writeClaims({ ...claimsStore, claims: nextClaims }));
-                } else {
-                  yield* files(() => store.writeClaims({ ...claimsStore, claims: nextClaims }));
-                  yield* files(() =>
-                    store.writeManifest({ ...manifest, pendingConflicts: remaining }),
-                  );
+                  }),
+                );
+                if (txOutcome.conflict) {
+                  return yield* failed("MEMORY.md changed while resolving this conflict. Retry.");
                 }
               }
             } else {

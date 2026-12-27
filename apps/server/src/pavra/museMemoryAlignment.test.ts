@@ -25,7 +25,7 @@ import {
 import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
 import { chatPinStore } from "./chatPinStore.ts";
 import { feedTasteFile, projectMuseFeedAndIdeas } from "./feedTasteStore.ts";
-import { goalMetaStore } from "./goalMetaStore.ts";
+import { goalMetaStore, goalSnapshotFingerprint } from "./goalMetaStore.ts";
 import {
   appendDigests,
   digestBatch,
@@ -4825,19 +4825,54 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           expect(mergedRollback.tracking?.watches.some((w) => w.goalId === goalA)).toBe(true);
           expect(mergedRollback.tracking?.watches.some((w) => w.goalId === goalC)).toBe(false);
 
-          // G: Editorial privacy catches ZH third-party meds/address, hyphenated egg-freezing, dosage,
-          // while allowing benign "I take notes every day"
+          // R9 E: Restoring a subgoal whose parent was concurrently deleted detaches parentId cleanly
+          const deletedParentId = NodeCrypto.randomUUID();
+          const orphanSubgoalId = NodeCrypto.randomUUID();
+          const subgoalRollback = mergeWorkspaceForgetRollback(liveWithConcurrentEdits, {
+            removedSaved: [],
+            removedGoals: [
+              {
+                id: orphanSubgoalId,
+                title: "Child subgoal",
+                detail: "",
+                spaceId: null,
+                parentId: deletedParentId,
+                completed: false,
+                source: null,
+                updatedAt: nowIso,
+              },
+            ],
+            removedResults: [],
+            detachedChildParents: [],
+            unlinkedResultGoals: [],
+            removedGoalMeta: [],
+            removedRoutineLinks: [],
+            removedProposalLinks: [],
+            removedTrackingWatches: [],
+            removedTrackingChecks: [],
+          });
+          const restoredChild = subgoalRollback.goals.find((g) => g.id === orphanSubgoalId);
+          expect(restoredChild).toBeDefined();
+          expect(restoredChild?.parentId).toBeUndefined();
+
+          // G: Editorial privacy catches ZH third-party meds/address (including prefixed clauses),
+          // hyphenated egg-freezing, dosage & OTC frequency meds, while allowing benign note-taking
           expect(sanitizeSavedExcerptForEditorial("张三 服用阿莫西林")).toBeNull();
           expect(sanitizeSavedExcerptForEditorial("李明，住在朝阳区")).toBeNull();
+          expect(sanitizeSavedExcerptForEditorial("提醒我：李明，住在朝阳区")).toBeNull();
           expect(
             sanitizeSavedExcerptForEditorial("Schedule my egg-freezing appointment"),
           ).toBeNull();
           expect(sanitizeSavedExcerptForEditorial("I take 10 mg of amlodipine daily")).toBeNull();
+          expect(sanitizeSavedExcerptForEditorial("I take ibuprofen daily")).toBeNull();
+          expect(sanitizeSavedExcerptForEditorial("I take aspirin every morning")).toBeNull();
+          expect(sanitizeSavedExcerptForEditorial("I take cetirizine daily")).toBeNull();
           expect(sanitizeSavedExcerptForEditorial("I take notes every day")).toBe(
             "I take notes every day",
           );
 
-          // I: Decimal statements pass without review; reversed `to New York from New Jersey` rejected!
+          // I: Decimal literals are atomic (`5.3` and `5` rejected against `3.5`), and verb-agnostic
+          // `to X from Y` rejects `I went to New York from New Jersey` against `I went from New York to New Jersey`!
           const dreamSnap = yield* Effect.promise(() =>
             buildDreamingSnapshot({
               stateDir,
@@ -4848,13 +4883,13 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
                   request: {
                     threadId: launched.threadId,
                     messageId: "m-move-u",
-                    text: "I moved from New York to New Jersey last month.",
+                    text: "I went from New York to New Jersey last month.",
                     updatedAt: "2026-12-27T07:40:00.000Z",
                   },
                   answer: {
                     threadId: launched.threadId,
                     messageId: "m-move-a",
-                    text: "Hope the move went smoothly!",
+                    text: "Hope the trip went smoothly!",
                     updatedAt: "2026-12-27T07:40:05.000Z",
                   },
                 },
@@ -4880,11 +4915,11 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           const parsedDream = parseDreamCandidates(dreamSnap!, [
             {
               index: 0,
-              note: "I moved to New York from New Jersey",
+              note: "I went to New York from New Jersey",
               headline: "fact|high|0.9|user",
-              update: "I moved to New York from New Jersey",
+              update: "I went to New York from New Jersey",
               idea: "",
-              reason: "moved from New York to New Jersey",
+              reason: "went from New York to New Jersey",
             },
             {
               index: 1,
@@ -4895,12 +4930,34 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
               reason: "I run 3.5 miles every Monday.",
             },
           ]);
+          const parsedDreamSwappedDec = parseDreamCandidates(dreamSnap!, [
+            {
+              index: 1,
+              note: "I run 5.3 miles every Monday.",
+              headline: "fact|high|0.9|user",
+              update: "I run 5.3 miles every Monday.",
+              idea: "",
+              reason: "I run 3.5 miles every Monday.",
+            },
+          ]);
+          const parsedDreamHalfDec = parseDreamCandidates(dreamSnap!, [
+            {
+              index: 1,
+              note: "I run 5 miles every Monday.",
+              headline: "fact|high|0.9|user",
+              update: "I run 5 miles every Monday.",
+              idea: "",
+              reason: "I run 3.5 miles every Monday.",
+            },
+          ]);
           expect(parsedDream.find((c) => c.text.includes("New York"))?.requiresHumanReview).toBe(
             true,
           );
           expect(
             parsedDream.find((c) => c.text.includes("3.5 miles"))?.requiresHumanReview,
           ).not.toBe(true);
+          expect(parsedDreamSwappedDec[0]?.requiresHumanReview).toBe(true);
+          expect(parsedDreamHalfDec[0]?.requiresHumanReview).toBe(true);
 
           // J & R9-P2: Nightly reflections (`dreams/YYYY-MM-DD.md`), `.MD` case variants, rename protection,
           // AND quoted daily entries (`: "quote"`) filter cleanly on both expiration and content exclusion!
@@ -4966,7 +5023,7 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
               speaker: "user",
               kind: "fact",
               text: "Quoted exclusion test fact",
-              quote: "exact user quote",
+              quote: 'I said "window" please',
               handleKey: `message:${launched.threadId}:m-quote-1`,
             }),
           );
@@ -4982,16 +5039,81 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
               },
             ],
           });
+          // Test both exact lowercase daily log AND an explicit uppercase `.MD` file so the test
+          // verifies case-insensitive protection deterministically on BOTH macOS APFS and Linux ext4!
+          const dailyReadLowerExt = yield* Effect.promise(() =>
+            readAssistantLibraryFile({
+              stateDir,
+              binding: launched,
+              path: "memory/2026-12-27.md",
+              exclusions: quotedDailyExcl,
+            }),
+          );
+          expect(dailyReadLowerExt.content).not.toContain("Quoted exclusion test fact");
+          expect(dailyReadLowerExt.readOnly).toBe(true);
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(homeDir, "memory", "2026-12-26.MD"),
+              `- [08:00:00] (user/fact) ${expFactText}: "I said "window" please"\n`,
+              { mode: 0o600 },
+            ),
+          );
           const dailyReadUpperExt = yield* Effect.promise(() =>
             readAssistantLibraryFile({
               stateDir,
               binding: launched,
-              path: "memory/2026-12-27.MD",
-              exclusions: quotedDailyExcl,
+              path: "memory/2026-12-26.MD",
+              exclusions: buildExclusionLookup({
+                version: 1,
+                bindingId: launched.id,
+                exclusions: [],
+              }),
             }),
           );
-          expect(dailyReadUpperExt.content).not.toContain("Quoted exclusion test fact");
+          expect(dailyReadUpperExt.content).not.toContain(expFactText);
           expect(dailyReadUpperExt.readOnly).toBe(true);
+
+          // R10 P2-4: Bare expired `claim:<uuid>` references in ordinary notes are filtered & read-only
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(homeDir, "notes-bare-claim.md"),
+              `- copied info claim:${expClaimId}\n- keep ordinary bullet\n`,
+              { mode: 0o600 },
+            ),
+          );
+          const bareClaimRead = yield* Effect.promise(() =>
+            readAssistantLibraryFile({
+              stateDir,
+              binding: launched,
+              path: "notes-bare-claim.md",
+              exclusions: buildExclusionLookup({
+                version: 1,
+                bindingId: launched.id,
+                exclusions: [],
+              }),
+            }),
+          );
+          expect(bareClaimRead.content).not.toContain(expClaimId);
+          expect(bareClaimRead.content).toContain("keep ordinary bullet");
+          expect(bareClaimRead.readOnly).toBe(true);
+          const bareClaimWriteRejected = yield* Effect.promise(() =>
+            writeAssistantLibraryFile({
+              stateDir,
+              binding: launched,
+              path: "notes-bare-claim.md",
+              baseRevision: bareClaimRead.revision,
+              content: bareClaimRead.content,
+              exclusions: buildExclusionLookup({
+                version: 1,
+                bindingId: launched.id,
+                exclusions: [],
+              }),
+            }).then(
+              () => false,
+              () => true,
+            ),
+          );
+          expect(bareClaimWriteRejected).toBe(true);
           const renameDailyRejected = yield* Effect.promise(() =>
             renameAssistantLibraryFile({
               stateDir,
@@ -5039,19 +5161,62 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           );
           expect(soulStillOnDisk).toContain(soulSecret);
 
-          // K: Unreadable workspace fails closed during goalMeta pending recovery (never promotes!)
-          yield* Effect.promise(() => wsStore.write(launched, wsLive));
+          // K: Unreadable workspace fails closed AND fixed-clock equal timestamps NEVER falsely
+          // promote an uncommitted completion patch over a still-incomplete goal!
+          const gIdFixedClock = NodeCrypto.randomUUID();
+          const wsWithIncompleteGoal = {
+            ...wsLive,
+            revision: 100,
+            goals: [
+              {
+                id: gIdFixedClock,
+                title: "Fixed clock goal",
+                detail: "",
+                spaceId: null,
+                completed: false,
+                source: null,
+                updatedAt: nowIso,
+              },
+            ],
+          };
+          yield* Effect.promise(() => wsStore.write(launched, wsWithIncompleteGoal));
           const gMeta = goalMetaStore(stateDir);
+          yield* Effect.promise(() =>
+            gMeta.stagePending(
+              launched.id,
+              101,
+              "upsert",
+              gIdFixedClock,
+              { status: "completed", completedAt: nowIso },
+              100,
+              {
+                previousGoalUpdatedAt: nowIso,
+                expectedGoalUpdatedAt: nowIso,
+                expectedGoalCompleted: true,
+                expectedGoalFingerprint: goalSnapshotFingerprint({
+                  ...wsWithIncompleteGoal.goals[0]!,
+                  completed: true,
+                }),
+              },
+            ),
+          );
+          // Unrelated v2.16.0 save bumps revision to 101 while goal stays completed: false at same timestamp!
+          yield* Effect.promise(() =>
+            wsStore.write(launched, { ...wsWithIncompleteGoal, revision: 101 }),
+          );
+          const equalClockMeta = yield* Effect.promise(() => gMeta.read(launched.id, 101));
+          expect(equalClockMeta.entries.some((e) => e.goalId === gIdFixedClock)).toBe(false);
+
           const gIdK = NodeCrypto.randomUUID();
           yield* Effect.promise(() =>
             gMeta.stagePending(
               launched.id,
-              99,
+              102,
               "upsert",
               gIdK,
               { status: "completed", completedAt: nowIso },
-              98,
-              { expectedGoalUpdatedAt: nowIso },
+              101,
+              { expectedGoalUpdatedAt: nowIso, expectedGoalCompleted: true },
             ),
           );
           const wsFilePath = NodePath.join(stateDir, "pavra", "workspaces", `${launched.id}.json`);
@@ -5059,7 +5224,7 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           yield* Effect.promise(() =>
             NodeFSP.writeFile(wsFilePath, "{corrupt json", { mode: 0o600 }),
           );
-          const unreadMeta = yield* Effect.promise(() => gMeta.read(launched.id, 99));
+          const unreadMeta = yield* Effect.promise(() => gMeta.read(launched.id, 102));
           expect(unreadMeta.entries.some((e) => e.goalId === gIdK)).toBe(false);
           yield* Effect.promise(() => NodeFSP.writeFile(wsFilePath, origWsRaw, { mode: 0o600 }));
 

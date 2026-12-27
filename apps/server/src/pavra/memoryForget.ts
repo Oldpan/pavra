@@ -215,8 +215,36 @@ export function mergeWorkspaceForgetRollback(
     ),
     ...liveWs.saved,
   ];
+  const liveSpaceIds = new Set(liveWs.spaces.map((s) => s.id));
   const existingGoalIds = new Set(liveWs.goals.map((g) => g.id));
-  const newlyRestoredGoals = rollback.removedGoals.filter((g) => !existingGoalIds.has(g.id));
+  const rawRestoredGoals: StoredWorkspace["goals"] = rollback.removedGoals
+    .filter((g) => !existingGoalIds.has(g.id))
+    .map((g) => {
+      if (g.spaceId !== null && !liveSpaceIds.has(g.spaceId)) {
+        const { parentId: _dropParent, ...rest } = g;
+        return { ...rest, spaceId: null };
+      }
+      return g;
+    });
+  const candidateGoalById = new Map(
+    [...rawRestoredGoals, ...liveWs.goals].map((g) => [g.id, g] as const),
+  );
+  // Normalize EVERY restored goal against the live parent/space graph so a concurrently deleted,
+  // completed, or nested parent NEVER invalidates `validGoalTree` during rollback!
+  const newlyRestoredGoals: StoredWorkspace["goals"] = rawRestoredGoals.map((g) => {
+    if (!g.parentId) return g;
+    const parent = candidateGoalById.get(g.parentId);
+    if (
+      !parent ||
+      parent.parentId ||
+      parent.spaceId !== g.spaceId ||
+      (parent.completed && !g.completed)
+    ) {
+      const { parentId: _detached, ...rest } = g;
+      return rest;
+    }
+    return g;
+  });
   const restoredGoalById = new Map(
     [...newlyRestoredGoals, ...liveWs.goals].map((g) => [g.id, g] as const),
   );

@@ -422,8 +422,10 @@ export const makeNativeTasks = Effect.gen(function* () {
     threadId: ThreadId,
     key: string,
     text: string,
+    options?: { readonly verifyOriginThreadId?: ThreadId },
   ) {
     let projectId: ProjectId;
+    let resolvedBinding: { readonly id: string; readonly threadId: ThreadId } | null = null;
     if (role === "personal") {
       if (network?.role !== "coordinator")
         return yield* denied("Only the coordinator can deliver personal task updates.");
@@ -434,6 +436,7 @@ export const makeNativeTasks = Effect.gen(function* () {
         return yield* denied("This task belongs to a previous or unavailable conversation.");
       if (conversation.value.archived) return yield* denied("This conversation is archived.");
       projectId = conversation.value.projectId;
+      resolvedBinding = conversation.value.binding;
     } else {
       if (network?.role !== "member")
         return yield* denied("Only a member machine can deliver supervisor task updates.");
@@ -447,6 +450,19 @@ export const makeNativeTasks = Effect.gen(function* () {
       const { runs } = yield* threads.getThreadRecords(threadId, ["runs"]);
       if (currentRun(runs, message(key))) return;
       return yield* denied("The previous delivery cannot be confirmed.");
+    }
+    if (options?.verifyOriginThreadId && resolvedBinding) {
+      const origin = yield* assistant
+        .resolvePersonalConversation(options.verifyOriginThreadId)
+        .pipe(Effect.option);
+      if (
+        Option.isNone(origin) ||
+        origin.value.archived ||
+        origin.value.binding.id !== resolvedBinding.id ||
+        origin.value.binding.threadId !== resolvedBinding.threadId
+      ) {
+        return yield* denied("Originating side chat is no longer active.");
+      }
     }
     yield* threads
       .sendToThread({

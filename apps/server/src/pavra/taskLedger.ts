@@ -221,6 +221,7 @@ export const directSendRequestSchema = Schema.Struct({
   text: directSendText,
   origin: Schema.optionalKey(DirectWorkerFollowUpOrigin),
   roomTrigger: Schema.optionalKey(DirectWorkerRoomTrigger),
+  requireNonTerminal: Schema.optionalKey(Schema.Boolean),
 });
 export type DirectSendRequest = typeof directSendRequestSchema.Type;
 

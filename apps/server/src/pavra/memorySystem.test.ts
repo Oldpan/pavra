@@ -49,6 +49,7 @@ import {
   type RetrievalFetch,
 } from "./memoryRetrieval.ts";
 import { memoryStatePaths, memoryVersionStore } from "./memoryVersioning.ts";
+import { sideChatDailyMemoryDir } from "./memoryStandingFiles.ts";
 import { AssistantContextDeliveryTracker, assistantTurnContextDelivery } from "./turnContext.ts";
 
 describe("Pavra Phase 3 Memory System", () => {
@@ -3129,12 +3130,25 @@ describe("Pavra Phase 3 Memory System", () => {
               summary: "Seed memory",
               nowIso: "2026-12-25T00:00:00.000Z",
             });
-            await NodeFSP.mkdir(NodePath.join(bHome, "memory"), { recursive: true, mode: 0o700 });
+            const sideBDailyDir = await sideChatDailyMemoryDir(stateDir, binding, sideB, true);
             await NodeFSP.writeFile(
-              NodePath.join(bHome, "memory", "2026-12-25.md"),
+              NodePath.join(sideBDailyDir, "2026-12-25.md"),
               "- [entry-b1] (user/2026-12-25T00:30:00.000Z) Sibling daily memo topaz-55\n",
               { encoding: "utf8", mode: 0o600 },
             );
+            const sharedStore = await sharedFile(stateDir, binding).read();
+            await sharedFile(stateDir, binding).write({
+              ...sharedStore,
+              sequence: 1,
+              shared: [
+                {
+                  id: NodeCrypto.randomUUID(),
+                  summary: "Shared cross-chat summary orchid-88 jasper-99",
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                },
+              ],
+            });
+            void bHome;
             const convA = await conversationFile(stateDir, binding, sideA).read();
             await conversationFile(stateDir, binding, sideA).write({
               ...convA,
@@ -3199,6 +3213,19 @@ describe("Pavra Phase 3 Memory System", () => {
           );
           expect(lateArchGetHist.found).toBe(false);
 
+          // Positive control: active sideA DOES retrieve sideB's real side-daily note first!
+          const activeDailyHit = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: "topaz-55",
+              authorizedSideThreadIds: [sideB],
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+            }),
+          );
+          expect(activeDailyHit.results.some((r) => r.sourceKind === "daily_note")).toBe(true);
+
           sideAArchivedInResolver = false;
           const lateArchSearchDaily = yield* Effect.promise(() =>
             searchScopedMemory({
@@ -3217,7 +3244,9 @@ describe("Pavra Phase 3 Memory System", () => {
           //    expired predecessor UUIDs in `supersedesClaimId` across both explain and get!
           const expiredMetaClaimId = NodeCrypto.randomUUID();
           const expiredPredId = NodeCrypto.randomUUID();
+          const middleSupersededId = NodeCrypto.randomUUID();
           const activeSuccessorId = NodeCrypto.randomUUID();
+          const nestedActiveId = NodeCrypto.randomUUID();
           yield* Effect.promise(async () => {
             await store.writeClaims({
               version: 1,
@@ -3252,6 +3281,21 @@ describe("Pavra Phase 3 Memory System", () => {
                   updatedAt: "2026-12-24T00:00:00.000Z",
                 },
                 {
+                  claimId: middleSupersededId,
+                  kind: "preference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Middle superseded preference beryl-23",
+                  status: "superseded",
+                  supersedesClaimId: expiredPredId,
+                  evidenceHandles: [
+                    { sourceKind: "memory", observedAt: "2026-12-24T12:00:00.000Z" },
+                  ],
+                  createdAt: "2026-12-24T12:00:00.000Z",
+                  updatedAt: "2026-12-24T12:00:00.000Z",
+                },
+                {
                   claimId: activeSuccessorId,
                   kind: "preference",
                   salience: "high",
@@ -3265,6 +3309,21 @@ describe("Pavra Phase 3 Memory System", () => {
                   ],
                   createdAt: "2026-12-25T00:00:00.000Z",
                   updatedAt: "2026-12-25T00:00:00.000Z",
+                },
+                {
+                  claimId: nestedActiveId,
+                  kind: "preference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Newest nested preference citrine-45",
+                  status: "active",
+                  supersedesClaimId: middleSupersededId,
+                  evidenceHandles: [
+                    { sourceKind: "memory", observedAt: "2026-12-25T00:30:00.000Z" },
+                  ],
+                  createdAt: "2026-12-25T00:30:00.000Z",
+                  updatedAt: "2026-12-25T00:30:00.000Z",
                 },
               ],
             });
@@ -3308,6 +3367,21 @@ describe("Pavra Phase 3 Memory System", () => {
           expect(explainedSucc.claims).toHaveLength(1);
           expect(explainedSucc.claims[0]!.predecessorChain).toEqual([]);
           expect(explainedSucc.claims[0]!.claim.supersedesClaimId).toBeUndefined();
+
+          const explainedNested = yield* Effect.promise(() =>
+            explainScopedClaims({
+              stateDir,
+              binding,
+              threadId: sideA,
+              claimId: nestedActiveId,
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+            }),
+          );
+          expect(explainedNested.claims).toHaveLength(1);
+          expect(explainedNested.claims[0]!.claim.supersedesClaimId).toBe(middleSupersededId);
+          expect(explainedNested.claims[0]!.predecessorChain).toHaveLength(1);
+          expect(explainedNested.claims[0]!.predecessorChain[0]!.claimId).toBe(middleSupersededId);
+          expect(explainedNested.claims[0]!.predecessorChain[0]!.supersedesClaimId).toBeUndefined();
 
           const getSucc = yield* Effect.promise(() =>
             getScopedMemoryRef({
@@ -3360,7 +3434,41 @@ describe("Pavra Phase 3 Memory System", () => {
           );
           expect(embedFetches).toBe(0);
           expect(hybridArchResult.results.some((r) => r.sourceKind === "private_note")).toBe(true);
-          expect(hybridArchResult.results.every((r) => r.sourceKind !== "memory")).toBe(true);
+          expect(
+            hybridArchResult.results.every(
+              (r) => r.sourceKind !== "memory" && r.sourceKind !== "shared_summary",
+            ),
+          ).toBe(true);
+
+          // Also verify archival DURING preAuth sibling resolution makes ZERO outbound embedding
+          // requests and excludes shared_summary while returning own private_note!
+          embedFetches = 0;
+          sideAArchivedInResolver = false;
+          const hybridEarlyArch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: "orchid-88",
+              chatHistory: siblingHistory,
+              authorizedSideThreadIds: [sideB],
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              fetchImpl: (async () => {
+                embedFetches += 1;
+                throw new Error(
+                  "should not call outbound embedding endpoint when archived in preAuth",
+                );
+              }) as RetrievalFetch,
+              resolveSideThreadState: resolverArchivingCallerOnSibling,
+            }),
+          );
+          expect(embedFetches).toBe(0);
+          expect(hybridEarlyArch.results.some((r) => r.sourceKind === "private_note")).toBe(true);
+          expect(
+            hybridEarlyArch.results.every(
+              (r) => r.sourceKind !== "memory" && r.sourceKind !== "shared_summary",
+            ),
+          ).toBe(true);
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );

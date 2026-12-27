@@ -875,7 +875,10 @@ function isSharedPersonalMemoryDoc(
     return true;
   }
   return (
-    doc.sourceKind === "memory" || doc.sourceKind === "claim" || doc.sourceKind === "home_note"
+    doc.sourceKind === "memory" ||
+    doc.sourceKind === "claim" ||
+    doc.sourceKind === "home_note" ||
+    doc.sourceKind === "shared_summary"
   );
 }
 
@@ -897,7 +900,8 @@ function isSharedPersonalRef(
     ref.startsWith("dreams/") ||
     ref.startsWith("synthesis:") ||
     ref.startsWith("claim:") ||
-    ref.startsWith("home_note:")
+    ref.startsWith("home_note:") ||
+    ref.startsWith("shared_summary:")
   );
 }
 
@@ -929,6 +933,7 @@ async function filterLiveAuthorizedDocs(input: {
 }): Promise<{
   readonly paused: boolean;
   readonly invalidated: boolean;
+  readonly callerArchived?: boolean;
   readonly docs: readonly RetrievalDocument[];
 }> {
   if (await readMemoryPaused(input.stateDir, input.binding.id)) {
@@ -1113,7 +1118,12 @@ async function filterLiveAuthorizedDocs(input: {
       }
       kept.push(nextDoc);
     }
-    return { paused: false, invalidated: false, docs: kept };
+    return {
+      paused: false,
+      invalidated: false,
+      ...(callerIsArchivedSide ? { callerArchived: true } : {}),
+      docs: kept,
+    };
   } catch {
     return { paused: false, invalidated: true, docs: [] };
   }
@@ -1529,7 +1539,7 @@ async function loadScopedMemoryDocuments(input: {
     }
   }
 
-  if (wants("shared_summary")) {
+  if (wants("shared_summary") && allowSharedPersonalMemory) {
     for (const row of shared.shared) {
       if (
         exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`summary:${row.id}`)) ||
@@ -1808,8 +1818,6 @@ async function ensureIndexedEmbeddings(input: {
 
   const isSideCaller =
     isPavraSideChat(input.callerThreadId) && input.callerThreadId !== input.binding.threadId;
-  const hasSharedDocsForSide =
-    isSideCaller && input.docs.some((doc) => isSharedPersonalMemoryDoc(doc, input.callerThreadId));
 
   const validateFence = async (): Promise<"ok" | "archived_caller_shared" | "invalid"> => {
     // Always await async binding & side ownership authorization FIRST (siblings before caller) so
@@ -1904,7 +1912,7 @@ async function ensureIndexedEmbeddings(input: {
         if (tid !== input.callerThreadId && entry.archived) return "invalid";
       }
     }
-    if (isSideCaller && callerArchived && hasSharedDocsForSide) {
+    if (isSideCaller && callerArchived) {
       return "archived_caller_shared";
     }
     return "ok";
@@ -2500,6 +2508,27 @@ export async function searchScopedMemory(input: {
   }
   if (preAuth.invalidated || !(await isSearchConfigStillCurrent())) {
     return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+  }
+  const isSideCallerSearch =
+    isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
+  if (preAuth.callerArchived === true || (isSideCallerSearch && input.callerArchived === true)) {
+    // Archived side chats never send private notes or queries to outbound embedding/rerank
+    // endpoints; serve strictly own-chat lexical matches directly.
+    const ownLexical = scoreLexicalDocuments(safeOutboundQuery || input.query, preAuth.docs, nowMs);
+    return {
+      paused: false,
+      retrievalMode: "lexical",
+      degradedToLexical: false,
+      results: ownLexical.slice(0, limit).map(({ doc, score }) => ({
+        ref: doc.ref,
+        sourceKind: doc.sourceKind,
+        score: Number(score.toFixed(4)),
+        observedAt: doc.observedAt,
+        speaker: doc.speaker,
+        excerpt: buildExcerpt(doc.text, safeOutboundQuery),
+        retrievalMode: "lexical",
+      })),
+    };
   }
   const authorizedDocs = preAuth.docs;
   const activeLexical = scoreLexicalDocuments(
@@ -3771,9 +3800,17 @@ export async function explainScopedClaims(input: {
           if (supersededByClaimIds.length >= 64) break;
         }
       }
+      const sanitizedPredecessorChain = predecessorChain.map((prev, idx) => {
+        const nextInChain = predecessorChain[idx + 1];
+        const nextVisible =
+          prev.supersedesClaimId !== undefined && nextInChain?.claimId === prev.supersedesClaimId;
+        if (nextVisible) return prev;
+        const { supersedesClaimId: _omitted, ...rest } = prev;
+        return rest;
+      });
       const directPredecessorVisible =
         claim.supersedesClaimId !== undefined &&
-        predecessorChain[0]?.claimId === claim.supersedesClaimId;
+        sanitizedPredecessorChain[0]?.claimId === claim.supersedesClaimId;
       const sanitizedClaim: PavraMemoryClaim = directPredecessorVisible
         ? claim
         : (() => {
@@ -3784,7 +3821,7 @@ export async function explainScopedClaims(input: {
         claim: sanitizedClaim,
         effectiveStatus: claim.status,
         hasConflict: finalConflicts.some((conflict) => conflict.existingClaimId === claim.claimId),
-        predecessorChain,
+        predecessorChain: sanitizedPredecessorChain,
         supersededByClaimIds,
       };
     }),

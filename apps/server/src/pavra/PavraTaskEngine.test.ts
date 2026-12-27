@@ -12575,3 +12575,344 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "Astra Round 4 regressions: native completion before tick (remote & local), member settle between directStatus and directSend, Main briefing delivery before turn 2, deletion during native.tell Main lookup, and caller archive/delete during directStatus",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkProj = ProjectId.make("proj-spark-r4");
+        const macProj = ProjectId.make("proj-mac-r4");
+        const macSecret = "a4".repeat(32);
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          projects: [sparkProj],
+          coordinatorGrantsV2: true,
+          members: [{ name: "Mac", secretHex: macSecret }],
+        });
+        const mac = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
+          projects: [macProj],
+          coordinatorDigest: coordinatorNetwork.id,
+        });
+
+        let holdMainSend = false;
+        let onResolveHook: ((threadId: ThreadId) => void) | null = null;
+        let onPeerBodyHook: ((body: string) => Effect.Effect<void>) | null = null;
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          supervisorBinding: null,
+          projects: [
+            {
+              id: macProj,
+              title: "Mac App",
+              workspaceRoot: "/tmp/mac-r4",
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [
+            {
+              id: sparkProj,
+              title: "Spark App",
+              workspaceRoot: "/tmp/spark-r4",
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+          peerSender: (_peer, body) =>
+            Effect.gen(function* () {
+              if (onPeerBodyHook) yield* onPeerBodyHook(body);
+              return yield* member.engine.receive(body);
+            }),
+          onSendToThread: ({ threadId }) => {
+            if (holdMainSend && threadId === coordinator.personalBinding?.threadId) {
+              return Effect.fail(
+                new OrchestrationDispatchCommandError({ message: "Main offline" }),
+              );
+            }
+            return Effect.void;
+          },
+          onResolvePersonalConversation: (tid) =>
+            Effect.sync(() => {
+              onResolveHook?.(tid);
+            }),
+        });
+        const personal = coordinator.personalBinding!;
+
+        // 1a. Remote native completion BEFORE member.engine.tick: turn 1 reaches BOTH side chat
+        //     (1) AND Main Chat (1) BEFORE turn 2 reaches the member!
+        const side1 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}11111111-4444-4111-8111-111111111111`,
+        );
+        coordinator.registerSideChat(
+          side1,
+          ProjectId.make(`pavra-home-side-${personal.id}-11114444`),
+          { title: "Remote Native Chat" },
+        );
+        const r1 = decodeJson(
+          (yield* coordinator.engine.run(side1, {
+            action: "dispatch",
+            machineId: mac.id,
+            projectId: macProj,
+            workerName: "mac-native-w",
+            requestId: "r4-rem-1",
+            text: "Remote native turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        const r1Worker = ThreadId.make("pavra-worker-" + r1.taskId);
+        // Complete natively on member WITHOUT running member.engine.tick!
+        member.setRunStatus(
+          r1Worker,
+          taskKey("direct-start", r1.taskId),
+          "completed",
+          "Remote native turn 1 report",
+        );
+        let mainCountWhenTurn2HitMember = -1;
+        let sideCountWhenTurn2HitMember = -1;
+        onPeerBodyHook = (body) =>
+          Effect.sync(() => {
+            const parsed = decodeJson(body) as {
+              readonly action?: string;
+              readonly requestId?: string;
+            };
+            if (parsed.action === "directSend" && parsed.requestId === "r4-rem-2") {
+              sideCountWhenTurn2HitMember = coordinator.sentMessages.filter(
+                (m) => m.threadId === side1 && m.text.includes("Remote native turn 1 report"),
+              ).length;
+              mainCountWhenTurn2HitMember = coordinator.sentMessages.filter(
+                (m) =>
+                  m.threadId === personal.threadId &&
+                  String(m.messageId).startsWith("pavra-message-hub-") &&
+                  m.text.includes("Remote native turn 1 report"),
+              ).length;
+            }
+          });
+        yield* coordinator.engine.run(side1, {
+          action: "send",
+          taskId: r1.taskId,
+          requestId: "r4-rem-2",
+          text: "Remote native turn 2",
+        });
+        onPeerBodyHook = null;
+        expect(sideCountWhenTurn2HitMember).toBe(1);
+        expect(mainCountWhenTurn2HitMember).toBe(1);
+
+        // 1b. Member completes turn 2 BETWEEN `directStatus` response and `directSend` follow-up!
+        let settledBetweenStatusAndSend = false;
+        onPeerBodyHook = (body) =>
+          Effect.gen(function* () {
+            const parsed = decodeJson(body) as {
+              readonly action?: string;
+              readonly requestId?: string;
+            };
+            if (
+              parsed.action === "directSend" &&
+              parsed.requestId === "r4-rem-3" &&
+              !settledBetweenStatusAndSend
+            ) {
+              settledBetweenStatusAndSend = true;
+              member.setRunStatus(
+                r1Worker,
+                taskKey("direct-send", r1.taskId, "r4-rem-2"),
+                "completed",
+                "Turn 2 settled mid-flight",
+              );
+              yield* member.engine.tick;
+            }
+          });
+        yield* coordinator.engine.run(side1, {
+          action: "send",
+          taskId: r1.taskId,
+          requestId: "r4-rem-3",
+          text: "Remote native turn 3",
+        });
+        onPeerBodyHook = null;
+        expect(settledBetweenStatusAndSend).toBe(true);
+        expect(
+          coordinator.sentMessages.filter(
+            (m) => m.threadId === side1 && m.text.includes("Turn 2 settled mid-flight"),
+          ),
+        ).toHaveLength(1);
+        expect(
+          coordinator.sentMessages.filter(
+            (m) =>
+              m.threadId === personal.threadId &&
+              String(m.messageId).startsWith("pavra-message-hub-") &&
+              m.text.includes("Turn 2 settled mid-flight"),
+          ),
+        ).toHaveLength(1);
+
+        // 1c. Local native completion BEFORE coordinator tick -> side=1 & Main=1 delivered before turn 2!
+        const sideLocal = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}22222222-4444-4222-8222-222222222222`,
+        );
+        coordinator.registerSideChat(
+          sideLocal,
+          ProjectId.make(`pavra-home-side-${personal.id}-22224444`),
+          { title: "Local Native Chat" },
+        );
+        const l1 = decodeJson(
+          (yield* coordinator.engine.run(sideLocal, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "local-native-w",
+            requestId: "r4-loc-1",
+            text: "Local native turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        // Finish natively WITHOUT calling coordinator.engine.tick!
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + l1.taskId),
+          taskKey("direct-start", l1.taskId),
+          "completed",
+          "Local native turn 1 report",
+        );
+        yield* coordinator.engine.run(sideLocal, {
+          action: "send",
+          taskId: l1.taskId,
+          requestId: "r4-loc-2",
+          text: "Local native turn 2",
+        });
+        expect(
+          coordinator.sentMessages.filter(
+            (m) => m.threadId === sideLocal && m.text.includes("Local native turn 1 report"),
+          ),
+        ).toHaveLength(1);
+        expect(
+          coordinator.sentMessages.filter(
+            (m) =>
+              m.threadId === personal.threadId &&
+              String(m.messageId).startsWith("pavra-message-hub-") &&
+              m.text.includes("Local native turn 1 report"),
+          ),
+        ).toHaveLength(1);
+
+        // 2. Deleting side origin during native.tell's 3rd Main lookup suppresses the briefing!
+        const sideDel3 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}33333333-4444-4333-8333-333333333333`,
+        );
+        const sideDel3Entry = coordinator.registerSideChat(
+          sideDel3,
+          ProjectId.make(`pavra-home-side-${personal.id}-33334444`),
+          { title: "Delete In Tell Chat" },
+        );
+        holdMainSend = true;
+        const d3 = decodeJson(
+          (yield* coordinator.engine.run(sideDel3, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "del-tell-w",
+            requestId: "r4-del-tell-1",
+            text: "Delete in native.tell test",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + d3.taskId),
+          taskKey("direct-start", d3.taskId),
+          "completed",
+          "Should never brief during native.tell delete",
+        );
+        yield* coordinator.engine.tick;
+        holdMainSend = false;
+        let mainLookupInSync = 0;
+        onResolveHook = (tid) => {
+          if (tid === personal.threadId) {
+            mainLookupInSync += 1;
+            // Lookup 1: syncMainChatHubBriefings entry; Lookup 2: pre-tell check; Lookup 3: native.tell!
+            if (mainLookupInSync === 3) {
+              sideDel3Entry.deleted = true;
+            }
+          }
+        };
+        yield* coordinator.engine.tick;
+        onResolveHook = null;
+        expect(mainLookupInSync).toBeGreaterThanOrEqual(3);
+        expect(
+          coordinator.sentMessages.some(
+            (m) => m.threadId === personal.threadId && m.text.includes(d3.taskId),
+          ),
+        ).toBe(false);
+
+        // 3. Archiving or deleting the originating chat during remote `directStatus` pre-poll
+        //    must reject the follow-up WITHOUT sending `directSend`!
+        const sideArchDuringPoll = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}44444444-4444-4444-8444-444444444444`,
+        );
+        const sideArchEntry = coordinator.registerSideChat(
+          sideArchDuringPoll,
+          ProjectId.make(`pavra-home-side-${personal.id}-44444444`),
+          { title: "Archive During Status Chat" },
+        );
+        const archTask = decodeJson(
+          (yield* coordinator.engine.run(sideArchDuringPoll, {
+            action: "dispatch",
+            machineId: mac.id,
+            projectId: macProj,
+            workerName: "mac-arch-poll-w",
+            requestId: "r4-arch-1",
+            text: "Archive during poll turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        let directSendForwarded = false;
+        onPeerBodyHook = (body) =>
+          Effect.sync(() => {
+            const parsed = decodeJson(body) as { readonly action?: string };
+            if (parsed.action === "directStatus") {
+              sideArchEntry.archived = true;
+            }
+            if (parsed.action === "directSend") {
+              directSendForwarded = true;
+            }
+          });
+        const archSendRes = yield* coordinator.engine
+          .run(sideArchDuringPoll, {
+            action: "send",
+            taskId: archTask.taskId,
+            requestId: "r4-arch-2",
+            text: "Should be rejected after archive",
+          })
+          .pipe(Effect.result);
+        onPeerBodyHook = null;
+        expect(Result.isFailure(archSendRes)).toBe(true);
+        expect(directSendForwarded).toBe(false);
+
+        // Repeat with deletion during `directStatus`!
+        sideArchEntry.archived = false;
+        onPeerBodyHook = (body) =>
+          Effect.sync(() => {
+            const parsed = decodeJson(body) as { readonly action?: string };
+            if (parsed.action === "directStatus") {
+              sideArchEntry.deleted = true;
+            }
+            if (parsed.action === "directSend") {
+              directSendForwarded = true;
+            }
+          });
+        const delSendRes = yield* coordinator.engine
+          .run(sideArchDuringPoll, {
+            action: "send",
+            taskId: archTask.taskId,
+            requestId: "r4-del-2",
+            text: "Should be rejected after delete",
+          })
+          .pipe(Effect.result);
+        onPeerBodyHook = null;
+        expect(Result.isFailure(delSendRes)).toBe(true);
+        expect(directSendForwarded).toBe(false);
+      }),
+    ),
+);

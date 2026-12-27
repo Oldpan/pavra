@@ -237,6 +237,17 @@ function TaskList({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
             layout={{ width: 6, height: 6, flexShrink: 0 }}
             style={{ background: colors.dot, cornerRadius: 3 }}
           />
+          {latest.originChatId ? (
+            <Text
+              fontSize={11}
+              fontWeight="medium"
+              color={theme.primaryText}
+              numberOfLines={1}
+              layout={{ flexShrink: 1 }}
+            >
+              {latest.originChatTitle ?? copy.fromSideChat}
+            </Text>
+          ) : null}
           <Text
             fontSize={12}
             fontWeight="medium"

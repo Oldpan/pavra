@@ -12005,4 +12005,314 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "Round 26 regressions: inline Markdown/legacy bullet summaries, clinical stent adjacency & stenosis, benign 植入/设置入口, library-only slot-201 wakeup, and corrupt claim-meta fail-closed",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const nowIso = "2026-12-27T12:00:00.000Z";
+
+          // 1. Single-token Markdown, internal emphasis, link-wrapped text, and legacy bullet
+          //    hashes are scrubbed in version summaries & recovery without leaking forgotten text.
+          const sumDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r26-sum-" });
+          const sumMgr = assistantHome(sumDir, "personal");
+          const sumBind = {
+            ...(yield* Effect.promise(() => sumMgr.initialize())),
+            launched: true,
+          };
+          yield* Effect.promise(() => sumMgr.storeBinding(sumBind));
+          const sumStore = memoryVersionStore(sumDir);
+          const sumHome = sumMgr.directory(sumBind);
+          const sumPaths = memoryStatePaths(sumDir, sumBind.id);
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(sumHome, "MEMORY.md"), "- Base\n", { mode: 0o600 }),
+          );
+          const sumM0 = yield* Effect.promise(() => sumStore.reconcileWithDisk(sumBind, nowIso));
+          const v1 = yield* Effect.promise(() =>
+            sumStore.commitMemoryWrite({
+              binding: sumBind,
+              baseRevision: sumM0.currentRevision,
+              content: "- Stable memory entry\n",
+              actor: "user",
+              summary: "**Sertraline**",
+              nowIso,
+            }),
+          );
+          const v2 = yield* Effect.promise(() =>
+            sumStore.commitMemoryWrite({
+              binding: sumBind,
+              baseRevision: v1.manifest.currentRevision,
+              content: "- Stable memory entry\n- Extra note\n",
+              actor: "user",
+              summary: "Saved **Prefers** quiet *forest* lodges",
+              nowIso,
+            }),
+          );
+          const v3 = yield* Effect.promise(() =>
+            sumStore.commitMemoryWrite({
+              binding: sumBind,
+              baseRevision: v2.manifest.currentRevision,
+              content: "- Stable memory entry\n- Extra note\n- Third note\n",
+              actor: "user",
+              summary: "Saved Lake apartment code for later",
+              nowIso,
+            }),
+          );
+          expect(v1.versionId).toBeDefined();
+          expect(v2.versionId).toBeDefined();
+          expect(v3.versionId).toBeDefined();
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              sumPaths.exclusionsFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: sumBind.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${sumBind.id}`,
+                    contentHash: fingerprintMemoryContent("Sertraline"),
+                    normalizedV2: true,
+                    createdAt: nowIso,
+                  },
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${sumBind.id}`,
+                    contentHash: fingerprintMemoryContent("Prefers quiet forest lodges"),
+                    normalizedV2: true,
+                    createdAt: nowIso,
+                  },
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${sumBind.id}`,
+                    // Legacy pre-v2.17 hash recorded from a bulleted line without normalizedV2.
+                    contentHash: sha256Hex("pavra-memory-content:• lake apartment code"),
+                    createdAt: nowIso,
+                  },
+                ],
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          const readV1 = yield* Effect.promise(() =>
+            sumStore.readVersion(sumBind.id, v1.versionId!),
+          );
+          const readV2 = yield* Effect.promise(() =>
+            sumStore.readVersion(sumBind.id, v2.versionId!),
+          );
+          const readV3 = yield* Effect.promise(() =>
+            sumStore.readVersion(sumBind.id, v3.versionId!),
+          );
+          expect(readV1?.summary).toBe("Memory snapshot (redacted after forget)");
+          expect(readV2?.summary).toBe("Memory snapshot (redacted after forget)");
+          expect(readV3?.summary).toBe("Memory snapshot (redacted after forget)");
+
+          // 2. Chinese clinical stent adjacency, stenosis phrasing, colon DES, legacy signals,
+          //    and benign 设置入口 / 植入广告 / consumer phone stands.
+          const blockedExcerpts = [
+            "手机收到王芳的支架（2.5mm）已移位的消息",
+            "手机备忘：王芳支架（2.5mm）",
+            "王芳的支架内发生了狭窄",
+            "王芳的支架内出现了狭窄",
+            "王芳的支架内有狭窄",
+            "王芳的支架内严重狭窄",
+            "王芳的支架内重度狭窄",
+            "王芳的支架内再次狭窄",
+            "王芳的支架内约50%狭窄",
+            "王芳的支架出现了狭窄",
+            "王芳的支架：DES",
+            "王芳的支架是DES",
+          ];
+          for (const sample of blockedExcerpts) {
+            expect(sanitizeSavedExcerptForEditorial(sample)).toBeNull();
+          }
+          const eligibleExcerpts = [
+            "Android 设置入口在哪里",
+            "视频里植入了广告",
+            "脚本植入问题排查",
+            "车载手机支架防脱落评测",
+            "厨房置物支架松动脱落怎么固定",
+            "铝合金手机支架（2.5mm）推荐",
+          ];
+          for (const sample of eligibleExcerpts) {
+            expect(sanitizeSavedExcerptForEditorial(sample)).not.toBeNull();
+          }
+          const legacyGuidance =
+            buildFeedGuidanceBlock({
+              briefing: {
+                focus: "",
+                read: [],
+                feedback: [],
+                signals: [
+                  {
+                    itemId: "card-r26-legacy-stent",
+                    kind: "irrelevant",
+                    sourceKind: "message",
+                    reason: "topic",
+                    terms: ["手机", "王芳", "芳支", "支架", "架移", "移位"],
+                    updatedAt: nowIso,
+                  },
+                ],
+              },
+            }) ?? "";
+          expect(legacyGuidance).not.toContain("支架");
+          expect(legacyGuidance).not.toContain("移位");
+
+          // 3. Slot-201 claim referenced ONLY in custom.md (MEMORY.md unchanged!) wakes idle
+          //    subscribe() stream via expiredMetaCount when TestClock crosses validUntil.
+          const lib201Dir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r26-lib201-" });
+          const lib201Mgr = assistantHome(lib201Dir, "personal");
+          const lib201Bind = {
+            ...(yield* Effect.promise(() => lib201Mgr.initialize())),
+            launched: true,
+          };
+          yield* Effect.promise(() => lib201Mgr.storeBinding(lib201Bind));
+          const lib201Store = memoryVersionStore(lib201Dir);
+          const lib201Home = lib201Mgr.directory(lib201Bind);
+          const slot201Id = NodeCrypto.randomUUID();
+          const t0 = Date.parse("2026-12-27T12:00:00.000Z");
+          yield* TestClock.setTime(t0);
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(lib201Home, "MEMORY.md"), "- Stable keep line\n", {
+              mode: 0o600,
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(lib201Home, "custom.md"),
+              `- Packing note\n- Temp note <!-- claim:${slot201Id} -->\n`,
+              { mode: 0o600 },
+            ),
+          );
+          const claims201Lib: PavraMemoryClaim[] = [
+            ...Array.from({ length: 200 }, (_, i) => ({
+              claimId: NodeCrypto.randomUUID(),
+              kind: "fact" as const,
+              salience: "low" as const,
+              confidence: 0.9 as const,
+              speaker: "user" as const,
+              text: `Filler claim ${i}`,
+              evidenceHandles: [{ sourceKind: "memory" as const, observedAt: nowIso }],
+              status: "active" as const,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            })),
+            {
+              claimId: slot201Id,
+              kind: "fact" as const,
+              salience: "medium" as const,
+              confidence: 0.9 as const,
+              speaker: "user" as const,
+              text: "Library-only timed claim",
+              evidenceHandles: [{ sourceKind: "memory" as const, observedAt: nowIso }],
+              status: "active" as const,
+              validUntil: "2026-12-27T12:00:05.000Z",
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            },
+          ];
+          yield* Effect.promise(() =>
+            lib201Store.writeClaims({
+              version: 1,
+              bindingId: lib201Bind.id,
+              claims: claims201Lib,
+            }),
+          );
+          const lib201Layer = Layer.effect(
+            PavraMemoryService.PavraMemoryService,
+            PavraMemoryService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir: lib201Dir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(lib201Bind),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: lib201Bind,
+                    projectId: lib201Bind.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getTimelinePage: () =>
+                  Effect.succeed({ items: [], hasMore: false, hasEarlier: false }),
+                getThreadShell: (tid: ThreadId) =>
+                  Effect.succeed({
+                    id: tid,
+                    archivedAt: null,
+                    deletedAt: null,
+                    activeRunId: null,
+                    latestRunCompletedAt: null,
+                    latestUserMessageAt: null,
+                  }),
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () => Effect.succeed(null),
+              } as unknown as JournalWriter.JournalWriter["Service"]),
+            ),
+          );
+          yield* Effect.gen(function* () {
+            const memSvc = yield* PavraMemoryService.PavraMemoryService;
+            const q = yield* Queue.unbounded<number>();
+            yield* Effect.forkScoped(
+              memSvc
+                .subscribe(lib201Bind.threadId)
+                .pipe(
+                  Stream.runForEach((snap) =>
+                    Queue.offer(q, snap.expiredMetaCount ?? 0).pipe(Effect.asVoid),
+                  ),
+                ),
+            );
+            expect(yield* Queue.take(q)).toBe(0);
+            yield* TestClock.adjust("2 minutes");
+            yield* memSvc.tick;
+            expect(yield* Queue.take(q)).toBe(1);
+          }).pipe(Effect.provide(lib201Layer));
+
+          // 4. Corrupt claim-meta.json causes writeAssistantLibraryFile to fail closed instead
+          //    of overwriting a Library file referencing an expired claim.
+          const lib201Paths = memoryStatePaths(lib201Dir, lib201Bind.id);
+          const customBefore = yield* Effect.promise(() =>
+            NodeFSP.readFile(NodePath.join(lib201Home, "custom.md"), "utf8"),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(lib201Paths.claimMetaFile, "{corrupt json", { mode: 0o600 }),
+          );
+          const writeErr = yield* Effect.promise(() =>
+            writeAssistantLibraryFile({
+              stateDir: lib201Dir,
+              binding: lib201Bind,
+              path: "custom.md",
+              baseRevision: sha256Hex(customBefore),
+              content: "- Overwritten draft\n",
+              exclusions: buildExclusionLookup(
+                { version: 1, bindingId: lib201Bind.id, exclusions: [] },
+                lib201Bind.threadId,
+              ),
+              nowMs: t0 + 120_000,
+            }).then(
+              () => null,
+              (err) => err as Error,
+            ),
+          );
+          expect(writeErr).not.toBeNull();
+          const customAfter = yield* Effect.promise(() =>
+            NodeFSP.readFile(NodePath.join(lib201Home, "custom.md"), "utf8"),
+          );
+          expect(customAfter).toBe(customBefore);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

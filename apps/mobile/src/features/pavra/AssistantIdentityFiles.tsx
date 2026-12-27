@@ -44,6 +44,9 @@ function snapshotClaimStateIds(snap: PavraMemorySnapshot | null): {
     if (claim.status === "active") activeIds.push(claim.claimId);
     else if (claim.status === "expired") expiredIds.push(claim.claimId);
   }
+  if ((snap.expiredMetaCount ?? 0) > 0) {
+    expiredIds.push(`__meta_expired:${snap.expiredMetaCount}`);
+  }
   return { activeIds, expiredIds };
 }
 
@@ -57,6 +60,9 @@ function hasClaimExpiryDelta(
   for (const claim of snap.claims) {
     if (claim.status === "active") curActive.add(claim.claimId);
     else if (claim.status === "expired") curExpired.push(claim.claimId);
+  }
+  if ((snap.expiredMetaCount ?? 0) > 0) {
+    curExpired.push(`__meta_expired:${snap.expiredMetaCount}`);
   }
   if (prevActiveIds.some((id) => !curActive.has(id))) {
     return true;
@@ -191,6 +197,7 @@ export function AssistantIdentityFilesPanel({
         if (editing.draft === editing.initialContent) {
           setEditing(null);
         } else {
+          const { readOnly: _prevRo, truncated: _prevTr, ...baseFile } = editing.file;
           setEditing({
             ...editing,
             bindingId: liveMemorySnapshot.bindingId,
@@ -202,7 +209,7 @@ export function AssistantIdentityFilesPanel({
             baselineExpiredClaimIds: snapClaimIds.expiredIds,
             conflict: true,
             file: {
-              ...editing.file,
+              ...baseFile,
               content: liveMemorySnapshot.content,
               revision: liveMemorySnapshot.revision,
               ...(liveMemorySnapshot.contentTruncated ? { truncated: true } : {}),
@@ -250,6 +257,7 @@ export function AssistantIdentityFilesPanel({
       if (editing.draft === editing.initialContent) {
         setEditing(null);
       } else if (editing.file.fileName === MEMORY_FILENAME) {
+        const { readOnly: _prevRo, truncated: _prevTr, ...baseFile } = editing.file;
         setEditing({
           ...editing,
           exclusionCount: liveMemorySnapshot.exclusionCount,
@@ -260,7 +268,7 @@ export function AssistantIdentityFilesPanel({
           baselineExpiredClaimIds: snapClaimIds.expiredIds,
           conflict: true,
           file: {
-            ...editing.file,
+            ...baseFile,
             content: liveMemorySnapshot.content,
             revision: liveMemorySnapshot.revision,
             ...(liveMemorySnapshot.contentTruncated ? { truncated: true } : {}),
@@ -328,6 +336,7 @@ export function AssistantIdentityFilesPanel({
         if (editing.draft === editing.initialContent) {
           setEditing(null);
         } else {
+          const { readOnly: _prevRo, truncated: _prevTr, ...baseFile } = editing.file;
           setEditing({
             ...editing,
             baselineSnapContent: liveMemorySnapshot.content,
@@ -337,7 +346,7 @@ export function AssistantIdentityFilesPanel({
             baselineExpiredClaimIds: snapClaimIds.expiredIds,
             conflict: true,
             file: {
-              ...editing.file,
+              ...baseFile,
               content: liveMemorySnapshot.content,
               revision: liveMemorySnapshot.revision,
               ...(liveMemorySnapshot.contentTruncated ? { truncated: true } : {}),

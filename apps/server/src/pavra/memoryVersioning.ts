@@ -38,7 +38,6 @@ import {
   collectLineExclusionProtectionHashes,
   extractDailyCoreCandidates,
   filterExcludedMemoryLines,
-  fingerprintMemoryContent,
   fingerprintMemoryContentCandidates,
   fingerprintSourceHandle,
   matchesExcludedContentHash,
@@ -1291,65 +1290,78 @@ export function memoryVersionStore(stateDir: string) {
   }
 
   function summaryMatchesExclusionHashes(raw: string, exclusions: ExclusionLookup): boolean {
-    const text = redactMemorySecrets(raw).text;
-    if (
-      matchesExcludedContentHash(text, exclusions.contentHashes, exclusions.legacyContentHashes)
-    ) {
-      return true;
-    }
-    const segments = new Set<string>();
-    const colonIdx = text.search(/[:：]/u);
-    if (colonIdx >= 0 && colonIdx + 1 < text.length) {
-      const afterColon = text.slice(colonIdx + 1).trim();
-      if (afterColon) segments.add(afterColon);
-    }
-    for (const part of text.split(/[:：;；|—–\n]+|\s+-\s+/u)) {
-      const trimmed = part.trim();
-      if (trimmed) segments.add(trimmed);
-    }
-    for (const seg of segments) {
-      if (
-        matchesExcludedContentHash(seg, exclusions.contentHashes, exclusions.legacyContentHashes)
-      ) {
-        return true;
-      }
-    }
+    const baseText = redactMemorySecrets(raw).text;
+    const linkUnwrapped = baseText.replace(/\[([^\]]+)\]\([^)]*\)/gu, "$1");
+    const outerEmphStripped = linkUnwrapped
+      .replace(/(?:\*\*|__|~~|\*|`)/gu, "")
+      .replace(/(?:^|(?<=[\s(["'“‘]))_|_(?=$|[\s)\]"'”’.,;:!?])/gu, "");
+    const plainText = linkUnwrapped.replace(/(?:\*\*|__|~~|\*|_|`)/gu, "");
+    const variants = Array.from(new Set([baseText, linkUnwrapped, outerEmphStripped, plainText]));
     const hasContentExcl =
       exclusions.contentHashes.size > 0 || (exclusions.legacyContentHashes?.size ?? 0) > 0;
-    if (!hasContentExcl) return false;
     const matchesDirectHash = (candidate: string): boolean => {
       if (!candidate) return false;
       if (CJK_RE.test(candidate) ? candidate.length < 2 : candidate.length < 3) return false;
       return (
-        exclusions.contentHashes.has(fingerprintMemoryContent(candidate)) ||
+        matchesExcludedContentHash(
+          candidate,
+          exclusions.contentHashes,
+          exclusions.legacyContentHashes,
+        ) ||
         (exclusions.legacyContentHashes !== undefined &&
           exclusions.legacyContentHashes.has(sha256Hex(candidate.toLowerCase())))
       );
     };
-    const words = text.trim().split(/\s+/u).filter(Boolean);
-    if (words.length >= 2 && words.length <= 80) {
-      const wrapperTrimRe = /^[\s"'`“”‘’()[\],;:，；：*_~]+|[\s"'`“”‘’()[\],;:，；：*_~]+$/gu;
-      const edgeTrimRe =
-        /^[\s"'`“”‘’()[\].,;:!?，。；：！？*_~]+|[\s"'`“”‘’()[\].,;:!?，。；：！？*_~]+$/gu;
-      for (let start = 0; start < words.length; start += 1) {
-        for (let end = start + 1; end <= words.length; end += 1) {
-          const rawSpan = words.slice(start, end).join(" ").trim();
-          if (matchesDirectHash(rawSpan)) return true;
-          const wrapped = rawSpan.replace(wrapperTrimRe, "").trim();
-          if (wrapped !== rawSpan && matchesDirectHash(wrapped)) return true;
-          const trimmed = wrapped.replace(edgeTrimRe, "").trim();
-          if (trimmed !== wrapped && matchesDirectHash(trimmed)) return true;
+    const wrapperTrimRe = /^[\s"'`“”‘’()[\],;:，；：*_~]+|[\s"'`“”‘’()[\],;:，；：*_~]+$/gu;
+    const edgeTrimRe =
+      /^[\s"'`“”‘’()[\].,;:!?，。；：！？*_~]+|[\s"'`“”‘’()[\].,;:!?，。；：！？*_~]+$/gu;
+
+    for (const text of variants) {
+      if (
+        matchesExcludedContentHash(text, exclusions.contentHashes, exclusions.legacyContentHashes)
+      ) {
+        return true;
+      }
+      const segments = new Set<string>();
+      const colonIdx = text.search(/[:：]/u);
+      if (colonIdx >= 0 && colonIdx + 1 < text.length) {
+        const afterColon = text.slice(colonIdx + 1).trim();
+        if (afterColon) segments.add(afterColon);
+      }
+      for (const part of text.split(/[:：;；|—–\n]+|\s+-\s+/u)) {
+        const trimmed = part.trim();
+        if (trimmed) segments.add(trimmed);
+      }
+      for (const seg of segments) {
+        if (
+          matchesExcludedContentHash(seg, exclusions.contentHashes, exclusions.legacyContentHashes)
+        ) {
+          return true;
         }
       }
-    }
-    if (CJK_RE.test(text) && text.length <= 240) {
-      const trimmedCjk = text.trim();
-      const len = trimmedCjk.length;
-      for (let start = 0; start < len - 1; start += 1) {
-        if (/\s/u.test(trimmedCjk[start]!)) continue;
-        for (let end = start + 2; end <= len; end += 1) {
-          if (/\s/u.test(trimmedCjk[end - 1]!)) continue;
-          if (matchesDirectHash(trimmedCjk.slice(start, end))) return true;
+      if (!hasContentExcl) continue;
+      const words = text.trim().split(/\s+/u).filter(Boolean);
+      if (words.length >= 1 && words.length <= 80) {
+        for (let start = 0; start < words.length; start += 1) {
+          for (let end = start + 1; end <= words.length; end += 1) {
+            const rawSpan = words.slice(start, end).join(" ").trim();
+            if (matchesDirectHash(rawSpan)) return true;
+            const wrapped = rawSpan.replace(wrapperTrimRe, "").trim();
+            if (wrapped !== rawSpan && matchesDirectHash(wrapped)) return true;
+            const trimmed = wrapped.replace(edgeTrimRe, "").trim();
+            if (trimmed !== wrapped && matchesDirectHash(trimmed)) return true;
+          }
+        }
+      }
+      if (CJK_RE.test(text) && text.length <= 240) {
+        const trimmedCjk = text.trim();
+        const len = trimmedCjk.length;
+        for (let start = 0; start < len - 1; start += 1) {
+          if (/\s/u.test(trimmedCjk[start]!)) continue;
+          for (let end = start + 2; end <= len; end += 1) {
+            if (/\s/u.test(trimmedCjk[end - 1]!)) continue;
+            if (matchesDirectHash(trimmedCjk.slice(start, end))) return true;
+          }
         }
       }
     }

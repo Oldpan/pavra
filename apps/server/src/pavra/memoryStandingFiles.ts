@@ -20,7 +20,6 @@ import {
   assistantHome,
   type Binding,
   ensureLocalDirectory,
-  isAssistantFileError,
   isMissingFileError,
   readPrivateFile,
   replacePrivateFile,
@@ -1346,18 +1345,36 @@ export async function writeAssistantLibraryFile(input: {
     parts.length > 1 ? await ensureSubdirChain(homeDir, parts.slice(0, -1), true) : homeDir;
   const filePath = NodePath.join(parentDir, fileName);
   // Protect existing binary files and files whose preview is lossy (redacted/excluded/oversized)
-  // from accidental overwrites via Library editing.
+  // from accidental overwrites via Library editing. Fail closed if claim metadata is unreadable!
+  let existingBuf: Buffer | null = null;
   try {
-    const existingBuf = await readPrivateFileBuffer(filePath, MAX_LIBRARY_FILE_BYTES * 2);
+    existingBuf = await readPrivateFileBuffer(filePath, MAX_LIBRARY_FILE_BYTES * 2);
+  } catch (cause) {
+    if (isMissingFileError(cause)) {
+      existingBuf = null;
+    } else if (input.createOnly === true) {
+      existingBuf = null;
+    } else {
+      throw cause;
+    }
+  }
+  if (existingBuf !== null) {
     if (isLikelyBinaryBuffer(existingBuf)) {
       throw new AssistantFileError({
         message: "Binary files cannot be edited as text.",
       });
     }
     if (!input.createOnly) {
-      const existingRaw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-        existingBuf,
-      );
+      let existingRaw: string;
+      try {
+        existingRaw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+          existingBuf,
+        );
+      } catch {
+        throw new AssistantFileError({
+          message: "Binary files cannot be edited as text.",
+        });
+      }
       if (Buffer.byteLength(existingRaw, "utf8") > MAX_LIBRARY_FILE_BYTES) {
         throw new AssistantFileError({
           message: "Oversized files cannot be edited in Library.",
@@ -1396,16 +1413,6 @@ export async function writeAssistantLibraryFile(input: {
         });
       }
     }
-  } catch (cause) {
-    if (
-      isAssistantFileError(cause) &&
-      (cause.message.includes("Binary files") ||
-        cause.message.includes("Oversized files") ||
-        cause.message.includes("read-only in Library"))
-    ) {
-      throw cause;
-    }
-    // Missing or oversized files are handled by the createOnly/baseRevision checks below.
   }
   const redacted = redactMemorySecrets(input.content).text;
   const cleaned = input.exclusions

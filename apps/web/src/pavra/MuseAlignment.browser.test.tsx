@@ -6004,4 +6004,337 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       await expect.element(page.getByRole("button", { name: "Edit" })).not.toBeInTheDocument();
     }
   });
+
+  it("clears obsolete B(1) readOnly on writable C(2) conflicts, invalidates Library on expiredMetaCount, and revalidates delayed post-save Library rereads", async () => {
+    const revA = "1".repeat(64);
+    const revB = "2".repeat(64);
+    const revC = "3".repeat(64);
+    const revD = "4".repeat(64);
+    const claimUuid = "11111111-2222-4333-8444-555555555555";
+    const activeClaim = {
+      claimId: claimUuid,
+      kind: "fact" as const,
+      salience: "medium" as const,
+      confidence: 0.9 as const,
+      speaker: "user" as const,
+      text: "Temp trip note",
+      evidenceHandles: [{ sourceKind: "memory" as const, observedAt: ISO }],
+      status: "active" as const,
+      createdAt: ISO,
+      updatedAt: ISO,
+    };
+    const snapA: PavraMemorySnapshot = {
+      bindingId: "11111111-1111-4111-8111-111111111111",
+      threadId: MAIN_THREAD,
+      scope: "main",
+      paused: false,
+      revision: revA,
+      content: "- Alpha line",
+      activeVersionId: "v-a",
+      versions: [
+        {
+          versionId: "v-a",
+          revision: revA,
+          createdAt: ISO,
+          actor: "user",
+          summary: "Rev A",
+          lineCount: 1,
+          charCount: 12,
+        },
+      ],
+      claims: [],
+      conflicts: [],
+      dreaming: { running: false, lastRunAt: null, lastRunSummary: null },
+      retrieval: {
+        embedding: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+        rerank: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+        activeMode: "lexical",
+        degradedToLexical: false,
+      },
+      exclusionCount: 0,
+    };
+    const snapB: PavraMemorySnapshot = {
+      ...snapA,
+      revision: revB,
+      content: "- Beta filtered line",
+      exclusionCount: 1,
+      contentReadOnly: true,
+    };
+    const snapC: PavraMemorySnapshot = {
+      ...snapA,
+      revision: revC,
+      content: "- Gamma clean writable line",
+      exclusionCount: 2,
+    };
+
+    // 1. Memory editor: A(0) -> edit -> Save in flight -> sub B(1, readOnly) -> Save conflict C(2, writable)
+    //    -> Reload latest loads C(2) as writable with Save enabled!
+    {
+      let resolveSave!: (res: PavraMemoryCommandResult) => void;
+      const { registry, pushMemory } = createHarness({
+        initialMemory: snapA,
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "saveMemory") {
+            return new Promise<PavraMemoryCommandResult>((resolve) => {
+              resolveSave = resolve;
+            });
+          }
+          return { kind: "state", snapshot: snapA };
+        },
+      });
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantMemoryPanel
+              session={makeSession({ museSupported: true, memorySupported: true })}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              initialExpanded
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: /Advanced/i }).click();
+      await page.getByRole("button", { name: "Edit memory notes" }).click();
+      await page.getByRole("textbox").fill("- Alpha edited draft");
+      await page.getByRole("button", { name: "Save" }).click();
+      pushMemory(snapB);
+      await expect.element(page.getByRole("button", { name: "Reload latest" })).toBeVisible();
+      resolveSave({ kind: "save", conflict: true, snapshot: snapC });
+      await expect.element(page.getByRole("button", { name: "Reload latest" })).toBeVisible();
+      await page.getByRole("button", { name: "Reload latest" }).click();
+      await expect.element(page.getByRole("textbox")).toHaveValue("- Gamma clean writable line");
+      await expect.element(page.getByRole("button", { name: "Save" })).toBeEnabled();
+    }
+
+    // 2. Identity editor: A(0) -> edit -> Save in flight -> sub B(1, readOnly) -> sub C(2, writable)
+    //    -> older Save conflict resolves -> Reload loads C(2) writable with Save enabled!
+    {
+      let resolveIdentitySave!: (res: PavraMemoryCommandResult) => void;
+      const { registry, pushMemory } = createHarness({
+        initialMemory: snapA,
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "listIdentityFiles") {
+            return {
+              kind: "identityFiles",
+              files: [
+                {
+                  fileName: "MEMORY.md" as const,
+                  exists: true,
+                  charCount: 12,
+                  lineCount: 1,
+                  updatedAt: ISO,
+                },
+              ],
+            };
+          }
+          if (input.action === "readIdentityFile" && input.fileName === "MEMORY.md") {
+            return {
+              kind: "identityFile",
+              file: {
+                fileName: "MEMORY.md",
+                content: "- Alpha line",
+                revision: revA,
+                exists: true,
+                lineCount: 1,
+                charCount: 12,
+                updatedAt: ISO,
+              },
+            };
+          }
+          if (input.action === "saveIdentityFile") {
+            return new Promise<PavraMemoryCommandResult>((resolve) => {
+              resolveIdentitySave = resolve;
+            });
+          }
+          return { kind: "state", snapshot: snapA };
+        },
+      });
+      function IdExclProbe27() {
+        const progress = useAtomValue(projectEnvironment.pavraMemoryAtom(makeSession().threadRef));
+        const excl =
+          progress._tag === "Success" && progress.value ? progress.value.exclusionCount : -1;
+        return <output data-testid="r27-id-excl">{excl}</output>;
+      }
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <IdExclProbe27 />
+            <AssistantIdentityView
+              session={makeSession({ museSupported: true, memorySupported: true })}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              displayName="Pavra"
+              sideChatTitle={null}
+              identityLabel="Identity"
+              onEditIdentity={() => {}}
+              onCloseDialog={() => {}}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: /MEMORY/ }).click();
+      await page.getByRole("textbox", { name: "MEMORY.md" }).fill("- Alpha identity draft");
+      await page.getByRole("button", { name: "Save" }).click();
+      pushMemory(snapB);
+      await expect.element(page.getByTestId("r27-id-excl")).toHaveTextContent("1");
+      await expect.element(page.getByRole("button", { name: "Reload" })).toBeVisible();
+      pushMemory(snapC);
+      await expect.element(page.getByTestId("r27-id-excl")).toHaveTextContent("2");
+      resolveIdentitySave({
+        kind: "identityFileSaved",
+        conflict: true,
+        file: {
+          fileName: "MEMORY.md",
+          content: "- Beta filtered line",
+          revision: revB,
+          exists: true,
+          lineCount: 1,
+          charCount: 20,
+          updatedAt: ISO,
+          readOnly: true,
+        },
+      });
+      await page.getByRole("button", { name: "Reload" }).click();
+      await expect
+        .element(page.getByRole("textbox", { name: "MEMORY.md" }))
+        .toHaveValue("- Gamma clean writable line");
+      await expect.element(page.getByRole("button", { name: "Save" })).toBeEnabled();
+    }
+
+    // 3. Library: expiredMetaCount increment closes open custom.md even when MEMORY.md & claims
+    //    are unchanged, AND delayed post-save Library reread revalidates when a claim expires in flight!
+    {
+      let readCount = 0;
+      let resolveDelayedReread!: (res: PavraMemoryCommandResult) => void;
+      const { registry, pushMemory } = createHarness({
+        initialMemory: { ...snapA, claims: [activeClaim] },
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "listLibraryFiles") {
+            return {
+              kind: "libraryFiles",
+              dir: "",
+              total: 1,
+              truncated: false,
+              entries: [
+                {
+                  name: "custom.md",
+                  path: "notes/custom.md",
+                  kind: "file",
+                  sizeBytes: 64,
+                  updatedAt: ISO,
+                },
+              ],
+            };
+          }
+          if (input.action === "readLibraryFile" && input.path === "notes/custom.md") {
+            readCount += 1;
+            if (readCount === 1) {
+              return {
+                kind: "libraryFileContent",
+                path: "notes/custom.md",
+                content: `- Kept note\n- Temp slot 201 <!-- claim:${claimUuid} -->`,
+                revision: revA,
+                sizeBytes: 64,
+                updatedAt: ISO,
+                truncated: false,
+              };
+            }
+            if (readCount === 2) {
+              return {
+                kind: "libraryFileContent",
+                path: "notes/custom.md",
+                content: `- Kept note\n- Active claim <!-- claim:${claimUuid} -->`,
+                revision: revB,
+                sizeBytes: 64,
+                updatedAt: ISO,
+                truncated: false,
+              };
+            }
+            if (readCount === 3) {
+              // Delayed post-save reread returning stale pre-expiry text while claim expires!
+              return new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolveDelayedReread = resolve;
+              });
+            }
+            // Revalidated post-expiry read!
+            return {
+              kind: "libraryFileContent",
+              path: "notes/custom.md",
+              content: "- Kept note",
+              revision: revD,
+              sizeBytes: 11,
+              updatedAt: ISO,
+              truncated: false,
+              readOnly: true,
+            };
+          }
+          if (input.action === "writeLibraryFile" && input.path === "notes/custom.md") {
+            return {
+              kind: "libraryFileSaved",
+              path: "notes/custom.md",
+              revision: revC,
+              conflict: false,
+            };
+          }
+          return { kind: "state", snapshot: snapA };
+        },
+      });
+      function LibClaimProbe27() {
+        const progress = useAtomValue(projectEnvironment.pavraMemoryAtom(makeSession().threadRef));
+        const status =
+          progress._tag === "Success" && progress.value
+            ? (progress.value.claims[0]?.status ?? "none")
+            : "loading";
+        return <output data-testid="r27-lib-claim">{status}</output>;
+      }
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <LibClaimProbe27 />
+            <AssistantLibraryBrowser
+              session={makeSession({ museSupported: true, memorySupported: true })}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+
+      // (a) Slot-201 claim expires in claim-meta.json -> expiredMetaCount bumps 0 -> 1 with
+      //     MEMORY.md & claims unchanged -> untouched custom.md closes immediately!
+      await page.getByRole("button", { name: /^custom\.md/ }).click();
+      await expect.element(page.getByText(/Temp slot 201/)).toBeVisible();
+      pushMemory({ ...snapA, claims: [activeClaim], expiredMetaCount: 1 });
+      await expect.element(page.getByText(/Temp slot 201/)).not.toBeInTheDocument();
+
+      // (b) Reopen custom.md, edit and Save, then expire claim while post-save reread is in flight:
+      //     delayed stale reread triggers one-shot revalidation and renders filtered read-only text!
+      await page.getByRole("button", { name: /^custom\.md/ }).click();
+      await page.getByRole("button", { name: "Edit" }).click();
+      await page
+        .getByRole("textbox")
+        .fill(`- Kept note\n- Edited active <!-- claim:${claimUuid} -->`);
+      await page.getByRole("button", { name: "Save" }).click();
+      pushMemory({
+        ...snapA,
+        claims: [{ ...activeClaim, status: "expired" as const }],
+        expiredMetaCount: 1,
+      });
+      await expect.element(page.getByTestId("r27-lib-claim")).toHaveTextContent("expired");
+      resolveDelayedReread({
+        kind: "libraryFileContent",
+        path: "notes/custom.md",
+        content: `- Kept note\n- Edited active <!-- claim:${claimUuid} -->`,
+        revision: revC,
+        sizeBytes: 64,
+        updatedAt: ISO,
+        truncated: false,
+      });
+      await expect.element(page.getByText(/Kept note/)).toBeVisible();
+      await expect.element(page.getByText(/Edited active/)).not.toBeInTheDocument();
+      await expect.element(page.getByRole("button", { name: "Edit" })).not.toBeInTheDocument();
+      expect(readCount).toBe(4);
+    }
+  });
 });

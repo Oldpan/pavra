@@ -347,6 +347,7 @@ export const PavraMemorySnapshot = Schema.Struct({
   }),
   retrieval: PavraRetrievalConfigPublic,
   exclusionCount: NonNegativeInt,
+  expiredMetaCount: Schema.optionalKey(NonNegativeInt),
 });
 export type PavraMemorySnapshot = typeof PavraMemorySnapshot.Type;
 

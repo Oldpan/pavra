@@ -62,6 +62,9 @@ function snapshotClaimStateIds(snap: PavraMemorySnapshot | null): {
     if (claim.status === "active") activeIds.push(claim.claimId);
     else if (claim.status === "expired") expiredIds.push(claim.claimId);
   }
+  if ((snap.expiredMetaCount ?? 0) > 0) {
+    expiredIds.push(`__meta_expired:${snap.expiredMetaCount}`);
+  }
   return { activeIds, expiredIds };
 }
 
@@ -75,6 +78,9 @@ function hasClaimExpiryDelta(
   for (const claim of snap.claims) {
     if (claim.status === "active") curActive.add(claim.claimId);
     else if (claim.status === "expired") curExpired.push(claim.claimId);
+  }
+  if ((snap.expiredMetaCount ?? 0) > 0) {
+    curExpired.push(`__meta_expired:${snap.expiredMetaCount}`);
   }
   if (prevActiveIds.some((id) => !curActive.has(id))) {
     return true;
@@ -380,9 +386,13 @@ function AuthorizedMobileMemorySection({
         setEditingIndex(null);
         dismissedPrivateOverlay = true;
       } else {
+        const { truncated: _prevTr, readOnly: _prevRo, ...baseEditing } = editingIndex;
+        const snapClaimIds = snapshotClaimStateIds(snapshot);
         setEditingIndex({
-          ...editingIndex,
+          ...baseEditing,
           exclusionCount: snapshot.exclusionCount,
+          baselineActiveClaimIds: snapClaimIds.activeIds,
+          baselineExpiredClaimIds: snapClaimIds.expiredIds,
           conflict: true,
           conflictSnapshotRev: snapshot.revision,
           latestRevision: snapshot.revision,
@@ -423,8 +433,9 @@ function AuthorizedMobileMemorySection({
           snapshot,
         )
       ) {
+        const { truncated: _prevTr, readOnly: _prevRo, ...baseEditing } = editingIndex;
         setEditingIndex({
-          ...editingIndex,
+          ...baseEditing,
           baselineActiveClaimIds: snapClaimIds.activeIds,
           baselineExpiredClaimIds: snapClaimIds.expiredIds,
           conflict: true,
@@ -513,14 +524,23 @@ function AuthorizedMobileMemorySection({
     const latestTruncated = snapshotAdvancedAfterConflict
       ? snapshot.contentTruncated === true
       : editingIndex.truncated === true ||
-        (snapshot?.revision === latestRev && snapshot.contentTruncated === true);
+        (!snapshotExclBehind &&
+          snapshot?.revision === latestRev &&
+          snapshot.contentTruncated === true);
     const latestReadOnly =
       latestTruncated ||
       (snapshotAdvancedAfterConflict
         ? snapshot.contentReadOnly === true
         : editingIndex.readOnly === true ||
-          (snapshot?.revision === latestRev && snapshot.contentReadOnly === true));
-    const reloadClaimIds = snapshotClaimStateIds(snapshot);
+          (!snapshotExclBehind &&
+            snapshot?.revision === latestRev &&
+            snapshot.contentReadOnly === true));
+    const reloadClaimIds = snapshotExclBehind
+      ? {
+          activeIds: editingIndex.baselineActiveClaimIds,
+          expiredIds: editingIndex.baselineExpiredClaimIds,
+        }
+      : snapshotClaimStateIds(snapshot);
     setEditingIndex({
       baseRevision: latestRev,
       draft: latestText,
@@ -1807,8 +1827,9 @@ function AuthorizedMobileMemorySection({
                           }
                           const seenSnapRev = liveSnap.revision;
                           const conflictClaimIds = snapshotClaimStateIds(res.snapshot);
+                          const { truncated: _prevTr, readOnly: _prevRo, ...baseCurrent } = current;
                           return {
-                            ...current,
+                            ...baseCurrent,
                             baselineActiveClaimIds: conflictClaimIds.activeIds,
                             baselineExpiredClaimIds: conflictClaimIds.expiredIds,
                             conflict: true,

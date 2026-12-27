@@ -80,6 +80,9 @@ function snapshotClaimStateIds(snap: PavraMemorySnapshot | null): {
     if (claim.status === "active") activeIds.push(claim.claimId);
     else if (claim.status === "expired") expiredIds.push(claim.claimId);
   }
+  if ((snap.expiredMetaCount ?? 0) > 0) {
+    expiredIds.push(`__meta_expired:${snap.expiredMetaCount}`);
+  }
   return { activeIds, expiredIds };
 }
 
@@ -93,6 +96,9 @@ function hasClaimExpiryDelta(
   for (const claim of snap.claims) {
     if (claim.status === "active") curActive.add(claim.claimId);
     else if (claim.status === "expired") curExpired.push(claim.claimId);
+  }
+  if ((snap.expiredMetaCount ?? 0) > 0) {
+    curExpired.push(`__meta_expired:${snap.expiredMetaCount}`);
   }
   if (prevActiveIds.some((id) => !curActive.has(id))) {
     return true;
@@ -731,52 +737,94 @@ function AuthorizedMobileLibraryBrowser({
         return;
       }
       if (isClaimFilteredLibraryFile(openedFile.path, openedFile.draft)) {
-        setBusy(true);
-        const reread = await runCommand({
-          environmentId: session.threadRef.environmentId,
-          input: {
-            action: "readLibraryFile",
-            threadId: session.threadRef.threadId,
-            path: openedFile.path,
-          },
-        });
-        setBusy(false);
-        const afterSnap = liveMemorySnapshotRef.current;
-        if (
-          !previewLiveRef.current ||
-          privacyGenRef.current !== privGen ||
-          (saveBindingId !== null && afterSnap !== null && afterSnap.bindingId !== saveBindingId)
-        ) {
-          setOpenedFile(null);
-          return;
-        }
-        if (reread._tag === "Success" && reread.value.kind === "libraryFileContent") {
-          const curClaimIds = snapshotClaimStateIds(afterSnap);
-          const nextReadOnly =
-            reread.value.readOnly === true ||
-            isReservedStandingLibraryPath(reread.value.path) ||
-            reread.value.truncated;
-          setOpenedFile({
-            ...openedFile,
-            content: reread.value.content,
-            draft: reread.value.content,
-            revision: reread.value.revision,
-            sizeBytes: reread.value.sizeBytes,
-            ...(reread.value.binary !== undefined ? { binary: reread.value.binary } : {}),
-            truncated: reread.value.truncated,
-            readOnly: nextReadOnly,
-            editing: false,
-            conflict: false,
-            bindingId: afterSnap?.bindingId ?? openedFile.bindingId,
-            exclusionCount: afterSnap?.exclusionCount ?? openedFile.exclusionCount,
-            baselineSnapContent: afterSnap?.content ?? null,
-            baselineSnapReadOnly: afterSnap?.contentReadOnly === true,
-            baselineActiveClaimIds: curClaimIds.activeIds,
-            baselineExpiredClaimIds: curClaimIds.expiredIds,
+        const runPostSaveReread = async (revalidated: boolean): Promise<void> => {
+          const rereadSeq = ++openFileSeqRef.current;
+          const rereadOpenSnap = liveMemorySnapshotRef.current;
+          const rereadOpenExcl = rereadOpenSnap?.exclusionCount ?? null;
+          const rereadOpenClaimIds = snapshotClaimStateIds(rereadOpenSnap);
+          if (!revalidated) setBusy(true);
+          const reread = await runCommand({
+            environmentId: session.threadRef.environmentId,
+            input: {
+              action: "readLibraryFile",
+              threadId: session.threadRef.threadId,
+              path: openedFile.path,
+            },
           });
-        } else {
-          setOpenedFile(null);
-        }
+          const afterSnap = liveMemorySnapshotRef.current;
+          if (openFileSeqRef.current !== rereadSeq) {
+            if (!revalidated) setBusy(false);
+            return;
+          }
+          if (
+            !previewLiveRef.current ||
+            privacyGenRef.current !== privGen ||
+            (saveBindingId !== null &&
+              afterSnap !== null &&
+              afterSnap.bindingId !== saveBindingId) ||
+            (rereadOpenExcl !== null &&
+              afterSnap !== null &&
+              afterSnap.exclusionCount !== rereadOpenExcl)
+          ) {
+            if (!revalidated) setBusy(false);
+            setOpenedFile(null);
+            return;
+          }
+          if (reread._tag === "Success" && reread.value.kind === "libraryFileContent") {
+            const claimExpiredDuringReread =
+              afterSnap !== null &&
+              hasClaimExpiryDelta(
+                rereadOpenClaimIds.activeIds,
+                rereadOpenClaimIds.expiredIds,
+                afterSnap,
+              );
+            const hydratedFilteredDuringReread =
+              afterSnap !== null &&
+              ((rereadOpenExcl === null && afterSnap.exclusionCount > 0) ||
+                claimExpiredDuringReread ||
+                (rereadOpenSnap === null &&
+                  (afterSnap.claims.some((c) => c.status === "expired") ||
+                    (afterSnap.expiredMetaCount ?? 0) > 0 ||
+                    afterSnap.contentReadOnly === true)));
+            if (hydratedFilteredDuringReread) {
+              if (!revalidated) {
+                await runPostSaveReread(true);
+                setBusy(false);
+                return;
+              }
+              setOpenedFile(null);
+              return;
+            }
+            if (!revalidated) setBusy(false);
+            const curClaimIds = snapshotClaimStateIds(afterSnap);
+            const nextReadOnly =
+              reread.value.readOnly === true ||
+              isReservedStandingLibraryPath(reread.value.path) ||
+              reread.value.truncated;
+            setOpenedFile({
+              ...openedFile,
+              content: reread.value.content,
+              draft: reread.value.content,
+              revision: reread.value.revision,
+              sizeBytes: reread.value.sizeBytes,
+              ...(reread.value.binary !== undefined ? { binary: reread.value.binary } : {}),
+              truncated: reread.value.truncated,
+              readOnly: nextReadOnly,
+              editing: false,
+              conflict: false,
+              bindingId: afterSnap?.bindingId ?? openedFile.bindingId,
+              exclusionCount: afterSnap?.exclusionCount ?? openedFile.exclusionCount,
+              baselineSnapContent: afterSnap?.content ?? null,
+              baselineSnapReadOnly: afterSnap?.contentReadOnly === true,
+              baselineActiveClaimIds: curClaimIds.activeIds,
+              baselineExpiredClaimIds: curClaimIds.expiredIds,
+            });
+          } else {
+            if (!revalidated) setBusy(false);
+            setOpenedFile(null);
+          }
+        };
+        await runPostSaveReread(false);
         refresh();
         return;
       }

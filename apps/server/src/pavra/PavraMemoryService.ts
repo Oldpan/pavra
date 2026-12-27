@@ -464,6 +464,15 @@ export const make = Effect.gen(function* () {
           ? { ...c, status: "expired" as const }
           : c,
       );
+    let expiredMetaCount = 0;
+    for (const meta of claimMetaEntries) {
+      if (
+        meta.expired === true ||
+        (meta.validUntil !== undefined && Date.parse(meta.validUntil) <= nowMs)
+      ) {
+        expiredMetaCount += 1;
+      }
+    }
     const snapshot: PavraMemorySnapshot = {
       bindingId: binding.id,
       threadId,
@@ -527,6 +536,7 @@ export const make = Effect.gen(function* () {
       exclusionCount: exclusionsStore.exclusions.filter(
         (entry) => entry.scopeKey === `binding:${binding.id}`,
       ).length,
+      ...(expiredMetaCount > 0 ? { expiredMetaCount } : {}),
     };
     return snapshot;
   });

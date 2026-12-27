@@ -74,6 +74,38 @@ import { useEnvironments } from "~/state/environments";
 import { projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
 
+function snapshotClaimStateIds(snap: PavraMemorySnapshot | null): {
+  readonly activeIds: readonly string[];
+  readonly expiredIds: readonly string[];
+} {
+  if (!snap) return { activeIds: [], expiredIds: [] };
+  const activeIds: string[] = [];
+  const expiredIds: string[] = [];
+  for (const claim of snap.claims) {
+    if (claim.status === "active") activeIds.push(claim.claimId);
+    else if (claim.status === "expired") expiredIds.push(claim.claimId);
+  }
+  return { activeIds, expiredIds };
+}
+
+function hasClaimExpiryDelta(
+  prevActiveIds: readonly string[],
+  prevExpiredIds: readonly string[],
+  snap: PavraMemorySnapshot,
+): boolean {
+  const curActive = new Set<string>();
+  const curExpired: string[] = [];
+  for (const claim of snap.claims) {
+    if (claim.status === "active") curActive.add(claim.claimId);
+    else if (claim.status === "expired") curExpired.push(claim.claimId);
+  }
+  if (prevActiveIds.some((id) => !curActive.has(id))) {
+    return true;
+  }
+  const prevExpired = new Set(prevExpiredIds);
+  return curExpired.some((id) => !prevExpired.has(id));
+}
+
 export function AssistantMemoryPanel({
   session,
   timestampFormat,
@@ -192,6 +224,8 @@ function AuthorizedMemoryPanel({
     readonly initialContent: string;
     readonly bindingId: string;
     readonly exclusionCount: number;
+    readonly baselineActiveClaimIds: readonly string[];
+    readonly baselineExpiredClaimIds: readonly string[];
     readonly targetExclusionCount?: number;
     readonly conflict?: boolean;
     readonly conflictSnapshotRev?: string | null;
@@ -373,23 +407,40 @@ function AuthorizedMemoryPanel({
         });
       }
     } else if (
-      snapshot.revision === editingIndex.baseRevision &&
-      ((snapshot.contentReadOnly === true &&
+      hasClaimExpiryDelta(
+        editingIndex.baselineActiveClaimIds,
+        editingIndex.baselineExpiredClaimIds,
+        snapshot,
+      ) ||
+      (snapshot.revision === editingIndex.baseRevision &&
+        ((snapshot.contentReadOnly === true &&
+          editingIndex.readOnly !== true &&
+          editingIndex.truncated !== true) ||
+          (snapshot.contentTruncated === true && editingIndex.truncated !== true) ||
+          (snapshot.contentReadOnly === true &&
+            snapshot.content !== editingIndex.initialContent))) ||
+      (snapshot.contentReadOnly === true &&
         editingIndex.readOnly !== true &&
-        editingIndex.truncated !== true) ||
-        (snapshot.contentTruncated === true && editingIndex.truncated !== true) ||
-        (snapshot.contentReadOnly === true && snapshot.content !== editingIndex.initialContent))
+        editingIndex.draft === editingIndex.initialContent)
     ) {
+      const snapClaimIds = snapshotClaimStateIds(snapshot);
       if (editingIndex.draft === editingIndex.initialContent) {
         setEditingIndex(null);
         dismissedPrivateOverlay = true;
       } else if (
         editingIndex.conflict !== true ||
         editingIndex.readOnly !== true ||
-        editingIndex.latestContent !== snapshot.content
+        editingIndex.latestContent !== snapshot.content ||
+        hasClaimExpiryDelta(
+          editingIndex.baselineActiveClaimIds,
+          editingIndex.baselineExpiredClaimIds,
+          snapshot,
+        )
       ) {
         setEditingIndex({
           ...editingIndex,
+          baselineActiveClaimIds: snapClaimIds.activeIds,
+          baselineExpiredClaimIds: snapClaimIds.expiredIds,
           conflict: true,
           conflictSnapshotRev: snapshot.revision,
           latestRevision: snapshot.revision,
@@ -655,20 +706,28 @@ function AuthorizedMemoryPanel({
     if (res?.kind === "save") {
       const liveSnap = latestSnapshotRef.current;
       if (
-        saveEpoch !== overlayEpochRef.current ||
         liveSnap === null ||
         liveSnap.bindingId !== saveBindingId ||
-        liveSnap.exclusionCount !== saveExclusionCount ||
         res.snapshot.exclusionCount < liveSnap.exclusionCount
       ) {
-        // Discard obsolete save responses from an earlier privacy/binding generation so a late
-        // conflict payload never overwrites newer Forget state or restores forgotten text.
+        // Discard obsolete save responses after disconnect, binding replacement, or a newer Forget.
+        return;
+      }
+      const conflictStrictlyNewerExclusions =
+        res.conflict && res.snapshot.exclusionCount > liveSnap.exclusionCount;
+      if (
+        !conflictStrictlyNewerExclusions &&
+        (saveEpoch !== overlayEpochRef.current || liveSnap.exclusionCount !== saveExclusionCount)
+      ) {
+        // Discard obsolete save responses from an earlier privacy/binding generation unless a real
+        // conflict payload carries strictly newer exclusions than the intermediate subscription!
         return;
       }
       if (res.conflict) {
         const seenSnapRev = liveSnap.revision;
+        const conflictClaimIds = snapshotClaimStateIds(res.snapshot);
         setEditingIndex((current) => {
-          if (!current) return null;
+          if (!current || current.bindingId !== saveBindingId) return current;
           if (
             current.latestExclusionCount !== undefined &&
             res.snapshot.exclusionCount < current.latestExclusionCount
@@ -677,6 +736,8 @@ function AuthorizedMemoryPanel({
           }
           return {
             ...current,
+            baselineActiveClaimIds: conflictClaimIds.activeIds,
+            baselineExpiredClaimIds: conflictClaimIds.expiredIds,
             conflict: true,
             conflictSnapshotRev: seenSnapRev,
             latestRevision: res.snapshot.revision,
@@ -749,12 +810,15 @@ function AuthorizedMemoryPanel({
         ? snapshot.contentReadOnly === true
         : editingIndex.readOnly === true ||
           (snapshot?.revision === latestRev && snapshot.contentReadOnly === true));
+    const reloadClaimIds = snapshotClaimStateIds(snapshot);
     setEditingIndex({
       baseRevision: latestRev,
       draft: latestText,
       initialContent: latestText,
       bindingId: snapshot?.bindingId ?? editingIndex.bindingId,
       exclusionCount: currentSnapExcl,
+      baselineActiveClaimIds: reloadClaimIds.activeIds,
+      baselineExpiredClaimIds: reloadClaimIds.expiredIds,
       ...(targetExcl !== currentSnapExcl ? { targetExclusionCount: targetExcl } : {}),
       conflict: false,
       ...(latestTruncated ? { truncated: true } : {}),
@@ -1371,20 +1435,23 @@ function AuthorizedMemoryPanel({
                         size="xs"
                         variant="outline"
                         disabled={busy}
-                        onClick={() =>
+                        onClick={() => {
+                          const openClaimIds = snapshotClaimStateIds(snapshot);
                           setEditingIndex({
                             baseRevision: snapshot.revision,
                             draft: snapshot.content,
                             initialContent: snapshot.content,
                             bindingId: snapshot.bindingId,
                             exclusionCount: snapshot.exclusionCount,
+                            baselineActiveClaimIds: openClaimIds.activeIds,
+                            baselineExpiredClaimIds: openClaimIds.expiredIds,
                             conflict: false,
                             ...(snapshot.contentTruncated ? { truncated: true } : {}),
                             ...(snapshot.contentReadOnly || snapshot.contentTruncated
                               ? { readOnly: true }
                               : {}),
-                          })
-                        }
+                          });
+                        }}
                       >
                         <FileTextIcon aria-hidden />
                         {copy.editIndexAction}

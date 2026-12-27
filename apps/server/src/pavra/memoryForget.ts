@@ -1539,7 +1539,32 @@ export async function executeForgetSweep(input: {
         claimMetaEntries,
         exclusionScopeKey,
       );
-      if (proposedExclusions.length > 0) {
+      const preflightSideEpochThreadIds: string[] = [];
+      if (
+        storedPlan.scope === "side" &&
+        selected.length > 0 &&
+        !(memoryLineTargets.length > 0 && disk !== null)
+      ) {
+        preflightSideEpochThreadIds.push(storedPlan.threadId);
+      } else if (storedPlan.scope === "main" && selected.length > 0) {
+        const affected = new Set<string>();
+        for (const target of selected) {
+          if (target.privateNoteThreadId && target.privateNoteThreadId !== binding.threadId) {
+            affected.add(target.privateNoteThreadId);
+          }
+          if (target.homeNoteThreadId && target.homeNoteThreadId !== binding.threadId) {
+            affected.add(target.homeNoteThreadId);
+          }
+          if (
+            target.workspaceResultThreadId &&
+            target.workspaceResultThreadId !== binding.threadId
+          ) {
+            affected.add(target.workspaceResultThreadId);
+          }
+        }
+        preflightSideEpochThreadIds.push(...affected);
+      }
+      if (proposedExclusions.length > 0 || preflightSideEpochThreadIds.length > 0) {
         const newlyRequestedHashes = new Set(
           proposedExclusions.flatMap((e) => (e.contentHash ? [e.contentHash] : [])),
         );
@@ -1548,7 +1573,13 @@ export async function executeForgetSweep(input: {
             ...exclusionsStore,
             exclusions: [...proposedExclusions, ...exclusionsStore.exclusions],
           },
-          { extraProtectedContentHashes: newlyRequestedHashes, sideOnly: !isMainScope },
+          {
+            extraProtectedContentHashes: newlyRequestedHashes,
+            sideOnly: !isMainScope,
+            ...(preflightSideEpochThreadIds.length > 0
+              ? { bumpSideEpochThreadIds: preflightSideEpochThreadIds }
+              : {}),
+          },
         );
       }
       if (memoryLineTargets.length > 0 && disk !== null) {

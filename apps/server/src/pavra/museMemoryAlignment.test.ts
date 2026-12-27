@@ -11590,4 +11590,419 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "Round 25 Backend + Round 26 UI-Server regressions: immediate readVersion redaction, 34-word/70-char/Markdown summary scrubbing, cross-chat side compaction fail-closed, pre-workspace epoch check, medical/benign editorial filters, and slot-201 claim-meta expiry wakeup",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const r25Now = "2026-12-27T12:00:00.000Z";
+
+          // 1. Medical disclosures & benign consumer stands (B-R25 P1-4, P1-5, P2-7 + UI-R26 P1)
+          const blockedR25 = [
+            "王芳2.5毫米支架",
+            "王芳的DES支架",
+            "王芳的支架内狭窄",
+            "王芳的支架已移除",
+            "王芳的支架——昨天已植入",
+            "王芳的支架内发生狭窄",
+            "王芳昨天植入了人工耳蜗",
+          ];
+          for (const text of blockedR25) {
+            expect(sanitizeSavedExcerptForEditorial(text)).toBeNull();
+          }
+          const eligibleR25 = [
+            "车载手机支架防脱落",
+            "厨房置物支架松动脱落",
+            "手机支架（2.5mm）",
+            "厨房置物支架",
+            "安装厨房置物支架",
+          ];
+          for (const text of eligibleR25) {
+            expect(sanitizeSavedExcerptForEditorial(text)).not.toBeNull();
+          }
+          const legacyR25Guidance =
+            buildFeedGuidanceBlock({
+              briefing: {
+                focus: "",
+                read: [],
+                feedback: [],
+                signals: [
+                  {
+                    itemId: "r25-int-mm",
+                    kind: "irrelevant",
+                    sourceKind: "message",
+                    reason: "topic",
+                    terms: ["mm", "手机", "机支", "支架", "王芳"],
+                    updatedAt: r25Now,
+                  },
+                  {
+                    itemId: "r25-zhuang",
+                    kind: "irrelevant",
+                    sourceKind: "message",
+                    reason: "topic",
+                    terms: ["手机", "机支", "支架", "王芳", "芳需", "需装", "装支"],
+                    updatedAt: r25Now,
+                  },
+                  {
+                    itemId: "r25-kitchen-ok",
+                    kind: "irrelevant",
+                    sourceKind: "message",
+                    reason: "topic",
+                    terms: ["安装", "装厨", "厨房", "房置", "置物", "物支", "支架"],
+                    updatedAt: r25Now,
+                  },
+                ],
+              },
+            }) ?? "";
+          expect(legacyR25Guidance).not.toContain("王芳");
+          expect(legacyR25Guidance).not.toContain("装支");
+          expect(legacyR25Guidance).toContain("厨房");
+
+          // 2. B-R25 P1-1 & P1-2: readVersion immediately honors manifest redaction sentinel,
+          //    34-word English claim, 70-char Chinese claim, and Markdown-wrapped claim!
+          const dir25 = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r25-sum-" });
+          const mgr25 = assistantHome(dir25, "personal");
+          const bind25 = yield* Effect.promise(() => mgr25.initialize());
+          const store25 = memoryVersionStore(dir25);
+          const home25 = mgr25.directory(bind25);
+          const paths25 = memoryStatePaths(dir25, bind25.id);
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(home25, "MEMORY.md"), "- Base\n", { mode: 0o600 }),
+          );
+          const m0 = yield* Effect.promise(() => store25.reconcileWithDisk(bind25, r25Now));
+          const claim34Words =
+            "a b c d e f g h i j k l m n o p q r s t u v w x y z aa bb cc dd ee ff gg hh";
+          const claim70Zh =
+            "每周三晚上固定前往城东社区康复中心进行四十五分钟肩颈理疗并且记录详细的物理治疗恢复进度与医生给出的居家拉伸建议清单内容";
+          const v1 = yield* Effect.promise(() =>
+            store25.commitMemoryWrite({
+              binding: bind25,
+              baseRevision: m0.currentRevision,
+              content: "- Base\n- V1\n",
+              actor: "user",
+              summary: `Saved ${claim34Words} end`,
+              nowIso: r25Now,
+            }),
+          );
+          const v2 = yield* Effect.promise(() =>
+            store25.commitMemoryWrite({
+              binding: bind25,
+              baseRevision: v1.manifest.currentRevision,
+              content: "- Base\n- V2\n",
+              actor: "user",
+              summary: `摘要：${claim70Zh}结束`,
+              nowIso: r25Now,
+            }),
+          );
+          const v3 = yield* Effect.promise(() =>
+            store25.commitMemoryWrite({
+              binding: bind25,
+              baseRevision: v2.manifest.currentRevision,
+              content: "- Base\n- V3\n",
+              actor: "user",
+              summary: "Saved **Prefers quiet forest lodges.** For later",
+              nowIso: r25Now,
+            }),
+          );
+          // Test P1-1: manifest has REDACTED sentinel while detail file on disk is still unredacted
+          const v3DetailPath = paths25.versionFile(v3.versionId!);
+          const curMan = yield* Effect.promise(() => store25.readManifestOrDefault(bind25.id));
+          yield* Effect.promise(() =>
+            store25.writeManifest({
+              ...curMan,
+              versions: curMan.versions.map((v) =>
+                v.versionId === v3.versionId
+                  ? { ...v, summary: "Memory snapshot (redacted after forget)" }
+                  : v,
+              ),
+            }),
+          );
+          const v3ReadImmediate = yield* Effect.promise(() =>
+            store25.readVersion(bind25.id, v3.versionId!),
+          );
+          expect(v3ReadImmediate?.summary).toBe("Memory snapshot (redacted after forget)");
+          // Restore v3 manifest summary to test Markdown matching + 34-word + 70-char matching
+          yield* Effect.promise(() => store25.writeManifest(curMan));
+          expect(yield* Effect.promise(() => NodeFSP.readFile(v3DetailPath, "utf8"))).toContain(
+            "**Prefers quiet forest lodges.**",
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              paths25.exclusionsFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: bind25.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${bind25.id}`,
+                    contentHash: fingerprintMemoryContent(claim34Words),
+                    createdAt: r25Now,
+                  },
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${bind25.id}`,
+                    contentHash: fingerprintMemoryContent(claim70Zh),
+                    createdAt: r25Now,
+                  },
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${bind25.id}`,
+                    contentHash: fingerprintMemoryContent("Prefers quiet forest lodges."),
+                    createdAt: r25Now,
+                  },
+                ],
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          // Even BEFORE recovery, readVersion redacts all three summaries!
+          for (const vid of [v1.versionId!, v2.versionId!, v3.versionId!]) {
+            const detail = yield* Effect.promise(() => store25.readVersion(bind25.id, vid));
+            expect(detail?.summary).toBe("Memory snapshot (redacted after forget)");
+          }
+          yield* Effect.promise(() => store25.recoverPendingOnly(bind25));
+          const healed25 = yield* Effect.promise(() => store25.readManifestOrDefault(bind25.id));
+          for (const vid of [v1.versionId!, v2.versionId!, v3.versionId!]) {
+            expect(healed25.versions.find((v) => v.versionId === vid)?.summary).toBe(
+              "Memory snapshot (redacted after forget)",
+            );
+          }
+
+          // 3. B-R25 P1-3 & P2-6: Cross-chat side compaction NEVER evicts side A content hashes,
+          //    AND rejected side-chat Forget at byte cap leaves workspace order & revision untouched!
+          const sideDir25 = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r25-side-" });
+          const sideMgr25 = assistantHome(sideDir25, "personal");
+          const sideBind25 = yield* Effect.promise(() => sideMgr25.initialize());
+          const sideStore25 = memoryVersionStore(sideDir25);
+          const sidePaths25 = memoryStatePaths(sideDir25, sideBind25.id);
+          const sideA = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}${NodeCrypto.randomUUID()}`);
+          const sideB = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}${NodeCrypto.randomUUID()}`);
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(sidePaths25.dir, { recursive: true, mode: 0o700 }),
+          );
+          const wsStore25 = assistantWorkspaceStore(sideDir25);
+          const ws0 = yield* Effect.promise(() => wsStore25.read(sideBind25));
+          yield* Effect.promise(() =>
+            wsStore25.write(sideBind25, {
+              ...ws0,
+              revision: 1,
+              results: [
+                {
+                  id: taskKey("message", sideB, "m-r25-1", ""),
+                  threadId: sideB,
+                  source: {
+                    kind: "message",
+                    threadId: sideB,
+                    messageId: "m-r25-1",
+                    itemId: TurnItemId.make("i-r25-1"),
+                  },
+                  kind: "message",
+                  title: "First result",
+                  preview: "First kept summary",
+                  goalId: null,
+                  updatedAt: r25Now,
+                },
+                {
+                  id: taskKey("message", sideB, "m-r25-2", ""),
+                  threadId: sideB,
+                  source: {
+                    kind: "message",
+                    threadId: sideB,
+                    messageId: "m-r25-2",
+                    itemId: TurnItemId.make("i-r25-2"),
+                  },
+                  kind: "message",
+                  title: "Second result",
+                  preview: "Second target summary",
+                  goalId: null,
+                  updatedAt: r25Now,
+                },
+              ],
+            }),
+          );
+          // Seed 10,382 handles + 6,001 content hashes in side A (= 16,383)
+          const sideAFull = [
+            ...Array.from({ length: 10_382 }, (_, i) => ({
+              id: NodeCrypto.randomUUID(),
+              scopeKey: `thread:${sideA}`,
+              sourceHandleHash: sha256Hex(`sideA-h-${i}`),
+              createdAt: r25Now,
+            })),
+            ...Array.from({ length: 6_001 }, (_, i) => ({
+              id: NodeCrypto.randomUUID(),
+              scopeKey: `thread:${sideA}`,
+              contentHash: sha256Hex(`sideA-c-${i}`),
+              normalizedV2: true as const,
+              createdAt: r25Now,
+            })),
+          ];
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              sidePaths25.sideExclusionsFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: sideBind25.id,
+                sideEpochs: [{ threadId: sideA, epoch: 1 }],
+                exclusions: sideAFull,
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          const planB = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir: sideDir25,
+              binding: sideBind25,
+              threadId: sideB,
+              query: "Second target summary",
+              nowIso: r25Now,
+            }),
+          );
+          const errB = yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir: sideDir25,
+              binding: sideBind25,
+              storedPlan: planB,
+              targetIds: planB.plan.targets.map((t) => t.targetId),
+              nowIso: r25Now,
+            }).then(
+              () => null,
+              (err) => err as Error,
+            ),
+          );
+          expect(errB).not.toBeNull();
+          expect(errB?.message).toMatch(/limit reached/iu);
+          // Side A's 6,001 content hashes are ALL intact AND workspace stayed at revision 1 [First, Second]!
+          const sideAfterA = yield* Effect.promise(() =>
+            sideStore25.readSideExclusions(sideBind25.id),
+          );
+          expect(sideAfterA.exclusions.length).toBe(16_383);
+          const wsAfter = yield* Effect.promise(() => wsStore25.read(sideBind25));
+          expect(wsAfter.revision).toBe(1);
+          expect((wsAfter.results ?? []).map((r) => r.title)).toEqual([
+            "First result",
+            "Second result",
+          ]);
+
+          // 4. Rolled-off timed claim at slot 201 retained ONLY in claim-meta.json
+          //    wakes idle subscriber on tick after TestClock crosses its validUntil!
+          const metaDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r25-meta201-" });
+          const metaMgr = assistantHome(metaDir, "personal");
+          const metaBind = {
+            ...(yield* Effect.promise(() => metaMgr.initialize())),
+            launched: true,
+          };
+          yield* Effect.promise(() => metaMgr.storeBinding(metaBind));
+          const metaStore = memoryVersionStore(metaDir);
+          const metaHome = metaMgr.directory(metaBind);
+          const t0 = Date.parse("2026-12-27T12:00:00.000Z");
+          yield* TestClock.setTime(t0);
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(metaHome, "MEMORY.md"),
+              "- Stable keep line\n- Slot 201 temporary trip\n",
+              { mode: 0o600 },
+            ),
+          );
+          const claims201: PavraMemoryClaim[] = [
+            ...Array.from({ length: 200 }, (_, i) => ({
+              claimId: NodeCrypto.randomUUID(),
+              kind: "fact" as const,
+              salience: "low" as const,
+              confidence: 0.9 as const,
+              speaker: "user" as const,
+              text: `Filler active claim ${i}`,
+              evidenceHandles: [{ sourceKind: "memory" as const, observedAt: r25Now }],
+              status: "active" as const,
+              createdAt: r25Now,
+              updatedAt: r25Now,
+            })),
+            {
+              claimId: NodeCrypto.randomUUID(),
+              kind: "fact" as const,
+              salience: "medium" as const,
+              confidence: 0.9 as const,
+              speaker: "user" as const,
+              text: "Slot 201 temporary trip",
+              memoryLine: "- Slot 201 temporary trip",
+              evidenceHandles: [{ sourceKind: "memory" as const, observedAt: r25Now }],
+              status: "active" as const,
+              validUntil: "2026-12-27T12:00:01.000Z",
+              createdAt: r25Now,
+              updatedAt: r25Now,
+            },
+          ];
+          yield* Effect.promise(() =>
+            metaStore.writeClaims({
+              version: 1,
+              bindingId: metaBind.id,
+              claims: claims201,
+            }),
+          );
+          const metaLayer = Layer.effect(
+            PavraMemoryService.PavraMemoryService,
+            PavraMemoryService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir: metaDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(metaBind),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: metaBind,
+                    projectId: metaBind.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getTimelinePage: () =>
+                  Effect.succeed({ items: [], hasMore: false, hasEarlier: false }),
+                getThreadShell: (tid: ThreadId) =>
+                  Effect.succeed({
+                    id: tid,
+                    archivedAt: null,
+                    deletedAt: null,
+                    activeRunId: null,
+                    latestRunCompletedAt: null,
+                    latestUserMessageAt: null,
+                  }),
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () => Effect.succeed(null),
+              } as unknown as JournalWriter.JournalWriter["Service"]),
+            ),
+          );
+          yield* Effect.gen(function* () {
+            const memSvc = yield* PavraMemoryService.PavraMemoryService;
+            const q = yield* Queue.unbounded<string>();
+            yield* Effect.forkScoped(
+              memSvc
+                .subscribe(metaBind.threadId)
+                .pipe(
+                  Stream.runForEach((snap) => Queue.offer(q, snap.content).pipe(Effect.asVoid)),
+                ),
+            );
+            const before = yield* Queue.take(q);
+            expect(before).toContain("Slot 201 temporary trip");
+            yield* TestClock.adjust("2 minutes");
+            yield* memSvc.tick;
+            const after = yield* Queue.take(q);
+            expect(after).not.toContain("Slot 201 temporary trip");
+            expect(after).toContain("Stable keep line");
+          }).pipe(Effect.provide(metaLayer));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

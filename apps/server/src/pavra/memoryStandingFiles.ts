@@ -1316,6 +1316,7 @@ export async function writeAssistantLibraryFile(input: {
   readonly createOnly?: boolean;
   readonly content: string;
   readonly exclusions: ExclusionLookup;
+  readonly nowMs?: number;
 }): Promise<{ readonly path: string; readonly revision: string; readonly conflict: boolean }> {
   const parts = normalizeAssistantLibraryPath(input.path);
   if (parts.length === 0) {
@@ -1372,7 +1373,7 @@ export async function writeAssistantLibraryFile(input: {
           versionStore.readClaimMetaEntries(input.binding.id),
         ]);
         if (claimsStore.claims.length > 0 || claimMetaEntries.length > 0) {
-          const nowMs = DateTime.toEpochMillis(DateTime.nowUnsafe());
+          const nowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
           for (const line of existingExcl.content.split(/\r\n?|\n/u)) {
             if (/\bclaim:[0-9a-f-]{36}\b/iu.test(line)) {
               existingExpiredRemoved += filterExpiredClaimLines(

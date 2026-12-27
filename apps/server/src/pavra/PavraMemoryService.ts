@@ -2330,6 +2330,7 @@ export const make = Effect.gen(function* () {
           case "writeLibraryFile": {
             const exclusionsStore = yield* files(() => store.readExclusions(binding.id));
             const exclusions = buildExclusionLookup(exclusionsStore);
+            const writeNowMs = DateTime.toEpochMillis(yield* DateTime.now);
             const written = yield* files(() =>
               writeAssistantLibraryFile({
                 stateDir,
@@ -2339,6 +2340,7 @@ export const make = Effect.gen(function* () {
                 ...(input.createOnly !== undefined ? { createOnly: input.createOnly } : {}),
                 content: input.content,
                 exclusions,
+                nowMs: writeNowMs,
               }),
             );
             if (!written.conflict) yield* notify;
@@ -2875,18 +2877,32 @@ export const make = Effect.gen(function* () {
       Effect.ignore,
     );
     yield* captureSideDailyLogsForBinding(binding.value).pipe(Effect.ignore);
-    // Wake idle memory subscribers whenever any time-bounded claim naturally crosses `validUntil`
-    // so open Identity/Library previews and active claim lists update even without new messages.
+    // Wake idle memory subscribers whenever any time-bounded claim (including rolled-off
+    // claims retained only in `claim-meta.json` past slot 200!) naturally crosses `validUntil`.
     const tickNowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    const claimsStore = yield* files(() => store.readClaims(binding.value.id)).pipe(
-      Effect.orElseSucceed(() => null),
-    );
-    if (claimsStore) {
-      const expiredKey = claimsStore.claims
-        .filter((c) => c.status === "active" && !isClaimEffective(c, tickNowMs))
-        .map((c) => c.claimId)
-        .toSorted()
-        .join(",");
+    const claimState = yield* files(() =>
+      Promise.all([
+        store.readClaims(binding.value.id),
+        store.readClaimMetaEntries(binding.value.id),
+      ]),
+    ).pipe(Effect.orElseSucceed(() => null));
+    if (claimState) {
+      const [claimsStore, claimMetaEntries] = claimState;
+      const expiredIdSet = new Set<string>();
+      for (const claim of claimsStore.claims) {
+        if (claim.status === "active" && !isClaimEffective(claim, tickNowMs)) {
+          expiredIdSet.add(claim.claimId);
+        }
+      }
+      for (const meta of claimMetaEntries) {
+        if (
+          meta.expired === true ||
+          (meta.validUntil !== undefined && Date.parse(meta.validUntil) <= tickNowMs)
+        ) {
+          expiredIdSet.add(meta.claimId);
+        }
+      }
+      const expiredKey = Array.from(expiredIdSet).toSorted().join(",");
       const prevKey = lastNotifiedExpiredClaimKeys.get(binding.value.id) ?? "";
       if (expiredKey !== prevKey) {
         lastNotifiedExpiredClaimKeys.set(binding.value.id, expiredKey);

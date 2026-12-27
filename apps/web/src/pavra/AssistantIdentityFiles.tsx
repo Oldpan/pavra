@@ -653,7 +653,11 @@ export function AssistantIdentityView({
         setEditing((prev) => {
           if (!prev) return null;
           const keepPrevFile =
-            prev.conflict && (prev.file.readOnly === true || prev.file.truncated === true);
+            prev.conflict &&
+            (hydratedWithExclusions ||
+              exclusionsChanged ||
+              prev.file.readOnly === true ||
+              prev.file.truncated === true);
           return {
             ...prev,
             file: keepPrevFile ? prev.file : conflictFile,

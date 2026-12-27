@@ -216,7 +216,9 @@ function AuthorizedMobileLibraryBrowser({
     } else if (liveMemorySnapshot !== null) {
       const isMemoryFile =
         openedFile.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
-      const isClaimFiltered = isClaimFilteredLibraryFile(openedFile.path, openedFile.content);
+      const isClaimFiltered =
+        isClaimFilteredLibraryFile(openedFile.path, openedFile.content) ||
+        (openedFile.editing && EXPLICIT_CLAIM_REF_RE.test(openedFile.draft));
       const snapClaimIds = snapshotClaimStateIds(liveMemorySnapshot);
       if (openedFile.bindingId === null) {
         const sameRevDiverged =
@@ -726,6 +728,56 @@ function AuthorizedMobileLibraryBrowser({
         return;
       }
       if (hydratedWithExclusions || exclusionsChanged) {
+        return;
+      }
+      if (isClaimFilteredLibraryFile(openedFile.path, openedFile.draft)) {
+        setBusy(true);
+        const reread = await runCommand({
+          environmentId: session.threadRef.environmentId,
+          input: {
+            action: "readLibraryFile",
+            threadId: session.threadRef.threadId,
+            path: openedFile.path,
+          },
+        });
+        setBusy(false);
+        const afterSnap = liveMemorySnapshotRef.current;
+        if (
+          !previewLiveRef.current ||
+          privacyGenRef.current !== privGen ||
+          (saveBindingId !== null && afterSnap !== null && afterSnap.bindingId !== saveBindingId)
+        ) {
+          setOpenedFile(null);
+          return;
+        }
+        if (reread._tag === "Success" && reread.value.kind === "libraryFileContent") {
+          const curClaimIds = snapshotClaimStateIds(afterSnap);
+          const nextReadOnly =
+            reread.value.readOnly === true ||
+            isReservedStandingLibraryPath(reread.value.path) ||
+            reread.value.truncated;
+          setOpenedFile({
+            ...openedFile,
+            content: reread.value.content,
+            draft: reread.value.content,
+            revision: reread.value.revision,
+            sizeBytes: reread.value.sizeBytes,
+            ...(reread.value.binary !== undefined ? { binary: reread.value.binary } : {}),
+            truncated: reread.value.truncated,
+            readOnly: nextReadOnly,
+            editing: false,
+            conflict: false,
+            bindingId: afterSnap?.bindingId ?? openedFile.bindingId,
+            exclusionCount: afterSnap?.exclusionCount ?? openedFile.exclusionCount,
+            baselineSnapContent: afterSnap?.content ?? null,
+            baselineSnapReadOnly: afterSnap?.contentReadOnly === true,
+            baselineActiveClaimIds: curClaimIds.activeIds,
+            baselineExpiredClaimIds: curClaimIds.expiredIds,
+          });
+        } else {
+          setOpenedFile(null);
+        }
+        refresh();
         return;
       }
       setOpenedFile({

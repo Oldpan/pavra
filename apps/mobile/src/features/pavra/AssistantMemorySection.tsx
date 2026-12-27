@@ -51,6 +51,38 @@ import { setFreshSessionPending, useComposerDraftSettings } from "../../state/us
 import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
+function snapshotClaimStateIds(snap: PavraMemorySnapshot | null): {
+  readonly activeIds: readonly string[];
+  readonly expiredIds: readonly string[];
+} {
+  if (!snap) return { activeIds: [], expiredIds: [] };
+  const activeIds: string[] = [];
+  const expiredIds: string[] = [];
+  for (const claim of snap.claims) {
+    if (claim.status === "active") activeIds.push(claim.claimId);
+    else if (claim.status === "expired") expiredIds.push(claim.claimId);
+  }
+  return { activeIds, expiredIds };
+}
+
+function hasClaimExpiryDelta(
+  prevActiveIds: readonly string[],
+  prevExpiredIds: readonly string[],
+  snap: PavraMemorySnapshot,
+): boolean {
+  const curActive = new Set<string>();
+  const curExpired: string[] = [];
+  for (const claim of snap.claims) {
+    if (claim.status === "active") curActive.add(claim.claimId);
+    else if (claim.status === "expired") curExpired.push(claim.claimId);
+  }
+  if (prevActiveIds.some((id) => !curActive.has(id))) {
+    return true;
+  }
+  const prevExpired = new Set(prevExpiredIds);
+  return curExpired.some((id) => !prevExpired.has(id));
+}
+
 export function AssistantMemorySection({
   session,
   expandNonce = 0,
@@ -178,6 +210,8 @@ function AuthorizedMobileMemorySection({
     readonly initialContent: string;
     readonly bindingId: string;
     readonly exclusionCount: number;
+    readonly baselineActiveClaimIds: readonly string[];
+    readonly baselineExpiredClaimIds: readonly string[];
     readonly targetExclusionCount?: number;
     readonly conflict?: boolean;
     readonly conflictSnapshotRev?: string | null;
@@ -359,23 +393,40 @@ function AuthorizedMobileMemorySection({
         });
       }
     } else if (
-      snapshot.revision === editingIndex.baseRevision &&
-      ((snapshot.contentReadOnly === true &&
+      hasClaimExpiryDelta(
+        editingIndex.baselineActiveClaimIds,
+        editingIndex.baselineExpiredClaimIds,
+        snapshot,
+      ) ||
+      (snapshot.revision === editingIndex.baseRevision &&
+        ((snapshot.contentReadOnly === true &&
+          editingIndex.readOnly !== true &&
+          editingIndex.truncated !== true) ||
+          (snapshot.contentTruncated === true && editingIndex.truncated !== true) ||
+          (snapshot.contentReadOnly === true &&
+            snapshot.content !== editingIndex.initialContent))) ||
+      (snapshot.contentReadOnly === true &&
         editingIndex.readOnly !== true &&
-        editingIndex.truncated !== true) ||
-        (snapshot.contentTruncated === true && editingIndex.truncated !== true) ||
-        (snapshot.contentReadOnly === true && snapshot.content !== editingIndex.initialContent))
+        editingIndex.draft === editingIndex.initialContent)
     ) {
+      const snapClaimIds = snapshotClaimStateIds(snapshot);
       if (editingIndex.draft === editingIndex.initialContent) {
         setEditingIndex(null);
         dismissedPrivateOverlay = true;
       } else if (
         editingIndex.conflict !== true ||
         editingIndex.readOnly !== true ||
-        editingIndex.latestContent !== snapshot.content
+        editingIndex.latestContent !== snapshot.content ||
+        hasClaimExpiryDelta(
+          editingIndex.baselineActiveClaimIds,
+          editingIndex.baselineExpiredClaimIds,
+          snapshot,
+        )
       ) {
         setEditingIndex({
           ...editingIndex,
+          baselineActiveClaimIds: snapClaimIds.activeIds,
+          baselineExpiredClaimIds: snapClaimIds.expiredIds,
           conflict: true,
           conflictSnapshotRev: snapshot.revision,
           latestRevision: snapshot.revision,
@@ -469,12 +520,15 @@ function AuthorizedMobileMemorySection({
         ? snapshot.contentReadOnly === true
         : editingIndex.readOnly === true ||
           (snapshot?.revision === latestRev && snapshot.contentReadOnly === true));
+    const reloadClaimIds = snapshotClaimStateIds(snapshot);
     setEditingIndex({
       baseRevision: latestRev,
       draft: latestText,
       initialContent: latestText,
       bindingId: snapshot?.bindingId ?? editingIndex.bindingId,
       exclusionCount: currentSnapExcl,
+      baselineActiveClaimIds: reloadClaimIds.activeIds,
+      baselineExpiredClaimIds: reloadClaimIds.expiredIds,
       ...(targetExcl !== currentSnapExcl ? { targetExclusionCount: targetExcl } : {}),
       conflict: false,
       ...(latestTruncated ? { truncated: true } : {}),
@@ -1196,20 +1250,23 @@ function AuthorizedMobileMemorySection({
                         size="compact"
                         disabled={busy}
                         label={copy.editIndexAction}
-                        onPress={() =>
+                        onPress={() => {
+                          const openClaimIds = snapshotClaimStateIds(snapshot);
                           setEditingIndex({
                             baseRevision: snapshot.revision,
                             draft: snapshot.content,
                             initialContent: snapshot.content,
                             bindingId: snapshot.bindingId,
                             exclusionCount: snapshot.exclusionCount,
+                            baselineActiveClaimIds: openClaimIds.activeIds,
+                            baselineExpiredClaimIds: openClaimIds.expiredIds,
                             conflict: false,
                             ...(snapshot.contentTruncated ? { truncated: true } : {}),
                             ...(snapshot.contentReadOnly || snapshot.contentTruncated
                               ? { readOnly: true }
                               : {}),
-                          })
-                        }
+                          });
+                        }}
                       />
                     </View>
                   ) : null}
@@ -1724,16 +1781,23 @@ function AuthorizedMobileMemorySection({
                       if (res?.kind !== "save") return;
                       const liveSnap = latestSnapshotRef.current;
                       if (
-                        saveEpoch !== overlayEpochRef.current ||
                         liveSnap === null ||
                         liveSnap.bindingId !== saveBindingId ||
-                        liveSnap.exclusionCount !== saveExclusionCount ||
                         res.snapshot.exclusionCount < liveSnap.exclusionCount
                       ) {
                         return;
                       }
+                      const conflictStrictlyNewerExclusions =
+                        res.conflict && res.snapshot.exclusionCount > liveSnap.exclusionCount;
+                      if (
+                        !conflictStrictlyNewerExclusions &&
+                        (saveEpoch !== overlayEpochRef.current ||
+                          liveSnap.exclusionCount !== saveExclusionCount)
+                      ) {
+                        return;
+                      }
                       setEditingIndex((current) => {
-                        if (!current) return null;
+                        if (!current || current.bindingId !== saveBindingId) return current;
                         if (res.conflict) {
                           if (
                             current.latestExclusionCount !== undefined &&
@@ -1742,8 +1806,11 @@ function AuthorizedMobileMemorySection({
                             return current;
                           }
                           const seenSnapRev = liveSnap.revision;
+                          const conflictClaimIds = snapshotClaimStateIds(res.snapshot);
                           return {
                             ...current,
+                            baselineActiveClaimIds: conflictClaimIds.activeIds,
+                            baselineExpiredClaimIds: conflictClaimIds.expiredIds,
                             conflict: true,
                             conflictSnapshotRev: seenSnapRev,
                             latestRevision: res.snapshot.revision,

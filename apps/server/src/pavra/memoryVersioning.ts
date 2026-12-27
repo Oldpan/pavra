@@ -72,6 +72,7 @@ const MAX_EXCLUSIONS = 16_384;
 const MAX_PAUSED_RANGES = 128;
 const INLINE_CONFLICT_PREVIEW_CHARS = 400;
 const REDACTED_SNAPSHOT_SUMMARY = "Memory snapshot (redacted after forget)";
+const CJK_RE = /[\u3400-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/u;
 
 const RejectedCandidate = Schema.Struct({
   fingerprint: hex64,
@@ -1289,6 +1290,72 @@ export function memoryVersionStore(stateDir: string) {
     }
   }
 
+  function summaryMatchesExclusionHashes(raw: string, exclusions: ExclusionLookup): boolean {
+    const text = redactMemorySecrets(raw).text;
+    if (
+      matchesExcludedContentHash(text, exclusions.contentHashes, exclusions.legacyContentHashes)
+    ) {
+      return true;
+    }
+    const segments = new Set<string>();
+    const colonIdx = text.search(/[:：]/u);
+    if (colonIdx >= 0 && colonIdx + 1 < text.length) {
+      const afterColon = text.slice(colonIdx + 1).trim();
+      if (afterColon) segments.add(afterColon);
+    }
+    for (const part of text.split(/[:：;；|—–\n]+|\s+-\s+/u)) {
+      const trimmed = part.trim();
+      if (trimmed) segments.add(trimmed);
+    }
+    for (const seg of segments) {
+      if (
+        matchesExcludedContentHash(seg, exclusions.contentHashes, exclusions.legacyContentHashes)
+      ) {
+        return true;
+      }
+    }
+    const hasContentExcl =
+      exclusions.contentHashes.size > 0 || (exclusions.legacyContentHashes?.size ?? 0) > 0;
+    if (!hasContentExcl) return false;
+    const matchesDirectHash = (candidate: string): boolean => {
+      if (!candidate) return false;
+      if (CJK_RE.test(candidate) ? candidate.length < 2 : candidate.length < 3) return false;
+      return (
+        exclusions.contentHashes.has(fingerprintMemoryContent(candidate)) ||
+        (exclusions.legacyContentHashes !== undefined &&
+          exclusions.legacyContentHashes.has(sha256Hex(candidate.toLowerCase())))
+      );
+    };
+    const words = text.trim().split(/\s+/u).filter(Boolean);
+    if (words.length >= 2 && words.length <= 80) {
+      const wrapperTrimRe = /^[\s"'`“”‘’()[\],;:，；：*_~]+|[\s"'`“”‘’()[\],;:，；：*_~]+$/gu;
+      const edgeTrimRe =
+        /^[\s"'`“”‘’()[\].,;:!?，。；：！？*_~]+|[\s"'`“”‘’()[\].,;:!?，。；：！？*_~]+$/gu;
+      for (let start = 0; start < words.length; start += 1) {
+        for (let end = start + 1; end <= words.length; end += 1) {
+          const rawSpan = words.slice(start, end).join(" ").trim();
+          if (matchesDirectHash(rawSpan)) return true;
+          const wrapped = rawSpan.replace(wrapperTrimRe, "").trim();
+          if (wrapped !== rawSpan && matchesDirectHash(wrapped)) return true;
+          const trimmed = wrapped.replace(edgeTrimRe, "").trim();
+          if (trimmed !== wrapped && matchesDirectHash(trimmed)) return true;
+        }
+      }
+    }
+    if (CJK_RE.test(text) && text.length <= 240) {
+      const trimmedCjk = text.trim();
+      const len = trimmedCjk.length;
+      for (let start = 0; start < len - 1; start += 1) {
+        if (/\s/u.test(trimmedCjk[start]!)) continue;
+        for (let end = start + 2; end <= len; end += 1) {
+          if (/\s/u.test(trimmedCjk[end - 1]!)) continue;
+          if (matchesDirectHash(trimmedCjk.slice(start, end))) return true;
+        }
+      }
+    }
+    return false;
+  }
+
   /**
    * Reads a historical memory version and ALWAYS strips lines matching active Forget tombstones
    * so forgotten plaintext can never be surfaced again through version preview or rollback.
@@ -1298,19 +1365,26 @@ export function memoryVersionStore(stateDir: string) {
     versionId: string,
   ): Promise<PavraMemoryVersionDetail | null> {
     const manifest = await readManifestRaw(bindingId);
-    if (!manifest || !manifest.versions.some((v) => v.versionId === versionId)) {
+    const manifestEntry = manifest?.versions.find((v) => v.versionId === versionId);
+    if (!manifestEntry) {
       return null;
     }
     const detail = await readVersionRaw(bindingId, versionId);
     if (!detail) return null;
     const exclusionsStore = await readExclusions(bindingId);
+    const exclusionLookup = buildExclusionLookup(exclusionsStore);
     const redactedContent = redactMemorySecrets(detail.content).text;
+    const baseSummary =
+      manifestEntry.summary === REDACTED_SNAPSHOT_SUMMARY ||
+      detail.summary === REDACTED_SNAPSHOT_SUMMARY
+        ? REDACTED_SNAPSHOT_SUMMARY
+        : redactMemorySecrets(detail.summary).text.trim().slice(0, 240) || "Updated MEMORY.md";
     const redactedSummary =
-      redactMemorySecrets(detail.summary).text.trim().slice(0, 240) || "Updated MEMORY.md";
-    const filtered = filterExcludedMemoryLines(
-      redactedContent,
-      buildExclusionLookup(exclusionsStore),
-    );
+      baseSummary === REDACTED_SNAPSHOT_SUMMARY ||
+      summaryMatchesExclusionHashes(baseSummary, exclusionLookup)
+        ? REDACTED_SNAPSHOT_SUMMARY
+        : baseSummary;
+    const filtered = filterExcludedMemoryLines(redactedContent, exclusionLookup);
     if (
       filtered.removedCount === 0 &&
       redactedContent === detail.content &&
@@ -3763,30 +3837,13 @@ export function memoryVersionStore(stateDir: string) {
       }
     }
 
-    let finalSide = dedupeScopedExclusions(sideRaw);
+    const finalSide = dedupeScopedExclusions(sideRaw);
     if (finalSide.length > MAX_EXCLUSIONS) {
-      const extraSideProtected = options?.extraProtectedContentHashes ?? new Set<string>();
-      const protectedSide: MemoryExclusionEntry[] = [];
-      const optionalSide: MemoryExclusionEntry[] = [];
-      for (const entry of finalSide) {
-        if (
-          entry.sourceHandleHash !== undefined ||
-          (entry.contentHash !== undefined && extraSideProtected.has(entry.contentHash))
-        ) {
-          protectedSide.push(entry);
-        } else {
-          optionalSide.push(entry);
-        }
-      }
-      if (protectedSide.length > MAX_EXCLUSIONS) {
-        throw new AssistantFileError({
-          message: "Side exclusion tombstone storage limit reached.",
-        });
-      }
-      finalSide = [
-        ...protectedSide,
-        ...optionalSide.slice(0, MAX_EXCLUSIONS - protectedSide.length),
-      ];
+      // Never evict any existing side-chat exclusion (handle OR content hash) across chats:
+      // doing so would silently resurrect forgotten content in another side chat!
+      throw new AssistantFileError({
+        message: "Side exclusion tombstone storage limit reached.",
+      });
     }
 
     const existingSide = await readSideExclusionsRaw(store.bindingId);
@@ -4067,7 +4124,6 @@ export function memoryVersionStore(stateDir: string) {
     readonly scrubSummaryTerms?: readonly string[];
     readonly liveMemoryRevision?: string;
   }): Promise<{ readonly manifest: MemoryManifest; readonly scrubbedVersions: number }> {
-    const CJK_RE = /[\u3400-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/u;
     const allTerms = new Set<string>(input.scrubSummaryTerms ?? []);
     // Pass 1: Read retained version details and collect stripped bodies of any excluded lines
     // so legacy summaries containing forgotten substrings are scrubbed even when claim metadata
@@ -4109,87 +4165,10 @@ export function memoryVersionStore(stateDir: string) {
       .map((t) => t.trim().toLowerCase())
       .filter((t) => (CJK_RE.test(t) ? t.length >= 2 : t.length >= 3));
     const summaryMatchesExcluded = (text: string): boolean => {
-      if (
-        lowerTerms.some((term) => text.toLowerCase().includes(term)) ||
-        matchesExcludedContentHash(
-          text,
-          input.exclusions.contentHashes,
-          input.exclusions.legacyContentHashes,
-        )
-      ) {
+      if (lowerTerms.some((term) => text.toLowerCase().includes(term))) {
         return true;
       }
-      // Also test clause segments after common summary prefixes (e.g. "Prior note: <claim>")
-      // so legacy summaries embedding forgotten text are scrubbed even without plaintext claims.
-      const segments = new Set<string>();
-      const colonIdx = text.search(/[:：]/u);
-      if (colonIdx >= 0 && colonIdx + 1 < text.length) {
-        const afterColon = text.slice(colonIdx + 1).trim();
-        if (afterColon) segments.add(afterColon);
-      }
-      for (const part of text.split(/[:：;；|—–\n]+|\s+-\s+/u)) {
-        const trimmed = part.trim();
-        if (trimmed) segments.add(trimmed);
-      }
-      for (const seg of segments) {
-        if (
-          matchesExcludedContentHash(
-            seg,
-            input.exclusions.contentHashes,
-            input.exclusions.legacyContentHashes,
-          )
-        ) {
-          return true;
-        }
-      }
-      // Match contiguous word spans and short CJK substrings directly against contentHashes so
-      // legacy summaries like "Saved <forgotten claim> for holidays" redact deterministically even
-      // after v2.16.0 Forget deleted the plaintext claim!
-      const hasContentExcl =
-        input.exclusions.contentHashes.size > 0 ||
-        (input.exclusions.legacyContentHashes?.size ?? 0) > 0;
-      if (hasContentExcl) {
-        const matchesDirectHash = (candidate: string): boolean => {
-          if (!candidate) return false;
-          if (CJK_RE.test(candidate) ? candidate.length < 2 : candidate.length < 3) return false;
-          return (
-            input.exclusions.contentHashes.has(fingerprintMemoryContent(candidate)) ||
-            (input.exclusions.legacyContentHashes !== undefined &&
-              input.exclusions.legacyContentHashes.has(sha256Hex(candidate.toLowerCase())))
-          );
-        };
-        const words = text.trim().split(/\s+/u).filter(Boolean);
-        if (words.length >= 2 && words.length <= 80) {
-          const wrapperTrimRe = /^[\s"'`“”‘’()[\],;:，；：]+|[\s"'`“”‘’()[\],;:，；：]+$/gu;
-          const edgeTrimRe =
-            /^[\s"'`“”‘’()[\].,;:!?，。；：！？]+|[\s"'`“”‘’()[\].,;:!?，。；：！？]+$/gu;
-          for (let start = 0; start < words.length; start += 1) {
-            const maxEnd = Math.min(words.length, start + 32);
-            for (let end = start + 1; end <= maxEnd; end += 1) {
-              const rawSpan = words.slice(start, end).join(" ").trim();
-              if (matchesDirectHash(rawSpan)) return true;
-              const wrapped = rawSpan.replace(wrapperTrimRe, "").trim();
-              if (wrapped !== rawSpan && matchesDirectHash(wrapped)) return true;
-              const trimmed = wrapped.replace(edgeTrimRe, "").trim();
-              if (trimmed !== wrapped && matchesDirectHash(trimmed)) return true;
-            }
-          }
-        }
-        if (CJK_RE.test(text) && text.length <= 240) {
-          const trimmedCjk = text.trim();
-          const len = trimmedCjk.length;
-          for (let start = 0; start < len - 1; start += 1) {
-            if (/\s/u.test(trimmedCjk[start]!)) continue;
-            const maxEnd = Math.min(len, start + 64);
-            for (let end = start + 2; end <= maxEnd; end += 1) {
-              if (/\s/u.test(trimmedCjk[end - 1]!)) continue;
-              const sub = trimmedCjk.slice(start, end);
-              if (matchesDirectHash(sub)) return true;
-            }
-          }
-        }
-      }
-      return false;
+      return summaryMatchesExclusionHashes(text, input.exclusions);
     };
 
     const plannedItems = preparedDetails.map((item) => {

@@ -1149,17 +1149,49 @@ function AuthorizedMobileMemorySection({
             <View className="gap-3">
               {editingIndex.truncated || editingIndex.readOnly ? (
                 <View
-                  className="rounded-xl border p-3"
+                  className="flex-row items-center justify-between gap-2 rounded-xl border p-3"
                   style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
                 >
-                  <Text className="text-xs text-warning-foreground">
+                  <Text className="min-w-0 flex-1 text-xs text-warning-foreground">
                     {editingIndex.truncated
                       ? pcopy.identityTruncatedReadOnly
                       : pcopy.identityFilteredReadOnly}
                   </Text>
+                  {editingIndex.conflict ? (
+                    <Button
+                      size="compact"
+                      tone="secondary"
+                      disabled={busy}
+                      label={gt`Reload latest`}
+                      onPress={() => {
+                        const latestRev =
+                          snapshot && snapshot.revision !== editingIndex.baseRevision
+                            ? snapshot.revision
+                            : (editingIndex.latestRevision ?? editingIndex.baseRevision);
+                        const latestText =
+                          snapshot && snapshot.revision !== editingIndex.baseRevision
+                            ? snapshot.content
+                            : (editingIndex.latestContent ?? editingIndex.draft);
+                        const latestTruncated =
+                          snapshot?.contentTruncated === true || editingIndex.truncated === true;
+                        const latestReadOnly =
+                          latestTruncated ||
+                          snapshot?.contentReadOnly === true ||
+                          editingIndex.readOnly === true;
+                        setEditingIndex({
+                          baseRevision: latestRev,
+                          draft: latestText,
+                          conflict: false,
+                          ...(latestTruncated ? { truncated: true } : {}),
+                          ...(latestReadOnly ? { readOnly: true } : {}),
+                        });
+                        retry();
+                      }}
+                    />
+                  ) : null}
                 </View>
               ) : null}
-              {editingIndex.conflict ? (
+              {editingIndex.conflict && !editingIndex.truncated && !editingIndex.readOnly ? (
                 <View
                   className="flex-row items-center justify-between gap-2 rounded-xl border p-3"
                   style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}

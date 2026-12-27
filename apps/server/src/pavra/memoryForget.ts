@@ -33,6 +33,7 @@ import {
   canonicalEvidenceHandleKey,
   expandPemBlockLineIndices,
   fingerprintMemoryContent,
+  fingerprintMemoryContentCandidates,
   fingerprintSourceHandle,
   redactMemorySecrets,
   redactMemorySecretsPreservingLines,
@@ -116,6 +117,7 @@ const ROOT_RELATIONSHIP_FILES = ["people.md", "relationships.md"] as const;
 export interface InternalForgetTarget extends PavraMemoryForgetTarget {
   readonly memoryLineIndex?: number;
   readonly expectedLineText?: string;
+  readonly extraContentHashes?: readonly string[];
   readonly historicalVersionId?: string;
   readonly claimId?: string;
   readonly expectedClaimHash?: string;
@@ -562,9 +564,21 @@ export async function buildForgetPlan(input: {
   const homeNoteRevisions: Record<string, string> = {};
 
   if (scope === "main" && manifest && claimsStore && workspace) {
-    const targetClaimMemoryLineHash = targetClaim?.memoryLine
-      ? fingerprintMemoryContent(targetClaim.memoryLine)
-      : null;
+    const targetClaimHashes = new Set<string>();
+    if (targetClaim) {
+      for (const h of fingerprintMemoryContentCandidates(targetClaim.text)) {
+        targetClaimHashes.add(h);
+      }
+      if (targetClaim.memoryLine) {
+        for (const h of fingerprintMemoryContentCandidates(targetClaim.memoryLine)) {
+          targetClaimHashes.add(h);
+        }
+      }
+    }
+    const extraBulletHashes = (text: string): readonly string[] => {
+      const all = fingerprintMemoryContentCandidates(text);
+      return all.length > 1 ? all.slice(1) : [];
+    };
     // 1. Scan MEMORY.md lines (supports query, targetClaim text + linked memoryLine, AND direct `memory:L<n>` handle!)
     // Always extract public excerpts from whole-document redacted lines so secrets/PEM bodies never appear in previews!
     const memLines = diskMemory.content.split(/\r\n?|\n/u);
@@ -577,13 +591,13 @@ export async function buildForgetPlan(input: {
       if (!line) continue;
       const safeExcerpt = (redactedMemLines[i] ?? "").trim() || "[REDACTED]";
       const lineHandle = `memory:L${i + 1}`;
-      const lineHash = fingerprintMemoryContent(line);
+      const lineHashes = fingerprintMemoryContentCandidates(line);
+      const lineHash = lineHashes[0]!;
+      const extraHashes = lineHashes.slice(1);
       const hit =
         effectiveHandles.has(lineHandle) ||
         (effectiveQuery && matchesQuery(line, effectiveQuery)) ||
-        (targetClaim &&
-          (lineHash === fingerprintMemoryContent(targetClaim.text) ||
-            (targetClaimMemoryLineHash !== null && lineHash === targetClaimMemoryLineHash)));
+        (targetClaim !== undefined && lineHashes.some((h) => targetClaimHashes.has(h)));
       if (hit) {
         push({
           targetId: `memory_line:${i + 1}`,
@@ -592,6 +606,7 @@ export async function buildForgetPlan(input: {
           excerpt: safeExcerpt.slice(0, 400),
           sourceHandle: lineHandle,
           contentHash: lineHash,
+          ...(extraHashes.length > 0 ? { extraContentHashes: extraHashes } : {}),
           memoryLineIndex: i,
           expectedLineText: rawLine,
         });
@@ -613,13 +628,13 @@ export async function buildForgetPlan(input: {
         const line = vLines[i]!.trim();
         if (!line) continue;
         const safeExcerpt = (redactedVLines[i] ?? "").trim() || "[REDACTED]";
-        const hash = fingerprintMemoryContent(line);
+        const vHashes = fingerprintMemoryContentCandidates(line);
+        const hash = vHashes[0]!;
+        const extraHashes = vHashes.slice(1);
         if (seenVersionHashes.has(hash)) continue;
         const hit =
           (effectiveQuery && matchesQuery(line, effectiveQuery)) ||
-          (targetClaim &&
-            (hash === fingerprintMemoryContent(targetClaim.text) ||
-              (targetClaimMemoryLineHash !== null && hash === targetClaimMemoryLineHash)));
+          (targetClaim !== undefined && vHashes.some((h) => targetClaimHashes.has(h)));
         if (hit) {
           seenVersionHashes.add(hash);
           push({
@@ -629,6 +644,7 @@ export async function buildForgetPlan(input: {
             excerpt: safeExcerpt.slice(0, 400),
             sourceHandle: `version:${ver.versionId}:L${i + 1}`,
             contentHash: hash,
+            ...(extraHashes.length > 0 ? { extraContentHashes: extraHashes } : {}),
             historicalVersionId: ver.versionId,
           });
         }
@@ -637,6 +653,7 @@ export async function buildForgetPlan(input: {
     for (const verSummary of manifest.versions) {
       if (effectiveQuery && matchesQuery(verSummary.summary, effectiveQuery)) {
         const hash = fingerprintMemoryContent(verSummary.summary);
+        const extraHashes = extraBulletHashes(verSummary.summary);
         if (!seenVersionHashes.has(hash)) {
           seenVersionHashes.add(hash);
           push({
@@ -646,6 +663,7 @@ export async function buildForgetPlan(input: {
             excerpt: verSummary.summary.slice(0, 400),
             sourceHandle: `version:${verSummary.versionId}:summary`,
             contentHash: hash,
+            ...(extraHashes.length > 0 ? { extraContentHashes: extraHashes } : {}),
             historicalVersionId: verSummary.versionId,
           });
         }
@@ -669,13 +687,22 @@ export async function buildForgetPlan(input: {
         const extraHandles = [...handleKeys];
         // Also exclude the quoted variant string if present so quoted claim text is tombstoned too!
         const quotedText = claim.quote ? `${claim.text} (${claim.quote})` : undefined;
+        const claimHashes = new Set<string>(fingerprintMemoryContentCandidates(claim.text));
+        if (claim.memoryLine) {
+          for (const h of fingerprintMemoryContentCandidates(claim.memoryLine)) {
+            claimHashes.add(h);
+          }
+        }
+        const primaryClaimHash = fingerprintMemoryContent(claim.text);
+        claimHashes.delete(primaryClaimHash);
         push({
           targetId: `claim:${claim.claimId}`,
           locationKind: "claim",
           label: `Claim (${claim.kind})`,
           excerpt: claim.text.slice(0, 400),
           sourceHandle: `claim:${claim.claimId}`,
-          contentHash: fingerprintMemoryContent(claim.text),
+          contentHash: primaryClaimHash,
+          ...(claimHashes.size > 0 ? { extraContentHashes: Array.from(claimHashes) } : {}),
           claimId: claim.claimId,
           expectedClaimHash: claimFingerprint(claim.text, claim.updatedAt),
           extraSourceHandles: quotedText
@@ -1068,13 +1095,17 @@ export async function buildForgetPlan(input: {
             matchesQuery(conflict.currentText, effectiveQuery))) ||
         conflictHandles.some((h) => effectiveHandles.has(h));
       if (hit) {
+        const conflictHashes = fingerprintMemoryContentCandidates(conflict.candidateText);
+        const primaryConflictHash = conflictHashes[0]!;
+        const extraConflictHashes = conflictHashes.slice(1);
         push({
           targetId: `pending_conflict:${conflict.conflictId}`,
           locationKind: "pending_conflict",
           label: "Pending conflict",
           excerpt: conflict.candidateText.slice(0, 400),
           sourceHandle: `conflict:${conflict.conflictId}`,
-          contentHash: fingerprintMemoryContent(conflict.candidateText),
+          contentHash: primaryConflictHash,
+          ...(extraConflictHashes.length > 0 ? { extraContentHashes: extraConflictHashes } : {}),
           conflictId: conflict.conflictId,
           extraSourceHandles: conflictHandles,
         });
@@ -1270,27 +1301,35 @@ export async function executeForgetSweep(input: {
       for (const h of target.extraSourceHandles ?? []) {
         if (!/^memory:L\d+$/u.test(h)) handles.add(h);
       }
-      if (!seenContent.has(target.contentHash)) {
-        seenContent.add(target.contentHash);
+      const addContentHash = (hash: string) => {
+        if (seenContent.has(hash)) return;
+        seenContent.add(hash);
         newExclusions.push({
           id: NodeCrypto.randomUUID(),
           scopeKey: exclusionScopeKey,
-          contentHash: target.contentHash,
+          contentHash: hash,
           createdAt: nowIso,
         });
+      };
+      addContentHash(target.contentHash);
+      for (const extraHash of target.extraContentHashes ?? []) {
+        addContentHash(extraHash);
+      }
+      if (target.expectedLineText) {
+        for (const h of fingerprintMemoryContentCandidates(target.expectedLineText)) {
+          addContentHash(h);
+        }
       }
       if (target.claimId) {
         const matchedClaim = claimsStore.claims.find((c) => c.claimId === target.claimId);
-        if (matchedClaim?.memoryLine) {
-          const lineHash = fingerprintMemoryContent(matchedClaim.memoryLine);
-          if (!seenContent.has(lineHash)) {
-            seenContent.add(lineHash);
-            newExclusions.push({
-              id: NodeCrypto.randomUUID(),
-              scopeKey: exclusionScopeKey,
-              contentHash: lineHash,
-              createdAt: nowIso,
-            });
+        if (matchedClaim) {
+          for (const h of fingerprintMemoryContentCandidates(matchedClaim.text)) {
+            addContentHash(h);
+          }
+          if (matchedClaim.memoryLine) {
+            for (const h of fingerprintMemoryContentCandidates(matchedClaim.memoryLine)) {
+              addContentHash(h);
+            }
           }
         }
       }
@@ -2112,13 +2151,26 @@ export async function executeForgetSweep(input: {
           const handlesToScrub = new Set<string>();
           for (const target of selected) {
             hashesToScrub.add(target.contentHash);
-            hashesToScrub.add(fingerprintMemoryContent(target.excerpt));
+            for (const h of target.extraContentHashes ?? []) hashesToScrub.add(h);
+            for (const h of fingerprintMemoryContentCandidates(target.excerpt)) {
+              hashesToScrub.add(h);
+            }
             const redactedExcerpt = redactMemorySecrets(target.excerpt).text.trim();
-            if (redactedExcerpt) hashesToScrub.add(fingerprintMemoryContent(redactedExcerpt));
+            if (redactedExcerpt) {
+              for (const h of fingerprintMemoryContentCandidates(redactedExcerpt)) {
+                hashesToScrub.add(h);
+              }
+            }
             if (target.expectedLineText) {
-              hashesToScrub.add(fingerprintMemoryContent(target.expectedLineText));
+              for (const h of fingerprintMemoryContentCandidates(target.expectedLineText)) {
+                hashesToScrub.add(h);
+              }
               const redactedRaw = redactMemorySecrets(target.expectedLineText).text.trim();
-              if (redactedRaw) hashesToScrub.add(fingerprintMemoryContent(redactedRaw));
+              if (redactedRaw) {
+                for (const h of fingerprintMemoryContentCandidates(redactedRaw)) {
+                  hashesToScrub.add(h);
+                }
+              }
             }
             if (target.sourceHandle) handlesToScrub.add(target.sourceHandle);
             for (const h of target.extraSourceHandles ?? []) handlesToScrub.add(h);

@@ -53,7 +53,9 @@ import {
 import {
   filterExcludedMemoryLines,
   fingerprintMemoryContent,
+  fingerprintMemoryContentCandidates,
   fingerprintSourceHandle,
+  formatCanonicalMemoryBullet,
   normalizeMemoryBulletKey,
   redactMemorySecrets,
   sha256Hex,
@@ -356,8 +358,7 @@ export const make = Effect.gen(function* () {
     }
     const conversation = yield* assistant.resolvePersonalConversation(threadId);
     if (!recoveredBindings.has(conversation.binding.id)) {
-      const nowIso = DateTime.formatIso(yield* DateTime.now);
-      yield* files(() => store.recover(conversation.binding, nowIso));
+      yield* files(() => store.recoverPendingOnly(conversation.binding));
       recoveredBindings.add(conversation.binding.id);
     }
     return conversation;
@@ -401,11 +402,10 @@ export const make = Effect.gen(function* () {
     }
 
     const now = yield* DateTime.now;
-    const nowIso = DateTime.formatIso(now);
     const nowMs = DateTime.toEpochMillis(now);
-    // Recover any staged pending Dreaming transaction AND reconcile disk FIRST so the very
-    // first snapshot after recovery always reads freshly committed claims & claim-meta!
-    const manifest = yield* files(() => store.recover(binding, nowIso));
+    // Recover staged pending transactions WITHOUT destructively rewriting external MEMORY.md edits.
+    yield* files(() => store.recoverPendingOnly(binding));
+    const manifest = yield* files(() => store.readManifestOrDefault(binding.id));
     const [
       claimsStore,
       claimMetaEntries,
@@ -630,7 +630,9 @@ export const make = Effect.gen(function* () {
       const isExcludedMessage =
         exclusions !== undefined &&
         (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
-          exclusions.contentHashes.has(fingerprintMemoryContent(item.text)) ||
+          fingerprintMemoryContentCandidates(item.text).some((h) =>
+            exclusions.contentHashes.has(h),
+          ) ||
           filterExcludedMemoryLines(item.text, exclusions).removedCount > 0);
 
       if (item.type === "user_message") {
@@ -1369,7 +1371,8 @@ export const make = Effect.gen(function* () {
 
         switch (input.action) {
           case "setPaused": {
-            const manifest = yield* files(() => store.recover(binding, nowIso));
+            yield* files(() => store.recoverPendingOnly(binding));
+            const manifest = yield* files(() => store.readManifestOrDefault(binding.id));
             if (input.paused) {
               yield* cancelActiveDreamJob(binding.id);
             }
@@ -1436,7 +1439,13 @@ export const make = Effect.gen(function* () {
                   claimMetaEntries,
                   nowMs,
                 }).catch(() => null);
-                if (refreshed && refreshed.revision !== input.baseRevision) {
+                if (
+                  isAssistantFileError(cause) &&
+                  !(await store.hasPendingTx(binding.id)) &&
+                  refreshed &&
+                  refreshed.revision !== input.baseRevision &&
+                  (refreshed.truncated === true || refreshed.readOnly === true)
+                ) {
                   return { conflict: true };
                 }
                 throw cause;
@@ -1474,7 +1483,8 @@ export const make = Effect.gen(function* () {
             };
           }
           case "resolveConflict": {
-            const manifest = yield* files(() => store.recover(binding, nowIso));
+            yield* files(() => store.recoverPendingOnly(binding));
+            const manifest = yield* files(() => store.readManifestOrDefault(binding.id));
             const target = manifest.pendingConflicts.find((c) => c.conflictId === input.conflictId);
             if (!target) return yield* failed("This conflict has already been resolved.");
             const remaining = manifest.pendingConflicts.filter(
@@ -1509,6 +1519,7 @@ export const make = Effect.gen(function* () {
                     binding,
                     expectedBaseRevision: reviewedRevision,
                     requireBaseRevisionMatch: true,
+                    resolvedConflictId: target.conflictId,
                     nowIso,
                     memoryUpdate: {
                       content: target.candidateMemoryContent!,
@@ -1544,10 +1555,7 @@ export const make = Effect.gen(function* () {
                   );
                 }
                 const cleanCandidateText = target.candidateText.replace(/\r?\n/gu, " ").trim();
-                const strippedBody = cleanCandidateText
-                  .replace(/^(?:[-*+•]\s+|\d+[.)]\s+)/u, "")
-                  .trim();
-                const bullet = `- ${strippedBody || cleanCandidateText}`.slice(0, 512);
+                const bullet = formatCanonicalMemoryBullet(cleanCandidateText);
                 if (filterExcludedMemoryLines(bullet, liveExclusions).removedCount > 0) {
                   return yield* failed(
                     "This proposed memory matches a forgotten item and cannot be accepted.",
@@ -1650,18 +1658,23 @@ export const make = Effect.gen(function* () {
                 const rolledOffMeta = allNextClaims
                   .slice(PAVRA_MEMORY_CLAIMS_MAX)
                   .filter((c) => c.validUntil !== undefined || c.status === "expired")
-                  .map((c) => ({
-                    claimId: c.claimId,
-                    ...(c.memoryLine !== undefined ? { memoryLine: c.memoryLine } : {}),
-                    ...(c.validUntil !== undefined ? { validUntil: c.validUntil } : {}),
-                    textHash: fingerprintMemoryContent(c.text),
-                    ...(c.status === "expired" ? { expired: true as const } : {}),
-                  }));
+                  .map((c) => {
+                    const hashes = fingerprintMemoryContentCandidates(c.text);
+                    return {
+                      claimId: c.claimId,
+                      ...(c.memoryLine !== undefined ? { memoryLine: c.memoryLine } : {}),
+                      ...(c.validUntil !== undefined ? { validUntil: c.validUntil } : {}),
+                      textHash: hashes[0]!,
+                      ...(hashes.length > 1 ? { bulletTextHash: hashes[1]! } : {}),
+                      ...(c.status === "expired" ? { expired: true as const } : {}),
+                    };
+                  });
                 const txOutcome = yield* files(() =>
                   store.commitDreamingTransaction({
                     binding,
                     expectedBaseRevision: disk.revision,
                     requireBaseRevisionMatch: true,
+                    resolvedConflictId: target.conflictId,
                     nowIso,
                     ...(nextMemoryContent !== null
                       ? {
@@ -1727,9 +1740,10 @@ export const make = Effect.gen(function* () {
                 supersededByClaimIds: [],
               };
             }
+            yield* files(() => store.recoverPendingOnly(binding));
             const [manifest, explained, exclusionsStore] = yield* files(() =>
               Promise.all([
-                store.recover(binding, nowIso),
+                store.readManifestOrDefault(binding.id),
                 explainScopedClaims({
                   stateDir,
                   binding,
@@ -1967,7 +1981,7 @@ export const make = Effect.gen(function* () {
             return { kind: "state" as const, snapshot: yield* buildSnapshot(input.threadId) };
           }
           case "listIdentityFiles": {
-            yield* files(() => store.recover(binding, nowIso));
+            yield* files(() => store.recoverPendingOnly(binding));
             const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
               Promise.all([
                 store.readExclusions(binding.id),
@@ -1989,7 +2003,7 @@ export const make = Effect.gen(function* () {
             return { kind: "identityFiles" as const, files: list };
           }
           case "readIdentityFile": {
-            yield* files(() => store.recover(binding, nowIso));
+            yield* files(() => store.recoverPendingOnly(binding));
             const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
               Promise.all([
                 store.readExclusions(binding.id),
@@ -2012,7 +2026,7 @@ export const make = Effect.gen(function* () {
             return { kind: "identityFile" as const, file: detail };
           }
           case "saveIdentityFile": {
-            yield* files(() => store.recover(binding, nowIso));
+            yield* files(() => store.recoverPendingOnly(binding));
             const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
               Promise.all([
                 store.readExclusions(binding.id),
@@ -2071,7 +2085,13 @@ export const make = Effect.gen(function* () {
                     claimMetaEntries,
                     nowMs,
                   }).catch(() => null);
-                  if (refreshed && refreshed.revision !== input.baseRevision) {
+                  if (
+                    isAssistantFileError(cause) &&
+                    !(await store.hasPendingTx(binding.id)) &&
+                    refreshed &&
+                    refreshed.revision !== input.baseRevision &&
+                    (refreshed.truncated === true || refreshed.readOnly === true)
+                  ) {
                     return { conflict: true };
                   }
                   throw cause;

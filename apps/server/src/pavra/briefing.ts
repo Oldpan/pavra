@@ -18,6 +18,7 @@ import {
   type PavraJournalItem,
 } from "@t3tools/contracts/pavraJournal";
 import * as DateTime from "effect/DateTime";
+import { isSensitivePersonalClause } from "./journalDigest.ts";
 import type { Conversation } from "./journalStore.ts";
 
 type StoredBriefing = NonNullable<Conversation["briefing"]>;
@@ -274,11 +275,15 @@ export function applyBriefChange(
         topicId !== undefined
           ? local.topics.find((topic) => topic.id === topicId && topic.enabled)?.query
           : undefined;
-      const nextSignals = isNegativeSignal
-        ? [buildBriefSignal(item, change.kind, now, topicQuery), ...withoutOldSignal].slice(
-            0,
-            PAVRA_BRIEF_SIGNALS_MAX,
-          )
+      const rawSignal = isNegativeSignal
+        ? buildBriefSignal(item, change.kind, now, topicQuery)
+        : null;
+      const safeSignal =
+        rawSignal && isSensitivePersonalClause(`${item.title} ${item.detail}`)
+          ? { ...rawSignal, terms: [] }
+          : rawSignal;
+      const nextSignals = safeSignal
+        ? [safeSignal, ...withoutOldSignal].slice(0, PAVRA_BRIEF_SIGNALS_MAX)
         : withoutOldSignal;
 
       return commit({ ...current, feedback: nextFeedback, signals: nextSignals });

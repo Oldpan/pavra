@@ -136,7 +136,31 @@ export function buildFeedGuidanceBlock(input: {
   }
   const avoidTerms = new Set<string>();
   const repetitiveTerms = new Set<string>();
+  const reconstructOverlappingHan = (terms: readonly string[]): string => {
+    let acc = "";
+    for (const term of terms) {
+      if (!/^\p{Script=Han}+$/u.test(term)) continue;
+      if (acc.length > 0 && term.length >= 2 && acc.endsWith(term[0]!)) {
+        acc += term.slice(1);
+      } else {
+        acc += term;
+      }
+    }
+    return acc;
+  };
+  const LEGACY_TOKENIZED_ADDRESS_RE = /(?:寄给|寄到|送到|快递到|收货|住址|号楼|单元|门牌|栋楼)/u;
   for (const signal of input.briefing?.signals ?? []) {
+    const joined = signal.terms.join(" ");
+    const stitchedHan = reconstructOverlappingHan(signal.terms);
+    if (
+      isSensitivePersonalClause(joined) ||
+      (stitchedHan.length > 0 &&
+        (isSensitivePersonalClause(stitchedHan) ||
+          LEGACY_TOKENIZED_ADDRESS_RE.test(stitchedHan))) ||
+      signal.terms.some((term) => isSensitivePersonalClause(term.trim()))
+    ) {
+      continue;
+    }
     for (const term of signal.terms) {
       const clean = term.trim();
       if (!clean || isSensitivePersonalClause(clean)) continue;

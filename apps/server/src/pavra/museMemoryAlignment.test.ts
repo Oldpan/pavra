@@ -2,7 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import { ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import { MessageId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import { PAVRA_ASSISTANT_PROJECT_PREFIX } from "@t3tools/contracts/pavraAssistant";
 import { PavraMemoryCommandInput, PavraMemoryForgetPlan } from "@t3tools/contracts/pavraMemory";
 import { PAVRA_SIDE_CHAT_PREFIX } from "@t3tools/contracts/pavraWorkspace";
@@ -5878,6 +5878,577 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           expect(recPost.claims.some((c) => c.claimId === divAddId)).toBe(true);
           expect(recPost.claims.find((c) => c.claimId === divPrevId)?.status).toBe("superseded");
           void nowMs;
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "Astra R12 Backend + R13 UI: durable rollback snapshots, slot-200 claim restore, non-destructive optimistic validation, bullet Forget/expiry/Dreaming, signed & directional grounding, and editorial privacy",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-muse-r12-r13-" });
+          const { isSensitivePersonalClause, sanitizeSavedExcerptForEditorial } =
+            yield* Effect.promise(() => import("./journalDigest.ts"));
+          const { buildFeedGuidanceBlock } = yield* Effect.promise(
+            () => import("./feedBriefStore.ts"),
+          );
+          const { buildBriefSignal } = yield* Effect.promise(
+            () => import("@t3tools/contracts/pavraJournal"),
+          );
+          const { parseDreamCandidates, consolidateDreamCandidates } = yield* Effect.promise(
+            () => import("./memoryDreaming.ts"),
+          );
+          const { readStandingIdentityFile } = yield* Effect.promise(
+            () => import("./memoryStandingFiles.ts"),
+          );
+          const { sha256Hex } = yield* Effect.promise(() => import("./memoryRedaction.ts"));
+
+          // 1. Editorial privacy: specialty medications & fragmented negative feedback blocked,
+          //    while benign recurring purchases pass.
+          for (const med of [
+            "I use Lantus every night",
+            "I use Lantus daily",
+            "I use Flovent daily",
+            "I use Spiriva daily",
+            "I use Trulicity weekly",
+          ]) {
+            expect(isSensitivePersonalClause(med)).toBe(true);
+            expect(sanitizeSavedExcerptForEditorial(med)).toBeNull();
+          }
+          expect(isSensitivePersonalClause("每天买2袋咖啡豆")).toBe(false);
+          expect(isSensitivePersonalClause("每次买2袋咖啡豆")).toBe(false);
+          expect(sanitizeSavedExcerptForEditorial("每天买2袋咖啡豆")).toBe("每天买2袋咖啡豆");
+          expect(sanitizeSavedExcerptForEditorial("每次买2袋咖啡豆")).toBe("每次买2袋咖啡豆");
+
+          const nowIso = "2026-12-27T01:00:00.000Z";
+          const legacyMedSignal = buildBriefSignal(
+            {
+              id: "item-ms",
+              reason: "conversation",
+              title: "Jane has multiple sclerosis",
+              detail: "Check specialist schedule",
+              updatedAt: nowIso,
+              source: {
+                kind: "message",
+                threadId: ThreadId.make("pavra-assistant-main"),
+                messageId: MessageId.make("msg-ms"),
+              },
+            },
+            "irrelevant",
+            nowIso,
+          );
+          const legacyAddrSignal = buildBriefSignal(
+            {
+              id: "item-addr",
+              reason: "conversation",
+              title: "请寄给王明万科城5号楼301室",
+              detail: "明天发出",
+              updatedAt: nowIso,
+              source: {
+                kind: "message",
+                threadId: ThreadId.make("pavra-assistant-main"),
+                messageId: MessageId.make("msg-addr"),
+              },
+            },
+            "irrelevant",
+            nowIso,
+          );
+          const guidance = buildFeedGuidanceBlock({
+            briefing: {
+              focus: "",
+              read: [],
+              feedback: [],
+              signals: [legacyMedSignal, legacyAddrSignal],
+            },
+          });
+          expect(guidance).toBeNull();
+
+          // 2. Signed numeric & directional trailing-temporal grounding + canonical Dreaming bullets.
+          const baseSnapshot = {
+            jobId: NodeCrypto.randomUUID(),
+            bindingId: NodeCrypto.randomUUID(),
+            baseRevision: sha256Hex("- Prefer green tea"),
+            exclusionEpoch: 0,
+            currentMemory: "- Prefer green tea",
+            policyVersion: 1 as const,
+            cursorAt: null,
+            cursorSeq: 0,
+            cursorLastId: null,
+            nextCursorAt: nowIso,
+            nextCursorSeq: 3,
+            nextCursorLastId: "message:m3",
+            activeClaims: [],
+            exclusions: { contentHashes: new Set<string>(), sourceHandleHashes: new Set<string>() },
+            rejectedFingerprints: new Set<string>(),
+            signals: [
+              {
+                index: 0,
+                signalId: "message:m0",
+                seqMs: Date.parse(nowIso),
+                observedAt: nowIso,
+                evidenceHandle: {
+                  sourceKind: "message" as const,
+                  threadId: ThreadId.make("pavra-assistant-main"),
+                  messageId: MessageId.make("m0"),
+                  observedAt: nowIso,
+                },
+                userText: "I ran from Paris to Berlin yesterday.",
+              },
+              {
+                index: 1,
+                signalId: "message:m1",
+                seqMs: Date.parse(nowIso) + 1000,
+                observedAt: nowIso,
+                evidenceHandle: {
+                  sourceKind: "message" as const,
+                  threadId: ThreadId.make("pavra-assistant-main"),
+                  messageId: MessageId.make("m1"),
+                  observedAt: nowIso,
+                },
+                userText: "My balance is -23.75 dollars.",
+              },
+              {
+                index: 2,
+                signalId: "message:m2",
+                seqMs: Date.parse(nowIso) + 2000,
+                observedAt: nowIso,
+                evidenceHandle: {
+                  sourceKind: "message" as const,
+                  threadId: ThreadId.make("pavra-assistant-main"),
+                  messageId: MessageId.make("m2"),
+                  observedAt: nowIso,
+                },
+                userText: "I prefer green tea and I prefer Earl Grey tea.",
+              },
+            ],
+          };
+          const parsedBad = parseDreamCandidates(baseSnapshot, [
+            {
+              index: 0,
+              note: "I ran to Paris yesterday",
+              headline: "event|high|0.9|user",
+              update: "",
+              idea: "",
+              reason: "",
+            },
+            {
+              index: 1,
+              note: "My balance is 23.75 dollars",
+              headline: "fact|high|0.9|user",
+              update: "",
+              idea: "",
+              reason: "",
+            },
+          ]);
+          expect(parsedBad[0]?.requiresHumanReview).toBe(true);
+          expect(parsedBad[1]?.requiresHumanReview).toBe(true);
+
+          const parsedSignedOk = parseDreamCandidates(baseSnapshot, [
+            {
+              index: 1,
+              note: "My balance is -23.75 dollars",
+              headline: "fact|high|0.9|user",
+              update: "",
+              idea: "",
+              reason: "",
+            },
+          ]);
+          expect(parsedSignedOk[0]?.requiresHumanReview).toBeUndefined();
+
+          const parsedBullets = parseDreamCandidates(baseSnapshot, [
+            {
+              index: 2,
+              note: "I prefer green tea",
+              headline: "preference|high|0.9|user",
+              update: "• Prefer green tea",
+              idea: "",
+              reason: "",
+            },
+          ]);
+          const planDedupe = consolidateDreamCandidates(baseSnapshot, parsedBullets, nowIso);
+          expect(planDedupe.nextMemoryContent).toBe("- Prefer green tea");
+          const planEarlGrey = consolidateDreamCandidates(
+            { ...baseSnapshot, currentMemory: "", baseRevision: sha256Hex("") },
+            parseDreamCandidates(baseSnapshot, [
+              {
+                index: 2,
+                note: "I prefer Earl Grey tea",
+                headline: "preference|high|0.9|user",
+                update: "* I prefer Earl Grey tea",
+                idea: "",
+                reason: "",
+              },
+            ]),
+            nowIso,
+          );
+          expect(planEarlGrey.nextMemoryContent).toBe("- I prefer Earl Grey tea");
+          expect(planEarlGrey.newClaims[0]?.memoryLine).toBe("- I prefer Earl Grey tea");
+
+          // 3. Service tests: slot-200 divergent hard crash, Dreaming derived-file hard crash,
+          //    non-destructive cold Advanced Save, bullet Forget, and expired numbered-list line.
+          const home = assistantHome(stateDir, "personal");
+          const rawBinding = yield* Effect.promise(home.initialize);
+          const launched = { ...rawBinding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launched));
+          const homeDir = home.directory(launched);
+          const layer = Layer.effect(
+            PavraMemoryService.PavraMemoryService,
+            PavraMemoryService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(launched),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: launched,
+                    projectId: launched.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getTimelinePage: () =>
+                  Effect.succeed({ items: [], hasMore: false, hasEarlier: false }),
+                getThreadShell: () =>
+                  Effect.succeed({
+                    id: launched.threadId,
+                    archivedAt: null,
+                    deletedAt: null,
+                    activeRunId: null,
+                    latestRunCompletedAt: null,
+                    latestUserMessageAt: null,
+                  }),
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () => Effect.succeed([]),
+              }),
+            ),
+          );
+          const store = memoryVersionStore(stateDir);
+          const slot200Id = NodeCrypto.randomUUID();
+          const addId = NodeCrypto.randomUUID();
+          const twoHundred = Array.from({ length: 200 }, (_, i) => ({
+            claimId: i === 199 ? slot200Id : NodeCrypto.randomUUID(),
+            kind: "preference" as const,
+            salience: "medium" as const,
+            confidence: 0.7 as const,
+            speaker: "user" as const,
+            text: `Slot claim ${i}`,
+            memoryLine: `- Slot claim ${i}`,
+            evidenceHandles: [{ sourceKind: "memory" as const, observedAt: nowIso }],
+            status: "active" as const,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          }));
+          yield* Effect.promise(() =>
+            store.writeClaims({ version: 1, bindingId: launched.id, claims: twoHundred }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(homeDir, "MEMORY.md"), "- Start\n", { mode: 0o600 }),
+          );
+          const d0 = yield* Effect.promise(() => store.readDiskMemory(launched));
+          const cId = NodeCrypto.randomUUID();
+          const mutated200 = [
+            {
+              claimId: addId,
+              kind: "preference" as const,
+              salience: "high" as const,
+              confidence: 0.9 as const,
+              speaker: "user" as const,
+              text: "Replacement for slot 200",
+              memoryLine: "- Replacement for slot 200",
+              evidenceHandles: [{ sourceKind: "memory" as const, observedAt: nowIso }],
+              status: "active" as const,
+              supersedesClaimId: slot200Id,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            },
+            ...twoHundred.map((c) =>
+              c.claimId === slot200Id ? { ...c, status: "superseded" as const } : c,
+            ),
+          ].slice(0, 200);
+          const dailyDate = nowIso.slice(0, 10);
+          const dailyPath = NodePath.join(homeDir, "memory", `${dailyDate}.md`);
+          const reflPath = NodePath.join(homeDir, "dreams", `${dailyDate}.md`);
+          const synthPath = NodePath.join(
+            homeDir,
+            "dreams",
+            "alignment",
+            "derived",
+            "ALIGNMENT_SYNTHESIS.md",
+          );
+          const crashed = yield* Effect.promise(() =>
+            store
+              .commitDreamingTransaction({
+                binding: launched,
+                expectedBaseRevision: d0.revision,
+                requireBaseRevisionMatch: true,
+                resolvedConflictId: cId,
+                nowIso,
+                memoryUpdate: {
+                  content: "- Start\n- Replacement for slot 200",
+                  summary: "Slot 200 + derived crash",
+                  nowIso,
+                },
+                claimsStore: { version: 1, bindingId: launched.id, claims: mutated200 },
+                dailyEntries: [
+                  {
+                    observedAt: nowIso,
+                    speaker: "user",
+                    kind: "preference",
+                    text: "Replacement for slot 200",
+                    handleKey: "memory:L1",
+                    claimId: addId,
+                  },
+                ],
+                reflectionLines: ["- (preference/user) Replacement for slot 200"],
+                synthesisLines: ["- Replacement for slot 200"],
+                buildNextManifest: (m) => m,
+                simulateCrashAfterStage: async () => {
+                  await NodeFSP.mkdir(NodePath.dirname(dailyPath), { recursive: true });
+                  await NodeFSP.writeFile(dailyPath, "# 2026-12-27\n- temp daily\n");
+                  await NodeFSP.mkdir(NodePath.dirname(reflPath), { recursive: true });
+                  await NodeFSP.writeFile(reflPath, "# Reflection\n- temp refl\n");
+                  await NodeFSP.mkdir(NodePath.dirname(synthPath), { recursive: true });
+                  await NodeFSP.writeFile(synthPath, "# Synthesis\n- temp synth\n");
+                  await store.writeClaims({
+                    version: 1,
+                    bindingId: launched.id,
+                    claims: mutated200,
+                  });
+                  await NodeFSP.writeFile(
+                    NodePath.join(homeDir, "MEMORY.md"),
+                    "- External divergent edit\n",
+                    { mode: 0o600 },
+                  );
+                  throw new Error("SIMULATED_HARD_EXIT");
+                },
+              })
+              .then(
+                () => false,
+                () => true,
+              ),
+          );
+          expect(crashed).toBe(true);
+          yield* Effect.promise(() => store.recoverPendingOnly(launched));
+          const restored = yield* Effect.promise(() => store.readClaims(launched.id));
+          expect(restored.claims.length).toBe(200);
+          expect(restored.claims.some((c) => c.claimId === addId)).toBe(false);
+          expect(restored.claims.find((c) => c.claimId === slot200Id)?.status).toBe("active");
+          const dailyExists = yield* Effect.promise(() =>
+            NodeFSP.access(dailyPath).then(
+              () => true,
+              () => false,
+            ),
+          );
+          const reflExists = yield* Effect.promise(() =>
+            NodeFSP.access(reflPath).then(
+              () => true,
+              () => false,
+            ),
+          );
+          const synthExists = yield* Effect.promise(() =>
+            NodeFSP.access(synthPath).then(
+              () => true,
+              () => false,
+            ),
+          );
+          expect(dailyExists).toBe(false);
+          expect(reflExists).toBe(false);
+          expect(synthExists).toBe(false);
+
+          // 4. Forget on `• Prefer green tea` & `3) Prefer jasmine tea` blocks accepting plain text;
+          //    expired `3) Expiry fact` is filtered and read-only; cold Advanced Save preserves external disk.
+          yield* Effect.gen(function* () {
+            const memSvc = yield* PavraMemoryService.PavraMemoryService;
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(homeDir, "MEMORY.md"),
+                "• Prefer green tea\n3) Prefer jasmine tea\n- Keep me\n",
+                { mode: 0o600 },
+              ),
+            );
+            const planTea = yield* memSvc.command({
+              action: "planForget",
+              threadId: launched.threadId,
+              query: "Prefer green tea",
+            });
+            expect(planTea.kind).toBe("forgetPlan");
+            if (planTea.kind === "forgetPlan") {
+              yield* memSvc.command({
+                action: "executeForget",
+                threadId: launched.threadId,
+                planId: planTea.plan.planId,
+                targetIds: planTea.plan.targets.map((t) => t.targetId),
+              });
+            }
+            const planJasmine = yield* memSvc.command({
+              action: "planForget",
+              threadId: launched.threadId,
+              query: "Prefer jasmine tea",
+            });
+            expect(planJasmine.kind).toBe("forgetPlan");
+            if (planJasmine.kind === "forgetPlan") {
+              yield* memSvc.command({
+                action: "executeForget",
+                threadId: launched.threadId,
+                planId: planJasmine.plan.planId,
+                targetIds: planJasmine.plan.targets.map((t) => t.targetId),
+              });
+            }
+            const mAfterForget = yield* Effect.promise(() =>
+              store.readManifestOrDefault(launched.id),
+            );
+            const cfTeaId = NodeCrypto.randomUUID();
+            const cfJasId = NodeCrypto.randomUUID();
+            yield* Effect.promise(() =>
+              store.writeManifest({
+                ...mAfterForget,
+                pendingConflicts: [
+                  {
+                    conflictId: cfTeaId,
+                    reason: "contradiction",
+                    createdAt: nowIso,
+                    baseRevision: mAfterForget.currentRevision,
+                    currentText: "",
+                    candidateText: "Prefer green tea",
+                    summary: "Tea conflict",
+                    observedAt: nowIso,
+                    evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                    sourceFingerprint: sha256Hex("cf-tea"),
+                  },
+                  {
+                    conflictId: cfJasId,
+                    reason: "contradiction",
+                    createdAt: nowIso,
+                    baseRevision: mAfterForget.currentRevision,
+                    currentText: "",
+                    candidateText: "- Prefer jasmine tea",
+                    summary: "Jasmine conflict",
+                    observedAt: nowIso,
+                    evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                    sourceFingerprint: sha256Hex("cf-jas"),
+                  },
+                ],
+              }),
+            );
+            const teaErr = yield* memSvc
+              .command({
+                action: "resolveConflict",
+                threadId: launched.threadId,
+                conflictId: cfTeaId,
+                decision: "accept_candidate",
+              })
+              .pipe(Effect.flip);
+            expect(String(teaErr)).toMatch(/forgotten/iu);
+            const jasErr = yield* memSvc
+              .command({
+                action: "resolveConflict",
+                threadId: launched.threadId,
+                conflictId: cfJasId,
+                decision: "accept_candidate",
+              })
+              .pipe(Effect.flip);
+            expect(String(jasErr)).toMatch(/forgotten/iu);
+
+            // Cold/warm non-destructive conflict: external edit adds forgotten line so redacted/filtered
+            // content would match old revision, yet raw revision differs -> must return conflict: true
+            // WITHOUT modifying disk!
+            const cleanBefore = yield* Effect.promise(() => store.readDiskMemory(launched));
+            const rawExternal = `${cleanBefore.content}\nPrefer green tea\n`;
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(NodePath.join(homeDir, "MEMORY.md"), rawExternal, { mode: 0o600 }),
+            );
+            const staleSave = yield* memSvc.command({
+              action: "saveMemory",
+              threadId: launched.threadId,
+              baseRevision: cleanBefore.revision,
+              content: "- Overwrite attempt",
+            });
+            expect(staleSave.kind).toBe("save");
+            if (staleSave.kind === "save") expect(staleSave.conflict).toBe(true);
+            const diskUnchanged = yield* Effect.promise(() =>
+              NodeFSP.readFile(NodePath.join(homeDir, "MEMORY.md"), "utf8"),
+            );
+            expect(diskUnchanged).toBe(rawExternal);
+
+            // Expired numbered-list `3) Expiry fact` is filtered and read-only on same revision.
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(homeDir, "MEMORY.md"),
+                "3) Expiry fact\n- Active fact\n",
+                { mode: 0o600 },
+              ),
+            );
+            const expDisk = yield* Effect.promise(() => store.readDiskMemory(launched));
+            yield* Effect.promise(() =>
+              store.writeClaims({
+                version: 1,
+                bindingId: launched.id,
+                claims: [
+                  {
+                    claimId: NodeCrypto.randomUUID(),
+                    kind: "fact",
+                    salience: "medium",
+                    confidence: 0.7,
+                    speaker: "user",
+                    text: "Expiry fact",
+                    evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                    status: "expired",
+                    validUntil: "2020-01-01T00:00:00.000Z",
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                  },
+                ],
+              }),
+            );
+            const detail = yield* Effect.promise(() =>
+              readStandingIdentityFile({
+                stateDir,
+                binding: launched,
+                fileName: "MEMORY.md",
+                exclusions: { contentHashes: new Set(), sourceHandleHashes: new Set() },
+                claims: [
+                  {
+                    claimId: NodeCrypto.randomUUID(),
+                    kind: "fact",
+                    salience: "medium",
+                    confidence: 0.7,
+                    speaker: "user",
+                    text: "Expiry fact",
+                    evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                    status: "expired",
+                    validUntil: "2020-01-01T00:00:00.000Z",
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                  },
+                ],
+                nowMs: Date.parse(nowIso),
+              }),
+            );
+            expect(detail.content).not.toContain("Expiry fact");
+            expect(detail.readOnly).toBe(true);
+            const expSave = yield* memSvc.command({
+              action: "saveMemory",
+              threadId: launched.threadId,
+              baseRevision: expDisk.revision,
+              content: "- Try overwrite",
+            });
+            expect(expSave.kind).toBe("save");
+            if (expSave.kind === "save") expect(expSave.conflict).toBe(true);
+          }).pipe(Effect.provide(layer));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

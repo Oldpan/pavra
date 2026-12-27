@@ -2032,7 +2032,13 @@ export const make = Effect.gen(function* () {
             });
           } catch (cause) {
             const refreshed = await readProtectedDetail().catch(() => null);
-            if (refreshed && refreshed.revision !== input.revision) {
+            if (
+              isAssistantFileError(cause) &&
+              !(await memStore.hasPendingTx(binding.id)) &&
+              refreshed &&
+              refreshed.revision !== input.revision &&
+              (refreshed.truncated === true || refreshed.readOnly === true)
+            ) {
               return {
                 content: refreshed.content,
                 revision: refreshed.revision,

@@ -213,6 +213,12 @@ export function normalizeMemoryBulletKey(text: string): string {
     .toLowerCase();
 }
 
+export function formatCanonicalMemoryBullet(text: string): string {
+  const singleLine = text.replace(/\r?\n/gu, " ").trim();
+  const stripped = singleLine.replace(/^(?:[-*+•]\s+|\d+[.)]\s+)/u, "").trim();
+  return `- ${stripped || singleLine}`.slice(0, 512);
+}
+
 export function sha256Hex(value: string): string {
   return NodeCrypto.createHash("sha256").update(value, "utf8").digest("hex");
 }

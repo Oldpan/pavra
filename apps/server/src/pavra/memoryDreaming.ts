@@ -24,9 +24,12 @@ import {
   canonicalEvidenceHandleKey,
   filterExcludedMemoryLines,
   fingerprintMemoryContent,
+  fingerprintMemoryContentCandidates,
   fingerprintSourceHandle,
+  formatCanonicalMemoryBullet,
   isForbiddenDreamMutation,
   isSensitiveBehaviorOrAuthorityEdit,
+  normalizeMemoryBulletKey,
   normalizeMemoryMatchText,
   redactMemorySecrets,
   sha256Hex,
@@ -455,11 +458,15 @@ const DREAM_GROUNDING_STOPWORDS = new Set([
 ]);
 
 function tokenSet(text: string): Set<string> {
-  const norm = normalizeMemoryMatchText(text);
+  const norm = normalizeMemoryMatchText(text)
+    .replace(/\u2212/gu, "-")
+    .replace(/(?<=^|[\s([{:;,/])-[$£€¥](?=\d)/gu, "-");
   const tokens = new Set<string>();
-  // Preserve decimal literals (e.g. `3.5`, `2.16.0`) as atomic values so `5.3` or `5` cannot
-  // falsely match `3.5` by splitting on `.`!
-  for (const m of norm.matchAll(/\d+(?:\.\d+)+|[a-z0-9]{2,}|\d+/gu)) {
+  // Preserve signed and decimal numeric literals (e.g. `-23.75`, `3.5`, `2.16.0`) as atomic
+  // values so `23.75` cannot match `-23.75` and `5.3` cannot match `3.5`.
+  for (const m of norm.matchAll(
+    /(?:(?<=^|[\s([{:;,/$£€¥])-\d+(?:\.\d+)*)|\d+(?:\.\d+)+|[a-z0-9]{2,}|\d+/gu,
+  )) {
     const tok = m[0];
     if (DREAM_GROUNDING_STOPWORDS.has(tok)) continue;
     tokens.add(tok);
@@ -638,11 +645,11 @@ const COMPARATIVE_PREF_RE =
 const SIMPLE_PREF_RE =
   /\b(?:prefer|prefers|preferred|choose|chooses|chose|favor|favors|favored|like|likes)\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,36}?)(?=$|[.,;!?]|\s+(?:over|to|rather\s+than|instead\s+of|more\s+than|and|but|while|for|in|on|at|every|during|when)\b)/giu;
 const FROM_TO_DIRECTION_RE =
-  /\bfrom\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)\s+to\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
+  /\bfrom\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)\s+to\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:and|but|yesterday|today|tomorrow|tonight|now|recently|earlier|later|again|already|once|twice|daily|weekly|monthly|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|night|next|this|last|on|in|at|for|with|by|during|before|after|since|until|every)\b)/giu;
 const TO_FROM_DIRECTION_RE =
-  /\bto\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)\s+from\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
+  /\bto\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)\s+from\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:and|but|yesterday|today|tomorrow|tonight|now|recently|earlier|later|again|already|once|twice|daily|weekly|monthly|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|night|next|this|last|on|in|at|for|with|by|during|before|after|since|until|every)\b)/giu;
 const SIMPLE_TO_DEST_RE =
-  /\bto\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:from|and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
+  /\bto\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:from|and|but|yesterday|today|tomorrow|tonight|now|recently|earlier|later|again|already|once|twice|daily|weekly|monthly|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|night|next|this|last|on|in|at|for|with|by|during|before|after|since|until|every)\b)/giu;
 
 function filterSourceClausesForActor(sourceText: string, claimText: string): string {
   const claimMentionsThirdParty =
@@ -927,11 +934,11 @@ export function parseDreamCandidates(
     const isPersonalDurableKind =
       kind === "preference" || kind === "boundary" || kind === "correction" || kind === "fact";
     const groundedInUser = overlapsSource(rawText, signal.userText, {
-      strictUserEvidence: isPersonalDurableKind,
+      strictUserEvidence: true,
       ...(signal.assistantText ? { assistantText: signal.assistantText } : {}),
     });
     const groundedInAssistant = signal.assistantText
-      ? overlapsSource(rawText, signal.assistantText)
+      ? overlapsSource(rawText, signal.assistantText, { strictUserEvidence: true })
       : false;
     // Durable personal preferences, boundaries, identity facts, and corrections MUST be grounded
     // in the user's own message — assistant-only speculation can NEVER be silently promoted!
@@ -1056,11 +1063,17 @@ export function consolidateDreamCandidates(
     .split(/\r\n?|\n/u)
     .map((line) => line.trim())
     .filter(Boolean);
-  const existingMemoryNorms = new Set(existingMemoryLines.map(normalizeMemoryMatchText));
+  const existingMemoryKeys = new Set(existingMemoryLines.map(normalizeMemoryBulletKey));
 
   for (const candidate of candidates) {
     if (snapshot.rejectedFingerprints.has(candidate.sourceFingerprint)) continue;
-    if (snapshot.exclusions.contentHashes.has(fingerprintMemoryContent(candidate.text))) continue;
+    if (
+      fingerprintMemoryContentCandidates(candidate.text).some((h) =>
+        snapshot.exclusions.contentHashes.has(h),
+      )
+    ) {
+      continue;
+    }
     if (
       snapshot.exclusions.sourceHandleHashes.has(
         fingerprintSourceHandle(canonicalEvidenceHandleKey(candidate.evidenceHandle)),
@@ -1150,7 +1163,10 @@ export function consolidateDreamCandidates(
           newClaims[newIdx] = { ...newClaims[newIdx]!, status: "superseded", updatedAt: nowIso };
         }
         supersededClaimIds.add(overlapping.claimId);
-        supersededExactNorms.add(normalizeMemoryMatchText(overlapping.text));
+        supersededExactNorms.add(normalizeMemoryBulletKey(overlapping.text));
+        if (overlapping.memoryLine) {
+          supersededExactNorms.add(normalizeMemoryBulletKey(overlapping.memoryLine));
+        }
         const created: PavraMemoryClaim = {
           claimId: NodeCrypto.randomUUID(),
           kind: candidate.kind,
@@ -1219,11 +1235,10 @@ export function consolidateDreamCandidates(
 
       const formattedMemoryLine =
         candidate.memoryLine &&
-        !snapshot.exclusions.contentHashes.has(fingerprintMemoryContent(candidate.memoryLine))
-          ? (candidate.memoryLine.startsWith("- ")
-              ? candidate.memoryLine
-              : `- ${candidate.memoryLine}`
-            ).slice(0, 240)
+        !fingerprintMemoryContentCandidates(candidate.memoryLine).some((h) =>
+          snapshot.exclusions.contentHashes.has(h),
+        )
+          ? formatCanonicalMemoryBullet(candidate.memoryLine)
           : undefined;
       const created: PavraMemoryClaim = {
         claimId: NodeCrypto.randomUUID(),
@@ -1248,15 +1263,15 @@ export function consolidateDreamCandidates(
 
     if (
       candidate.memoryLine &&
-      !snapshot.exclusions.contentHashes.has(fingerprintMemoryContent(candidate.memoryLine))
+      !fingerprintMemoryContentCandidates(candidate.memoryLine).some((h) =>
+        snapshot.exclusions.contentHashes.has(h),
+      )
     ) {
-      const normalizedLine = normalizeMemoryMatchText(candidate.memoryLine);
-      if (normalizedLine && !existingMemoryNorms.has(normalizedLine)) {
-        const formatted = candidate.memoryLine.startsWith("- ")
-          ? candidate.memoryLine
-          : `- ${candidate.memoryLine}`;
+      const formatted = formatCanonicalMemoryBullet(candidate.memoryLine);
+      const bulletKey = normalizeMemoryBulletKey(formatted);
+      if (bulletKey && !existingMemoryKeys.has(bulletKey)) {
         memoryLinesToAdd.push({ claimId: createdClaimId, line: formatted });
-        existingMemoryNorms.add(normalizedLine);
+        existingMemoryKeys.add(bulletKey);
       }
     }
   }
@@ -1266,8 +1281,8 @@ export function consolidateDreamCandidates(
   const filteredMemoryAdditions = memoryLinesToAdd
     .filter((entry) => {
       if (supersededClaimIds.has(entry.claimId)) return false;
-      const normLine = normalizeMemoryMatchText(entry.line);
-      return !supersededExactNorms.has(normLine);
+      const bulletKey = normalizeMemoryBulletKey(entry.line);
+      return !supersededExactNorms.has(bulletKey);
     })
     .map((entry) => entry.line);
 
@@ -1275,9 +1290,9 @@ export function consolidateDreamCandidates(
   if (filteredMemoryAdditions.length > 0 || supersededExactNorms.size > 0) {
     const base = snapshot.currentMemory.trimEnd();
     const keptExisting = (base ? base.split(/\r\n?|\n/u) : []).filter((line) => {
-      const normLine = normalizeMemoryMatchText(line);
-      if (!normLine) return true;
-      return !supersededExactNorms.has(normLine);
+      const bulletKey = normalizeMemoryBulletKey(line);
+      if (!bulletKey) return true;
+      return !supersededExactNorms.has(bulletKey);
     });
     const candidateLines = [...keptExisting, ...filteredMemoryAdditions];
     const fitted: string[] = [];
@@ -1441,13 +1456,17 @@ export async function commitDreamingPlan(input: {
     const rolledOffClaimMeta: ClaimMetaEntry[] = mergedClaimsAll
       .slice(PAVRA_MEMORY_CLAIMS_MAX)
       .filter((c) => c.validUntil !== undefined || c.status === "expired")
-      .map((c) => ({
-        claimId: c.claimId,
-        ...(c.memoryLine !== undefined ? { memoryLine: c.memoryLine } : {}),
-        ...(c.validUntil !== undefined ? { validUntil: c.validUntil } : {}),
-        textHash: fingerprintMemoryContent(c.text),
-        ...(c.status === "expired" ? { expired: true as const } : {}),
-      }));
+      .map((c) => {
+        const hashes = fingerprintMemoryContentCandidates(c.text);
+        return {
+          claimId: c.claimId,
+          ...(c.memoryLine !== undefined ? { memoryLine: c.memoryLine } : {}),
+          ...(c.validUntil !== undefined ? { validUntil: c.validUntil } : {}),
+          textHash: hashes[0]!,
+          ...(hashes.length > 1 ? { bulletTextHash: hashes[1]! } : {}),
+          ...(c.status === "expired" ? { expired: true as const } : {}),
+        };
+      });
 
     if (finalNewClaims.length > 0 || input.plan.supersededCount > 0 || hasExpiredExisting) {
       nextClaimsStore = { version: 1, bindingId: input.binding.id, claims: mergedClaims };
@@ -1488,7 +1507,7 @@ export async function commitDreamingPlan(input: {
               (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
           )
           .slice(0, 24)
-          .map((c) => `- ${c.text}`)
+          .map((c) => formatCanonicalMemoryBullet(c.text))
       : undefined;
 
     const dailyRunCount =

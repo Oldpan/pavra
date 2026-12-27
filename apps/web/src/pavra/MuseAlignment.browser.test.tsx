@@ -2838,5 +2838,87 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       expect(saveIdentityCalls).toBe(0);
       expect(saveMemoryCalls).toBe(0);
     }
+
+    // Round 13 P2-7: Advanced Memory read-only conflict hides Save and omits contradictory
+    // "changed elsewhere / reload before saving" guidance while offering Reload latest.
+    {
+      const baseRev = "a".repeat(64);
+      const { registry } = createHarness({
+        initialMemory: {
+          bindingId: "11111111-1111-4111-8111-111111111111",
+          threadId: MAIN_THREAD,
+          scope: "main",
+          paused: false,
+          revision: baseRev,
+          content: "3) Expiry fact\n- Active fact",
+          activeVersionId: null,
+          versions: [],
+          claims: [],
+          conflicts: [],
+          dreaming: { running: false, lastRunAt: null, lastRunSummary: null },
+          retrieval: {
+            embedding: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+            rerank: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+            activeMode: "lexical",
+            degradedToLexical: false,
+          },
+          exclusionCount: 0,
+        },
+        memoryHandler: (input) => {
+          if (input.action === "saveMemory") {
+            return {
+              kind: "save",
+              conflict: true,
+              snapshot: {
+                bindingId: "11111111-1111-4111-8111-111111111111",
+                threadId: MAIN_THREAD,
+                scope: "main",
+                paused: false,
+                revision: baseRev,
+                content: "- Active fact",
+                contentReadOnly: true,
+                activeVersionId: null,
+                versions: [],
+                claims: [],
+                conflicts: [],
+                dreaming: { running: false, lastRunAt: null, lastRunSummary: null },
+                retrieval: {
+                  embedding: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+                  rerank: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+                  activeMode: "lexical",
+                  degradedToLexical: false,
+                },
+                exclusionCount: 0,
+              },
+            };
+          }
+          return { kind: "identityFiles", files: [] };
+        },
+      });
+      await using _roScreen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantMemoryPanel
+              session={makeSession()}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              initialExpanded
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: /Advanced/i }).click();
+      await page.getByRole("button", { name: /Edit memory notes/i }).click();
+      await page.getByRole("textbox").fill("My preserved unsaved draft");
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect
+        .element(
+          page.getByText("This file contains hidden or redacted content and is opened read-only."),
+        )
+        .toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Reload latest" })).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Save" })).not.toBeInTheDocument();
+      await expect.element(page.getByText(/changed elsewhere/i)).not.toBeInTheDocument();
+      await expect.element(page.getByRole("textbox")).toHaveValue("My preserved unsaved draft");
+    }
   });
 });

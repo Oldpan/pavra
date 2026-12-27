@@ -1397,14 +1397,26 @@ function AuthorizedMemoryPanel({
               {(editingIndex.truncated || editingIndex.readOnly) && (
                 <div
                   role="status"
-                  className="mb-3 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
+                  className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
                 >
-                  {editingIndex.truncated
-                    ? pcopy.identityTruncatedReadOnly
-                    : pcopy.identityFilteredReadOnly}
+                  <span className="min-w-0 flex-1">
+                    {editingIndex.truncated
+                      ? pcopy.identityTruncatedReadOnly
+                      : pcopy.identityFilteredReadOnly}
+                  </span>
+                  {editingIndex.conflict && (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={handleReloadIndexConflict}
+                    >
+                      {gt`Reload latest`}
+                    </Button>
+                  )}
                 </div>
               )}
-              {editingIndex.conflict && (
+              {editingIndex.conflict && !editingIndex.truncated && !editingIndex.readOnly && (
                 <div
                   role="alert"
                   className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"

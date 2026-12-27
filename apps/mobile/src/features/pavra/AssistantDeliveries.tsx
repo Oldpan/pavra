@@ -99,12 +99,14 @@ export function AssistantDeliveriesSection({
   taskId,
   machineId = null,
   machineIdMismatch = false,
+  crossChatTask = false,
   deliveries,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly taskId: string;
   readonly machineId?: string | null;
   readonly machineIdMismatch?: boolean;
+  readonly crossChatTask?: boolean;
   readonly deliveries: readonly PavraTaskDelivery[];
 }) {
   const assistant = useAssistantSession();
@@ -116,6 +118,7 @@ export function AssistantDeliveriesSection({
     machineId,
     machineIdMismatch,
     sessionAllowed,
+    crossChatTask,
   );
   const route = useAtomValue(routeAtom);
   const scopeKey = deliveryContextScopeKey({

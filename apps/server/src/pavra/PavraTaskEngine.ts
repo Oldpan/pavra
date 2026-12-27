@@ -20,6 +20,7 @@ import {
   PAVRA_FAMILY_WORKER_MACHINE_NAME_MAX,
   type PavraFamilyAttachableWorker,
 } from "@t3tools/contracts/pavraFamilyChat";
+import { isPavraSideChat } from "@t3tools/contracts/pavraWorkspace";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -137,6 +138,7 @@ import {
   formatMainChatHubBriefing,
   isHubEventKnown,
   resolveHubBriefingEvent,
+  sanitizePendingHubNotice,
   taskHubStore,
   type PendingHubNotice,
 } from "./taskHubStore.ts";
@@ -200,6 +202,7 @@ export class PavraTaskEngine extends Context.Service<
     readonly tick: Effect.Effect<void>;
     readonly subscribe: (
       threadId: ThreadId,
+      options?: { readonly includeSideChats?: boolean },
     ) => Stream.Stream<readonly PavraTaskSummary[], OrchestratorMcpFailure>;
     readonly details: (
       threadId: ThreadId,
@@ -588,6 +591,7 @@ export const make = Effect.gen(function* () {
   const notesStorage = machineNotesStore(config.stateDir);
   const handoffStorage = taskHandoffStore(config.stateDir);
   const hubStorage = taskHubStore(config.stateDir);
+  const publishedRetiredOrigins = new Set<ThreadId>();
   let cachedHandoffState: StoredTaskHandoffState | null = null;
   const serial = yield* Semaphore.make(1);
   const locked = serial.withPermits(1);
@@ -1316,38 +1320,55 @@ export const make = Effect.gen(function* () {
     }).pipe(Effect.orElseSucceed(() => null));
 
   // Resolves registered non-deleted side chats belonging to `binding` without acquiring
-  // PavraAssistant's write lock. Combines `assistant.activeSideChats()` (with titles) and live
-  // `resolvePersonalConversation` checks for candidate outbox owners so both production runtimes
-  // and lightweight test mocks resolve every authorized non-deleted side chat consistently.
+  // PavraAssistant's write lock. Tracks `authoritative` so transient lookup failures never
+  // cause pending hub briefings to be pruned erroneously.
   const resolveHubSideChats = Effect.fnUntraced(function* (binding: Binding, ledger: Ledger) {
-    const result = new Map<ThreadId, { readonly title: string; readonly archived: boolean }>();
+    const sideChats = new Map<ThreadId, { readonly title: string; readonly archived: boolean }>();
+    let authoritative = true;
     if (assistant.activeSideChats) {
-      const registered = yield* assistant
-        .activeSideChats()
-        .pipe(
-          Effect.orElseSucceed(
-            () => new Map<ThreadId, { readonly title: string; readonly archived: boolean }>(),
-          ),
-        );
-      for (const [tid, info] of registered) {
-        result.set(tid, info);
+      const registeredResult = yield* Effect.result(assistant.activeSideChats());
+      if (Result.isSuccess(registeredResult)) {
+        for (const [tid, info] of registeredResult.success) {
+          if (isPavraSideChat(tid) && tid !== binding.threadId) {
+            sideChats.set(tid, info);
+          }
+        }
+      } else {
+        authoritative = false;
       }
     }
     const candidates = new Set<ThreadId>();
     for (const row of ledger.outbox) {
-      if (row.assistant !== binding.threadId && !result.has(row.assistant)) {
+      if (
+        isPavraSideChat(row.assistant) &&
+        row.assistant !== binding.threadId &&
+        !sideChats.has(row.assistant)
+      ) {
         candidates.add(row.assistant);
       }
     }
+    const unresolvedCandidates = new Set<ThreadId>();
     for (const tid of candidates) {
-      const conv = yield* assistant
-        .resolvePersonalConversation(tid)
-        .pipe(Effect.orElseSucceed(() => null));
-      if (conv && conv.binding.id === binding.id) {
-        result.set(tid, { title: "Side chat", archived: conv.archived });
+      const convResult = yield* Effect.result(assistant.resolvePersonalConversation(tid));
+      if (Result.isSuccess(convResult)) {
+        const conv = convResult.success;
+        if (conv.binding.id === binding.id && conv.binding.threadId === binding.threadId) {
+          sideChats.set(tid, { title: "Side chat", archived: conv.archived });
+        }
+      } else {
+        unresolvedCandidates.add(tid);
       }
     }
-    return result;
+    if (unresolvedCandidates.size > 0) {
+      const retiredCheck = yield* Effect.result(assistant.retiredTaskOrigins(unresolvedCandidates));
+      if (
+        Result.isFailure(retiredCheck) ||
+        [...unresolvedCandidates].some((tid) => !retiredCheck.success.has(tid))
+      ) {
+        authoritative = false;
+      }
+    }
+    return { sideChats, authoritative };
   });
 
   const toSideChatTitleMap = (
@@ -1373,7 +1394,7 @@ export const make = Effect.gen(function* () {
       event,
     });
     const summary = compactHubText(row.result, 800);
-    return {
+    return sanitizePendingHubNotice({
       eventKey,
       taskId: row.id,
       originChatId: row.assistant,
@@ -1391,48 +1412,67 @@ export const make = Effect.gen(function* () {
       ...(summary !== undefined ? { summary } : {}),
       ...(row.deliveries?.length ? { deliveryCount: Math.min(6, row.deliveries.length) } : {}),
       createdAt,
-    };
+    });
   };
 
+  // Persists Main Chat hub completion intent before marking a side-chat task returned so crashes,
+  // storage outages, or pending backpressure defer cleanly without losing the briefing.
   const enqueueMainChatHubCompletion = Effect.fnUntraced(function* (
     binding: Binding,
     row: Outbox,
     ledger: Ledger,
-  ) {
-    if (row.assistant === binding.threadId || row.routine === true) return;
-    if (row.silentReturnKey !== undefined && isSilentReturnOutbox(row)) return;
+  ): Effect.fn.Return<boolean> {
+    if (
+      row.assistant === binding.threadId ||
+      !isPavraSideChat(row.assistant) ||
+      row.routine === true
+    ) {
+      return true;
+    }
+    if (row.silentReturnKey !== undefined && isSilentReturnOutbox(row)) return true;
     const event = resolveHubBriefingEvent({
       status: row.status,
       pendingAttention: row.pendingAttention,
     });
-    if (event !== "completed" && event !== "failed") return;
-    const sideChats = yield* resolveHubSideChats(binding, ledger);
+    if (event !== "completed" && event !== "failed") return true;
+    const { sideChats, authoritative } = yield* resolveHubSideChats(binding, ledger);
     const originInfo = sideChats.get(row.assistant);
-    if (!originInfo || originInfo.archived) return;
+    if (!originInfo) {
+      // Transient lookup failure -> defer; confirmed deletion -> no briefing needed.
+      return authoritative;
+    }
     const notice = buildPendingHubNoticeForRow(row, event, originInfo.title, yield* nowIso);
-    yield* Effect.tryPromise({
+    const enqueued = yield* Effect.tryPromise({
       try: () => hubStorage.enqueuePending(binding.id, notice),
       catch: () => null,
-    }).pipe(Effect.ignore);
+    }).pipe(Effect.orElseSucceed(() => null));
+    return enqueued !== null && enqueued.accepted;
   });
 
   const syncMainChatHubBriefings = Effect.fnUntraced(function* (binding: Binding, ledger: Ledger) {
     const mainConv = yield* assistant
       .resolvePersonalConversation(binding.threadId)
       .pipe(Effect.result);
-    if (Result.isFailure(mainConv) || mainConv.success.archived) return;
+    if (
+      Result.isFailure(mainConv) ||
+      mainConv.success.archived ||
+      mainConv.success.binding.id !== binding.id ||
+      mainConv.success.binding.threadId !== binding.threadId
+    ) {
+      return;
+    }
 
     const handoffState = yield* readHandoffState(binding.id);
     const initialHub = yield* readHubState(binding.id);
     if (!handoffState || !initialHub) return;
     let hubState = initialHub;
 
-    const sideChats = yield* resolveHubSideChats(binding, ledger);
+    const { sideChats, authoritative } = yield* resolveHubSideChats(binding, ledger);
 
     // 1. Enqueue live waiting_approval / waiting_input alerts for active non-deleted side chats.
     for (const row of ledger.outbox) {
       if (row.assistant === binding.threadId || row.returned || terminal(row.status)) continue;
-      if (row.routine === true) continue;
+      if (!isPavraSideChat(row.assistant) || row.routine === true) continue;
       if (row.silentReturnKey !== undefined && isSilentReturnOutbox(row)) continue;
       if (row.status !== "waiting") continue;
       const originInfo = sideChats.get(row.assistant);
@@ -1455,28 +1495,40 @@ export const make = Effect.gen(function* () {
         try: () => hubStorage.enqueuePending(binding.id, notice),
         catch: () => null,
       }).pipe(Effect.orElseSucceed(() => null));
-      if (updated) hubState = updated;
+      if (updated) {
+        hubState = updated.state;
+        if (!updated.accepted) break;
+      }
+    }
+
+    // 2. Prune pending AND delivered hub notices ONLY when side-chat retirement is confirmed
+    // authoritatively (never on transient lookup failures).
+    if (authoritative && (hubState.pending.length > 0 || hubState.delivered.length > 0)) {
+      const candidateRetired = new Set<ThreadId>();
+      for (const item of hubState.pending) {
+        if (!sideChats.has(item.originChatId)) candidateRetired.add(item.originChatId);
+      }
+      for (const item of hubState.delivered) {
+        if (!sideChats.has(item.originChatId)) candidateRetired.add(item.originChatId);
+      }
+      if (candidateRetired.size > 0) {
+        const confirmedRetired = yield* assistant
+          .retiredTaskOrigins(candidateRetired)
+          .pipe(Effect.orElseSucceed(() => new Set<ThreadId>()));
+        if (confirmedRetired.size > 0) {
+          const pruned = yield* Effect.tryPromise({
+            try: () => hubStorage.pruneRetiredOrigins(binding.id, confirmedRetired),
+            catch: () => hubState,
+          }).pipe(Effect.orElseSucceed(() => hubState));
+          hubState = pruned;
+        }
+      }
     }
 
     if (hubState.pending.length === 0) return;
 
-    // 2. Prune any pending hub briefings whose originating side chat was deleted/retired.
-    const retiredOrigins = new Set<ThreadId>();
-    for (const item of hubState.pending) {
-      if (!sideChats.has(item.originChatId)) {
-        retiredOrigins.add(item.originChatId);
-      }
-    }
-    if (retiredOrigins.size > 0) {
-      const pruned = yield* Effect.tryPromise({
-        try: () => hubStorage.pruneRetiredOrigins(binding.id, retiredOrigins),
-        catch: () => hubState,
-      }).pipe(Effect.orElseSucceed(() => hubState));
-      hubState = pruned;
-    }
-
     // 3. Deliver each eligible pending hub briefing idempotently to Main Chat, dropping obsolete
-    // waiting alerts or muted/retired notices without spamming Main Chat.
+    // waiting alerts (including superseded earlier turns) or muted/retired notices without spam.
     const stalePending = new Set<string>();
     const outboxById = new Map(ledger.outbox.map((row) => [row.id, row] as const));
     for (const entry of hubState.pending) {
@@ -1493,21 +1545,49 @@ export const make = Effect.gen(function* () {
         stalePending.add(entry.eventKey);
         continue;
       }
-      if (
-        (entry.event === "waiting_approval" || entry.event === "waiting_input") &&
-        resolveHubBriefingEvent({
+      if (entry.event === "waiting_approval" || entry.event === "waiting_input") {
+        const liveEvent = resolveHubBriefingEvent({
           status: liveRow.status,
           pendingAttention: liveRow.pendingAttention,
-        }) !== entry.event
+        });
+        const liveEventKey = liveEvent
+          ? buildHubEventKey({
+              taskId: liveRow.id,
+              activeRequestKey: liveRow.activeRequestKey,
+              turnSeq: liveRow.turnSeq,
+              event: liveEvent,
+            })
+          : null;
+        if (liveEvent !== entry.event || liveEventKey !== entry.eventKey) {
+          stalePending.add(entry.eventKey);
+          continue;
+        }
+      } else {
+        // Hold completion/failure briefings until the originating side chat has closed its own
+        // delivery/buffering step so crashes never post prematurely to Main Chat.
+        if (!liveRow.returned) continue;
+      }
+      // Re-verify live non-deleted, non-archived ownership of both origin and Main Chat right before send.
+      const [liveOrigin, liveMain] = yield* Effect.all([
+        assistant
+          .resolvePersonalConversation(entry.originChatId)
+          .pipe(Effect.orElseSucceed(() => null)),
+        assistant
+          .resolvePersonalConversation(binding.threadId)
+          .pipe(Effect.orElseSucceed(() => null)),
+      ]);
+      if (
+        !liveOrigin ||
+        liveOrigin.binding.id !== binding.id ||
+        liveOrigin.binding.threadId !== binding.threadId ||
+        liveOrigin.archived ||
+        !liveMain ||
+        liveMain.binding.id !== binding.id ||
+        liveMain.binding.threadId !== binding.threadId ||
+        liveMain.archived
       ) {
-        stalePending.add(entry.eventKey);
         continue;
       }
-      // Re-verify live non-deleted, non-archived ownership right before sending to Main Chat.
-      const liveOrigin = yield* assistant
-        .resolvePersonalConversation(entry.originChatId)
-        .pipe(Effect.orElseSucceed(() => null));
-      if (!liveOrigin || liveOrigin.binding.id !== binding.id || liveOrigin.archived) continue;
       const receiptKey = buildHubReceiptKey(entry.eventKey);
       const message = formatMainChatHubBriefing({
         ...entry,
@@ -1542,23 +1622,28 @@ export const make = Effect.gen(function* () {
   });
 
   const flushPendingBatchesForBinding = Effect.fnUntraced(function* (
-    bindingId: string,
+    binding: Binding,
     ledger: Ledger,
     nowMs: number,
   ) {
+    const bindingId = binding.id;
     const loadedState = yield* readHandoffState(bindingId);
     if (!loadedState) return;
     let state = loadedState;
     const nowIsoStr = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
 
     // 1. Reconcile any un-returned outbox rows that were already durably buffered/in-flight
-    // prior to a crash so restart never double-delivers them individually!
+    // prior to a crash so restart never double-delivers them individually or loses their hub notice.
     const unreturnedBuffered = ledger.outbox.filter((row) => {
       if (row.returned || !terminal(row.status) || row.routine === true) return false;
       const key = personalTurnDeliveryKey(row.id, row.activeRequestKey, row.turnSeq);
       return isResultKeyBufferedOrInFlight(state, key);
     });
     for (const row of unreturnedBuffered) {
+      if (resolveEffectiveHandoffMode(state, row.id) !== "silent") {
+        const hubOk = yield* enqueueMainChatHubCompletion(binding, row, ledger);
+        if (!hubOk) continue;
+      }
       yield* putOutbox({ ...row, returned: true }, false);
       if (row.activeRequestKey !== undefined) {
         yield* deleteRoomWorkerDeliveryReceipt(row.activeRequestKey, row.id).pipe(Effect.ignore);
@@ -1672,24 +1757,22 @@ export const make = Effect.gen(function* () {
       return;
     }
 
+    const mode = handoffState ? resolveEffectiveHandoffMode(handoffState, row.id) : "immediate";
+
     // Crash recovery guard: if this exact completion was already durably buffered or sealed
-    // before a crash prior to marking ledger.returned, reconcile without re-delivering individually.
+    // before a crash prior to marking ledger.returned, ensure hub intent is persisted first,
+    // then reconcile without re-delivering individually.
     if (handoffState && isResultKeyBufferedOrInFlight(handoffState, resultKey)) {
-      const updatedRow = yield* putOutbox({ ...row, returned: true }, false);
+      if (mode !== "silent" && Option.isSome(binding)) {
+        const hubOk = yield* enqueueMainChatHubCompletion(binding.value, row, ledger);
+        if (!hubOk) return;
+      }
+      yield* putOutbox({ ...row, returned: true }, false);
       if (row.activeRequestKey !== undefined) {
         yield* deleteRoomWorkerDeliveryReceipt(row.activeRequestKey, row.id).pipe(Effect.ignore);
       }
-      if (Option.isSome(binding)) {
-        const updatedLedger = {
-          ...ledger,
-          outbox: ledger.outbox.map((item) => (item.id === updatedRow.id ? updatedRow : item)),
-        };
-        yield* enqueueMainChatHubCompletion(binding.value, updatedRow, updatedLedger);
-      }
       return;
     }
-
-    const mode = handoffState ? resolveEffectiveHandoffMode(handoffState, row.id) : "immediate";
 
     if (mode === "silent") {
       yield* putOutbox({ ...row, returned: true }, false);
@@ -1700,6 +1783,14 @@ export const make = Effect.gen(function* () {
         yield* assistant.notifyChatActivity(row.assistant).pipe(Effect.ignore);
       }
       return;
+    }
+
+    // Persist the Main Chat hub completion intent BEFORE delivering/buffering or marking
+    // returned:true so crashes, transient hub disk failures, or pending backpressure defer
+    // cleanly without losing the briefing or duplicating side-chat notifications.
+    if (Option.isSome(binding)) {
+      const hubOk = yield* enqueueMainChatHubCompletion(binding.value, row, ledger);
+      if (!hubOk) return;
     }
 
     if (mode === "batch" && Option.isSome(binding) && handoffState) {
@@ -1754,14 +1845,13 @@ export const make = Effect.gen(function* () {
             nextState.pendingBatch.length >= MAX_PENDING_BATCH ||
             (nextState.inFlightBatches?.length ?? 0) > 0
           ) {
-            yield* flushPendingBatchesForBinding(binding.value.id, updatedLedger, nowMs).pipe(
+            yield* flushPendingBatchesForBinding(binding.value, updatedLedger, nowMs).pipe(
               Effect.ignore,
             );
           }
           if (assistant.notifyChatActivity) {
             yield* assistant.notifyChatActivity(row.assistant).pipe(Effect.ignore);
           }
-          yield* enqueueMainChatHubCompletion(binding.value, updatedRow, updatedLedger);
           return;
         }
         // Transient batch storage failure: defer rather than firing an unwanted immediate turn.
@@ -1779,19 +1869,12 @@ export const make = Effect.gen(function* () {
       resultKey,
       preamble + stringify(view(row, machineNames)),
     );
-    const updatedRow = yield* putOutbox({ ...row, returned: true }, false);
+    yield* putOutbox({ ...row, returned: true }, false);
     if (row.activeRequestKey !== undefined) {
       yield* deleteRoomWorkerDeliveryReceipt(row.activeRequestKey, row.id).pipe(Effect.ignore);
     }
     if (assistant.notifyChatActivity) {
       yield* assistant.notifyChatActivity(row.assistant).pipe(Effect.ignore);
-    }
-    if (Option.isSome(binding)) {
-      const updatedLedger = {
-        ...ledger,
-        outbox: ledger.outbox.map((item) => (item.id === updatedRow.id ? updatedRow : item)),
-      };
-      yield* enqueueMainChatHubCompletion(binding.value, updatedRow, updatedLedger);
     }
   });
 
@@ -4060,10 +4143,32 @@ export const make = Effect.gen(function* () {
             );
           }
           if (input.action === "status" && input.taskId === undefined) {
-            const sideChatTitles =
-              isMainChat && input.scope !== "this_chat"
-                ? toSideChatTitleMap(yield* resolveHubSideChats(binding, ledger))
-                : undefined;
+            let sideChatTitles: Map<ThreadId, string> | undefined;
+            if (isMainChat && input.scope !== "this_chat") {
+              const { sideChats } = yield* resolveHubSideChats(binding, ledger);
+              const verified = new Map<ThreadId, string>();
+              for (const [tid, info] of sideChats) {
+                const live = yield* assistant
+                  .resolvePersonalConversation(tid)
+                  .pipe(Effect.orElseSucceed(() => null));
+                if (
+                  live &&
+                  live.binding.id === binding.id &&
+                  live.binding.threadId === binding.threadId
+                ) {
+                  verified.set(tid, info.title);
+                }
+              }
+              sideChatTitles = verified;
+            }
+            const afterCaller = yield* resolveCaller(caller);
+            if (
+              afterCaller.role !== "personal" ||
+              afterCaller.binding.id !== binding.id ||
+              afterCaller.binding.threadId !== binding.threadId
+            ) {
+              return yield* denied("This personal assistant conversation is no longer active.");
+            }
             return listTasks(ledger.outbox, caller, machineNames, sideChatTitles);
           }
           let task = ledger.outbox.find((t) => t.id === input.taskId && t.assistant === caller);
@@ -4075,21 +4180,52 @@ export const make = Effect.gen(function* () {
             input.scope !== "this_chat" &&
             input.taskId !== undefined
           ) {
-            const sideChats = yield* resolveHubSideChats(binding, ledger);
+            const { sideChats } = yield* resolveHubSideChats(binding, ledger);
             const candidate = ledger.outbox.find(
               (t) => t.id === input.taskId && sideChats.has(t.assistant),
             );
             if (candidate) {
-              task = candidate;
-              originChat = {
-                id: candidate.assistant,
-                title: sideChats.get(candidate.assistant)!.title,
-              };
+              const liveOrigin = yield* assistant
+                .resolvePersonalConversation(candidate.assistant)
+                .pipe(Effect.orElseSucceed(() => null));
+              if (
+                liveOrigin &&
+                liveOrigin.binding.id === binding.id &&
+                liveOrigin.binding.threadId === binding.threadId
+              ) {
+                task = candidate;
+                originChat = {
+                  id: candidate.assistant,
+                  title: sideChats.get(candidate.assistant)!.title,
+                };
+              }
             }
           }
           if (!task) return yield* badRequest("Unknown personal task.");
-          if (input.action === "status" || terminal(task.status))
+          if (input.action === "status") {
+            const afterCaller = yield* resolveCaller(caller);
+            if (
+              afterCaller.role !== "personal" ||
+              afterCaller.binding.id !== binding.id ||
+              afterCaller.binding.threadId !== binding.threadId
+            ) {
+              return yield* denied("This personal assistant conversation is no longer active.");
+            }
+            if (originChat) {
+              const liveOrigin = yield* assistant
+                .resolvePersonalConversation(originChat.id)
+                .pipe(Effect.orElseSucceed(() => null));
+              if (
+                !liveOrigin ||
+                liveOrigin.binding.id !== binding.id ||
+                liveOrigin.binding.threadId !== binding.threadId
+              ) {
+                return yield* badRequest("Unknown personal task.");
+              }
+            }
             return asMessage(view(task, machineNames, originChat));
+          }
+          if (terminal(task.status)) return asMessage(view(task, machineNames, originChat));
           if (task.machineId === network.id && task.direct === true) {
             const direct = (ledger.directWorkers ?? []).find((row) => row.id === task.id);
             if (direct && !terminal(direct.status)) {
@@ -4198,9 +4334,11 @@ export const make = Effect.gen(function* () {
 
   const subscribe = (
     threadId: ThreadId,
+    options?: { readonly includeSideChats?: boolean },
   ): Stream.Stream<readonly PavraTaskSummary[], OrchestratorMcpFailure> =>
     Stream.unwrap(
       Effect.gen(function* () {
+        const includeSideChats = options?.includeSideChats !== false;
         const subscription = yield* PubSub.subscribe(changes);
         const initial = yield* locked(
           Effect.gen(function* () {
@@ -4210,9 +4348,11 @@ export const make = Effect.gen(function* () {
             }
             const ledger = yield* load;
             const isMainChat =
-              resolved.role === "personal" && threadId === resolved.binding.threadId;
+              resolved.role === "personal" &&
+              threadId === resolved.binding.threadId &&
+              includeSideChats;
             const sideChatTitles = isMainChat
-              ? toSideChatTitleMap(yield* resolveHubSideChats(resolved.binding, ledger))
+              ? toSideChatTitleMap((yield* resolveHubSideChats(resolved.binding, ledger)).sideChats)
               : undefined;
             return {
               role: resolved.role,
@@ -4238,7 +4378,9 @@ export const make = Effect.gen(function* () {
               if (event.retired?.has(threadId))
                 return yield* denied("This conversation is no longer active.");
               const sideChatTitles = initial.isMainChat
-                ? toSideChatTitleMap(yield* resolveHubSideChats(initial.binding, event.ledger))
+                ? toSideChatTitleMap(
+                    (yield* resolveHubSideChats(initial.binding, event.ledger)).sideChats,
+                  )
                 : undefined;
               const next = buildSummaries(
                 initial.role,
@@ -4266,12 +4408,40 @@ export const make = Effect.gen(function* () {
     if (role === "personal") {
       const owned = ledger.outbox.find((t) => t.id === taskId && t.assistant === caller);
       if (owned) {
+        const afterCaller = yield* resolveCaller(caller);
+        if (
+          afterCaller.role !== "personal" ||
+          afterCaller.binding.id !== binding.id ||
+          afterCaller.binding.threadId !== binding.threadId
+        ) {
+          return yield* denied("This personal assistant conversation is no longer active.");
+        }
         return projectPersonalDetails(owned, machineNames, network.id);
       }
       if (caller === binding.threadId) {
-        const sideChats = yield* resolveHubSideChats(binding, ledger);
+        const { sideChats } = yield* resolveHubSideChats(binding, ledger);
         const sideTask = ledger.outbox.find((t) => t.id === taskId && sideChats.has(t.assistant));
         if (sideTask) {
+          const [afterCaller, liveOrigin] = yield* Effect.all([
+            resolveCaller(caller),
+            assistant
+              .resolvePersonalConversation(sideTask.assistant)
+              .pipe(Effect.orElseSucceed(() => null)),
+          ]);
+          if (
+            afterCaller.role !== "personal" ||
+            afterCaller.binding.id !== binding.id ||
+            afterCaller.binding.threadId !== binding.threadId
+          ) {
+            return yield* denied("This personal assistant conversation is no longer active.");
+          }
+          if (
+            !liveOrigin ||
+            liveOrigin.binding.id !== binding.id ||
+            liveOrigin.binding.threadId !== binding.threadId
+          ) {
+            return yield* badRequest("Unknown personal task.");
+          }
           return projectPersonalDetails(sideTask, machineNames, network.id, {
             id: sideTask.assistant,
             title: sideChats.get(sideTask.assistant)!.title,
@@ -4312,7 +4482,29 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const ledger = yield* load;
         const isMainChat = input.threadId === binding.threadId;
-        const sideChats = isMainChat ? yield* resolveHubSideChats(binding, ledger) : undefined;
+        let sideChats:
+          | Map<ThreadId, { readonly title: string; readonly archived: boolean }>
+          | undefined;
+        if (isMainChat) {
+          const resolvedSides = (yield* resolveHubSideChats(binding, ledger)).sideChats;
+          const verified = new Map<
+            ThreadId,
+            { readonly title: string; readonly archived: boolean }
+          >();
+          for (const [tid, info] of resolvedSides) {
+            const live = yield* assistant
+              .resolvePersonalConversation(tid)
+              .pipe(Effect.orElseSucceed(() => null));
+            if (
+              live &&
+              live.binding.id === binding.id &&
+              live.binding.threadId === binding.threadId
+            ) {
+              verified.set(tid, info);
+            }
+          }
+          sideChats = verified;
+        }
         const sideChatTitles = sideChats ? toSideChatTitleMap(sideChats) : undefined;
         const page = projectPersonalReportPage(
           ledger.outbox,
@@ -4323,6 +4515,63 @@ export const make = Effect.gen(function* () {
           sideChatTitles,
         );
         if (!page) return yield* badRequest("Unknown personal report cursor.");
+        const afterCaller = yield* resolveCaller(input.threadId);
+        if (
+          afterCaller.role !== "personal" ||
+          afterCaller.binding.id !== binding.id ||
+          afterCaller.binding.threadId !== binding.threadId
+        ) {
+          return yield* denied("This personal assistant conversation is no longer active.");
+        }
+        if (isMainChat && sideChats) {
+          // Post-enumeration check for cursor owner and returned side-chat rows.
+          const cursorOwner = input.beforeTaskId
+            ? ledger.outbox.find((row) => row.id === input.beforeTaskId)?.assistant
+            : undefined;
+          const checkOrigins = new Set<ThreadId>();
+          if (cursorOwner && cursorOwner !== input.threadId) checkOrigins.add(cursorOwner);
+          for (const report of page.reports) {
+            if (report.originChatId) checkOrigins.add(report.originChatId);
+          }
+          let mutated = false;
+          for (const originId of checkOrigins) {
+            const live = yield* assistant
+              .resolvePersonalConversation(originId)
+              .pipe(Effect.orElseSucceed(() => null));
+            if (
+              !live ||
+              live.binding.id !== binding.id ||
+              live.binding.threadId !== binding.threadId
+            ) {
+              if (originId === cursorOwner) {
+                return yield* badRequest("Unknown personal report cursor.");
+              }
+              sideChats.delete(originId);
+              mutated = true;
+            }
+          }
+          if (mutated) {
+            const reprojected = projectPersonalReportPage(
+              ledger.outbox,
+              input.threadId,
+              machineNames,
+              input.beforeTaskId,
+              undefined,
+              toSideChatTitleMap(sideChats),
+            );
+            if (!reprojected) return yield* badRequest("Unknown personal report cursor.");
+            return {
+              threadId: input.threadId,
+              machines: contacts.snapshot(
+                input.threadId,
+                network,
+                sideChats.size > 0 ? new Set(sideChats.keys()) : undefined,
+              ),
+              reports: reprojected.reports,
+              nextBeforeTaskId: reprojected.nextBeforeTaskId,
+            };
+          }
+        }
         return {
           threadId: input.threadId,
           machines: contacts.snapshot(
@@ -4361,7 +4610,7 @@ export const make = Effect.gen(function* () {
         const ledger = yield* load;
         let task = ledger.outbox.find((row) => row.id === taskId && row.assistant === caller);
         if (!task && caller === binding.threadId) {
-          const sideChats = yield* resolveHubSideChats(binding, ledger);
+          const { sideChats } = yield* resolveHubSideChats(binding, ledger);
           task = ledger.outbox.find((row) => row.id === taskId && sideChats.has(row.assistant));
         }
         if (!task) return yield* badRequest("Unknown personal task.");
@@ -4375,6 +4624,7 @@ export const make = Effect.gen(function* () {
         }
         return {
           bindingId: binding.id,
+          bindingThreadId: binding.threadId,
           ownerThreadId: task.assistant,
           machineId: task.machineId,
           expected,
@@ -4382,18 +4632,26 @@ export const make = Effect.gen(function* () {
       }),
     );
 
-    const { bindingId, ownerThreadId, machineId, expected } = snapshot;
+    const { bindingId, bindingThreadId, ownerThreadId, machineId, expected } = snapshot;
 
     const verifyDeliveryAccessAfterRead = Effect.gen(function* () {
       const afterCaller = yield* resolveCaller(caller);
-      if (afterCaller.role !== "personal" || afterCaller.binding.id !== bindingId) {
+      if (
+        afterCaller.role !== "personal" ||
+        afterCaller.binding.id !== bindingId ||
+        afterCaller.binding.threadId !== bindingThreadId
+      ) {
         return yield* denied("Only the owning personal conversation can read task deliveries.");
       }
       if (ownerThreadId !== caller) {
         const liveOrigin = yield* assistant
           .resolvePersonalConversation(ownerThreadId)
           .pipe(Effect.orElseSucceed(() => null));
-        if (!liveOrigin || liveOrigin.binding.id !== bindingId) {
+        if (
+          !liveOrigin ||
+          liveOrigin.binding.id !== bindingId ||
+          liveOrigin.binding.threadId !== bindingThreadId
+        ) {
           return yield* denied("The originating side chat is no longer active.");
         }
       }
@@ -5461,7 +5719,7 @@ export const make = Effect.gen(function* () {
     const personalBinding = yield* assistant.resolve("personal").pipe(Effect.option);
     if (Option.isSome(personalBinding)) {
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-      yield* locked(flushPendingBatchesForBinding(personalBinding.value.id, latest, nowMs)).pipe(
+      yield* locked(flushPendingBatchesForBinding(personalBinding.value, latest, nowMs)).pipe(
         Effect.ignore,
       );
     }
@@ -5535,6 +5793,53 @@ export const make = Effect.gen(function* () {
     }
     if (Option.isSome(personalBinding)) {
       const afterSync = yield* locked(load);
+      // Detect retired side chats across ALL outbox tasks (including settled/returned tasks) and
+      // hub store receipts so live Main Chat subscriptions evict deleted settled tasks and
+      // delivered-only hub receipts are pruned without rewriting the ledger on disk.
+      const hubSnapshot = yield* readHubState(personalBinding.value.id);
+      const allSideCandidates = new Set<ThreadId>();
+      for (const row of afterSync.outbox) {
+        if (isPavraSideChat(row.assistant) && row.assistant !== personalBinding.value.threadId) {
+          allSideCandidates.add(row.assistant);
+        }
+      }
+      if (hubSnapshot) {
+        for (const item of hubSnapshot.pending) allSideCandidates.add(item.originChatId);
+        for (const item of hubSnapshot.delivered) allSideCandidates.add(item.originChatId);
+      }
+      if (allSideCandidates.size > 0) {
+        const retiredAll = yield* assistant
+          .retiredTaskOrigins(allSideCandidates)
+          .pipe(Effect.orElseSucceed(() => new Set<ThreadId>()));
+        if (retiredAll.size > 0) {
+          contacts.retire(retiredAll);
+          const hasHubEntriesForRetired =
+            hubSnapshot !== null &&
+            (hubSnapshot.pending.some((item) => retiredAll.has(item.originChatId)) ||
+              hubSnapshot.delivered.some((item) => retiredAll.has(item.originChatId)));
+          if (hasHubEntriesForRetired) {
+            yield* Effect.tryPromise({
+              try: () => hubStorage.pruneRetiredOrigins(personalBinding.value.id, retiredAll),
+              catch: () => null,
+            }).pipe(Effect.ignore);
+          }
+          let hasNewRetirement = false;
+          for (const tid of retiredAll) {
+            if (!publishedRetiredOrigins.has(tid)) {
+              publishedRetiredOrigins.add(tid);
+              hasNewRetirement = true;
+            }
+          }
+          if (hasNewRetirement) {
+            yield* locked(
+              Effect.gen(function* () {
+                const current = yield* load;
+                yield* publish(current, retiredAll);
+              }),
+            );
+          }
+        }
+      }
       yield* syncMainChatHubBriefings(personalBinding.value, afterSync).pipe(Effect.ignore);
     }
   }).pipe(Effect.ignore);

@@ -64,12 +64,14 @@ describe("taskHubStore", () => {
       });
 
       const afterEnqueue1 = await store.enqueuePending(bindingId, noticeA);
-      expect(afterEnqueue1.pending).toHaveLength(1);
-      expect(isHubEventKnown(afterEnqueue1, noticeA.eventKey)).toBe(true);
+      expect(afterEnqueue1.accepted).toBe(true);
+      expect(afterEnqueue1.state.pending).toHaveLength(1);
+      expect(isHubEventKnown(afterEnqueue1.state, noticeA.eventKey)).toBe(true);
 
       // Re-enqueuing the same eventKey is a strict no-op.
       const afterDuplicate = await store.enqueuePending(bindingId, noticeA);
-      expect(afterDuplicate.pending).toHaveLength(1);
+      expect(afterDuplicate.accepted).toBe(true);
+      expect(afterDuplicate.state.pending).toHaveLength(1);
 
       await store.enqueuePending(bindingId, noticeB);
       const afterMark = await store.markDelivered(bindingId, {
@@ -84,7 +86,8 @@ describe("taskHubStore", () => {
 
       // Already-delivered eventKey cannot be re-enqueued.
       const afterReEnqueueDelivered = await store.enqueuePending(bindingId, noticeA);
-      expect(afterReEnqueueDelivered.pending.map((item) => item.eventKey)).toEqual([
+      expect(afterReEnqueueDelivered.accepted).toBe(true);
+      expect(afterReEnqueueDelivered.state.pending.map((item) => item.eventKey)).toEqual([
         noticeB.eventKey,
       ]);
 
@@ -104,6 +107,51 @@ describe("taskHubStore", () => {
         NodePath.join(stateDir, "pavra", "task-hub", `${bindingId}.json`),
       );
       expect(sidecarStat.mode & 0o777).toBe(0o600);
+    } finally {
+      await NodeFSP.rm(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("redacts secrets in persisted titles/worker names and applies backpressure at 128 pending notices without evicting item 0", async () => {
+    const stateDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-task-hub-cap-"));
+    try {
+      const store = taskHubStore(stateDir);
+      const bindingId = NodeCrypto.randomUUID();
+      const secretToken = "sk-ant-api03-1234567890abcdefghijklmnop";
+
+      const sensitiveNotice = makeNotice({
+        eventKey: "secret-0:req:completed",
+        title: `Deploy with ${secretToken}`,
+        originChatTitle: `Ops ${secretToken}`,
+        workerName: "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234" as NonNullable<
+          PendingHubNotice["workerName"]
+        >,
+        summary: `Done with ${secretToken}`,
+      });
+      const enqueuedSecret = await store.enqueuePending(bindingId, sensitiveNotice);
+      expect(enqueuedSecret.accepted).toBe(true);
+      const rawDisk = await NodeFSP.readFile(
+        NodePath.join(stateDir, "pavra", "task-hub", `${bindingId}.json`),
+        "utf8",
+      );
+      expect(rawDisk).not.toContain(secretToken);
+      expect(rawDisk).not.toContain("ghp_1234567890abcdefghijklmnopqrstuvwxyz1234");
+
+      for (let i = 1; i < 128; i += 1) {
+        const res = await store.enqueuePending(
+          bindingId,
+          makeNotice({ eventKey: `item-${i}:req:completed` }),
+        );
+        expect(res.accepted).toBe(true);
+      }
+      // 129th pending notice applies backpressure without silently dropping item 0!
+      const overflow = await store.enqueuePending(
+        bindingId,
+        makeNotice({ eventKey: "item-128:req:completed" }),
+      );
+      expect(overflow.accepted).toBe(false);
+      expect(overflow.state.pending).toHaveLength(128);
+      expect(overflow.state.pending[0]?.eventKey).toBe("secret-0:req:completed");
     } finally {
       await NodeFSP.rm(stateDir, { recursive: true, force: true });
     }

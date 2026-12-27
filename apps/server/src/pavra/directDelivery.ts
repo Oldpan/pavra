@@ -58,12 +58,15 @@ export function directDelivery(
     const details = yield* tasks.details(input.threadId, input.taskId);
     const member = network.members.find((entry) => entry.id === details.machineId);
     const file = details.deliveries?.find((entry) => entry.id === input.deliveryId);
+    // Cross-chat deliveries (Main Chat inspecting a side-chat task) route through coordinator-mediated
+    // readDelivery so deleting the originating side chat revokes access immediately on the next chunk.
     if (
       !member ||
       member.id === network.id ||
       !file ||
       details.id !== input.taskId ||
-      details.status !== "completed"
+      details.status !== "completed" ||
+      details.originChatId !== undefined
     )
       return yield* denied();
     const expiresAt = (yield* Clock.currentTimeMillis) + lifetimeMs;

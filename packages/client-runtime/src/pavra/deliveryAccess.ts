@@ -220,12 +220,8 @@ export function createDeliveryRouteAtom(deps: {
   readonly canAuthorize: (id: EnvironmentId) => Atom.Atom<boolean>;
 }) {
   const routes = Atom.family((key: string) => {
-    const [hostEnvironmentId, taskMachineId, taskMachineIdMismatch, allowed] = JSON.parse(key) as [
-      EnvironmentId,
-      string | null,
-      boolean,
-      boolean,
-    ];
+    const [hostEnvironmentId, taskMachineId, taskMachineIdMismatch, allowed, crossChatTask] =
+      JSON.parse(key) as [EnvironmentId, string | null, boolean, boolean, boolean];
     return Atom.make((get): DeliveryRoute => {
       const presentations = get(deps.presentations);
       const environments = [...presentations].map(
@@ -244,6 +240,7 @@ export function createDeliveryRouteAtom(deps: {
         hostEnvironmentId,
         taskMachineId,
         taskMachineIdMismatch,
+        crossChatTask,
         hostCanAuthorize: allowed && get(deps.canAuthorize(hostEnvironmentId)),
         hostCanFetch: allowed && get(deps.canFetch(hostEnvironmentId)),
         hostServerConfig: presentations.get(hostEnvironmentId)?.serverConfig ?? null,
@@ -256,6 +253,11 @@ export function createDeliveryRouteAtom(deps: {
       });
     });
   });
-  return (host: EnvironmentId, machineId: string | null, mismatch: boolean, allowed: boolean) =>
-    routes(JSON.stringify([host, machineId, mismatch, allowed]));
+  return (
+    host: EnvironmentId,
+    machineId: string | null,
+    mismatch: boolean,
+    allowed: boolean,
+    crossChatTask = false,
+  ) => routes(JSON.stringify([host, machineId, mismatch, allowed, crossChatTask]));
 }

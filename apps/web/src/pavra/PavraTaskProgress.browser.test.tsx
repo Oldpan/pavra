@@ -1047,10 +1047,9 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
               task={sideOriginTask}
               timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
             />
-            <PavraTaskBody
+            <TaskDialogHarness
               threadRef={sourceRef}
               task={sideOriginTask}
-              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
               onOpenThread={onOpenThread}
             />
           </div>
@@ -1060,11 +1059,15 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
 
       await expect.element(screen.getByText("Mac build chat").first()).toBeVisible();
       await expect.element(screen.getByText(manageNotice)).toBeVisible();
-      // Cancel is hidden in Main Chat for side-chat tasks.
-      expect(screen.container.textContent).not.toContain("Cancel task");
-      expect(screen.container.textContent).not.toContain("取消任务");
+      // Cancel is hidden in Main Chat for side-chat tasks, and only ONE Open side chat button exists.
+      expect(document.body.textContent).not.toContain("Cancel task");
+      expect(document.body.textContent).not.toContain("Request cancellation");
+      expect(document.body.textContent).not.toContain("取消任务");
+      const openButtons = page.getByRole("button", { name: openSideLabel });
+      await expect.element(openButtons).toBeVisible();
+      expect(openButtons.elements()).toHaveLength(1);
 
-      await screen.getByRole("button", { name: openSideLabel }).click();
+      await openButtons.click();
       expect(onOpenThread).toHaveBeenCalledWith(SIDE_THREAD, HOST_ENV);
     },
   );

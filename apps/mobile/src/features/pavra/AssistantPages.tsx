@@ -322,9 +322,10 @@ function Goals({ session, tasks, tasksSupported }: PageProps) {
             const linkedGoalIds = new Set(
               links.flatMap((row) => (row.taskId === task.id ? [row.goalId] : [])),
             );
-            const selectableGoals = hasActivity
-              ? workspace.goals.filter((goal) => !archived || linkedGoalIds.has(goal.id))
-              : [];
+            const selectableGoals =
+              hasActivity && !task.originChatId
+                ? workspace.goals.filter((goal) => !archived || linkedGoalIds.has(goal.id))
+                : [];
             return (
               <View key={task.id} className="flex-row items-center">
                 <Pressable

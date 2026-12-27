@@ -867,6 +867,49 @@ function sameSideEpochMap(
  * Verifies live binding, !memoryPaused, live workspace chat ownership & archive state, live pin
  * tombstones, optional live thread/project ownership, and per-origin-thread Forget exclusions.
  */
+function isSharedPersonalMemoryDoc(
+  doc: Pick<RetrievalDocument, "sourceKind" | "originThreadId">,
+  callerThreadId: ThreadId,
+): boolean {
+  if (doc.originThreadId !== undefined && doc.originThreadId !== callerThreadId) {
+    return true;
+  }
+  return (
+    doc.sourceKind === "memory" || doc.sourceKind === "claim" || doc.sourceKind === "home_note"
+  );
+}
+
+function isSharedPersonalRef(
+  ref: string,
+  originThreadId: ThreadId | undefined,
+  callerThreadId: ThreadId,
+): boolean {
+  if (originThreadId !== undefined && originThreadId !== callerThreadId) {
+    return true;
+  }
+  return (
+    ref.startsWith("memory:") ||
+    ref.startsWith("standing:") ||
+    ref.startsWith("synthesis:") ||
+    ref.startsWith("claim:") ||
+    ref.startsWith("home_note:")
+  );
+}
+
+function isClaimNotExpiredForExplain(
+  claim: PavraMemoryClaim,
+  nowMs: number,
+  expiredIndex: ReturnType<typeof buildExpiredClaimIndex>,
+): boolean {
+  if (claim.status === "expired") return false;
+  if (claim.validUntil) {
+    const expiryMs = Date.parse(claim.validUntil);
+    if (Number.isFinite(expiryMs) && expiryMs <= nowMs) return false;
+  }
+  if (expiredIndex.expiredClaimIds.has(claim.claimId.toLowerCase())) return false;
+  return true;
+}
+
 async function filterLiveAuthorizedDocs(input: {
   readonly stateDir: string;
   readonly binding: Binding;
@@ -940,6 +983,7 @@ async function filterLiveAuthorizedDocs(input: {
     if (
       !liveBinding ||
       liveBinding.id !== input.binding.id ||
+      liveBinding.threadId !== input.binding.threadId ||
       (input.binding.launched && !liveBinding.launched)
     ) {
       return { paused: false, invalidated: true, docs: [] };
@@ -948,6 +992,8 @@ async function filterLiveAuthorizedDocs(input: {
     // never collide in isolation or deletion checks.
     const deletedSet = new Set(pinState.deletedThreadIds);
     const chatById = new Map(workspace.chats.map((chat) => [chat.threadId, chat] as const));
+    const callerIsArchivedSide =
+      isSideCaller && chatById.get(input.callerThreadId)?.archived === true;
     const isSideAuthorized = (tid: ThreadId): boolean => {
       if (deletedSet.has(tid)) return false;
       const entry = chatById.get(tid);
@@ -977,6 +1023,9 @@ async function filterLiveAuthorizedDocs(input: {
         : null;
     const kept: RetrievalDocument[] = [];
     for (const doc of input.docs) {
+      if (callerIsArchivedSide && isSharedPersonalMemoryDoc(doc, input.callerThreadId)) {
+        continue;
+      }
       if (
         doc.originThreadId &&
         isPavraSideChat(doc.originThreadId) &&
@@ -1084,22 +1133,31 @@ async function loadScopedMemoryDocuments(input: {
     versionStore.readExclusions(binding.id),
   ]);
   const deletedThreadSet = new Set(pinState.deletedThreadIds);
+  const callerSideEntry = isSide
+    ? workspace.chats.find((chat) => chat.threadId === threadId)
+    : undefined;
+  const allowSharedPersonalMemory = !(
+    isSide &&
+    (deletedThreadSet.has(threadId) || !callerSideEntry || callerSideEntry.archived)
+  );
   const activeSideChatIds = new Set(
     workspace.chats
       .filter((chat) => !chat.archived && !deletedThreadSet.has(chat.threadId))
       .map((chat) => chat.threadId),
   );
-  const authorizedSideSet = new Set(
-    (input.authorizedSideThreadIds ?? []).filter(
-      (id) => id !== threadId && activeSideChatIds.has(id),
-    ),
-  );
+  const authorizedSideSet = allowSharedPersonalMemory
+    ? new Set(
+        (input.authorizedSideThreadIds ?? []).filter(
+          (id) => id !== threadId && activeSideChatIds.has(id),
+        ),
+      )
+    : new Set<ThreadId>();
   const exclusions = buildExclusionLookup(exclusionsStore, threadId);
 
   const redactSafe = (raw: string): string => redactMemorySecrets(raw).text;
 
   const inactiveClaimIds = new Set<string>();
-  {
+  if (allowSharedPersonalMemory) {
     const [claimsForStatus, claimMetaEntries] = await Promise.all([
       versionStore.readClaims(binding.id),
       versionStore.readClaimMetaEntries(binding.id),
@@ -1336,14 +1394,14 @@ async function loadScopedMemoryDocuments(input: {
     }
   }
 
-  // Daily raw memory logs: caller thread + main chat (when called from a side chat) +
+  // Daily raw memory logs: caller thread + main chat (when called from an active side chat) +
   // authorized active non-archived, non-deleted side chats!
   if (wants("daily_note")) {
     const dailyThreads = Array.from(
       new Set<ThreadId>([
         threadId,
-        ...(isSide ? [binding.threadId] : []),
-        ...(input.authorizedSideThreadIds ?? []).filter((id) => id !== threadId),
+        ...(isSide && allowSharedPersonalMemory ? [binding.threadId] : []),
+        ...(allowSharedPersonalMemory ? [...authorizedSideSet] : []),
       ]),
     );
     for (const dailyTid of dailyThreads) {
@@ -1576,11 +1634,13 @@ async function loadScopedMemoryDocuments(input: {
     }
 
     for (const snippet of input.chatHistory) {
-      // Allow caller's own thread, main chat, and authorized active non-archived sibling side chats.
+      // Allow caller's own thread, plus main chat and active sibling side chats when caller is active.
       if (
         snippet.threadId !== threadId &&
-        snippet.threadId !== binding.threadId &&
-        !authorizedSideSet.has(snippet.threadId)
+        !(
+          allowSharedPersonalMemory &&
+          (snippet.threadId === binding.threadId || authorizedSideSet.has(snippet.threadId))
+        )
       ) {
         continue;
       }
@@ -1715,6 +1775,7 @@ async function ensureIndexedEmbeddings(input: {
     if (input.isBindingLive && !(await input.isBindingLive())) return false;
     const [
       pausedNow,
+      liveBinding,
       epoch,
       sideEpochs,
       { config, corrupted },
@@ -1724,6 +1785,9 @@ async function ensureIndexedEmbeddings(input: {
       claimMetaEntries,
     ] = await Promise.all([
       readMemoryPaused(input.stateDir, bindingId),
+      assistantHome(input.stateDir, "personal")
+        .readBinding()
+        .catch(() => null),
       readExclusionEpoch(input.stateDir, bindingId),
       readSideExclusionEpochsMap(input.stateDir, bindingId),
       store.readRetrievalConfigSafe(bindingId),
@@ -1737,6 +1801,14 @@ async function ensureIndexedEmbeddings(input: {
       store.readClaimMetaEntries(bindingId).catch(() => null),
     ]);
     if (pausedNow) return false;
+    if (
+      !liveBinding ||
+      liveBinding.id !== input.binding.id ||
+      liveBinding.threadId !== input.binding.threadId ||
+      (input.binding.launched && !liveBinding.launched)
+    ) {
+      return false;
+    }
     if (epoch !== input.expectedExclusionEpoch) return false;
     if (!sameSideEpochMap(sideEpochs, input.expectedSideEpochs)) return false;
     if (input.expectedExpiredFingerprint !== null) {
@@ -1761,7 +1833,14 @@ async function ensureIndexedEmbeddings(input: {
       const deletedSet = new Set(pinState.deletedThreadIds);
       const chatById = new Map(workspace.chats.map((chat) => [chat.threadId, chat] as const));
       if (isSideCaller) {
-        if (deletedSet.has(input.callerThreadId) || !chatById.has(input.callerThreadId)) {
+        const callerEntry = chatById.get(input.callerThreadId);
+        if (deletedSet.has(input.callerThreadId) || !callerEntry) {
+          return false;
+        }
+        if (
+          callerEntry.archived &&
+          input.docs.some((doc) => isSharedPersonalMemoryDoc(doc, input.callerThreadId))
+        ) {
           return false;
         }
       }
@@ -2794,6 +2873,7 @@ export async function getScopedMemoryRef(input: {
       if (
         !liveBinding ||
         liveBinding.id !== input.binding.id ||
+        liveBinding.threadId !== input.binding.threadId ||
         (input.binding.launched && !liveBinding.launched)
       ) {
         return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
@@ -2804,9 +2884,11 @@ export async function getScopedMemoryRef(input: {
           chatPinStore(input.stateDir).read(input.binding.id),
         ]);
         if (isSideCallerThread) {
+          const callerEntry = workspace.chats.find((c) => c.threadId === input.threadId);
           if (
             pinState.deletedThreadIds.includes(input.threadId) ||
-            !workspace.chats.some((c) => c.threadId === input.threadId)
+            !callerEntry ||
+            (callerEntry.archived && isSharedPersonalRef(ref, originThreadId, input.threadId))
           ) {
             return {
               paused: false,
@@ -3188,6 +3270,9 @@ export async function explainScopedClaims(input: {
   readonly claimId?: string;
   readonly query?: string;
   readonly nowMs?: number;
+  readonly getNowMs?: () => number | Promise<number>;
+  readonly isBindingLive?: () => Promise<boolean>;
+  readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
 }): Promise<{
   readonly paused: boolean;
   readonly claims: readonly {
@@ -3198,30 +3283,86 @@ export async function explainScopedClaims(input: {
     readonly supersededByClaimIds: readonly string[];
   }[];
 }> {
-  const nowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
   const store = memoryVersionStore(input.stateDir);
   if (await readMemoryPaused(input.stateDir, input.binding.id)) {
     return { paused: true, claims: [] };
   }
+  const isSideCaller = isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
+
+  // Run async ownership checks first so deletions, replacements, or pauses during authorization
+  // are observed by the authoritative disk reads below.
+  if (input.isBindingLive && !(await input.isBindingLive().catch(() => false))) {
+    return { paused: false, claims: [] };
+  }
+  if (
+    isSideCaller &&
+    input.isSideThreadLive &&
+    !(await input.isSideThreadLive(input.threadId).catch(() => false))
+  ) {
+    return { paused: false, claims: [] };
+  }
+
   const startExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
-  const [manifest, claimsStore, exclusionsStore] = await Promise.all([
+  const [
+    pausedNow,
+    liveBinding,
+    workspace,
+    pinState,
+    manifest,
+    claimsStore,
+    claimMetaEntries,
+    exclusionsStore,
+  ] = await Promise.all([
+    readMemoryPaused(input.stateDir, input.binding.id),
+    assistantHome(input.stateDir, "personal")
+      .readBinding()
+      .catch(() => null),
+    assistantWorkspaceStore(input.stateDir)
+      .read(input.binding)
+      .catch(() => null),
+    chatPinStore(input.stateDir)
+      .read(input.binding.id)
+      .catch(() => null),
     store.readManifestRaw(input.binding.id),
     store.readClaims(input.binding.id),
+    store.readClaimMetaEntries(input.binding.id),
     store.readExclusions(input.binding.id),
   ]);
   const endExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
-  if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+  if (pausedNow || (await readMemoryPaused(input.stateDir, input.binding.id))) {
     return { paused: true, claims: [] };
   }
+  if (
+    !liveBinding ||
+    liveBinding.id !== input.binding.id ||
+    liveBinding.threadId !== input.binding.threadId ||
+    (input.binding.launched && !liveBinding.launched)
+  ) {
+    return { paused: false, claims: [] };
+  }
+  if (isSideCaller) {
+    if (!workspace || !pinState || pinState.deletedThreadIds.includes(input.threadId)) {
+      return { paused: false, claims: [] };
+    }
+    const callerEntry = workspace.chats.find((chat) => chat.threadId === input.threadId);
+    if (!callerEntry || callerEntry.archived) {
+      return { paused: false, claims: [] };
+    }
+  }
+  const effectiveNowMs = await resolveRetrievalNowMs(input.nowMs, input.getNowMs);
   const liveExclusionsStore =
     endExclusionEpoch !== startExclusionEpoch
       ? await store.readExclusions(input.binding.id)
       : exclusionsStore;
   const exclusions = buildExclusionLookup(liveExclusionsStore, input.threadId);
+  const expiredIndex = buildExpiredClaimIndex(claimsStore.claims, effectiveNowMs, claimMetaEntries);
   const conflicts = manifest?.pendingConflicts ?? [];
 
   const visibleClaims = claimsStore.claims.filter(
-    (c) => c.status !== "forgotten" && !isClaimExcluded(c, exclusions),
+    (c) =>
+      c.status !== "forgotten" &&
+      isClaimNotExpiredForExplain(c, effectiveNowMs, expiredIndex) &&
+      !isClaimExcluded(c, exclusions),
   );
   const claimById = new Map(visibleClaims.map((c) => [c.claimId, c]));
 
@@ -3240,7 +3381,7 @@ export async function explainScopedClaims(input: {
         speaker: c.speaker,
         salience: c.salience,
       })),
-      nowMs,
+      effectiveNowMs,
     );
     matched = scored
       .slice(0, 6)
@@ -3250,16 +3391,76 @@ export async function explainScopedClaims(input: {
     matched = matched.slice(0, 6);
   }
 
+  // Final post-computation revalidation against live pause, binding replacement, and caller state.
+  if (input.isBindingLive && !(await input.isBindingLive().catch(() => false))) {
+    return { paused: false, claims: [] };
+  }
+  if (
+    isSideCaller &&
+    input.isSideThreadLive &&
+    !(await input.isSideThreadLive(input.threadId).catch(() => false))
+  ) {
+    return { paused: false, claims: [] };
+  }
+  const [finalPaused, finalBinding, finalEpoch] = await Promise.all([
+    readMemoryPaused(input.stateDir, input.binding.id),
+    assistantHome(input.stateDir, "personal")
+      .readBinding()
+      .catch(() => null),
+    readExclusionEpoch(input.stateDir, input.binding.id),
+  ]);
+  if (finalPaused) {
+    return { paused: true, claims: [] };
+  }
+  if (
+    !finalBinding ||
+    finalBinding.id !== input.binding.id ||
+    finalBinding.threadId !== input.binding.threadId ||
+    (input.binding.launched && !finalBinding.launched) ||
+    finalEpoch !== endExclusionEpoch
+  ) {
+    return { paused: false, claims: [] };
+  }
+  if (isSideCaller) {
+    const [finalWorkspace, finalPinState] = await Promise.all([
+      assistantWorkspaceStore(input.stateDir)
+        .read(input.binding)
+        .catch(() => null),
+      chatPinStore(input.stateDir)
+        .read(input.binding.id)
+        .catch(() => null),
+    ]);
+    const finalEntry = finalWorkspace?.chats.find((chat) => chat.threadId === input.threadId);
+    if (
+      !finalWorkspace ||
+      !finalPinState ||
+      finalPinState.deletedThreadIds.includes(input.threadId) ||
+      !finalEntry ||
+      finalEntry.archived
+    ) {
+      return { paused: false, claims: [] };
+    }
+  }
+  const finalNowMs = await resolveRetrievalNowMs(input.nowMs, input.getNowMs);
+  const finalExpiredIndex = buildExpiredClaimIndex(
+    claimsStore.claims,
+    finalNowMs,
+    claimMetaEntries,
+  );
+  const finalMatched = matched.filter((claim) =>
+    isClaimNotExpiredForExplain(claim, finalNowMs, finalExpiredIndex),
+  );
+
   return {
     paused: false,
-    claims: matched.map((claim) => {
+    claims: finalMatched.map((claim) => {
       const predecessorChain: PavraMemoryClaim[] = [];
       const visited = new Set<string>([claim.claimId]);
       let cursorId = claim.supersedesClaimId;
       while (cursorId && !visited.has(cursorId) && predecessorChain.length < 64) {
         visited.add(cursorId);
         const prev = claimById.get(cursorId);
-        if (!prev) break;
+        if (!prev || !isClaimNotExpiredForExplain(prev, finalNowMs, finalExpiredIndex)) break;
         predecessorChain.push(prev);
         cursorId = prev.supersedesClaimId;
       }
@@ -3269,7 +3470,11 @@ export async function explainScopedClaims(input: {
       while (queue.length > 0 && supersededByClaimIds.length < 64) {
         const currentId = queue.shift()!;
         for (const other of visibleClaims) {
-          if (other.supersedesClaimId !== currentId || visitedSuccessors.has(other.claimId)) {
+          if (
+            other.supersedesClaimId !== currentId ||
+            visitedSuccessors.has(other.claimId) ||
+            !isClaimNotExpiredForExplain(other, finalNowMs, finalExpiredIndex)
+          ) {
             continue;
           }
           visitedSuccessors.add(other.claimId);
@@ -3278,11 +3483,9 @@ export async function explainScopedClaims(input: {
           if (supersededByClaimIds.length >= 64) break;
         }
       }
-      const effectiveStatus: PavraMemoryClaim["status"] =
-        claim.status === "active" && !isClaimEffective(claim, nowMs) ? "expired" : claim.status;
       return {
         claim,
-        effectiveStatus,
+        effectiveStatus: claim.status,
         hasConflict: conflicts.some((conflict) => conflict.existingClaimId === claim.claimId),
         predecessorChain,
         supersededByClaimIds,

@@ -2669,6 +2669,139 @@ describe("Pavra Phase 3 Memory System", () => {
           );
           expect(mainTurn2.kind).toBe("empty");
           expect(mainTurn2.text).toBe("");
+
+          // 4. Astra Round 1 regressions: expired/deleted explain, archived side-chat isolation,
+          //    and replaced Main threadId invalidation (same binding UUID).
+          const expiredExplain = yield* Effect.promise(() =>
+            explainScopedClaims({
+              stateDir,
+              binding,
+              threadId: sideB,
+              query: "sunset-77",
+              nowMs: Date.parse("2026-12-25T02:00:00.000Z"),
+            }),
+          );
+          expect(expiredExplain.claims).toEqual([]);
+
+          const deletedCallerExplain = yield* Effect.promise(() =>
+            explainScopedClaims({
+              stateDir,
+              binding,
+              threadId: sideB,
+              query: "pnpm",
+              nowMs: Date.parse("2026-12-25T02:00:00.000Z"),
+              isSideThreadLive: async () => false,
+            }),
+          );
+          expect(deletedCallerExplain.claims).toEqual([]);
+
+          // Archived side chat: seed its own private note and verify it ONLY sees its own note.
+          const archConv = yield* Effect.promise(() =>
+            conversationFile(stateDir, binding, sideArchived).read(),
+          );
+          yield* Effect.promise(() =>
+            conversationFile(stateDir, binding, sideArchived).write({
+              ...archConv,
+              sequence: 1,
+              notes: [
+                {
+                  id: "d".repeat(64),
+                  summary: "Archived own private note magnolia-33",
+                  source: { kind: "message", threadId: sideArchived, messageId: "arch-m1" },
+                  updatedAt: "2026-12-25T01:00:00.000Z",
+                },
+              ],
+            }),
+          );
+          const archOwnHit = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideArchived,
+              query: "magnolia-33",
+              authorizedSideThreadIds: allCandidateSides,
+              chatHistory,
+              nowMs: Date.parse("2026-12-25T02:00:00.000Z"),
+            }),
+          );
+          expect(archOwnHit.results.some((r) => r.sourceKind === "private_note")).toBe(true);
+          for (const forbiddenForArchived of [
+            "TypeScript strict mode",
+            "verify builds before claiming success",
+            "pnpm",
+            "420 tok/s",
+            "Rust crate release checklist",
+          ]) {
+            const archBlocked = yield* Effect.promise(() =>
+              searchScopedMemory({
+                stateDir,
+                binding,
+                threadId: sideArchived,
+                query: forbiddenForArchived,
+                authorizedSideThreadIds: allCandidateSides,
+                chatHistory,
+                nowMs: Date.parse("2026-12-25T02:00:00.000Z"),
+              }),
+            );
+            expect(archBlocked.results).toEqual([]);
+          }
+          const archMemGet = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir,
+              binding,
+              threadId: sideArchived,
+              ref: "memory:L3",
+              nowMs: Date.parse("2026-12-25T02:00:00.000Z"),
+            }),
+          );
+          expect(archMemGet.found).toBe(false);
+          const archExplain = yield* Effect.promise(() =>
+            explainScopedClaims({
+              stateDir,
+              binding,
+              threadId: sideArchived,
+              query: "pnpm",
+              nowMs: Date.parse("2026-12-25T02:00:00.000Z"),
+            }),
+          );
+          expect(archExplain.claims).toEqual([]);
+
+          // Replacing Main threadId while retaining the same binding.id invalidates old Main reads!
+          const replacedBinding = {
+            ...binding,
+            threadId: ThreadId.make("pavra-assistant-replaced-main"),
+          };
+          yield* Effect.promise(() => home.storeBinding(replacedBinding));
+          const oldMainSearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "TypeScript strict mode",
+              nowMs: Date.parse("2026-12-25T02:00:00.000Z"),
+            }),
+          );
+          expect(oldMainSearch.results).toEqual([]);
+          const oldMainGet = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              ref: "memory:L3",
+              nowMs: Date.parse("2026-12-25T02:00:00.000Z"),
+            }),
+          );
+          expect(oldMainGet.found).toBe(false);
+          const oldMainExplain = yield* Effect.promise(() =>
+            explainScopedClaims({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "pnpm",
+              nowMs: Date.parse("2026-12-25T02:00:00.000Z"),
+            }),
+          );
+          expect(oldMainExplain.claims).toEqual([]);
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );

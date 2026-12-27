@@ -575,6 +575,7 @@ export function PavraTaskBody({
           taskId={taskId}
           machineId={resolvedMachine.machineId}
           machineIdMismatch={!resolvedMachine.ok}
+          crossChatTask={Boolean(originChatId)}
           deliveries={details.deliveries}
         />
       )}
@@ -720,18 +721,6 @@ export function PavraTaskDialog({
           <Button variant="outline" onClick={() => select(null)}>
             {confirming && !submitting ? copy.keepRunning : gt`Close`}
           </Button>
-          {task.originChatId && !confirming && (
-            <Button
-              variant="secondary"
-              onClick={() => {
-                const target = task.originChatId!;
-                select(null);
-                onOpenThread(target, threadRef.environmentId);
-              }}
-            >
-              {copy.openSideChat}
-            </Button>
-          )}
           {allowed && (
             <Button
               variant={confirming ? "destructive" : "ghost-destructive"}

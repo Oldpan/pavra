@@ -924,6 +924,7 @@ export function PavraTaskSheet({
             taskId={snapshot.taskId}
             machineId={resolvedMachine.machineId}
             machineIdMismatch={!resolvedMachine.ok}
+            crossChatTask={Boolean(originChatId)}
             deliveries={details.deliveries}
           />
         ) : null}

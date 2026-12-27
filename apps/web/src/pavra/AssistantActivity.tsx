@@ -1632,7 +1632,9 @@ function ActivityTaskRow({
             )}
           </span>
         </button>
-        <GoalTaskLinkMenu session={session} taskId={task.id} taskTitle={task.title} />
+        {!task.originChatId && (
+          <GoalTaskLinkMenu session={session} taskId={task.id} taskTitle={task.title} />
+        )}
       </div>
     </li>
   );

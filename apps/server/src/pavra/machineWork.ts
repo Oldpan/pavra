@@ -23,6 +23,7 @@ interface MachineContactRecord {
   // "contacted" records only the last successful sync in this chat, not live presence.
   readonly state: "contacted" | "unreachable";
   readonly lastContactAt: IsoDateTime | null;
+  readonly observedSeq: number;
 }
 
 interface MachineContactTracker {
@@ -38,6 +39,7 @@ interface MachineContactTracker {
 
 export function createMachineContactTracker(): MachineContactTracker {
   const byConversation = new Map<ThreadId, Map<string, MachineContactRecord>>();
+  let nextSeq = 0;
 
   const ensureConversation = (threadId: ThreadId) => {
     let machines = byConversation.get(threadId);
@@ -50,17 +52,21 @@ export function createMachineContactTracker(): MachineContactTracker {
 
   return {
     recordSuccess(threadId, machineId, at) {
+      nextSeq += 1;
       ensureConversation(threadId).set(machineId, {
         state: "contacted",
         lastContactAt: at,
+        observedSeq: nextSeq,
       });
     },
     recordFailure(threadId, machineId) {
+      nextSeq += 1;
       const machines = ensureConversation(threadId);
       const previous = machines.get(machineId);
       machines.set(machineId, {
         state: "unreachable",
         lastContactAt: previous?.lastContactAt ?? null,
+        observedSeq: nextSeq,
       });
     },
     retire(threadIds) {
@@ -87,25 +93,28 @@ export function createMachineContactTracker(): MachineContactTracker {
       const remote = network.members
         .filter((member) => member.id !== network.id)
         .map((member): PavraWorkMachine => {
-          let best: MachineContactRecord | undefined;
+          let latestObserved: MachineContactRecord | undefined;
+          let latestContactAt: IsoDateTime | null = null;
+          let latestContactMs = -1;
           for (const tid of candidateThreads) {
             const record = byConversation.get(tid)?.get(member.id);
             if (!record) continue;
-            if (!best) {
-              best = record;
-              continue;
+            if (!latestObserved || record.observedSeq > latestObserved.observedSeq) {
+              latestObserved = record;
             }
-            const bestMs = best.lastContactAt ? Date.parse(best.lastContactAt) : -1;
-            const recMs = record.lastContactAt ? Date.parse(record.lastContactAt) : -1;
-            if (recMs > bestMs || (recMs === bestMs && record.state === "contacted")) {
-              best = record;
+            if (record.lastContactAt) {
+              const recMs = Date.parse(record.lastContactAt);
+              if (recMs > latestContactMs) {
+                latestContactMs = recMs;
+                latestContactAt = record.lastContactAt;
+              }
             }
           }
           return {
             id: member.id,
             name: member.name,
-            state: best?.state ?? "unknown",
-            lastContactAt: best?.lastContactAt ?? null,
+            state: latestObserved?.state ?? "unknown",
+            lastContactAt: latestContactAt,
           };
         });
       return [...local, ...remote];

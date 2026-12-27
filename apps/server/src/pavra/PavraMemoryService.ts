@@ -2471,6 +2471,7 @@ export const make = Effect.gen(function* () {
         };
       }
       const isSideCaller = isSideConversation(binding, callerThreadId);
+      const callerAllowCrossChat = !(isSideCaller && resolved.archived);
       const exclusionsStore = yield* files(() => store.readExclusions(binding.id)).pipe(
         Effect.tapError((cause) =>
           Effect.logWarning("PavraMemoryService.search exclusions read failed", { cause }),
@@ -2484,23 +2485,29 @@ export const make = Effect.gen(function* () {
         ),
       );
       const authorizedSideThreadIds: ThreadId[] = [];
-      const [workspace, pinState] = yield* files(() =>
-        Promise.all([
-          assistantWorkspaceStore(stateDir).read(binding),
-          chatPinStore(stateDir).read(binding.id),
-        ]),
-      ).pipe(Effect.orElseSucceed(() => [null, null] as const));
-      if (workspace && pinState) {
-        const deletedSet = new Set(pinState.deletedThreadIds);
-        for (const chat of workspace.chats) {
-          if (chat.threadId === callerThreadId || chat.archived || deletedSet.has(chat.threadId)) {
-            continue;
-          }
-          const owned = yield* assistant
-            .resolvePersonalConversation(chat.threadId)
-            .pipe(Effect.orElseSucceed(() => null));
-          if (owned && owned.binding.id === binding.id && !owned.archived) {
-            authorizedSideThreadIds.push(chat.threadId);
+      if (callerAllowCrossChat) {
+        const [workspace, pinState] = yield* files(() =>
+          Promise.all([
+            assistantWorkspaceStore(stateDir).read(binding),
+            chatPinStore(stateDir).read(binding.id),
+          ]),
+        ).pipe(Effect.orElseSucceed(() => [null, null] as const));
+        if (workspace && pinState) {
+          const deletedSet = new Set(pinState.deletedThreadIds);
+          for (const chat of workspace.chats) {
+            if (
+              chat.threadId === callerThreadId ||
+              chat.archived ||
+              deletedSet.has(chat.threadId)
+            ) {
+              continue;
+            }
+            const owned = yield* assistant
+              .resolvePersonalConversation(chat.threadId)
+              .pipe(Effect.orElseSucceed(() => null));
+            if (owned && owned.binding.id === binding.id && !owned.archived) {
+              authorizedSideThreadIds.push(chat.threadId);
+            }
           }
         }
       }
@@ -2515,11 +2522,16 @@ export const make = Effect.gen(function* () {
           exclusions: buildExclusionLookup(exclusionsStore, callerThreadId),
         });
         chatHistory.push(...callerHistory);
-        if (isSideCaller) {
+        if (isSideCaller && callerAllowCrossChat) {
           const mainOwned = yield* assistant
             .resolvePersonalConversation(binding.threadId)
             .pipe(Effect.orElseSucceed(() => null));
-          if (mainOwned && mainOwned.binding.id === binding.id && !mainOwned.archived) {
+          if (
+            mainOwned &&
+            mainOwned.binding.id === binding.id &&
+            mainOwned.binding.threadId === binding.threadId &&
+            !mainOwned.archived
+          ) {
             const mainHistory = yield* loadEligibleChatHistory(binding.threadId, {
               maxMessages: 40,
               pausedRanges: manifest?.pausedRanges,
@@ -2544,7 +2556,7 @@ export const make = Effect.gen(function* () {
       const isBindingLive = () =>
         runWithServices(
           assistant.resolve("personal").pipe(
-            Effect.map((b) => b.id === binding.id),
+            Effect.map((b) => b.id === binding.id && b.threadId === binding.threadId),
             Effect.orElseSucceed(() => false),
           ),
         );
@@ -2552,7 +2564,10 @@ export const make = Effect.gen(function* () {
         runWithServices(
           assistant.resolvePersonalConversation(sideTid).pipe(
             Effect.map(
-              (c) => c.binding.id === binding.id && (sideTid === callerThreadId || !c.archived),
+              (c) =>
+                c.binding.id === binding.id &&
+                c.binding.threadId === binding.threadId &&
+                (sideTid === callerThreadId || !c.archived),
             ),
             Effect.orElseSucceed(() => false),
           ),
@@ -2622,6 +2637,7 @@ export const make = Effect.gen(function* () {
         };
       }
       const isSideCaller = isSideConversation(binding, callerThreadId);
+      const callerAllowCrossChat = !(isSideCaller && resolved.archived);
       const exclusionsStore = yield* files(() => store.readExclusions(binding.id)).pipe(
         Effect.tapError((cause) =>
           Effect.logWarning("PavraMemoryService.search exclusions read failed", { cause }),
@@ -2635,7 +2651,10 @@ export const make = Effect.gen(function* () {
         ),
       );
       const authorizedSideThreadIds: ThreadId[] = [];
-      if (ref.startsWith("daily_note:") || ref.startsWith("chat:") || ref.startsWith("result:")) {
+      if (
+        callerAllowCrossChat &&
+        (ref.startsWith("daily_note:") || ref.startsWith("chat:") || ref.startsWith("result:"))
+      ) {
         const [workspace, pinState] = yield* files(() =>
           Promise.all([
             assistantWorkspaceStore(stateDir).read(binding),
@@ -2670,11 +2689,16 @@ export const make = Effect.gen(function* () {
           exclusions: buildExclusionLookup(exclusionsStore, callerThreadId),
         });
         chatHistory.push(...callerHistory);
-        if (isSideCaller && ref.startsWith(`chat:${binding.threadId}:`)) {
+        if (isSideCaller && callerAllowCrossChat && ref.startsWith(`chat:${binding.threadId}:`)) {
           const mainOwned = yield* assistant
             .resolvePersonalConversation(binding.threadId)
             .pipe(Effect.orElseSucceed(() => null));
-          if (mainOwned && mainOwned.binding.id === binding.id && !mainOwned.archived) {
+          if (
+            mainOwned &&
+            mainOwned.binding.id === binding.id &&
+            mainOwned.binding.threadId === binding.threadId &&
+            !mainOwned.archived
+          ) {
             const mainHistory = yield* loadEligibleChatHistory(binding.threadId, {
               maxMessages: 40,
               pausedRanges: manifest?.pausedRanges,
@@ -2700,7 +2724,7 @@ export const make = Effect.gen(function* () {
       const isBindingLive = () =>
         runWithServices(
           assistant.resolve("personal").pipe(
-            Effect.map((b) => b.id === binding.id),
+            Effect.map((b) => b.id === binding.id && b.threadId === binding.threadId),
             Effect.orElseSucceed(() => false),
           ),
         );
@@ -2708,7 +2732,10 @@ export const make = Effect.gen(function* () {
         runWithServices(
           assistant.resolvePersonalConversation(sideTid).pipe(
             Effect.map(
-              (c) => c.binding.id === binding.id && (sideTid === callerThreadId || !c.archived),
+              (c) =>
+                c.binding.id === binding.id &&
+                c.binding.threadId === binding.threadId &&
+                (sideTid === callerThreadId || !c.archived),
             ),
             Effect.orElseSucceed(() => false),
           ),
@@ -2737,16 +2764,40 @@ export const make = Effect.gen(function* () {
       return { message: encodeJsonUnknown(response) };
     }
 
-    const now = yield* DateTime.now;
+    const isSideCaller = isSideConversation(binding, callerThreadId);
+    if (isSideCaller && resolved.archived) {
+      return { message: encodeJsonUnknown({ claims: [] }) };
+    }
+    const services = yield* Effect.context<never>();
+    const runWithServices = Effect.runPromiseWith(services);
+    const isBindingLive = () =>
+      runWithServices(
+        assistant.resolve("personal").pipe(
+          Effect.map((b) => b.id === binding.id && b.threadId === binding.threadId),
+          Effect.orElseSucceed(() => false),
+        ),
+      );
+    const isSideThreadLive = (sideTid: ThreadId) =>
+      runWithServices(
+        assistant.resolvePersonalConversation(sideTid).pipe(
+          Effect.map(
+            (c) =>
+              c.binding.id === binding.id && c.binding.threadId === binding.threadId && !c.archived,
+          ),
+          Effect.orElseSucceed(() => false),
+        ),
+      );
     const explained = yield* Effect.tryPromise({
       try: () =>
         explainScopedClaims({
           stateDir,
           binding,
           threadId: callerThreadId,
-          nowMs: DateTime.toEpochMillis(now),
+          getNowMs: () => runWithServices(DateTime.now.pipe(Effect.map(DateTime.toEpochMillis))),
           ...(input.claimId ? { claimId: input.claimId } : {}),
           ...(input.query ? { query: input.query } : {}),
+          isBindingLive,
+          isSideThreadLive,
         }),
       catch: () =>
         new OrchestratorMcpFailure({

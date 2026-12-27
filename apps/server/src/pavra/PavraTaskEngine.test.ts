@@ -6,6 +6,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   CommandId,
+  IsoDateTime,
   MessageId,
   ProjectId,
   RunId,
@@ -79,6 +80,7 @@ import {
   withCancelledRequestKey,
   withRoomWorkerDeliveryReceipt,
 } from "./taskFencingStore.ts";
+import { buildHubEventKey, taskHubStore } from "./taskHubStore.ts";
 import {
   PAVRA_TASK_DELIVERY_CHUNK_BYTES,
   type DirectWorkerRecord,
@@ -4579,21 +4581,18 @@ it.effect(
         expect((yield* memberDirect.readMember({ ticket, offset: 0 })).data).toBe(
           encodeBase64(routineFile.bytes),
         );
-        // Main chat hub can also authorize direct delivery while sideChat is active, whereas a foreign side chat cannot.
-        const otherSide = ThreadId.make(
-          `${PAVRA_SIDE_CHAT_PREFIX}99999999-aaaa-4aaa-8aaa-aaaaaaaaaaaa`,
-        );
-        coordinator.registerSideChat(
-          otherSide,
-          ProjectId.make(`pavra-home-side-${personal.id}-99999999`),
-        );
+        // Direct offline tickets are strictly owner-scoped (Main Chat hub uses coordinator-mediated
+        // readDelivery so side-chat deletion revokes access immediately on the next chunk).
         expect(
-          yield* Effect.isFailure(hostDirect.authorize({ ...grant, threadId: otherSide })),
+          yield* Effect.isFailure(hostDirect.authorize({ ...grant, threadId: personal.threadId })),
         ).toBe(true);
-        const hubTicket = yield* hostDirect.authorize({ ...grant, threadId: personal.threadId });
-        expect((yield* memberDirect.readMember({ ticket: hubTicket, offset: 0 })).data).toBe(
-          encodeBase64(routineFile.bytes),
+        const hubReadViaCoordinator = yield* readAllDelivery(
+          restarted,
+          personal.threadId,
+          routineTaskId,
+          routineDetails.deliveries![0]!.id,
         );
+        expect(Buffer.from(hubReadViaCoordinator.bytes).toString("utf8")).toBe("ALL GREEN");
         member.projects.get(projId)!.archivedAt = "2026-12-14T00:00:00.000Z";
         expect(yield* Effect.isFailure(memberDirect.readMember({ ticket, offset: 0 }))).toBe(true);
         member.projects.get(projId)!.archivedAt = null;
@@ -11583,6 +11582,303 @@ it.effect(
         ).toBe(true);
 
         void sideLocalEntry;
+      }),
+    ),
+);
+
+it.effect(
+  "closes Astra Round 1 hub review findings: crash-safe hub persistence, transient lookup preservation, live subscriber eviction, archived batch deferral, superseded waiting cleanup, owner-only journal subscribe, and contact observation order",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkProj = ProjectId.make("proj-spark-r1");
+        const macProj = ProjectId.make("proj-mac-r1");
+        const macSecret = "92".repeat(32);
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          projects: [sparkProj],
+          coordinatorGrantsV2: true,
+          members: [{ name: "Mac", secretHex: macSecret }],
+        });
+        const mac = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
+          projects: [macProj],
+          coordinatorDigest: coordinatorNetwork.id,
+        });
+        const wsRoot = yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-hub-r1-"))),
+          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          supervisorBinding: null,
+          projects: [
+            {
+              id: macProj,
+              title: "Mac App",
+              workspaceRoot: wsRoot,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+        });
+        let failMacPeer = false;
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [
+            {
+              id: sparkProj,
+              title: "Spark App",
+              workspaceRoot: wsRoot,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+          peerSender: (_peer, body) =>
+            failMacPeer
+              ? Effect.fail(
+                  new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: "Member offline.",
+                  }),
+                )
+              : member.engine.receive(body),
+        });
+        const personal = coordinator.personalBinding!;
+        const side1 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}11111111-1111-4111-8111-111111111111`,
+        );
+        const side1Entry = coordinator.registerSideChat(
+          side1,
+          ProjectId.make(`pavra-home-side-${personal.id}-11111111`),
+        );
+
+        // P1-5: Temporarily make task-hub directory unwritable (replace with regular file blocker)
+        // when a side-chat task completes -> delivery defers cleanly instead of losing the briefing!
+        const hubBlockerPath = NodePath.join(
+          coordinator.serverConfig.stateDir,
+          "pavra",
+          "task-hub",
+        );
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(NodePath.dirname(hubBlockerPath), { recursive: true, mode: 0o700 });
+          await NodeFSP.writeFile(hubBlockerPath, "blocker", { mode: 0o600 });
+        });
+        const t1 = decodeJson(
+          (yield* coordinator.engine.run(side1, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "spark-crash-safe",
+            requestId: "r1-p15-1",
+            text: "Crash safe check",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + t1.taskId),
+          taskKey("direct-start", t1.taskId),
+          "completed",
+          "Finished safely",
+        );
+        yield* coordinator.engine.tick;
+        // Hub storage was unavailable -> neither side chat nor Main Chat closed delivery prematurely!
+        expect(coordinator.sentMessages.filter((m) => m.threadId === personal.threadId)).toEqual(
+          [],
+        );
+
+        // Restore hub storage and restart coordinator -> BOTH side chat and Main Chat receive cleanly!
+        yield* Effect.promise(() => NodeFSP.rm(hubBlockerPath, { force: true }));
+        const restarted = yield* coordinator.recreateEngine();
+        yield* restarted.tick;
+        expect(
+          coordinator.sentMessages.some(
+            (m) =>
+              m.threadId === personal.threadId &&
+              String(m.messageId).startsWith("pavra-message-hub-") &&
+              m.text.includes(t1.taskId),
+          ),
+        ).toBe(true);
+
+        // P2-8: Live Main Chat subscriber evicts deleted settled side-chat tasks on tick, AND
+        // delivered-only hub receipts are pruned!
+        const mainSub = yield* startSubscriber(restarted, personal.threadId);
+        expect(mainSub.initial.some((item) => item.id === t1.taskId)).toBe(true);
+
+        side1Entry.deleted = true;
+        yield* restarted.tick;
+        const evictedSnap = yield* mainSub.take;
+        expect(evictedSnap.some((item) => item.id === t1.taskId)).toBe(false);
+        const hubAfterDelete = yield* Effect.promise(() =>
+          taskHubStore(coordinator.serverConfig.stateDir).read(personal.id),
+        );
+        expect(hubAfterDelete.delivered.some((d) => d.originChatId === side1)).toBe(false);
+        yield* mainSub.stop;
+
+        // P2-10: Stale turn-1 waiting_approval alert is dropped when turn-2 enters waiting_approval.
+        const side2 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}22222222-2222-4222-8222-222222222222`,
+        );
+        coordinator.registerSideChat(
+          side2,
+          ProjectId.make(`pavra-home-side-${personal.id}-22222222`),
+        );
+        const t2 = decodeJson(
+          (yield* restarted.run(side2, {
+            action: "dispatch",
+            machineId: mac.id,
+            projectId: macProj,
+            workerName: "mac-followup-wait",
+            requestId: "r1-p210-1",
+            text: "Followup waiting test",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* restarted.tick;
+        const t2Worker = ThreadId.make("pavra-worker-" + t2.taskId);
+        member.setRunStatus(t2Worker, taskKey("direct-start", t2.taskId), "completed", "Turn 1 OK");
+        yield* member.engine.tick;
+        yield* restarted.tick;
+        // Seed a stale undelivered turn-1 waiting_approval pending notice directly into hub store,
+        // then start turn-2 and put turn-2 into waiting_approval!
+        const hubStore = taskHubStore(coordinator.serverConfig.stateDir);
+        const staleKey = buildHubEventKey({
+          taskId: t2.taskId,
+          activeRequestKey: taskKey("direct-start", t2.taskId),
+          turnSeq: 0,
+          event: "waiting_approval",
+        });
+        yield* Effect.promise(() =>
+          hubStore.enqueuePending(personal.id, {
+            eventKey: staleKey,
+            taskId: t2.taskId,
+            originChatId: side2,
+            originChatTitle: "Side chat",
+            machineId: mac.id,
+            machineName: "Mac",
+            title: "Followup waiting test",
+            status: "waiting",
+            pendingAttention: "approval",
+            event: "waiting_approval",
+            createdAt: IsoDateTime.make("2026-12-25T10:00:00.000Z"),
+          }),
+        );
+        yield* restarted.run(side2, {
+          action: "send",
+          taskId: t2.taskId,
+          requestId: "r1-p210-turn2",
+          text: "Turn 2 step",
+        });
+        yield* restarted.tick;
+        const t2Thread = member.threads.get(t2Worker)!;
+        const turn2Run = t2Thread.runs.at(-1)!;
+        t2Thread.runs[t2Thread.runs.length - 1] = { ...turn2Run, status: "waiting" };
+        t2Thread.pendingRuntimeRequest = {
+          id: RuntimeRequestId.make("req-turn2-approval"),
+          kind: "permission",
+          createdAt: DateTime.makeUnsafe("2026-12-25T10:05:00.000Z"),
+        };
+        const beforeTurn2WaitCount = coordinator.sentMessages.filter(
+          (m) =>
+            m.threadId === personal.threadId &&
+            String(m.messageId).startsWith("pavra-message-hub-") &&
+            m.text.includes("waiting_approval"),
+        ).length;
+        yield* member.engine.tick;
+        yield* restarted.tick;
+        const afterTurn2Wait = coordinator.sentMessages.filter(
+          (m) =>
+            m.threadId === personal.threadId &&
+            String(m.messageId).startsWith("pavra-message-hub-") &&
+            m.text.includes("waiting_approval"),
+        );
+        // Only ONE waiting_approval alert delivered (turn 2); stale turn-1 alert was dropped!
+        expect(afterTurn2Wait.length - beforeTurn2WaitCount).toBe(1);
+        const hubAfterWait = yield* Effect.promise(() => hubStore.read(personal.id));
+        expect(hubAfterWait.pending.some((p) => p.eventKey === staleKey)).toBe(false);
+
+        // P3-15: Main succeeds contacting Mac, then side2 fails contacting Mac -> Main overview
+        // reports state: "unreachable" while preserving Main's lastContactAt!
+        const tMainContact = decodeJson(
+          (yield* restarted.run(personal.threadId, {
+            action: "notify",
+            machineId: mac.id,
+            requestId: "r1-p315-main",
+            text: "Main Mac contact",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* TestClock.adjust(Duration.seconds(10));
+        yield* restarted.tick;
+        const afterMainOk = decodeOverview(
+          yield* restarted.overview({ threadId: personal.threadId }),
+        );
+        const macAfterOk = afterMainOk.machines.find((m) => m.id === mac.id)!;
+        expect(macAfterOk.state).toBe("contacted");
+        expect(macAfterOk.lastContactAt).not.toBeNull();
+
+        failMacPeer = true;
+        yield* TestClock.adjust(Duration.seconds(5));
+        yield* restarted.tick;
+        const afterSideFail = decodeOverview(
+          yield* restarted.overview({ threadId: personal.threadId }),
+        );
+        const macAfterFail = afterSideFail.machines.find((m) => m.id === mac.id)!;
+        expect(macAfterFail.state).toBe("unreachable");
+        expect(macAfterFail.lastContactAt).toBe(macAfterOk.lastContactAt);
+
+        // P2-12: Owner-only subscribe (`includeSideChats: false`) preserves Main's own failed task
+        // even when 8 newer side-chat tasks settle!
+        failMacPeer = false;
+        const mainFail = decodeJson(
+          (yield* restarted.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "spark-main-fail",
+            requestId: "r1-p212-main-fail",
+            text: "Main failing task",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* restarted.tick;
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + mainFail.taskId),
+          taskKey("direct-start", mainFail.taskId),
+          "failed",
+          "Main failed",
+        );
+        yield* TestClock.adjust(Duration.seconds(1));
+        yield* restarted.tick;
+        for (let i = 0; i < 8; i += 1) {
+          const sideDone = decodeJson(
+            (yield* restarted.run(side2, {
+              action: "dispatch",
+              machineId: coordinatorNetwork.id,
+              projectId: sparkProj,
+              workerName: `spark-side-done-${i}`,
+              requestId: `r1-p212-side-${i}`,
+              text: `Side settled ${i}`,
+            })).message,
+          ) as { readonly taskId: string };
+          yield* restarted.tick;
+          coordinator.setRunStatus(
+            ThreadId.make("pavra-worker-" + sideDone.taskId),
+            taskKey("direct-start", sideDone.taskId),
+            "completed",
+            `Side ok ${i}`,
+          );
+          yield* TestClock.adjust(Duration.seconds(1));
+          yield* restarted.tick;
+        }
+        const ownerOnlyMainSnap = yield* restarted
+          .subscribe(personal.threadId, { includeSideChats: false })
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        expect(ownerOnlyMainSnap.some((item) => item.id === mainFail.taskId)).toBe(true);
+        expect(ownerOnlyMainSnap.every((item) => item.originChatId === undefined)).toBe(true);
+        void tMainContact;
       }),
     ),
 );

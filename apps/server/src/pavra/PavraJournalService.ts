@@ -113,10 +113,7 @@ export const make = Effect.gen(function* () {
   });
   const progress = (threadId: ThreadId) =>
     assistant.network?.role === "coordinator"
-      ? tasks.subscribe(threadId).pipe(
-          Stream.map((list) => list.filter((task) => task.originChatId === undefined)),
-          Stream.mapError(invalid),
-        )
+      ? tasks.subscribe(threadId, { includeSideChats: false }).pipe(Stream.mapError(invalid))
       : Stream.make(emptyTasks);
 
   const read = Effect.fnUntraced(function* (threadId: ThreadId) {

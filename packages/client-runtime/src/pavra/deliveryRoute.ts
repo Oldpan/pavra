@@ -96,6 +96,7 @@ export interface ResolveDeliveryRouteInput {
   readonly hostServerConfig: Pick<EnvironmentServerConfig, "pavraHost" | "pavraMachine"> | null;
   readonly taskMachineId: string | null | undefined;
   readonly taskMachineIdMismatch?: boolean;
+  readonly crossChatTask?: boolean;
   readonly environments: ReadonlyArray<DeliveryEnvironmentCandidate>;
 }
 
@@ -305,6 +306,7 @@ export function resolveDeliveryRoute(input: ResolveDeliveryRouteInput): Delivery
     hostServerConfig,
     taskMachineId,
     taskMachineIdMismatch,
+    crossChatTask,
     environments,
   } = input;
 
@@ -349,9 +351,10 @@ export function resolveDeliveryRoute(input: ResolveDeliveryRouteInput): Delivery
       canSaveHostCopy: false,
     };
   }
-  if (isCoordinatorLocalTask) {
-    // Coordinator-local direct worker files already live on the connected coordinator host;
-    // fetch directly via the host without saving a redundant 24h copy.
+  if (isCoordinatorLocalTask || crossChatTask === true) {
+    // Coordinator-local direct worker files already live on the connected coordinator host, and
+    // cross-chat reads (Main Chat viewing a side-chat task) route through coordinator-mediated
+    // delivery so deleting the originating side chat revokes access immediately.
     return {
       kind: "relay-choice",
       reason: "member-unpaired",

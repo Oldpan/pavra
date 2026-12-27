@@ -295,6 +295,29 @@ describe("deliveryRoute", () => {
     expect(canStartDeliveryMode(route, "direct")).toBe(true);
     expect(canStartDeliveryMode(route, "host-copy")).toBe(true);
     expect(canStartDeliveryMode(route, "relay")).toBe(false);
+
+    // Cross-chat hub reads route via coordinator-mediated relay so side-chat deletion revokes immediately.
+    const crossChatRoute = resolveDeliveryRoute({
+      catalogReady: true,
+      hostEnvironmentId: HOST_ENV,
+      hostCanAuthorize: true,
+      hostCanFetch: true,
+      hostServerConfig: makeHostServerConfig(),
+      taskMachineId: MEMBER_MACHINE_ID,
+      crossChatTask: true,
+      environments: [member],
+    });
+    expect(crossChatRoute).toEqual({
+      kind: "relay-choice",
+      reason: "member-unpaired",
+      hostEnvironmentId: HOST_ENV,
+      memberEnvironmentId: null,
+      machineId: MEMBER_MACHINE_ID,
+      canSaveHostCopy: false,
+    });
+    expect(canStartDeliveryMode(crossChatRoute, "direct")).toBe(false);
+    expect(canStartDeliveryMode(crossChatRoute, "relay")).toBe(true);
+    expect(canStartDeliveryMode(crossChatRoute, "host-copy")).toBe(false);
   });
 
   it("keeps a member refusal across remount and disconnect until the file succeeds directly", async () => {

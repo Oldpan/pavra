@@ -928,13 +928,18 @@ function isClaimNotExpiredForExplain(
   return true;
 }
 
-function isQueryExcluded(queryText: string, lookup: ExclusionLookup): boolean {
-  const trimmed = queryText.trim();
-  if (!trimmed) return false;
-  return (
-    matchesExcludedContentHash(trimmed, lookup.contentHashes, lookup.legacyContentHashes) ||
-    filterExcludedMemoryLines(trimmed, lookup).removedCount > 0
-  );
+function isAnyQueryExcluded(queries: readonly string[], lookup: ExclusionLookup): boolean {
+  for (const queryText of queries) {
+    const trimmed = queryText.trim();
+    if (!trimmed) continue;
+    if (
+      matchesExcludedContentHash(trimmed, lookup.contentHashes, lookup.legacyContentHashes) ||
+      filterExcludedMemoryLines(trimmed, lookup).removedCount > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function filterLiveAuthorizedDocs(input: {
@@ -950,7 +955,7 @@ async function filterLiveAuthorizedDocs(input: {
     readonly mainEpoch: number;
     readonly sideEpochs: ReadonlyMap<string, number> | null;
   };
-  readonly outboundQuery?: string;
+  readonly outboundQueries?: readonly string[];
   readonly isBindingLive?: () => Promise<boolean>;
   readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
   readonly resolveSideThreadState?: (threadId: ThreadId) => Promise<SideThreadLiveState>;
@@ -1136,13 +1141,13 @@ async function filterLiveAuthorizedDocs(input: {
         return cached;
       };
       const callerLookup = lookupForOrigin(input.callerThreadId);
-      if (!callerIsArchivedSide && input.outboundQuery) {
-        if (isQueryExcluded(input.outboundQuery, callerLookup)) {
+      if (!callerIsArchivedSide && input.outboundQueries && input.outboundQueries.length > 0) {
+        if (isAnyQueryExcluded(input.outboundQueries, callerLookup)) {
           return { paused: false, invalidated: true, docs: [] };
         }
         if (isSideCaller) {
           const mainLookup = lookupForOrigin(input.binding.threadId);
-          if (isQueryExcluded(input.outboundQuery, mainLookup)) {
+          if (isAnyQueryExcluded(input.outboundQueries, mainLookup)) {
             return { paused: false, invalidated: true, docs: [] };
           }
         }
@@ -1885,7 +1890,7 @@ async function ensureIndexedEmbeddings(input: {
   readonly expectedExpiredFingerprint: string | null;
   readonly expectedConfigRevision: number;
   readonly expectedConfigFingerprint: string;
-  readonly outboundQuery?: string;
+  readonly outboundQueries?: readonly string[];
   readonly forceRebuild?: boolean;
   readonly isBindingLive?: () => Promise<boolean>;
   readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
@@ -1974,7 +1979,7 @@ async function ensureIndexedEmbeddings(input: {
           .catch(() => null),
         readExclusionEpoch(input.stateDir, bindingId),
         readSideExclusionEpochsMap(input.stateDir, bindingId),
-        input.outboundQuery
+        input.outboundQueries && input.outboundQueries.length > 0
           ? store.readExclusions(bindingId).catch(() => null)
           : Promise.resolve(null),
         chatPinStore(input.stateDir)
@@ -2033,13 +2038,13 @@ async function ensureIndexedEmbeddings(input: {
       }
       if (epoch !== input.expectedExclusionEpoch) return { status: "invalid" };
       if (!sameSideEpochMap(sideEpochs, input.expectedSideEpochs)) return { status: "invalid" };
-      if (input.outboundQuery) {
+      if (input.outboundQueries && input.outboundQueries.length > 0) {
         if (!exclusionsStore) return { status: "invalid" };
         const callerLookup = buildExclusionLookup(exclusionsStore, input.callerThreadId);
-        if (isQueryExcluded(input.outboundQuery, callerLookup)) return { status: "invalid" };
+        if (isAnyQueryExcluded(input.outboundQueries, callerLookup)) return { status: "invalid" };
         if (isSideCaller) {
           const mainLookup = buildExclusionLookup(exclusionsStore, input.binding.threadId);
-          if (isQueryExcluded(input.outboundQuery, mainLookup)) return { status: "invalid" };
+          if (isAnyQueryExcluded(input.outboundQueries, mainLookup)) return { status: "invalid" };
         }
       }
       if (input.expectedExpiredFingerprint !== null) {
@@ -2146,7 +2151,9 @@ async function ensureIndexedEmbeddings(input: {
         mainEpoch: input.expectedExclusionEpoch,
         sideEpochs: input.expectedSideEpochs,
       },
-      ...(input.outboundQuery ? { outboundQuery: input.outboundQuery } : {}),
+      ...(input.outboundQueries && input.outboundQueries.length > 0
+        ? { outboundQueries: input.outboundQueries }
+        : {}),
       ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
       ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
       ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
@@ -2519,10 +2526,19 @@ export async function searchScopedMemory(input: {
     return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
   }
 
-  // Redact secrets from query BEFORE sending to any outbound embedding or reranker endpoint!
+  // Redact secrets from query BEFORE sending to any outbound embedding or reranker endpoint,
+  // while keeping original + redacted variants locally for Forget exclusion matching!
+  const rawQueryTrimmed = input.query.trim();
   const safeOutboundQuery = redactMemorySecrets(input.query)
     .text.trim()
     .slice(0, MAX_HYBRID_DOC_CHARS);
+  const outboundQueryVariants = Array.from(
+    new Set(
+      [rawQueryTrimmed, rawQueryTrimmed.slice(0, MAX_HYBRID_DOC_CHARS), safeOutboundQuery].filter(
+        (value) => value.length > 0,
+      ),
+    ),
+  );
 
   const [startExclusionEpoch, startSideEpochs, startSearchClaims, startSearchClaimMeta] =
     await Promise.all([
@@ -2696,7 +2712,7 @@ export async function searchScopedMemory(input: {
     docs,
     expectedConfig,
     expectedExclusions,
-    outboundQuery: safeOutboundQuery,
+    outboundQueries: outboundQueryVariants,
     ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
     ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
     ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
@@ -2783,7 +2799,7 @@ export async function searchScopedMemory(input: {
         expectedExpiredFingerprint: preAuthExpiredFingerprint,
         expectedConfigRevision: configRevision,
         expectedConfigFingerprint: configFingerprint,
-        outboundQuery: safeOutboundQuery,
+        outboundQueries: outboundQueryVariants,
         ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
         ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
         ...(input.resolveSideThreadState
@@ -2815,7 +2831,7 @@ export async function searchScopedMemory(input: {
           docs: [],
           expectedConfig,
           expectedExclusions,
-          outboundQuery: safeOutboundQuery,
+          outboundQueries: outboundQueryVariants,
           ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
           ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
           ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
@@ -2972,7 +2988,7 @@ export async function searchScopedMemory(input: {
       docs: preRanked.map((entry) => entry.doc),
       expectedConfig,
       expectedExclusions,
-      outboundQuery: safeOutboundQuery,
+      outboundQueries: outboundQueryVariants,
       ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
       ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
       ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),

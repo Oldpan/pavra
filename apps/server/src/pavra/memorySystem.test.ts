@@ -4431,6 +4431,82 @@ describe("Pavra Phase 3 Memory System", () => {
           );
           expect(rerankForgottenQueryCalls).toBe(0);
           expect(rerankAfterForget.results).toEqual([]);
+
+          // 4. Astra Round 9 regression (P1): forgotten note whose query is altered by
+          //    `redactMemorySecrets` (e.g. `favorite cookie: oatmeal raisin` -> `[REDACTED]`)
+          //    MUST match exclusions locally and produce 0 cached query embed AND 0 rerank calls!
+          const redactedTarget = "favorite cookie: oatmeal raisin";
+          expect(redactMemorySecrets(redactedTarget).text).not.toBe(redactedTarget);
+          yield* Effect.promise(async () => {
+            const convA = await conversationFile(stateDir, binding, sideA).read();
+            await conversationFile(stateDir, binding, sideA).write({
+              ...convA,
+              sequence: convA.sequence + 1,
+              notes: [
+                ...convA.notes,
+                {
+                  id: "3".repeat(64),
+                  summary: redactedTarget,
+                  source: { kind: "message", threadId: sideA, messageId: "r9-cookie-1" },
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                },
+              ],
+            });
+            const cookiePlan = await buildForgetPlan({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: redactedTarget,
+              nowIso: "2026-12-25T01:05:00.000Z",
+            });
+            const cookieReceipt = await executeForgetSweep({
+              stateDir,
+              binding,
+              storedPlan: cookiePlan,
+              targetIds: cookiePlan.plan.targets.map((t) => t.targetId),
+              nowIso: "2026-12-25T01:05:00.000Z",
+            });
+            expect(cookieReceipt.removedPrivateNotes).toBe(1);
+          });
+          // 4a. Cached query embedding -> 0 outbound calls!
+          revCounter += 2;
+          yield* Effect.promise(() => resetActive("embed", revCounter));
+          let redactedEmbedCalls = 0;
+          const redactedEmbedRes = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: redactedTarget,
+              nowMs: Date.parse("2026-12-25T01:10:00.000Z"),
+              fetchImpl: (async () => {
+                redactedEmbedCalls += 1;
+                throw new Error("should not dispatch redacted forgotten query to embed endpoint");
+              }) as RetrievalFetch,
+            }),
+          );
+          expect(redactedEmbedCalls).toBe(0);
+          expect(redactedEmbedRes.results).toEqual([]);
+
+          // 4b. Rerank with surviving candidate -> 0 outbound calls!
+          revCounter += 2;
+          yield* Effect.promise(() => resetActive("rerank", revCounter));
+          let redactedRerankCalls = 0;
+          const redactedRerankRes = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: redactedTarget,
+              nowMs: Date.parse("2026-12-25T01:10:00.000Z"),
+              fetchImpl: (async () => {
+                redactedRerankCalls += 1;
+                throw new Error("should not dispatch redacted forgotten query to rerank endpoint");
+              }) as RetrievalFetch,
+            }),
+          );
+          expect(redactedRerankCalls).toBe(0);
+          expect(redactedRerankRes.results).toEqual([]);
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );

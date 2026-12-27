@@ -144,6 +144,11 @@ function TaskMetadata({ task }: { readonly task: PavraTaskSummary }) {
         : pavraTaskStatusLabel(task.status, m);
   return (
     <View layout={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+      {task.originChatId ? (
+        <Text fontSize={11} fontWeight="medium" color={theme.primaryText} numberOfLines={1}>
+          {task.originChatTitle ?? copy.fromSideChat}
+        </Text>
+      ) : null}
       {task.workerName ? (
         <Text fontSize={11} fontWeight="semibold" color={theme.foreground} numberOfLines={1}>
           @{task.workerName}
@@ -422,7 +427,9 @@ function PavraTaskDetailContent(props: DetailRoutes["PavraTaskDetail"]) {
   if (progress._tag === "Failure") return <ProgressError retry={refreshTasks} />;
   if (!task) return <ActivityIndicator layout={{ width: 20, height: 20 }} />;
 
-  const cancellable = canCancel && canCancelPavraTask(task.status);
+  const originChatId = task.originChatId ?? details?.originChatId;
+  const originChatTitle = task.originChatTitle ?? details?.originChatTitle;
+  const cancellable = !originChatId && canCancel && canCancelPavraTask(task.status);
   const requestCancel = async () => {
     if (busy || !cancellable) return;
     setBusy(true);
@@ -468,6 +475,16 @@ function PavraTaskDetailContent(props: DetailRoutes["PavraTaskDetail"]) {
       subtitle: "",
     });
   };
+  const openOriginChat = () => {
+    if (!originChatId || openingWorker.current || !mounted.current) return;
+    openingWorker.current = true;
+    navigation.replace("Thread", {
+      environmentId: props.environmentId,
+      threadId: originChatId,
+      title: originChatTitle ?? copy.fromSideChat,
+      subtitle: "",
+    });
+  };
   return (
     <View layout={{ flex: 1 }} style={{ background: theme.sheet }}>
       <ScrollPage
@@ -478,6 +495,20 @@ function PavraTaskDetailContent(props: DetailRoutes["PavraTaskDetail"]) {
         background={theme.sheet}
       >
         <TaskMetadata key="meta" task={task} />
+        {originChatId ? (
+          <View key="origin-chat" layout={{ gap: 10 }}>
+            <Text fontSize={13} lineHeight={18} color={theme.secondary} numberOfLines={0}>
+              {copy.manageInSideChat}
+            </Text>
+            <Button
+              label={copy.openSideChat}
+              tone="secondary"
+              icon="bubble.left"
+              fullWidth
+              onPress={openOriginChat}
+            />
+          </View>
+        ) : null}
         {task.unreachable ? (
           <Text
             key="unreachable"

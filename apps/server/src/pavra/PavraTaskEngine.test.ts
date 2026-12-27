@@ -12295,3 +12295,283 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "Astra Round 3 regressions: remote pre-poll preserves turn 1 on send, room invocation preserves undelivered personal completion, deleted origin during Main lookup suppresses briefing, and Main status redacts side titles",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkProj = ProjectId.make("proj-spark-r3");
+        const macProj = ProjectId.make("proj-mac-r3");
+        const macSecret = "a3".repeat(32);
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          projects: [sparkProj],
+          coordinatorGrantsV2: true,
+          members: [{ name: "Mac", secretHex: macSecret }],
+        });
+        const mac = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
+          projects: [macProj],
+          coordinatorDigest: coordinatorNetwork.id,
+        });
+
+        let holdMainSend = false;
+        let onResolveHook: ((threadId: ThreadId) => void) | null = null;
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          supervisorBinding: null,
+          projects: [
+            {
+              id: macProj,
+              title: "Mac App",
+              workspaceRoot: "/tmp/mac-r3",
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [
+            {
+              id: sparkProj,
+              title: "Spark App",
+              workspaceRoot: "/tmp/spark-r3",
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+          peerSender: (_peer, body) => member.engine.receive(body),
+          onSendToThread: ({ threadId }) => {
+            if (holdMainSend && threadId === coordinator.personalBinding?.threadId) {
+              return Effect.fail(
+                new OrchestrationDispatchCommandError({ message: "Main offline" }),
+              );
+            }
+            return Effect.void;
+          },
+          onResolvePersonalConversation: (tid) =>
+            Effect.sync(() => {
+              onResolveHook?.(tid);
+            }),
+        });
+        const personal = coordinator.personalBinding!;
+        const hubBlockerPath = NodePath.join(
+          coordinator.serverConfig.stateDir,
+          "pavra",
+          "task-hub",
+        );
+
+        // 1. Remote completion finished BEFORE coordinator polls: personal `send` must poll
+        //    `directStatus`, deliver turn 1 (side=1, Main=1), then run turn 2 (side=1, Main=1)!
+        const sideRemote = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}88888888-8888-4888-8888-888888888888`,
+        );
+        coordinator.registerSideChat(
+          sideRemote,
+          ProjectId.make(`pavra-home-side-${personal.id}-88888888`),
+          { title: `${"C".repeat(101)} password="STATUSKEY" end` },
+        );
+        const remTask = decodeJson(
+          (yield* coordinator.engine.run(sideRemote, {
+            action: "dispatch",
+            machineId: mac.id,
+            projectId: macProj,
+            workerName: "mac-prepoll-w",
+            requestId: "r3-remote-turn1",
+            text: "Remote turn 1 work",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+
+        // 4 (checked early while active): Main unqualified status, task-specific status, details,
+        // and subscribe MUST redact the synthetic password in sideRemote's title!
+        const statusListMsg = (yield* coordinator.engine.run(personal.threadId, {
+          action: "status",
+        })).message;
+        const statusSingleMsg = (yield* coordinator.engine.run(personal.threadId, {
+          action: "status",
+          taskId: remTask.taskId,
+        })).message;
+        const detailsMain = decodeDetails(
+          yield* coordinator.engine.details(personal.threadId, remTask.taskId),
+        );
+        const subSnap = yield* coordinator.engine
+          .subscribe(personal.threadId)
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        expect(statusListMsg).not.toContain("STATUSKEY");
+        expect(statusSingleMsg).not.toContain("STATUSKEY");
+        expect(JSON.stringify(detailsMain)).not.toContain("STATUSKEY");
+        expect(JSON.stringify(subSnap)).not.toContain("STATUSKEY");
+
+        // Finish turn 1 on member WITHOUT running coordinator.engine.tick (coordinator still sees `working`).
+        const remWorkerThread = ThreadId.make("pavra-worker-" + remTask.taskId);
+        member.setRunStatus(
+          remWorkerThread,
+          taskKey("direct-start", remTask.taskId),
+          "completed",
+          "Remote turn 1 precious output",
+        );
+        yield* member.engine.tick;
+
+        // Immediately send turn 2 before coordinator polled turn 1!
+        yield* coordinator.engine.run(sideRemote, {
+          action: "send",
+          taskId: remTask.taskId,
+          requestId: "r3-remote-turn2",
+          text: "Remote turn 2 follow-up",
+        });
+        yield* coordinator.engine.tick;
+        // Turn 1 reached BOTH side chat AND Main Chat even while turn 2 is working!
+        expect(
+          coordinator.sentMessages.filter(
+            (m) => m.threadId === sideRemote && m.text.includes("Remote turn 1 precious output"),
+          ),
+        ).toHaveLength(1);
+        expect(
+          coordinator.sentMessages.filter(
+            (m) =>
+              m.threadId === personal.threadId &&
+              String(m.messageId).startsWith("pavra-message-hub-") &&
+              m.text.includes("Remote turn 1 precious output"),
+          ),
+        ).toHaveLength(1);
+
+        // Complete turn 2 -> BOTH side chat AND Main Chat receive turn 2!
+        member.setRunStatus(
+          remWorkerThread,
+          taskKey("direct-send", remTask.taskId, "r3-remote-turn2"),
+          "completed",
+          "Remote turn 2 final output",
+        );
+        yield* member.engine.tick;
+        yield* TestClock.adjust(Duration.seconds(10));
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.filter(
+            (m) => m.threadId === sideRemote && m.text.includes("Remote turn 2 final output"),
+          ),
+        ).toHaveLength(1);
+        expect(
+          coordinator.sentMessages.filter(
+            (m) =>
+              m.threadId === personal.threadId &&
+              String(m.messageId).startsWith("pavra-message-hub-") &&
+              m.text.includes("Remote turn 2 final output"),
+          ),
+        ).toHaveLength(1);
+
+        // 2. Room invocation during hub outage must NOT overwrite undelivered personal completion!
+        const sideRoom = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}99999999-9999-4999-8999-999999999999`,
+        );
+        coordinator.registerSideChat(
+          sideRoom,
+          ProjectId.make(`pavra-home-side-${personal.id}-99999999`),
+          { title: "Room Outage Chat" },
+        );
+        const roomTask = decodeJson(
+          (yield* coordinator.engine.run(sideRoom, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "room-outage-w",
+            requestId: "r3-room-turn1",
+            text: "Room outage turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        yield* Effect.promise(async () => {
+          await NodeFSP.rm(hubBlockerPath, { recursive: true, force: true });
+          await NodeFSP.writeFile(hubBlockerPath, "hub-blocker", { mode: 0o600 });
+        });
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + roomTask.taskId),
+          taskKey("direct-start", roomTask.taskId),
+          "completed",
+          "Original personal report preserved",
+        );
+        yield* coordinator.engine.tick;
+        const roomInvokeDuringOutage = yield* coordinator.engine.familyWorkerBridge
+          .invokeRoomWorker({
+            workerId: roomTask.taskId,
+            requestId: "r3-room-inv-1",
+            prompt: "Room attempt during outage",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(roomInvokeDuringOutage)).toBe(true);
+
+        // Restore hub storage -> original personal report delivers cleanly to side AND Main!
+        yield* Effect.promise(() => NodeFSP.rm(hubBlockerPath, { force: true }));
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.some(
+            (m) => m.threadId === sideRoom && m.text.includes("Original personal report preserved"),
+          ),
+        ).toBe(true);
+        expect(
+          coordinator.sentMessages.some(
+            (m) =>
+              m.threadId === personal.threadId &&
+              String(m.messageId).startsWith("pavra-message-hub-") &&
+              m.text.includes("Original personal report preserved"),
+          ),
+        ).toBe(true);
+
+        // 3. Deleting the side origin during syncMainChatHubBriefings's Main lookup must NOT send
+        //    a hub briefing to Main Chat!
+        const sideDel = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab`,
+        );
+        const sideDelEntry = coordinator.registerSideChat(
+          sideDel,
+          ProjectId.make(`pavra-home-side-${personal.id}-aaaaaaab`),
+          { title: "Delete Race Briefing Chat" },
+        );
+        holdMainSend = true;
+        const delTask = decodeJson(
+          (yield* coordinator.engine.run(sideDel, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "del-briefing-w",
+            requestId: "r3-del-briefing-1",
+            text: "Delete race briefing task",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + delTask.taskId),
+          taskKey("direct-start", delTask.taskId),
+          "completed",
+          "Should never brief after deletion",
+        );
+        yield* coordinator.engine.tick;
+        holdMainSend = false;
+        let mainChecksDuringBriefing = 0;
+        onResolveHook = (tid) => {
+          if (tid === personal.threadId) {
+            mainChecksDuringBriefing += 1;
+            // Call 1 is syncMainChatHubBriefings entry; call 2 is the pre-send Main re-check!
+            if (mainChecksDuringBriefing === 2) {
+              sideDelEntry.deleted = true;
+            }
+          }
+        };
+        yield* coordinator.engine.tick;
+        onResolveHook = null;
+        expect(mainChecksDuringBriefing).toBeGreaterThanOrEqual(2);
+        expect(
+          coordinator.sentMessages.some(
+            (m) => m.threadId === personal.threadId && m.text.includes(delTask.taskId),
+          ),
+        ).toBe(false);
+      }),
+    ),
+);

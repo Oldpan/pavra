@@ -2823,7 +2823,9 @@ export const make = Effect.gen(function* () {
             ...(claim.sourcePath ? { sourcePath: claim.sourcePath } : {}),
             ...(claim.sourceLine ? { sourceLine: claim.sourceLine } : {}),
             ...(claim.validUntil ? { validUntil: claim.validUntil } : {}),
-            ...(claim.supersedesClaimId ? { supersedesClaimId: claim.supersedesClaimId } : {}),
+            ...(claim.supersedesClaimId && predecessorChain[0]?.claimId === claim.supersedesClaimId
+              ? { supersedesClaimId: claim.supersedesClaimId }
+              : {}),
             observedAt: claim.updatedAt,
             evidenceHandles: claim.evidenceHandles,
             hasConflict,

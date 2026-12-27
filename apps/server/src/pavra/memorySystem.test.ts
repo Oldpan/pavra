@@ -3079,4 +3079,289 @@ describe("Pavra Phase 3 Memory System", () => {
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );
+
+  it.effect(
+    "closes Astra Round 3 memory findings: late caller archival during sibling resolution, expired claimMeta direct get, suppressed expired supersedesClaimId, and hybrid archival own-note fallback",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-muse-r3-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const store = memoryVersionStore(stateDir);
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const paths = memoryStatePaths(stateDir, binding.id);
+
+          const sideA = sideChatThreadId("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+          const sideB = sideChatThreadId("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+          yield* Effect.promise(async () => {
+            await sideChatHome(stateDir, binding, sideA, true);
+            const bHome = await sideChatHome(stateDir, binding, sideB, true);
+            const ws = await wsStore.read(binding);
+            await wsStore.write(binding, {
+              ...ws,
+              revision: 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side A",
+                  spaceId: null,
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                  archived: false,
+                },
+                {
+                  threadId: sideB,
+                  title: "Side B",
+                  spaceId: null,
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                  archived: false,
+                },
+              ],
+            });
+            const initialMem = await store.readDiskMemory(binding);
+            await store.commitMemoryWrite({
+              binding,
+              baseRevision: initialMem.revision,
+              content: "- Shared architecture preference quartz-71",
+              actor: "user",
+              operator: "owner",
+              summary: "Seed memory",
+              nowIso: "2026-12-25T00:00:00.000Z",
+            });
+            await NodeFSP.mkdir(NodePath.join(bHome, "memory"), { recursive: true, mode: 0o700 });
+            await NodeFSP.writeFile(
+              NodePath.join(bHome, "memory", "2026-12-25.md"),
+              "- [entry-b1] (user/2026-12-25T00:30:00.000Z) Sibling daily memo topaz-55\n",
+              { encoding: "utf8", mode: 0o600 },
+            );
+            const convA = await conversationFile(stateDir, binding, sideA).read();
+            await conversationFile(stateDir, binding, sideA).write({
+              ...convA,
+              sequence: 1,
+              notes: [
+                {
+                  id: "f".repeat(64),
+                  summary: "Own side A note orchid-88",
+                  source: { kind: "message", threadId: sideA, messageId: "a-note-1" },
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                },
+              ],
+            });
+          });
+
+          // 1. Late caller archival triggered DURING sibling resolution must block sibling
+          //    chat_history AND sibling daily_note across BOTH search and get!
+          const siblingHistory = [
+            {
+              threadId: sideB,
+              messageId: "sib-msg-1",
+              role: "user" as const,
+              text: "Sibling history detail sapphire-66",
+              observedAt: "2026-12-25T00:35:00.000Z",
+            },
+          ];
+          let sideAArchivedInResolver = false;
+          const resolverArchivingCallerOnSibling = async (tid: ThreadId) => {
+            if (tid === sideB) {
+              sideAArchivedInResolver = true;
+              return "active" as const;
+            }
+            return sideAArchivedInResolver ? ("archived" as const) : ("active" as const);
+          };
+
+          const lateArchSearchHist = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: "sapphire-66",
+              chatHistory: siblingHistory,
+              authorizedSideThreadIds: [sideB],
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              resolveSideThreadState: resolverArchivingCallerOnSibling,
+            }),
+          );
+          expect(lateArchSearchHist.results).toEqual([]);
+
+          sideAArchivedInResolver = false;
+          const lateArchGetHist = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir,
+              binding,
+              threadId: sideA,
+              ref: `chat:${sideB}:sib-msg-1`,
+              chatHistory: siblingHistory,
+              authorizedSideThreadIds: [sideB],
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              resolveSideThreadState: resolverArchivingCallerOnSibling,
+            }),
+          );
+          expect(lateArchGetHist.found).toBe(false);
+
+          sideAArchivedInResolver = false;
+          const lateArchSearchDaily = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: "topaz-55",
+              authorizedSideThreadIds: [sideB],
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              resolveSideThreadState: resolverArchivingCallerOnSibling,
+            }),
+          );
+          expect(lateArchSearchDaily.results).toEqual([]);
+
+          // 2. Direct claim get respects persisted claim-meta.json `expired: true` AND suppresses
+          //    expired predecessor UUIDs in `supersedesClaimId` across both explain and get!
+          const expiredMetaClaimId = NodeCrypto.randomUUID();
+          const expiredPredId = NodeCrypto.randomUUID();
+          const activeSuccessorId = NodeCrypto.randomUUID();
+          yield* Effect.promise(async () => {
+            await store.writeClaims({
+              version: 1,
+              bindingId: binding.id,
+              claims: [
+                {
+                  claimId: expiredMetaClaimId,
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Active claim whose metadata is marked expired onyx-19",
+                  status: "active",
+                  evidenceHandles: [
+                    { sourceKind: "memory", observedAt: "2026-12-25T00:00:00.000Z" },
+                  ],
+                  createdAt: "2026-12-25T00:00:00.000Z",
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                },
+                {
+                  claimId: expiredPredId,
+                  kind: "preference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Old expired preference garnet-12",
+                  status: "expired",
+                  evidenceHandles: [
+                    { sourceKind: "memory", observedAt: "2026-12-24T00:00:00.000Z" },
+                  ],
+                  createdAt: "2026-12-24T00:00:00.000Z",
+                  updatedAt: "2026-12-24T00:00:00.000Z",
+                },
+                {
+                  claimId: activeSuccessorId,
+                  kind: "preference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Current preference emerald-34",
+                  status: "active",
+                  supersedesClaimId: expiredPredId,
+                  evidenceHandles: [
+                    { sourceKind: "memory", observedAt: "2026-12-25T00:00:00.000Z" },
+                  ],
+                  createdAt: "2026-12-25T00:00:00.000Z",
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                },
+              ],
+            });
+            await NodeFSP.writeFile(
+              paths.claimMetaFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: binding.id,
+                entries: [
+                  {
+                    claimId: expiredMetaClaimId,
+                    expired: true,
+                    updatedAt: "2026-12-25T00:10:00.000Z",
+                  },
+                ],
+              }),
+              { encoding: "utf8", mode: 0o600 },
+            );
+          });
+
+          const metaExpiredGet = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir,
+              binding,
+              threadId: sideA,
+              ref: `claim:${expiredMetaClaimId}`,
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+            }),
+          );
+          expect(metaExpiredGet.found).toBe(false);
+
+          const explainedSucc = yield* Effect.promise(() =>
+            explainScopedClaims({
+              stateDir,
+              binding,
+              threadId: sideA,
+              claimId: activeSuccessorId,
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+            }),
+          );
+          expect(explainedSucc.claims).toHaveLength(1);
+          expect(explainedSucc.claims[0]!.predecessorChain).toEqual([]);
+          expect(explainedSucc.claims[0]!.claim.supersedesClaimId).toBeUndefined();
+
+          const getSucc = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir,
+              binding,
+              threadId: sideA,
+              ref: `claim:${activeSuccessorId}`,
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+            }),
+          );
+          expect(getSucc.found).toBe(true);
+          expect(getSucc.content).not.toContain(expiredPredId);
+          expect(getSucc.content).not.toContain("supersedesClaimId");
+
+          // 3. Hybrid search falls back to caller's own private note (with 0 outbound embedding
+          //    requests and 0 shared docs) when caller transitions to archived mid-flight!
+          yield* Effect.promise(() =>
+            store.writeRetrievalConfig({
+              version: 1,
+              bindingId: binding.id,
+              configRevision: 1,
+              embedding: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:19999/v1",
+                model: "test-embed",
+              },
+              rerank: { enabled: false, baseUrl: "", model: "" },
+              degradedToLexical: false,
+            }),
+          );
+          let embedFetches = 0;
+          let hybridStateChecks = 0;
+          const hybridArchResult = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: "orchid-88",
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              fetchImpl: (async () => {
+                embedFetches += 1;
+                throw new Error("should not call outbound embedding endpoint when archived");
+              }) as RetrievalFetch,
+              resolveSideThreadState: async () => {
+                hybridStateChecks += 1;
+                // Active during preAuth (#1), archived during ensureIndexedEmbeddings (#2+).
+                return hybridStateChecks === 1 ? "active" : "archived";
+              },
+            }),
+          );
+          expect(embedFetches).toBe(0);
+          expect(hybridArchResult.results.some((r) => r.sourceKind === "private_note")).toBe(true);
+          expect(hybridArchResult.results.every((r) => r.sourceKind !== "memory")).toBe(true);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
 });

@@ -459,7 +459,7 @@ const view = (
         ...(originChat !== undefined
           ? {
               originChatId: originChat.id,
-              originChatTitle: summarizeTaskTitle(originChat.title),
+              originChatTitle: summarizeTaskTitle(redactMemorySecrets(originChat.title).text),
             }
           : {}),
       }
@@ -525,7 +525,7 @@ function listTasks(
               ? {
                   originChatId: task.assistant,
                   originChatTitle: summarizeTaskTitle(
-                    sideChatTitles?.get(task.assistant) ?? "Side chat",
+                    redactMemorySecrets(sideChatTitles?.get(task.assistant) ?? "Side chat").text,
                   ),
                 }
               : {}),
@@ -1637,24 +1637,27 @@ export const make = Effect.gen(function* () {
         // Earlier turns whose follow-up already started have already settled `returned: true`.
         if (isCurrentTurn && !liveRow.returned) continue;
       }
-      // Re-verify live non-deleted, non-archived ownership of both origin and Main Chat right before send.
-      const [liveOrigin, liveMain] = yield* Effect.all([
-        assistant
-          .resolvePersonalConversation(entry.originChatId)
-          .pipe(Effect.orElseSucceed(() => null)),
-        assistant
-          .resolvePersonalConversation(binding.threadId)
-          .pipe(Effect.orElseSucceed(() => null)),
-      ]);
+      // Re-verify Main Chat FIRST and originating side chat SECOND so deleting the origin during
+      // Main authorization is always observed before queuing a hub briefing.
+      const liveMain = yield* assistant
+        .resolvePersonalConversation(binding.threadId)
+        .pipe(Effect.orElseSucceed(() => null));
       if (
-        !liveOrigin ||
-        liveOrigin.binding.id !== binding.id ||
-        liveOrigin.binding.threadId !== binding.threadId ||
-        liveOrigin.archived ||
         !liveMain ||
         liveMain.binding.id !== binding.id ||
         liveMain.binding.threadId !== binding.threadId ||
         liveMain.archived
+      ) {
+        continue;
+      }
+      const liveOrigin = yield* assistant
+        .resolvePersonalConversation(entry.originChatId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (
+        !liveOrigin ||
+        liveOrigin.binding.id !== binding.id ||
+        liveOrigin.binding.threadId !== binding.threadId ||
+        liveOrigin.archived
       ) {
         continue;
       }
@@ -3874,6 +3877,100 @@ export const make = Effect.gen(function* () {
             }
           };
           return Effect.gen(function* () {
+            // For a remote worker that still appears non-terminal on the coordinator, poll
+            // `directStatus` BEFORE sending turn 2 so an already-finished remote turn 1 is
+            // materialized and delivered (or cleanly deferred on outage) instead of overwritten.
+            const remotePrePoll = yield* locked(
+              Effect.gen(function* () {
+                const ledger = yield* load;
+                const task = ledger.outbox.find(
+                  (row) => row.id === input.taskId && row.assistant === caller,
+                );
+                if (!task || task.direct !== true) return null;
+                const sendKey = taskKey("direct-send", task.id, input.requestId!);
+                if (
+                  terminal(task.status) ||
+                  task.returned ||
+                  task.routine === true ||
+                  task.silentReturnKey !== undefined ||
+                  task.activeRequestKey === sendKey ||
+                  task.pendingSendKey !== undefined ||
+                  isDirectSendInFlight(task.id) ||
+                  isRemoteCancelInFlight(task.id)
+                ) {
+                  return null;
+                }
+                const machine = machines.find((entry) => entry.id === task.machineId);
+                if (!machine || machine.isLocal) return null;
+                const remote = findRemoteMember(machine.id);
+                return remote ? { taskId: task.id, remote, sendKey } : null;
+              }),
+            );
+            if (remotePrePoll !== null) {
+              const statusOutcome = yield* Effect.result(
+                sendPeerTyped(
+                  remotePrePoll.remote,
+                  { action: "directStatus", id: remotePrePoll.taskId },
+                  readDirectWorkerReply,
+                ),
+              );
+              if (Result.isFailure(statusOutcome)) {
+                if (statusOutcome.failure.code === "orchestration_error") {
+                  contacts.recordFailure(caller, remotePrePoll.remote.id);
+                }
+                return yield* statusOutcome.failure;
+              }
+              contacts.recordSuccess(caller, remotePrePoll.remote.id, yield* nowIso);
+              const statusReply = statusOutcome.success;
+              if (
+                (terminal(statusReply.status) || statusReply.status === "waiting") &&
+                statusReply.activeRequestKey !== remotePrePoll.sendKey
+              ) {
+                yield* locked(
+                  Effect.gen(function* () {
+                    const ledger = yield* load;
+                    const current = ledger.outbox.find(
+                      (row) => row.id === remotePrePoll.taskId && row.assistant === caller,
+                    );
+                    if (!current || terminal(current.status) || current.returned) return;
+                    const currentGen = current.activeGeneration ?? 0;
+                    if (
+                      statusReply.runGeneration !== undefined &&
+                      current.activeGeneration !== undefined &&
+                      statusReply.runGeneration < current.activeGeneration
+                    ) {
+                      return;
+                    }
+                    const nextGen = Math.max(currentGen, statusReply.runGeneration ?? currentGen);
+                    const {
+                      pendingAttention: _oldAttention,
+                      result: _oldResult,
+                      deliveries: _oldDeliveries,
+                      ...rest
+                    } = current;
+                    yield* putOutbox({
+                      ...rest,
+                      status: statusReply.status,
+                      activeGeneration: nextGen,
+                      ...(statusReply.activeRequestKey !== undefined
+                        ? { activeRequestKey: statusReply.activeRequestKey }
+                        : {}),
+                      ...(statusReply.pendingAttention !== undefined &&
+                      statusReply.status === "waiting"
+                        ? { pendingAttention: statusReply.pendingAttention }
+                        : {}),
+                      ...(statusReply.result !== undefined && terminal(statusReply.status)
+                        ? { result: statusReply.result }
+                        : {}),
+                      ...(statusReply.status === "completed" && statusReply.deliveries?.length
+                        ? { deliveries: statusReply.deliveries }
+                        : {}),
+                    });
+                  }),
+                );
+              }
+            }
+
             const target = yield* Effect.uninterruptible(
               locked(
                 Effect.gen(function* () {
@@ -6845,14 +6942,15 @@ export const make = Effect.gen(function* () {
           const staged = yield* Effect.uninterruptible(
             locked(
               Effect.gen(function* () {
-                const ledger = yield* load;
-                const task = ledger.outbox.find(
+                let ledger = yield* load;
+                const foundTask = ledger.outbox.find(
                   (entry): entry is AttachableOutboxRow =>
                     entry.id === input.workerId && isAttachableDirectRow(entry),
                 );
-                if (!task) {
+                if (!foundTask) {
                   return yield* new PavraFamilyFailure({ code: "invalid" });
                 }
+                let task: AttachableOutboxRow = foundTask;
                 const machine = machines.find((entry) => entry.id === task.machineId);
                 if (!machine) {
                   return yield* new PavraFamilyFailure({ code: "unavailable" });
@@ -6867,6 +6965,27 @@ export const make = Effect.gen(function* () {
                     isRemoteCancelInFlight(task.id)
                   ) {
                     return yield* new PavraFamilyFailure({ code: "conflict" });
+                  }
+                  // Never let a room invocation overwrite an undelivered personal completion
+                  // (e.g. deferred during a hub outage); settle delivery first or reject as busy.
+                  if (
+                    !task.returned &&
+                    task.routine !== true &&
+                    task.silentReturnKey === undefined
+                  ) {
+                    yield* deliverPersonalCompletion(task, ledger);
+                    ledger = yield* load;
+                    const refreshed = ledger.outbox.find(
+                      (entry): entry is AttachableOutboxRow =>
+                        entry.id === input.workerId && isAttachableDirectRow(entry),
+                    );
+                    if (!refreshed) {
+                      return yield* new PavraFamilyFailure({ code: "invalid" });
+                    }
+                    if (terminal(refreshed.status) && !refreshed.returned) {
+                      return yield* new PavraFamilyFailure({ code: "conflict" });
+                    }
+                    task = refreshed;
                   }
                   // Backpressure: never silently evict unacknowledged room delivery receipts or
                   // unexpired cancel tombstones; reject new room turns cleanly until drained.

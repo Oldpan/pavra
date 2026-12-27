@@ -11,6 +11,7 @@ import {
 } from "@t3tools/contracts/pavraAssistant";
 import { PAVRA_ROUTINE_TEXT_MAX } from "@t3tools/contracts/pavraRoutines";
 import * as Schema from "effect/Schema";
+import { redactMemorySecrets } from "./memoryRedaction.ts";
 import { type Inbox, type Outbox, terminal } from "./taskLedger.ts";
 
 const MAX_RECENT_TERMINAL_TASKS = 8;
@@ -139,7 +140,7 @@ export function projectPersonalSummary(
     ...(originChat !== undefined
       ? {
           originChatId: originChat.id,
-          originChatTitle: summarizeTaskTitle(originChat.title),
+          originChatTitle: summarizeTaskTitle(redactMemorySecrets(originChat.title).text),
         }
       : {}),
   };
@@ -266,7 +267,7 @@ export function projectPersonalDetails(
     ...(originChat !== undefined
       ? {
           originChatId: originChat.id,
-          originChatTitle: summarizeTaskTitle(originChat.title),
+          originChatTitle: summarizeTaskTitle(redactMemorySecrets(originChat.title).text),
         }
       : {}),
   };

@@ -944,27 +944,39 @@ async function filterLiveAuthorizedDocs(input: {
     if (input.isBindingLive && !(await input.isBindingLive())) {
       return { paused: false, invalidated: true, docs: [] };
     }
-    const candidateSideIds = new Set<ThreadId>();
-    if (isSideCaller) candidateSideIds.add(input.callerThreadId);
+    const siblingSideIds = new Set<ThreadId>();
     for (const doc of input.docs) {
       if (
         doc.originThreadId &&
+        doc.originThreadId !== input.callerThreadId &&
         isPavraSideChat(doc.originThreadId) &&
         doc.originThreadId !== input.binding.threadId
       ) {
-        candidateSideIds.add(doc.originThreadId);
+        siblingSideIds.add(doc.originThreadId);
       }
     }
     const sideLiveState = new Map<string, SideThreadLiveState>();
+    // Resolve sibling origins FIRST and caller LAST so any caller archival/deletion occurring
+    // while awaiting sibling authorization is observed before filtering shared documents.
     if (input.resolveSideThreadState) {
-      for (const tid of candidateSideIds) {
+      for (const tid of siblingSideIds) {
         const state = await input.resolveSideThreadState(tid).catch(() => "retired" as const);
         sideLiveState.set(tid, state);
       }
+      if (isSideCaller) {
+        const callerState = await input
+          .resolveSideThreadState(input.callerThreadId)
+          .catch(() => "retired" as const);
+        sideLiveState.set(input.callerThreadId, callerState);
+      }
     } else if (input.isSideThreadLive) {
-      for (const tid of candidateSideIds) {
+      for (const tid of siblingSideIds) {
         const ok = await input.isSideThreadLive(tid).catch(() => false);
         sideLiveState.set(tid, ok ? "active" : "retired");
+      }
+      if (isSideCaller) {
+        const ok = await input.isSideThreadLive(input.callerThreadId).catch(() => false);
+        sideLiveState.set(input.callerThreadId, ok ? "active" : "retired");
       }
     }
 
@@ -1775,6 +1787,7 @@ async function ensureIndexedEmbeddings(input: {
   readonly resolveSideThreadState?: (threadId: ThreadId) => Promise<SideThreadLiveState>;
 }): Promise<{
   readonly stale: boolean;
+  readonly archivedCallerOnly?: boolean;
   readonly dimMismatch: boolean;
   readonly vectorMap: ReadonlyMap<string, readonly Float32Array[]>;
   readonly stats: PavraRetrievalIndexStats;
@@ -1798,24 +1811,23 @@ async function ensureIndexedEmbeddings(input: {
   const hasSharedDocsForSide =
     isSideCaller && input.docs.some((doc) => isSharedPersonalMemoryDoc(doc, input.callerThreadId));
 
-  const isFenceValid = async (): Promise<boolean> => {
-    // Always await async binding & side ownership authorization FIRST so any pause, Forget,
-    // disable, side deletion, or thread/project archival completed during authorization is
-    // observed immediately by the authoritative state checks below!
-    if (input.isBindingLive && !(await input.isBindingLive())) return false;
-    if (isSideCaller && input.callerArchived === true && hasSharedDocsForSide) return false;
+  const validateFence = async (): Promise<"ok" | "archived_caller_shared" | "invalid"> => {
+    // Always await async binding & side ownership authorization FIRST (siblings before caller) so
+    // any pause, Forget, disable, side deletion, or late caller archival is observed immediately.
+    if (input.isBindingLive && !(await input.isBindingLive())) return "invalid";
+    let callerArchivedByResolver = input.callerArchived === true;
     if (input.resolveSideThreadState) {
+      for (const tid of sideOriginIds) {
+        if (tid === input.callerThreadId) continue;
+        const state = await input.resolveSideThreadState(tid).catch(() => "retired" as const);
+        if (state !== "active") return "invalid";
+      }
       if (isSideCaller) {
         const callerState = await input
           .resolveSideThreadState(input.callerThreadId)
           .catch(() => "retired" as const);
-        if (callerState === "retired") return false;
-        if (callerState === "archived" && hasSharedDocsForSide) return false;
-      }
-      for (const tid of sideOriginIds) {
-        if (tid === input.callerThreadId) continue;
-        const state = await input.resolveSideThreadState(tid).catch(() => "retired" as const);
-        if (state !== "active") return false;
+        if (callerState === "retired") return "invalid";
+        if (callerState === "archived") callerArchivedByResolver = true;
       }
     }
     const [
@@ -1845,63 +1857,70 @@ async function ensureIndexedEmbeddings(input: {
       store.readClaims(bindingId).catch(() => null),
       store.readClaimMetaEntries(bindingId).catch(() => null),
     ]);
-    if (pausedNow) return false;
+    if (pausedNow) return "invalid";
     if (
       !liveBinding ||
       liveBinding.id !== input.binding.id ||
       liveBinding.threadId !== input.binding.threadId ||
       (input.binding.launched && !liveBinding.launched)
     ) {
-      return false;
+      return "invalid";
     }
-    if (epoch !== input.expectedExclusionEpoch) return false;
-    if (!sameSideEpochMap(sideEpochs, input.expectedSideEpochs)) return false;
+    if (epoch !== input.expectedExclusionEpoch) return "invalid";
+    if (!sameSideEpochMap(sideEpochs, input.expectedSideEpochs)) return "invalid";
     if (input.expectedExpiredFingerprint !== null) {
-      if (!claimsStore || !claimMetaEntries) return false;
+      if (!claimsStore || !claimMetaEntries) return "invalid";
       const effectiveNowMs = await resolveRetrievalNowMs(input.nowMs, input.getNowMs);
       const liveExpiredFp = buildExpiredClaimFingerprint(
         claimsStore.claims,
         effectiveNowMs,
         claimMetaEntries,
       );
-      if (liveExpiredFp !== input.expectedExpiredFingerprint) return false;
+      if (liveExpiredFp !== input.expectedExpiredFingerprint) return "invalid";
     }
     if (
       corrupted ||
       (config.configRevision ?? 0) !== input.expectedConfigRevision ||
       retrievalConfigFingerprint(config) !== input.expectedConfigFingerprint
     ) {
-      return false;
+      return "invalid";
     }
+    let callerArchived = callerArchivedByResolver;
     if (sideOriginIds.size > 0 || isSideCaller) {
-      if (!pinState || !workspace) return false;
+      if (!pinState || !workspace) return "invalid";
       const deletedSet = new Set(pinState.deletedThreadIds);
       const chatById = new Map(workspace.chats.map((chat) => [chat.threadId, chat] as const));
       if (isSideCaller) {
         const callerEntry = chatById.get(input.callerThreadId);
         if (deletedSet.has(input.callerThreadId) || !callerEntry) {
-          return false;
+          return "invalid";
         }
-        if (
-          callerEntry.archived &&
-          input.docs.some((doc) => isSharedPersonalMemoryDoc(doc, input.callerThreadId))
-        ) {
-          return false;
-        }
+        if (callerEntry.archived) callerArchived = true;
       }
       for (const tid of sideOriginIds) {
-        if (deletedSet.has(tid)) return false;
+        if (deletedSet.has(tid)) return "invalid";
         const entry = chatById.get(tid);
-        if (!entry) return false;
-        if (tid !== input.callerThreadId && entry.archived) return false;
+        if (!entry) return "invalid";
+        if (tid !== input.callerThreadId && entry.archived) return "invalid";
       }
     }
-    return true;
+    if (isSideCaller && callerArchived && hasSharedDocsForSide) {
+      return "archived_caller_shared";
+    }
+    return "ok";
   };
 
-  if (!(await isFenceValid())) {
+  const fenceState: { last: "ok" | "archived_caller_shared" | "invalid" } = { last: "ok" };
+  const isFenceValid = async (): Promise<boolean> => {
+    fenceState.last = await validateFence();
+    return fenceState.last === "ok";
+  };
+
+  const initialFence = await validateFence();
+  if (initialFence !== "ok") {
     return {
       stale: true,
+      ...(initialFence === "archived_caller_shared" ? { archivedCallerOnly: true } : {}),
       dimMismatch: false,
       vectorMap: new Map(),
       stats: { indexedEntries: 0, totalEntries: input.docs.length, lastReindexedAt: input.nowIso },
@@ -1950,9 +1969,11 @@ async function ensureIndexedEmbeddings(input: {
 
   for (let offset = 0; offset < missing.length; offset += EMBEDDING_BATCH_SIZE) {
     // Re-check pause, main+side exclusion epochs, config, AND live side-chat ownership before EVERY outbound HTTP batch!
-    if (!(await isFenceValid())) {
+    const preBatchFence = await validateFence();
+    if (preBatchFence !== "ok") {
       return {
         stale: true,
+        ...(preBatchFence === "archived_caller_shared" ? { archivedCallerOnly: true } : {}),
         dimMismatch: false,
         vectorMap: new Map(),
         stats: {
@@ -1978,9 +1999,15 @@ async function ensureIndexedEmbeddings(input: {
         ? { resolveSideThreadState: input.resolveSideThreadState }
         : {}),
     });
-    if (liveCheck.paused || liveCheck.invalidated || !(await isFenceValid())) {
+    const postBatchFence = await validateFence();
+    if (liveCheck.paused || liveCheck.invalidated || postBatchFence !== "ok") {
       return {
         stale: true,
+        ...(!liveCheck.paused &&
+        !liveCheck.invalidated &&
+        postBatchFence === "archived_caller_shared"
+          ? { archivedCallerOnly: true }
+          : {}),
         dimMismatch: false,
         vectorMap: new Map(),
         stats: {
@@ -2113,6 +2140,7 @@ async function ensureIndexedEmbeddings(input: {
     if (!commitRes.written) {
       return {
         stale: true,
+        ...(fenceState.last === "archived_caller_shared" ? { archivedCallerOnly: true } : {}),
         dimMismatch: false,
         vectorMap: new Map(),
         stats: {
@@ -2126,6 +2154,7 @@ async function ensureIndexedEmbeddings(input: {
   } else if (!(await isFenceValid())) {
     return {
       stale: true,
+      ...(fenceState.last === "archived_caller_shared" ? { archivedCallerOnly: true } : {}),
       dimMismatch: false,
       vectorMap: new Map(),
       stats: {
@@ -2504,6 +2533,7 @@ export async function searchScopedMemory(input: {
     try {
       const {
         stale,
+        archivedCallerOnly,
         dimMismatch: buildDimMismatch,
         vectorMap,
       } = await ensureIndexedEmbeddings({
@@ -2531,6 +2561,59 @@ export async function searchScopedMemory(input: {
       if (stale) {
         if (await readMemoryPaused(input.stateDir, input.binding.id)) {
           return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+        }
+        if (archivedCallerOnly === true) {
+          // Caller side chat transitioned to archived mid-flight: skip outbound embeddings and
+          // return strictly own-chat lexical matches (e.g. own private notes) without shared docs.
+          const ownLive = await filterLiveAuthorizedDocs({
+            stateDir: input.stateDir,
+            binding: input.binding,
+            callerThreadId: input.threadId,
+            callerArchived: true,
+            docs: authorizedDocs,
+            ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
+            ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
+            ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
+            ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+            ...(input.resolveSideThreadState
+              ? { resolveSideThreadState: input.resolveSideThreadState }
+              : {}),
+          });
+          if (ownLive.paused) {
+            return {
+              paused: true,
+              retrievalMode: "lexical",
+              degradedToLexical: false,
+              results: [],
+            };
+          }
+          if (ownLive.invalidated) {
+            return {
+              paused: false,
+              retrievalMode: "lexical",
+              degradedToLexical: false,
+              results: [],
+            };
+          }
+          const ownLexical = scoreLexicalDocuments(
+            safeOutboundQuery || input.query,
+            ownLive.docs,
+            nowMs,
+          );
+          return {
+            paused: false,
+            retrievalMode: "lexical",
+            degradedToLexical: false,
+            results: ownLexical.slice(0, limit).map(({ doc, score }) => ({
+              ref: doc.ref,
+              sourceKind: doc.sourceKind,
+              score: Number(score.toFixed(4)),
+              observedAt: doc.observedAt,
+              speaker: doc.speaker,
+              excerpt: buildExcerpt(doc.text, safeOutboundQuery),
+              retrievalMode: "lexical",
+            })),
+          };
         }
         return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
       }
@@ -2941,10 +3024,29 @@ export async function getScopedMemoryRef(input: {
             input.threadId,
           ));
 
-      // Always await async ownership callbacks FIRST so pausing memory, forgetting, archiving,
-      // or deleting the side chat during authorization is immediately reflected in the final reads!
+      // Always await async ownership callbacks FIRST (sibling origin BEFORE caller) so pausing,
+      // forgetting, late caller archival, or deletion is immediately reflected in the final reads!
       if (input.isBindingLive && !(await input.isBindingLive())) {
         return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+      }
+      if (isSideOrigin && checkOrigin !== input.threadId) {
+        if (input.resolveSideThreadState) {
+          const originState = await input
+            .resolveSideThreadState(checkOrigin)
+            .catch(() => "retired" as const);
+          if (originState !== "active") {
+            return {
+              paused: false,
+              found: false,
+              ref,
+              content: "",
+              truncated: false,
+              totalLines: 0,
+            };
+          }
+        } else if (input.isSideThreadLive && !(await input.isSideThreadLive(checkOrigin))) {
+          return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+        }
       }
       let callerArchivedFromResolver = input.callerArchived === true;
       if (isSideCallerThread) {
@@ -2964,25 +3066,6 @@ export async function getScopedMemoryRef(input: {
           }
           if (callerState === "archived") callerArchivedFromResolver = true;
         } else if (input.isSideThreadLive && !(await input.isSideThreadLive(input.threadId))) {
-          return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
-        }
-      }
-      if (isSideOrigin && checkOrigin !== input.threadId) {
-        if (input.resolveSideThreadState) {
-          const originState = await input
-            .resolveSideThreadState(checkOrigin)
-            .catch(() => "retired" as const);
-          if (originState !== "active") {
-            return {
-              paused: false,
-              found: false,
-              ref,
-              content: "",
-              truncated: false,
-              totalLines: 0,
-            };
-          }
-        } else if (input.isSideThreadLive && !(await input.isSideThreadLive(checkOrigin))) {
           return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
         }
       }
@@ -3156,28 +3239,61 @@ export async function getScopedMemoryRef(input: {
 
   if (ref.startsWith("claim:")) {
     const claimId = ref.slice("claim:".length);
-    const claims = await store.readClaims(input.binding.id);
+    const [claims, claimMetaEntries] = await Promise.all([
+      store.readClaims(input.binding.id),
+      store.readClaimMetaEntries(input.binding.id),
+    ]);
+    const initialExpiredIdx = buildExpiredClaimIndex(claims.claims, nowMs, claimMetaEntries);
+    const isClaimVisibleForGet = (
+      candidate: PavraMemoryClaim,
+      checkNowMs: number,
+      expIdx: ReturnType<typeof buildExpiredClaimIndex>,
+      excl: ExclusionLookup,
+    ): boolean =>
+      isClaimEffective(candidate, checkNowMs) &&
+      !expIdx.expiredClaimIds.has(candidate.claimId.toLowerCase()) &&
+      !isClaimExcluded(candidate, excl);
+    const formatClaimGetPayload = (
+      target: PavraMemoryClaim,
+      allClaims: readonly PavraMemoryClaim[],
+      checkNowMs: number,
+      expIdx: ReturnType<typeof buildExpiredClaimIndex>,
+      excl: ExclusionLookup,
+    ): string => {
+      const predecessorVisible =
+        target.supersedesClaimId !== undefined &&
+        allClaims.some(
+          (other) =>
+            other.claimId === target.supersedesClaimId &&
+            other.status !== "forgotten" &&
+            isClaimNotExpiredForExplain(other, checkNowMs, expIdx) &&
+            !isClaimExcluded(other, excl),
+        );
+      return JSON.stringify({
+        claimId: target.claimId,
+        kind: target.kind,
+        salience: target.salience,
+        confidence: target.confidence,
+        speaker: target.speaker,
+        text: redactMemorySecrets(target.text).text,
+        ...(target.quote ? { quote: redactMemorySecrets(target.quote).text } : {}),
+        ...(target.sourcePath ? { sourcePath: target.sourcePath } : {}),
+        ...(target.sourceLine ? { sourceLine: target.sourceLine } : {}),
+        ...(target.validUntil ? { validUntil: target.validUntil } : {}),
+        ...(predecessorVisible && target.supersedesClaimId
+          ? { supersedesClaimId: target.supersedesClaimId }
+          : {}),
+        observedAt: target.updatedAt,
+        evidenceHandles: target.evidenceHandles,
+      });
+    };
     const claim = claims.claims.find(
-      (c) => c.claimId === claimId && isClaimEffective(c, nowMs) && !isClaimExcluded(c, exclusions),
+      (c) => c.claimId === claimId && isClaimVisibleForGet(c, nowMs, initialExpiredIdx, exclusions),
     );
     if (!claim) {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
-    const text = JSON.stringify({
-      claimId: claim.claimId,
-      kind: claim.kind,
-      salience: claim.salience,
-      confidence: claim.confidence,
-      speaker: claim.speaker,
-      text: redactMemorySecrets(claim.text).text,
-      ...(claim.quote ? { quote: redactMemorySecrets(claim.quote).text } : {}),
-      ...(claim.sourcePath ? { sourcePath: claim.sourcePath } : {}),
-      ...(claim.sourceLine ? { sourceLine: claim.sourceLine } : {}),
-      ...(claim.validUntil ? { validUntil: claim.validUntil } : {}),
-      ...(claim.supersedesClaimId ? { supersedesClaimId: claim.supersedesClaimId } : {}),
-      observedAt: claim.updatedAt,
-      evidenceHandles: claim.evidenceHandles,
-    });
+    const text = formatClaimGetPayload(claim, claims.claims, nowMs, initialExpiredIdx, exclusions);
     return finalizeGet(
       {
         paused: false,
@@ -3187,18 +3303,31 @@ export async function getScopedMemoryRef(input: {
         ...sliceLinesBounded(text, input.startLine, input.endLine),
       },
       async (liveExclusions) => {
-        // Re-check original typed claim (NOT serialized JSON!) on any concurrent Forget!
+        // Re-check original typed claim + fresh claim metadata on any concurrent Forget or expiry!
         if (isClaimExcluded(claim, liveExclusions)) return false;
-        const [freshClaims, checkNowMs] = await Promise.all([
+        const [freshClaims, freshMeta, checkNowMs] = await Promise.all([
           store.readClaims(input.binding.id),
+          store.readClaimMetaEntries(input.binding.id),
           liveNowMs(),
         ]);
+        const freshExpiredIdx = buildExpiredClaimIndex(freshClaims.claims, checkNowMs, freshMeta);
         const liveClaim = freshClaims.claims.find((c) => c.claimId === claimId);
-        return Boolean(
-          liveClaim &&
-          isClaimEffective(liveClaim, checkNowMs) &&
-          !isClaimExcluded(liveClaim, liveExclusions),
-        );
+        if (
+          !liveClaim ||
+          !isClaimVisibleForGet(liveClaim, checkNowMs, freshExpiredIdx, liveExclusions)
+        ) {
+          return false;
+        }
+        return {
+          ok: true,
+          refreshedFullContent: formatClaimGetPayload(
+            liveClaim,
+            freshClaims.claims,
+            checkNowMs,
+            freshExpiredIdx,
+            liveExclusions,
+          ),
+        };
       },
     );
   }
@@ -3642,8 +3771,17 @@ export async function explainScopedClaims(input: {
           if (supersededByClaimIds.length >= 64) break;
         }
       }
+      const directPredecessorVisible =
+        claim.supersedesClaimId !== undefined &&
+        predecessorChain[0]?.claimId === claim.supersedesClaimId;
+      const sanitizedClaim: PavraMemoryClaim = directPredecessorVisible
+        ? claim
+        : (() => {
+            const { supersedesClaimId: _omitted, ...rest } = claim;
+            return rest;
+          })();
       return {
-        claim,
+        claim: sanitizedClaim,
         effectiveStatus: claim.status,
         hasConflict: finalConflicts.some((conflict) => conflict.existingClaimId === claim.claimId),
         predecessorChain,

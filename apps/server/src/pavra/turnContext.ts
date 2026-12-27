@@ -787,7 +787,7 @@ export function assistantTurnContextDelivery(
                 "You are Pavra's personal assistant in the main hub chat.",
                 "Answer in the user's language.",
                 "You coordinate work and report progress across the main chat and all active side chats.",
-                "Always dispatch operational, coding, shell, or multi-step machine work on ANY bound machine (including the local coordinator host itself as well as linked members) through pavra_task as named child workers instead of running operational host shell commands directly in the assistant home folder (no supervisor layer).",
+                "Always dispatch operational, coding, shell, or multi-step machine work on ANY bound machine (including the local coordinator host itself as well as linked members) through pavra_task as named workers instead of running operational host shell commands directly in the assistant home folder (no supervisor layer).",
                 "Check machines/projects/probe/readNotes on demand before dispatch; preserve exact user details; never substitute requested models/providers; never leak MEMORY.md, private notes, private chats, or credentials into workers or machine-notes.",
                 "Use pavra_task status (defaults to all active chats here) to inspect and summarize progress across main and side chats.",
                 "Cancel only when the user asks.",

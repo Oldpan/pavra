@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraLibraryFileEntry } from "@t3tools/contracts/pavraMemory";
+import type { PavraLibraryFileEntry, PavraMemorySnapshot } from "@t3tools/contracts/pavraMemory";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
@@ -68,6 +68,48 @@ function isReservedStandingLibraryPath(path: string): boolean {
   return STANDING_RESERVED_LIBRARY_LOWER.has(first);
 }
 
+function isClaimFilteredLibraryPath(path: string): boolean {
+  const clean = path.trim().replace(/^\/+/u, "").toLowerCase();
+  return (
+    clean === "memory.md" ||
+    clean === "alignment_synthesis.md" ||
+    clean.startsWith("memory/") ||
+    clean.startsWith("dreams/")
+  );
+}
+
+function snapshotClaimStateIds(snap: PavraMemorySnapshot | null): {
+  readonly activeIds: readonly string[];
+  readonly expiredIds: readonly string[];
+} {
+  if (!snap) return { activeIds: [], expiredIds: [] };
+  const activeIds: string[] = [];
+  const expiredIds: string[] = [];
+  for (const claim of snap.claims) {
+    if (claim.status === "active") activeIds.push(claim.claimId);
+    else if (claim.status === "expired") expiredIds.push(claim.claimId);
+  }
+  return { activeIds, expiredIds };
+}
+
+function hasClaimExpiryDelta(
+  prevActiveIds: readonly string[],
+  prevExpiredIds: readonly string[],
+  snap: PavraMemorySnapshot,
+): boolean {
+  const curActive = new Set<string>();
+  const curExpired: string[] = [];
+  for (const claim of snap.claims) {
+    if (claim.status === "active") curActive.add(claim.claimId);
+    else if (claim.status === "expired") curExpired.push(claim.claimId);
+  }
+  if (prevActiveIds.some((id) => !curActive.has(id))) {
+    return true;
+  }
+  const prevExpired = new Set(prevExpiredIds);
+  return curExpired.some((id) => !prevExpired.has(id));
+}
+
 interface OpenedLibraryFile {
   readonly path: string;
   readonly content: string;
@@ -83,6 +125,8 @@ interface OpenedLibraryFile {
   readonly exclusionCount: number | null;
   readonly baselineSnapContent: string | null;
   readonly baselineSnapReadOnly: boolean;
+  readonly baselineActiveClaimIds: readonly string[];
+  readonly baselineExpiredClaimIds: readonly string[];
 }
 
 export interface LibraryRevealTarget {
@@ -184,11 +228,15 @@ function AuthorizedLibraryBrowser({
     } else if (liveMemorySnapshot !== null) {
       const isMemoryFile =
         openedFile.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
+      const isClaimFiltered = isClaimFilteredLibraryPath(openedFile.path);
+      const snapClaimIds = snapshotClaimStateIds(liveMemorySnapshot);
       if (openedFile.bindingId === null) {
         const sameRevDiverged =
           isMemoryFile &&
           liveMemorySnapshot.revision === openedFile.revision &&
           ((liveMemorySnapshot.contentReadOnly === true && !openedFile.readOnly) ||
+            (liveMemorySnapshot.contentReadOnly === true &&
+              liveMemorySnapshot.content !== openedFile.content) ||
             (liveMemorySnapshot.content !== openedFile.content &&
               !(liveMemorySnapshot.contentTruncated === true && openedFile.readOnly)));
         const memoryDiverged =
@@ -196,8 +244,14 @@ function AuthorizedLibraryBrowser({
           (sameRevDiverged ||
             (liveMemorySnapshot.revision !== openedFile.revision &&
               liveMemorySnapshot.exclusionCount > 0));
+        const claimFilteredNeedsRevalidation =
+          isClaimFiltered &&
+          !isMemoryFile &&
+          (liveMemorySnapshot.exclusionCount > 0 ||
+            liveMemorySnapshot.contentReadOnly === true ||
+            snapClaimIds.expiredIds.length > 0);
         const otherNeedsRevalidation = !isMemoryFile && liveMemorySnapshot.exclusionCount > 0;
-        if (memoryDiverged || otherNeedsRevalidation) {
+        if (memoryDiverged || claimFilteredNeedsRevalidation || otherNeedsRevalidation) {
           if (!openedFile.editing || openedFile.draft === openedFile.content) {
             setOpenedFile(null);
           } else {
@@ -207,6 +261,8 @@ function AuthorizedLibraryBrowser({
               exclusionCount: liveMemorySnapshot.exclusionCount,
               baselineSnapContent: liveMemorySnapshot.content,
               baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
+              baselineActiveClaimIds: snapClaimIds.activeIds,
+              baselineExpiredClaimIds: snapClaimIds.expiredIds,
               conflict: true,
             });
           }
@@ -217,6 +273,8 @@ function AuthorizedLibraryBrowser({
             exclusionCount: liveMemorySnapshot.exclusionCount,
             baselineSnapContent: liveMemorySnapshot.content,
             baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
+            baselineActiveClaimIds: snapClaimIds.activeIds,
+            baselineExpiredClaimIds: snapClaimIds.expiredIds,
           });
         }
       } else if (liveMemorySnapshot.bindingId !== openedFile.bindingId) {
@@ -233,36 +291,51 @@ function AuthorizedLibraryBrowser({
             exclusionCount: liveMemorySnapshot.exclusionCount,
             baselineSnapContent: liveMemorySnapshot.content,
             baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
+            baselineActiveClaimIds: snapClaimIds.activeIds,
+            baselineExpiredClaimIds: snapClaimIds.expiredIds,
             conflict: true,
           });
         }
       } else if (
-        isMemoryFile &&
-        liveMemorySnapshot.revision === openedFile.revision &&
-        (liveMemorySnapshot.content !== openedFile.baselineSnapContent ||
-          (liveMemorySnapshot.contentReadOnly === true) !== openedFile.baselineSnapReadOnly)
+        isClaimFiltered &&
+        (hasClaimExpiryDelta(
+          openedFile.baselineActiveClaimIds,
+          openedFile.baselineExpiredClaimIds,
+          liveMemorySnapshot,
+        ) ||
+          (liveMemorySnapshot.contentReadOnly === true &&
+            (!openedFile.baselineSnapReadOnly ||
+              liveMemorySnapshot.content !== openedFile.baselineSnapContent)))
       ) {
         if (
-          liveMemorySnapshot.contentReadOnly === true &&
-          (!openedFile.baselineSnapReadOnly ||
-            liveMemorySnapshot.content !== openedFile.baselineSnapContent)
+          isMemoryFile &&
+          liveMemorySnapshot.revision === openedFile.revision &&
+          liveMemorySnapshot.content === openedFile.content &&
+          openedFile.readOnly &&
+          !hasClaimExpiryDelta(
+            openedFile.baselineActiveClaimIds,
+            openedFile.baselineExpiredClaimIds,
+            liveMemorySnapshot,
+          )
         ) {
-          if (liveMemorySnapshot.content === openedFile.content && openedFile.readOnly) {
-            setOpenedFile({
-              ...openedFile,
-              baselineSnapContent: liveMemorySnapshot.content,
-              baselineSnapReadOnly: true,
-            });
-          } else if (!openedFile.editing || openedFile.draft === openedFile.content) {
-            setOpenedFile(null);
-          } else {
-            setOpenedFile({
-              ...openedFile,
-              baselineSnapContent: liveMemorySnapshot.content,
-              baselineSnapReadOnly: true,
-              conflict: true,
-            });
-          }
+          setOpenedFile({
+            ...openedFile,
+            baselineSnapContent: liveMemorySnapshot.content,
+            baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
+            baselineActiveClaimIds: snapClaimIds.activeIds,
+            baselineExpiredClaimIds: snapClaimIds.expiredIds,
+          });
+        } else if (!openedFile.editing || openedFile.draft === openedFile.content) {
+          setOpenedFile(null);
+        } else {
+          setOpenedFile({
+            ...openedFile,
+            baselineSnapContent: liveMemorySnapshot.content,
+            baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
+            baselineActiveClaimIds: snapClaimIds.activeIds,
+            baselineExpiredClaimIds: snapClaimIds.expiredIds,
+            conflict: true,
+          });
         }
       }
     }
@@ -409,11 +482,28 @@ function AuthorizedLibraryBrowser({
         if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
           const isMemoryFile =
             outcome.value.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
+          const isClaimFiltered = isClaimFilteredLibraryPath(outcome.value.path);
+          const openClaimIds = snapshotClaimStateIds(openSnap);
+          const snapChangedInFlight =
+            currentSnap !== null &&
+            (openSnap === null ||
+              openSnap.revision !== currentSnap.revision ||
+              openSnapContent !== currentSnap.content ||
+              openSnapReadOnly !== (currentSnap.contentReadOnly === true) ||
+              hasClaimExpiryDelta(openClaimIds.activeIds, openClaimIds.expiredIds, currentSnap));
           if (
             !isMemoryFile &&
-            openExclusionCount === null &&
             currentSnap !== null &&
-            currentSnap.exclusionCount > 0
+            ((openExclusionCount === null && currentSnap.exclusionCount > 0) ||
+              (isClaimFiltered &&
+                snapChangedInFlight &&
+                (currentSnap.contentReadOnly === true ||
+                  hasClaimExpiryDelta(
+                    openClaimIds.activeIds,
+                    openClaimIds.expiredIds,
+                    currentSnap,
+                  ) ||
+                  (openSnap === null && currentSnap.claims.some((c) => c.status === "expired")))))
           ) {
             if (!revalidated) {
               runReveal(true);
@@ -426,27 +516,22 @@ function AuthorizedLibraryBrowser({
             isReservedStandingLibraryPath(outcome.value.path) ||
             outcome.value.truncated;
           if (isMemoryFile && currentSnap !== null) {
-            const snapChangedInFlight =
-              openSnap === null ||
-              openSnap.revision !== currentSnap.revision ||
-              openSnapContent !== currentSnap.content ||
-              openSnapReadOnly !== (currentSnap.contentReadOnly === true);
+            const divergentInFlight =
+              snapChangedInFlight &&
+              (currentSnap.contentReadOnly === true || currentSnap.exclusionCount > 0) &&
+              currentSnap.content !== outcome.value.content;
             const isStaleMemoryRead =
               currentSnap.revision === outcome.value.revision
-                ? (currentSnap.contentReadOnly === true && !effectiveReadOnly) ||
-                  (snapChangedInFlight &&
-                    currentSnap.contentReadOnly === true &&
-                    currentSnap.content !== outcome.value.content &&
-                    !(currentSnap.contentTruncated === true && effectiveReadOnly)) ||
-                  (openExclusionCount === null &&
-                    currentSnap.exclusionCount > 0 &&
-                    currentSnap.content !== outcome.value.content &&
-                    !(currentSnap.contentTruncated === true && effectiveReadOnly))
+                ? (currentSnap.contentReadOnly === true && !effectiveReadOnly) || divergentInFlight
                 : openExclusionCount === null && currentSnap.exclusionCount > 0;
             if (isStaleMemoryRead) {
+              if (!revalidated && (divergentInFlight || openExclusionCount === null)) {
+                runReveal(true);
+              }
               return;
             }
           }
+          const curClaimIds = snapshotClaimStateIds(currentSnap);
           setOpenedFile({
             path: outcome.value.path,
             content: outcome.value.content,
@@ -462,6 +547,8 @@ function AuthorizedLibraryBrowser({
             exclusionCount: currentSnap?.exclusionCount ?? null,
             baselineSnapContent: currentSnap?.content ?? null,
             baselineSnapReadOnly: currentSnap?.contentReadOnly === true,
+            baselineActiveClaimIds: curClaimIds.activeIds,
+            baselineExpiredClaimIds: curClaimIds.expiredIds,
           });
         } else if (target.kind === undefined) {
           setDir(clean);
@@ -521,11 +608,24 @@ function AuthorizedLibraryBrowser({
     if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
       const isMemoryFile =
         outcome.value.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
+      const isClaimFiltered = isClaimFilteredLibraryPath(outcome.value.path);
+      const openClaimIds = snapshotClaimStateIds(openSnap);
+      const snapChangedInFlight =
+        currentSnap !== null &&
+        (openSnap === null ||
+          openSnap.revision !== currentSnap.revision ||
+          openSnapContent !== currentSnap.content ||
+          openSnapReadOnly !== (currentSnap.contentReadOnly === true) ||
+          hasClaimExpiryDelta(openClaimIds.activeIds, openClaimIds.expiredIds, currentSnap));
       if (
         !isMemoryFile &&
-        openExclusionCount === null &&
         currentSnap !== null &&
-        currentSnap.exclusionCount > 0
+        ((openExclusionCount === null && currentSnap.exclusionCount > 0) ||
+          (isClaimFiltered &&
+            snapChangedInFlight &&
+            (currentSnap.contentReadOnly === true ||
+              hasClaimExpiryDelta(openClaimIds.activeIds, openClaimIds.expiredIds, currentSnap) ||
+              (openSnap === null && currentSnap.claims.some((c) => c.status === "expired")))))
       ) {
         if (!revalidated) {
           await openEntry(entry, true);
@@ -539,29 +639,26 @@ function AuthorizedLibraryBrowser({
         isReservedStandingLibraryPath(outcome.value.path) ||
         outcome.value.truncated;
       if (isMemoryFile && currentSnap !== null) {
-        const snapChangedInFlight =
-          openSnap === null ||
-          openSnap.revision !== currentSnap.revision ||
-          openSnapContent !== currentSnap.content ||
-          openSnapReadOnly !== (currentSnap.contentReadOnly === true);
+        const divergentInFlight =
+          snapChangedInFlight &&
+          (currentSnap.contentReadOnly === true || currentSnap.exclusionCount > 0) &&
+          currentSnap.content !== outcome.value.content;
         const isStaleMemoryRead =
           currentSnap.revision === outcome.value.revision
-            ? (currentSnap.contentReadOnly === true && !effectiveReadOnly) ||
-              (snapChangedInFlight &&
-                currentSnap.contentReadOnly === true &&
-                currentSnap.content !== outcome.value.content &&
-                !(currentSnap.contentTruncated === true && effectiveReadOnly)) ||
-              (openExclusionCount === null &&
-                currentSnap.exclusionCount > 0 &&
-                currentSnap.content !== outcome.value.content &&
-                !(currentSnap.contentTruncated === true && effectiveReadOnly))
+            ? (currentSnap.contentReadOnly === true && !effectiveReadOnly) || divergentInFlight
             : openExclusionCount === null && currentSnap.exclusionCount > 0;
         if (isStaleMemoryRead) {
+          if (!revalidated && (divergentInFlight || openExclusionCount === null)) {
+            await openEntry(entry, true);
+            setBusy(false);
+            return;
+          }
           if (!revalidated) setBusy(false);
           return;
         }
       }
       if (!revalidated) setBusy(false);
+      const curClaimIds = snapshotClaimStateIds(currentSnap);
       setOpenedFile({
         path: outcome.value.path,
         content: outcome.value.content,
@@ -577,6 +674,8 @@ function AuthorizedLibraryBrowser({
         exclusionCount: currentSnap?.exclusionCount ?? null,
         baselineSnapContent: currentSnap?.content ?? null,
         baselineSnapReadOnly: currentSnap?.contentReadOnly === true,
+        baselineActiveClaimIds: curClaimIds.activeIds,
+        baselineExpiredClaimIds: curClaimIds.expiredIds,
       });
     } else {
       if (!revalidated) setBusy(false);
@@ -588,6 +687,8 @@ function AuthorizedLibraryBrowser({
     if (!openedFile || busy || openedFile.readOnly || !previewLiveRef.current) return;
     const privGen = privacyGenRef.current;
     const saveBindingId = openedFile.bindingId ?? liveMemorySnapshotRef.current?.bindingId ?? null;
+    const saveExclusionCount =
+      openedFile.exclusionCount ?? liveMemorySnapshotRef.current?.exclusionCount ?? null;
     setBusy(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
@@ -607,7 +708,13 @@ function AuthorizedLibraryBrowser({
       setOpenedFile(null);
       return;
     }
-    if (privacyGenRef.current !== privGen) {
+    const hydratedWithExclusions =
+      saveExclusionCount === null && liveSnap !== null && liveSnap.exclusionCount > 0;
+    const exclusionsChanged =
+      saveExclusionCount !== null &&
+      liveSnap !== null &&
+      liveSnap.exclusionCount !== saveExclusionCount;
+    if (privacyGenRef.current !== privGen || hydratedWithExclusions || exclusionsChanged) {
       return;
     }
     if (outcome._tag === "Success" && outcome.value.kind === "libraryFileSaved") {
@@ -663,11 +770,24 @@ function AuthorizedLibraryBrowser({
     if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
       const isMemoryFile =
         outcome.value.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
+      const isClaimFiltered = isClaimFilteredLibraryPath(outcome.value.path);
+      const openClaimIds = snapshotClaimStateIds(openSnap);
+      const snapChangedInFlight =
+        currentSnap !== null &&
+        (openSnap === null ||
+          openSnap.revision !== currentSnap.revision ||
+          openSnapContent !== currentSnap.content ||
+          openSnapReadOnly !== (currentSnap.contentReadOnly === true) ||
+          hasClaimExpiryDelta(openClaimIds.activeIds, openClaimIds.expiredIds, currentSnap));
       if (
         !isMemoryFile &&
-        openExclusionCount === null &&
         currentSnap !== null &&
-        currentSnap.exclusionCount > 0
+        ((openExclusionCount === null && currentSnap.exclusionCount > 0) ||
+          (isClaimFiltered &&
+            snapChangedInFlight &&
+            (currentSnap.contentReadOnly === true ||
+              hasClaimExpiryDelta(openClaimIds.activeIds, openClaimIds.expiredIds, currentSnap) ||
+              (openSnap === null && currentSnap.claims.some((c) => c.status === "expired")))))
       ) {
         if (!revalidated) {
           await handleReloadOpenedFile(true);
@@ -681,29 +801,26 @@ function AuthorizedLibraryBrowser({
         isReservedStandingLibraryPath(outcome.value.path) ||
         outcome.value.truncated;
       if (isMemoryFile && currentSnap !== null) {
-        const snapChangedInFlight =
-          openSnap === null ||
-          openSnap.revision !== currentSnap.revision ||
-          openSnapContent !== currentSnap.content ||
-          openSnapReadOnly !== (currentSnap.contentReadOnly === true);
+        const divergentInFlight =
+          snapChangedInFlight &&
+          (currentSnap.contentReadOnly === true || currentSnap.exclusionCount > 0) &&
+          currentSnap.content !== outcome.value.content;
         const isStaleMemoryRead =
           currentSnap.revision === outcome.value.revision
-            ? (currentSnap.contentReadOnly === true && !nextReadOnly) ||
-              (snapChangedInFlight &&
-                currentSnap.contentReadOnly === true &&
-                currentSnap.content !== outcome.value.content &&
-                !(currentSnap.contentTruncated === true && nextReadOnly)) ||
-              (openExclusionCount === null &&
-                currentSnap.exclusionCount > 0 &&
-                currentSnap.content !== outcome.value.content &&
-                !(currentSnap.contentTruncated === true && nextReadOnly))
+            ? (currentSnap.contentReadOnly === true && !nextReadOnly) || divergentInFlight
             : openExclusionCount === null && currentSnap.exclusionCount > 0;
         if (isStaleMemoryRead) {
+          if (!revalidated && (divergentInFlight || openExclusionCount === null)) {
+            await handleReloadOpenedFile(true);
+            setBusy(false);
+            return;
+          }
           if (!revalidated) setBusy(false);
           return;
         }
       }
       if (!revalidated) setBusy(false);
+      const curClaimIds = snapshotClaimStateIds(currentSnap);
       setOpenedFile({
         ...openedFile,
         content: outcome.value.content,
@@ -719,6 +836,8 @@ function AuthorizedLibraryBrowser({
         exclusionCount: currentSnap?.exclusionCount ?? openedFile.exclusionCount,
         baselineSnapContent: currentSnap?.content ?? null,
         baselineSnapReadOnly: currentSnap?.contentReadOnly === true,
+        baselineActiveClaimIds: curClaimIds.activeIds,
+        baselineExpiredClaimIds: curClaimIds.expiredIds,
       });
     } else {
       if (!revalidated) setBusy(false);

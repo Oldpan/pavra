@@ -4831,4 +4831,443 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       await expect.element(page.getByText("- Forgotten note original")).not.toBeInTheDocument();
     }
   });
+
+  it("closes Round 24 UI review findings (exclusion-priority Reload latest, 202-line Library expiry revalidation, pre-hydration Save draft preservation, daily memory expiry close, and pre-hydration 2nd-expiry Identity revalidation)", async () => {
+    const revA = "1".repeat(64);
+    const revB = "2".repeat(64);
+    const revC = "3".repeat(64);
+    const baseSnap: PavraMemorySnapshot = {
+      bindingId: "11111111-1111-4111-8111-111111111111",
+      threadId: MAIN_THREAD,
+      scope: "main",
+      paused: false,
+      revision: revA,
+      content: "- Rev A",
+      activeVersionId: "v-a",
+      versions: [
+        {
+          versionId: "v-a",
+          revision: revA,
+          createdAt: ISO,
+          actor: "user",
+          summary: "Rev A",
+          lineCount: 1,
+          charCount: 7,
+        },
+      ],
+      claims: [],
+      conflicts: [],
+      dreaming: { running: false, lastRunAt: null, lastRunSummary: null },
+      retrieval: {
+        embedding: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+        rerank: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+        activeMode: "lexical",
+        degradedToLexical: false,
+      },
+      exclusionCount: 0,
+    };
+
+    // 1. UI #2: Delayed older subscription B (excl=0) MUST NOT override Save conflict C (excl=1)
+    {
+      const snapC: PavraMemorySnapshot = {
+        ...baseSnap,
+        revision: revC,
+        content: "- Clean C excl1",
+        exclusionCount: 1,
+      };
+      const snapB: PavraMemorySnapshot = {
+        ...baseSnap,
+        revision: revB,
+        content: "- Forgotten B excl0",
+        exclusionCount: 0,
+      };
+      const { registry, pushMemory } = createHarness({
+        initialMemory: baseSnap,
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "saveMemory") {
+            return { kind: "save", conflict: true, snapshot: snapC };
+          }
+          return { kind: "state", snapshot: snapC };
+        },
+      });
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantMemoryPanel
+              session={makeSession()}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              initialExpanded
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: /Advanced/i }).click();
+      await page.getByRole("button", { name: "Edit memory notes" }).click();
+      await page.getByRole("textbox").fill("- Draft on A");
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect.element(page.getByRole("button", { name: "Reload latest" })).toBeVisible();
+      // Delayed older subscription B (excl=0) arrives AFTER conflict C (excl=1)!
+      pushMemory(snapB);
+      await page.getByRole("button", { name: "Reload latest" }).click();
+      await expect.element(page.getByRole("textbox")).toHaveValue("- Clean C excl1");
+    }
+
+    // 2. UI #4 + #6 (P3): Pre-hydration SOUL Save draft survives first hydration with exclusions,
+    //    and pre-hydration 2nd-expiry Identity MEMORY read revalidates cleanly!
+    {
+      let resolveSaveSoul!: (val: PavraMemoryCommandResult) => void;
+      let resolveFirstMem!: (val: PavraMemoryCommandResult) => void;
+      let memReads = 0;
+      const { registry, pushMemory } = createHarness({
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "listIdentityFiles") {
+            return {
+              kind: "identityFiles",
+              files: [
+                { fileName: "SOUL.md", exists: true, lineCount: 1, charCount: 12, updatedAt: ISO },
+                {
+                  fileName: "MEMORY.md",
+                  exists: true,
+                  lineCount: 2,
+                  charCount: 24,
+                  updatedAt: ISO,
+                },
+              ],
+            };
+          }
+          if (input.action === "readIdentityFile" && input.fileName === "SOUL.md") {
+            return {
+              kind: "identityFile",
+              file: {
+                fileName: "SOUL.md",
+                exists: true,
+                content: "- Pre-hyd SOUL",
+                revision: revA,
+                lineCount: 1,
+                charCount: 14,
+                updatedAt: ISO,
+              },
+            };
+          }
+          if (input.action === "saveIdentityFile") {
+            return new Promise<PavraMemoryCommandResult>((resolve) => {
+              resolveSaveSoul = resolve;
+            });
+          }
+          if (input.action === "readIdentityFile" && input.fileName === "MEMORY.md") {
+            memReads += 1;
+            if (memReads === 1) {
+              return new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolveFirstMem = resolve;
+              });
+            }
+            return {
+              kind: "identityFile",
+              file: {
+                fileName: "MEMORY.md",
+                exists: true,
+                content: "- Surviving 1",
+                revision: revA,
+                lineCount: 1,
+                charCount: 13,
+                updatedAt: ISO,
+                readOnly: true,
+              },
+            };
+          }
+          return { kind: "state", snapshot: baseSnap };
+        },
+      });
+      function ExclProbe24() {
+        const progress = useAtomValue(projectEnvironment.pavraMemoryAtom(makeSession().threadRef));
+        const excl =
+          progress._tag === "Success" && progress.value ? progress.value.exclusionCount : -1;
+        return <output data-testid="r24-excl">{excl}</output>;
+      }
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <ExclProbe24 />
+            <AssistantIdentityView
+              session={makeSession({ museSupported: true, memorySupported: true })}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              displayName="Pavra"
+              sideChatTitle={null}
+              identityLabel="Identity"
+              onEditIdentity={() => {}}
+              onCloseDialog={() => {}}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      // Open SOUL pre-hydration, edit, start Save, hydrate with excl=1, resolve earlier Save success!
+      await page.getByRole("button", { name: /SOUL/ }).click();
+      await page.getByRole("textbox", { name: "SOUL.md" }).fill("- Preserved pre-hydration draft");
+      await page.getByRole("button", { name: "Save" }).click();
+      pushMemory({
+        ...baseSnap,
+        content: "- Surviving 1\n- Expiring 2",
+        contentReadOnly: true,
+        exclusionCount: 1,
+      });
+      await expect.element(page.getByTestId("r24-excl")).toHaveTextContent("1");
+      resolveSaveSoul({
+        kind: "identityFileSaved",
+        conflict: false,
+        file: {
+          fileName: "SOUL.md",
+          exists: true,
+          content: "- Preserved pre-hydration draft",
+          revision: revB,
+          lineCount: 1,
+          charCount: 31,
+          updatedAt: ISO,
+        },
+      });
+      await expect
+        .element(page.getByRole("textbox", { name: "SOUL.md" }))
+        .toHaveValue("- Preserved pre-hydration draft");
+      await page.getByRole("button", { name: "Cancel" }).click();
+
+      // Re-render fresh pre-hydration Identity for P3: 2nd-expiry MEMORY read during hydration
+      await _screen.unmount();
+      const { registry: regP3, pushMemory: pushP3 } = createHarness({
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "listIdentityFiles") {
+            return {
+              kind: "identityFiles",
+              files: [
+                {
+                  fileName: "MEMORY.md",
+                  exists: true,
+                  lineCount: 2,
+                  charCount: 24,
+                  updatedAt: ISO,
+                },
+              ],
+            };
+          }
+          if (input.action === "readIdentityFile") {
+            memReads += 1;
+            if (memReads === 1) {
+              return new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolveFirstMem = resolve;
+              });
+            }
+            return {
+              kind: "identityFile",
+              file: {
+                fileName: "MEMORY.md",
+                exists: true,
+                content: "- Surviving 1",
+                revision: revA,
+                lineCount: 1,
+                charCount: 13,
+                updatedAt: ISO,
+                readOnly: true,
+              },
+            };
+          }
+          return { kind: "state", snapshot: baseSnap };
+        },
+      });
+      await using _p3Screen = await render(
+        <RegistryContext value={regP3}>
+          <ToastProvider>
+            <ExclProbe24 />
+            <AssistantIdentityView
+              session={makeSession({ museSupported: true, memorySupported: true })}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              displayName="Pavra"
+              sideChatTitle={null}
+              identityLabel="Identity"
+              onEditIdentity={() => {}}
+              onCloseDialog={() => {}}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: /MEMORY/ }).click();
+      pushP3({
+        ...baseSnap,
+        content: "- Surviving 1\n- Expiring 2",
+        contentReadOnly: true,
+        exclusionCount: 0,
+      });
+      await expect.element(page.getByTestId("r24-excl")).toHaveTextContent("0");
+      resolveFirstMem({
+        kind: "identityFile",
+        file: {
+          fileName: "MEMORY.md",
+          exists: true,
+          content: "- Surviving 1",
+          revision: revA,
+          lineCount: 1,
+          charCount: 13,
+          updatedAt: ISO,
+          readOnly: true,
+        },
+      });
+      await expect
+        .element(page.getByRole("textbox", { name: "MEMORY.md" }))
+        .toHaveValue("- Surviving 1");
+    }
+
+    // 3. UI #3 + #5: 202-line Library MEMORY expiry revalidates instead of showing expired line,
+    //    and daily memory/2026-12-25.md preview closes when its temporary claim expires!
+    {
+      let resolve202Read!: (val: PavraMemoryCommandResult) => void;
+      let mem202Calls = 0;
+      const lines202 = Array.from({ length: 202 }, (_, i) => `- L${i + 1}`).join("\n");
+      const lines201Filtered = Array.from({ length: 201 }, (_, i) => `- L${i + 2}`).join("\n");
+      const lines200Before = Array.from({ length: 200 }, (_, i) => `- L${i + 1}`).join("\n");
+      const lines200After = Array.from({ length: 200 }, (_, i) => `- L${i + 2}`).join("\n");
+      const tempClaim = {
+        claimId: "99999999-9999-4999-8999-999999999999",
+        kind: "fact" as const,
+        salience: "medium" as const,
+        confidence: 0.9 as const,
+        speaker: "user" as const,
+        text: "Temporary hotel stay",
+        evidenceHandles: [{ sourceKind: "memory" as const, observedAt: ISO }],
+        status: "active" as const,
+        validUntil: ISO,
+        createdAt: ISO,
+        updatedAt: ISO,
+      };
+      const { registry, pushMemory } = createHarness({
+        initialMemory: {
+          ...baseSnap,
+          revision: revA,
+          content: lines200Before,
+          contentTruncated: true,
+          contentReadOnly: true,
+          claims: [tempClaim],
+          exclusionCount: 0,
+        },
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "listLibraryFiles") {
+            return {
+              kind: "libraryFiles",
+              dir: "",
+              total: 2,
+              truncated: false,
+              entries: [
+                {
+                  name: "MEMORY.md",
+                  path: "MEMORY.md",
+                  kind: "file",
+                  sizeBytes: lines202.length,
+                  updatedAt: ISO,
+                  readOnly: true,
+                },
+                {
+                  name: "2026-12-25.md",
+                  path: "memory/2026-12-25.md",
+                  kind: "file",
+                  sizeBytes: 42,
+                  updatedAt: ISO,
+                  readOnly: true,
+                },
+              ],
+            };
+          }
+          if (input.action === "readLibraryFile" && input.path === "MEMORY.md") {
+            mem202Calls += 1;
+            if (mem202Calls === 1) {
+              return new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolve202Read = resolve;
+              });
+            }
+            return {
+              kind: "libraryFileContent",
+              path: "MEMORY.md",
+              content: lines201Filtered,
+              revision: revA,
+              sizeBytes: lines201Filtered.length,
+              updatedAt: ISO,
+              truncated: false,
+              readOnly: true,
+            };
+          }
+          if (input.action === "readLibraryFile" && input.path === "memory/2026-12-25.md") {
+            return {
+              kind: "libraryFileContent",
+              path: "memory/2026-12-25.md",
+              content: "- [10:00:00] (fact) Temporary hotel stay",
+              revision: revB,
+              sizeBytes: 40,
+              updatedAt: ISO,
+              truncated: false,
+              readOnly: true,
+            };
+          }
+          return { kind: "state", snapshot: baseSnap };
+        },
+      });
+      function SnapContentProbe24() {
+        const progress = useAtomValue(projectEnvironment.pavraMemoryAtom(makeSession().threadRef));
+        const head =
+          progress._tag === "Success" && progress.value
+            ? (progress.value.content.split("\n")[0] ?? "empty")
+            : "none";
+        return <output data-testid="r24-head">{head}</output>;
+      }
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <SnapContentProbe24 />
+            <AssistantLibraryBrowser
+              session={makeSession({ museSupported: true, memorySupported: true })}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      // UI #3: Start 202-line MEMORY read, deliver expired 200-line snapshot, resolve stale 202 read
+      await page.getByRole("button", { name: /^MEMORY\.md/ }).click();
+      pushMemory({
+        ...baseSnap,
+        revision: revA,
+        content: lines200After,
+        contentTruncated: true,
+        contentReadOnly: true,
+        claims: [tempClaim],
+        exclusionCount: 0,
+      });
+      await expect.element(page.getByTestId("r24-head")).toHaveTextContent("- L2");
+      resolve202Read({
+        kind: "libraryFileContent",
+        path: "MEMORY.md",
+        content: lines202,
+        revision: revA,
+        sizeBytes: lines202.length,
+        updatedAt: ISO,
+        truncated: false,
+        readOnly: true,
+      });
+      // Revalidated cleanly -> shows fresh 201-line filtered content (L202 present, L1 absent)!
+      await expect.element(page.getByText(/- L202/)).toBeVisible();
+      expect(document.body.textContent ?? "").not.toMatch(/(?:^|\n)- L1(?:\n|$)/);
+      await page.getByRole("button", { name: "Close" }).last().click();
+
+      // UI #5: Open daily memory/2026-12-25.md, expire tempClaim -> preview closes immediately!
+      await page.getByRole("button", { name: /^2026-12-25\.md/ }).click();
+      await expect.element(page.getByText(/Temporary hotel stay/)).toBeVisible();
+      pushMemory({
+        ...baseSnap,
+        revision: revA,
+        content: lines200After,
+        contentTruncated: true,
+        contentReadOnly: true,
+        claims: [{ ...tempClaim, status: "expired" }],
+        exclusionCount: 0,
+      });
+      await expect.element(page.getByText(/Temporary hotel stay/)).not.toBeInTheDocument();
+    }
+  });
 });

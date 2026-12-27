@@ -10950,6 +10950,234 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
               }),
             );
             expect(sideSweep21.removedHomeNotes).toBe(1);
+
+            // (10) Round 23 Backend + Round 24 UI server regressions:
+            //   - Editorial: parenthesized commas/colons, lenticular brackets 【DES】, post-stent
+            //     `已植入` / `(DES)植入`, English `coronary DES implants`, and actual v2.16.0 legacy
+            //     tokenizations blocked while consumer stands stay eligible.
+            for (const sensitive of [
+              "王芳植入了（DES，2.5mm）支架",
+              "王芳植入了（直径：2.5mm）支架",
+              "王芳的支架已植入",
+              "王芳支架（DES）植入",
+              "王芳植入了心脏（DES，2.5mm）支架",
+              "王芳上周植入了两枚冠脉（DES，直径2.5mm）支架",
+              "王芳植入了心脏【DES】支架",
+              "Wang Fang received two coronary DES implants",
+            ]) {
+              expect(sanitizeSavedExcerptForEditorial(sensitive)).toBeNull();
+            }
+            for (const legacyTerms of [
+              ["2.5mm", "王芳", "支架"],
+              ["王芳", "枚支", "支架"],
+              ["手机", "机支", "支架", "王芳", "芳做", "做了", "了支"],
+            ]) {
+              expect(
+                buildFeedGuidanceBlock({
+                  briefing: {
+                    focus: "",
+                    read: [],
+                    feedback: [],
+                    updatedAt: r20Now,
+                    signals: [
+                      {
+                        itemId: `sig-r23-${legacyTerms[0]}`,
+                        kind: "irrelevant",
+                        sourceKind: "message",
+                        reason: "conversation",
+                        terms: legacyTerms,
+                        updatedAt: r20Now,
+                      },
+                    ],
+                  },
+                }),
+              ).toBeNull();
+            }
+            expect(sanitizeSavedExcerptForEditorial("安放手机支架")).toBe("安放手机支架");
+            expect(sanitizeSavedExcerptForEditorial("安装了厨房置物支架")).toBe(
+              "安装了厨房置物支架",
+            );
+
+            //   - P1-1: Full 16,384 handle store rejects confirming Forget for an external MEMORY line
+            //     instead of silently discarding the new exclusion hash!
+            const p23CapDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r23-cap-" });
+            const p23CapMgr = assistantHome(p23CapDir, "personal");
+            const p23CapBind = yield* Effect.promise(() => p23CapMgr.initialize());
+            const p23CapStore = memoryVersionStore(p23CapDir);
+            const p23CapHome = p23CapMgr.directory(p23CapBind);
+            const p23CapMemDir = memoryStatePaths(p23CapDir, p23CapBind.id).dir;
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(NodePath.join(p23CapHome, "MEMORY.md"), "- Keep daisy\n", {
+                mode: 0o600,
+              }),
+            );
+            yield* Effect.promise(() => p23CapStore.reconcileWithDisk(p23CapBind, r20Now));
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(p23CapMemDir, "exclusions.json"),
+                JSON.stringify({
+                  version: 1,
+                  bindingId: p23CapBind.id,
+                  exclusions: Array.from({ length: 16_384 }, (_, idx) => ({
+                    id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+                    scopeKey: `binding:${p23CapBind.id}`,
+                    sourceHandleHash: fingerprintSourceHandle(`message:r23:${idx}`),
+                    createdAt: r20Now,
+                  })),
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            // Externally append a line with NO retained snapshot, then preview + confirm Forget!
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(p23CapHome, "MEMORY.md"),
+                "- Keep daisy\n- Private violets only\n",
+                { mode: 0o600 },
+              ),
+            );
+            const violetPlan = yield* Effect.promise(() =>
+              buildForgetPlan({
+                stateDir: p23CapDir,
+                binding: p23CapBind,
+                threadId: p23CapBind.threadId,
+                query: "violets",
+                nowIso: r20Now,
+              }),
+            );
+            expect(violetPlan.plan.targets.length).toBeGreaterThanOrEqual(1);
+            const violetErr = yield* Effect.promise(() =>
+              executeForgetSweep({
+                stateDir: p23CapDir,
+                binding: p23CapBind,
+                storedPlan: violetPlan,
+                targetIds: violetPlan.plan.targets.map((t) => t.targetId),
+                nowIso: r20Now,
+              }).then(
+                () => null,
+                (err) => err as Error,
+              ),
+            );
+            expect(violetErr).not.toBeNull();
+            expect(violetErr?.message).toMatch(/limit reached/iu);
+
+            //   - P1-2 + P1-3 + P3-1: Word-span summary redaction after v2.16.0 Forget deleted claim
+            //     plaintext, orphan version pruning + readVersion unretained rejection, and inline
+            //     conflict pruning of obsolete same-ID external payload!
+            const p23SumDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r23-sum-" });
+            const p23SumMgr = assistantHome(p23SumDir, "personal");
+            const p23SumBind = yield* Effect.promise(() => p23SumMgr.initialize());
+            const p23SumStore = memoryVersionStore(p23SumDir);
+            const p23SumHome = p23SumMgr.directory(p23SumBind);
+            const p23SumMemDir = memoryStatePaths(p23SumDir, p23SumBind.id).dir;
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(NodePath.join(p23SumHome, "MEMORY.md"), "- Keep base\n", {
+                mode: 0o600,
+              }),
+            );
+            const p23M0 = yield* Effect.promise(() =>
+              p23SumStore.reconcileWithDisk(p23SumBind, r20Now),
+            );
+            yield* Effect.promise(() =>
+              p23SumStore.commitMemoryWrite({
+                binding: p23SumBind,
+                baseRevision: p23M0.currentRevision,
+                content: "- Keep base\n- Books pinewood mountain retreats\n",
+                actor: "user",
+                summary: "Saved Prefers quiet forest lodges for holidays",
+                nowIso: r20Now,
+              }),
+            );
+            // Plant an unretained orphan version snapshot AND an inline conflict with stale external file
+            const orphanVid = NodeCrypto.randomUUID();
+            const orphanVerPath = NodePath.join(p23SumMemDir, "versions", `${orphanVid}.json`);
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                orphanVerPath,
+                JSON.stringify({
+                  versionId: orphanVid,
+                  revision: sha256Hex("- Orphan secret"),
+                  createdAt: r20Now,
+                  actor: "user",
+                  summary: "Orphan secret summary",
+                  lineCount: 1,
+                  charCount: 15,
+                  content: "- Orphan secret",
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            // readVersion MUST reject unretained version ID even before recovery prunes it!
+            expect(
+              yield* Effect.promise(() => p23SumStore.readVersion(p23SumBind.id, orphanVid)),
+            ).toBeNull();
+            // Simulate v2.16.0 Forget excluding ONLY the claim text hash (claim plaintext gone!)
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(p23SumMemDir, "exclusions.json"),
+                JSON.stringify({
+                  version: 1,
+                  bindingId: p23SumBind.id,
+                  exclusions: [
+                    {
+                      id: NodeCrypto.randomUUID(),
+                      scopeKey: `binding:${p23SumBind.id}`,
+                      contentHash: fingerprintMemoryContent("Prefers quiet forest lodges"),
+                      createdAt: r20Now,
+                    },
+                  ],
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            yield* Effect.promise(() => p23SumStore.recoverPendingOnly(p23SumBind));
+            const p23Healed = yield* Effect.promise(() =>
+              p23SumStore.readManifestOrDefault(p23SumBind.id),
+            );
+            expect(p23Healed.versions[0]!.summary).toBe("Memory snapshot (redacted after forget)");
+            // Orphan version file was physically pruned!
+            expect(
+              yield* Effect.promise(() =>
+                NodeFSP.lstat(orphanVerPath)
+                  .then(() => true)
+                  .catch(() => false),
+              ),
+            ).toBe(false);
+
+            //   - P2-1: Side-chat Forget succeeds even when main `versions` dir has wrong mode 0755!
+            yield* Effect.promise(() =>
+              NodeFSP.chmod(NodePath.join(p23SumMemDir, "versions"), 0o755),
+            );
+            const sideTid23 = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}${NodeCrypto.randomUUID()}`);
+            const p23SideDailyDir = yield* Effect.promise(() =>
+              sideChatDailyMemoryDir(p23SumDir, p23SumBind, sideTid23, true),
+            );
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(p23SideDailyDir, "2026-12-27.md"),
+                "- [10:00:00] (fact) Isolated side note under bad versions mode\n",
+                { mode: 0o600 },
+              ),
+            );
+            const sidePlan23 = yield* Effect.promise(() =>
+              buildForgetPlan({
+                stateDir: p23SumDir,
+                binding: p23SumBind,
+                threadId: sideTid23,
+                query: "Isolated side note",
+                nowIso: r20Now,
+              }),
+            );
+            const sideSweep23 = yield* Effect.promise(() =>
+              executeForgetSweep({
+                stateDir: p23SumDir,
+                binding: p23SumBind,
+                storedPlan: sidePlan23,
+                targetIds: sidePlan23.plan.targets.map((t) => t.targetId),
+                nowIso: r20Now,
+              }),
+            );
+            expect(sideSweep23.removedHomeNotes).toBe(1);
           }
         }),
       ).pipe(Effect.provide(NodeServices.layer)),

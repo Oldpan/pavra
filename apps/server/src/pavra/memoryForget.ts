@@ -18,6 +18,7 @@ import {
   assistantHome,
   type Binding,
   ensureLocalDirectory,
+  isAssistantFileError,
   isMissingFileError,
   readPrivateFile,
   replacePrivateFile,
@@ -1539,12 +1540,15 @@ export async function executeForgetSweep(input: {
         exclusionScopeKey,
       );
       if (proposedExclusions.length > 0) {
+        const newlyRequestedHashes = new Set(
+          proposedExclusions.flatMap((e) => (e.contentHash ? [e.contentHash] : [])),
+        );
         await store.validateExclusionsCapacity(
           {
             ...exclusionsStore,
             exclusions: [...proposedExclusions, ...exclusionsStore.exclusions],
           },
-          { sideOnly: !isMainScope },
+          { extraProtectedContentHashes: newlyRequestedHashes, sideOnly: !isMainScope },
         );
       }
       if (memoryLineTargets.length > 0 && disk !== null) {
@@ -2094,13 +2098,17 @@ export async function executeForgetSweep(input: {
         exclusionScopeKey,
       );
 
+      const newlyRequestedContentHashes = new Set(
+        newExclusions.flatMap((e) => (e.contentHash ? [e.contentHash] : [])),
+      );
+
       if (newExclusions.length > 0) {
         await store.validateExclusionsCapacity(
           {
             ...exclusionsStore,
             exclusions: [...newExclusions, ...exclusionsStore.exclusions],
           },
-          { sideOnly: !isMainScope },
+          { extraProtectedContentHashes: newlyRequestedContentHashes, sideOnly: !isMainScope },
         );
       }
 
@@ -2436,7 +2444,10 @@ export async function executeForgetSweep(input: {
       // 3. Persist opaque exclusion tombstones & bump epoch when MEMORY.md was not already updated.
       memoryMutationsStarted = true;
       if (newExclusions.length > 0) {
-        await store.writeExclusions(updatedExclusionsStore, { sideOnly: !isMainScope });
+        await store.writeExclusions(updatedExclusionsStore, {
+          extraProtectedContentHashes: newlyRequestedContentHashes,
+          sideOnly: !isMainScope,
+        });
       }
 
       if (committedForgetMemory) {
@@ -2511,30 +2522,35 @@ export async function executeForgetSweep(input: {
             if (claim.quote) scrubTerms.add(claim.quote);
           }
         }
-        let scrubbedLiveMemoryRevision: string | undefined;
+        let currentDisk: Awaited<ReturnType<typeof store.readDiskMemory>> | null = null;
         try {
-          const currentDisk = await store.readDiskMemory(binding);
-          if (currentDisk.revision === latestManifest.currentRevision) {
-            const filteredLive = filterExcludedMemoryLines(currentDisk.content, updatedExclLookup);
-            if (filteredLive.removedCount > 0) {
-              for (const line of currentDisk.content.split(/\r\n?|\n/u)) {
-                if (
-                  line.trim() &&
-                  filterExcludedMemoryLines(line, updatedExclLookup).removedCount > 0
-                ) {
-                  scrubTerms.add(line.trim());
-                }
-              }
-              const homeDir = assistantHome(stateDir, "personal").directory(binding);
-              await replacePrivateFile(NodePath.join(homeDir, "MEMORY.md"), filteredLive.content, {
-                syncDir: true,
-              });
-              scrubbedLiveMemoryRevision = sha256Hex(filteredLive.content);
-              removedMemoryLines += filteredLive.removedCount;
-            }
+          currentDisk = await store.readDiskMemory(binding);
+        } catch (cause) {
+          // Only tolerate oversized/missing external MEMORY.md reads (filtered in-memory);
+          // propagate real filesystem I/O failures so owned writes never silently skip.
+          if (!(isMissingFileError(cause) || isAssistantFileError(cause))) {
+            throw cause;
           }
-        } catch {
-          // Leave oversized/unreadable external MEMORY.md untouched on disk (filtered in-memory).
+        }
+        let scrubbedLiveMemoryRevision: string | undefined;
+        if (currentDisk !== null && currentDisk.revision === latestManifest.currentRevision) {
+          const filteredLive = filterExcludedMemoryLines(currentDisk.content, updatedExclLookup);
+          if (filteredLive.removedCount > 0) {
+            for (const line of currentDisk.content.split(/\r\n?|\n/u)) {
+              if (
+                line.trim() &&
+                filterExcludedMemoryLines(line, updatedExclLookup).removedCount > 0
+              ) {
+                scrubTerms.add(line.trim());
+              }
+            }
+            const homeDir = assistantHome(stateDir, "personal").directory(binding);
+            await replacePrivateFile(NodePath.join(homeDir, "MEMORY.md"), filteredLive.content, {
+              syncDir: true,
+            });
+            scrubbedLiveMemoryRevision = sha256Hex(filteredLive.content);
+            removedMemoryLines += filteredLive.removedCount;
+          }
         }
         const scrubRes = await store.scrubHistoricalVersionsUnlocked({
           bindingId: binding.id,

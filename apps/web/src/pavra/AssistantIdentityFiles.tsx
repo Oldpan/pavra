@@ -476,6 +476,13 @@ export function AssistantIdentityView({
                 currentSnap.content !== outcome.value.file.content)
             : openExclusionCount === null && currentSnap.exclusionCount > 0;
         if (isStaleMemoryRead) {
+          // If a pre-hydration MEMORY.md read collided with the first snapshot (e.g. fresh 2nd
+          // expiry during hydration), perform a one-shot revalidation against the server!
+          if (!revalidated && openExclusionCount === null) {
+            await openIdentityFile(fileName, true);
+            setBusy(false);
+            return;
+          }
           if (!revalidated) setBusy(false);
           return;
         }
@@ -520,6 +527,8 @@ export function AssistantIdentityView({
     }
     const gen = capabilityGenRef.current;
     const saveBindingId = editing.bindingId ?? liveMemorySnapshotRef.current?.bindingId ?? null;
+    const saveExclusionCount =
+      editing.exclusionCount ?? liveMemorySnapshotRef.current?.exclusionCount ?? null;
     setBusy(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
@@ -539,8 +548,15 @@ export function AssistantIdentityView({
       setEditing(null);
       return;
     }
-    if (gen !== capabilityGenRef.current) {
-      // Discard obsolete Save response after a same-binding Forget while retaining the conflict draft.
+    const hydratedWithExclusions =
+      saveExclusionCount === null && liveSnap !== null && liveSnap.exclusionCount > 0;
+    const exclusionsChanged =
+      saveExclusionCount !== null &&
+      liveSnap !== null &&
+      liveSnap.exclusionCount !== saveExclusionCount;
+    if (gen !== capabilityGenRef.current || hydratedWithExclusions || exclusionsChanged) {
+      // Discard obsolete Save response after a same-binding Forget (or first hydration with
+      // exclusions) while retaining the preserved conflict draft!
       return;
     }
     if (outcome._tag === "Success" && outcome.value.kind === "identityFileSaved") {

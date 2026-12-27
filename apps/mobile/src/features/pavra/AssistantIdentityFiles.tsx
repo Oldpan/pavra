@@ -456,6 +456,11 @@ export function AssistantIdentityFilesPanel({
                 currentSnap.content !== outcome.value.file.content)
             : openExclusionCount === null && currentSnap.exclusionCount > 0;
         if (isStaleMemoryRead) {
+          if (!revalidated && openExclusionCount === null) {
+            await openIdentityFile(fileName, true);
+            setBusy(false);
+            return;
+          }
           if (!revalidated) setBusy(false);
           return;
         }
@@ -501,6 +506,8 @@ export function AssistantIdentityFilesPanel({
     }
     const gen = capabilityGenRef.current;
     const saveBindingId = editing.bindingId ?? liveMemorySnapshotRef.current?.bindingId ?? null;
+    const saveExclusionCount =
+      editing.exclusionCount ?? liveMemorySnapshotRef.current?.exclusionCount ?? null;
     setBusy(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
@@ -520,7 +527,13 @@ export function AssistantIdentityFilesPanel({
       setEditing(null);
       return;
     }
-    if (gen !== capabilityGenRef.current) {
+    const hydratedWithExclusions =
+      saveExclusionCount === null && liveSnap !== null && liveSnap.exclusionCount > 0;
+    const exclusionsChanged =
+      saveExclusionCount !== null &&
+      liveSnap !== null &&
+      liveSnap.exclusionCount !== saveExclusionCount;
+    if (gen !== capabilityGenRef.current || hydratedWithExclusions || exclusionsChanged) {
       return;
     }
     if (outcome._tag === "Success" && outcome.value.kind === "identityFileSaved") {

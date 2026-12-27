@@ -38,6 +38,7 @@ import {
   collectLineExclusionProtectionHashes,
   extractDailyCoreCandidates,
   filterExcludedMemoryLines,
+  fingerprintMemoryContent,
   fingerprintMemoryContentCandidates,
   fingerprintSourceHandle,
   matchesExcludedContentHash,
@@ -1081,6 +1082,7 @@ export function memoryVersionStore(stateDir: string) {
   async function readManifestRawWithHash(bindingId: string): Promise<{
     readonly manifest: MemoryManifest;
     readonly rawHash: string;
+    readonly externalConflictIds: ReadonlySet<string>;
   } | null> {
     try {
       const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
@@ -1092,8 +1094,15 @@ export function memoryVersionStore(stateDir: string) {
       if (parsed.bindingId !== bindingId) {
         throw new AssistantFileError({ message: "Memory manifest belongs to another binding." });
       }
+      const externalConflictIds = new Set(
+        parsed.pendingConflicts.filter((c) => c.payloadExternal === true).map((c) => c.conflictId),
+      );
       const pendingConflicts = await hydrateConflicts(bindingId, parsed.pendingConflicts);
-      return { manifest: { ...parsed, pendingConflicts }, rawHash: sha256Hex(raw) };
+      return {
+        manifest: { ...parsed, pendingConflicts },
+        rawHash: sha256Hex(raw),
+        externalConflictIds,
+      };
     } catch (cause) {
       if (isMissingFileError(cause)) return null;
       throw cause;
@@ -1287,6 +1296,10 @@ export function memoryVersionStore(stateDir: string) {
     bindingId: string,
     versionId: string,
   ): Promise<PavraMemoryVersionDetail | null> {
+    const manifest = await readManifestRaw(bindingId);
+    if (!manifest || !manifest.versions.some((v) => v.versionId === versionId)) {
+      return null;
+    }
     const detail = await readVersionRaw(bindingId, versionId);
     if (!detail) return null;
     const exclusionsStore = await readExclusions(bindingId);
@@ -2858,11 +2871,15 @@ export function memoryVersionStore(stateDir: string) {
         await syncDriftedVersionSummariesUnlocked(binding, existingAfterPending);
       }
       await reconcileLiveExclusionsUnlocked(binding);
-      const manifestForPrune = await readManifestRaw(binding.id);
-      const keptConflictIds = new Set(
-        (manifestForPrune?.pendingConflicts ?? []).map((c) => c.conflictId),
+      const manifestForPrune = await readManifestRawWithHash(binding.id);
+      const keptVersionIds = new Set(
+        (manifestForPrune?.manifest.versions ?? []).map((v) => v.versionId),
       );
-      await pruneOldConflicts(binding.id, keptConflictIds);
+      await pruneOldVersions(binding.id, keptVersionIds);
+      await pruneOldConflicts(
+        binding.id,
+        manifestForPrune?.externalConflictIds ?? new Set<string>(),
+      );
     });
   }
 
@@ -2988,11 +3005,12 @@ export function memoryVersionStore(stateDir: string) {
       await syncDriftedVersionSummariesUnlocked(binding, preSyncManifest);
     }
     await reconcileLiveExclusionsUnlocked(binding);
-    const manifestForPrune = await readManifestRaw(binding.id);
-    const keptConflictIds = new Set(
-      (manifestForPrune?.pendingConflicts ?? []).map((c) => c.conflictId),
+    const manifestForPrune = await readManifestRawWithHash(binding.id);
+    const keptVersionIds = new Set(
+      (manifestForPrune?.manifest.versions ?? []).map((v) => v.versionId),
     );
-    await pruneOldConflicts(binding.id, keptConflictIds);
+    await pruneOldVersions(binding.id, keptVersionIds);
+    await pruneOldConflicts(binding.id, manifestForPrune?.externalConflictIds ?? new Set<string>());
     const disk = await readDiskMemory(binding);
     const existing = await readManifestRaw(binding.id);
     const exclusionsStore = await readExclusions(binding.id);
@@ -3787,7 +3805,10 @@ export function memoryVersionStore(stateDir: string) {
    */
   async function validateExclusionsCapacity(
     store: MemoryExclusionsStore,
-    options?: { readonly sideOnly?: boolean },
+    options?: {
+      readonly extraProtectedContentHashes?: ReadonlySet<string>;
+      readonly sideOnly?: boolean;
+    },
   ): Promise<void> {
     await withBindingMemoryLock(stateDir, store.bindingId, async () => {
       await prepareExclusionsPayloadsUnlocked(store, options);
@@ -3801,10 +3822,18 @@ export function memoryVersionStore(stateDir: string) {
    */
   async function writeExclusions(
     store: MemoryExclusionsStore,
-    options?: { readonly sideOnly?: boolean },
+    options?: {
+      readonly extraProtectedContentHashes?: ReadonlySet<string>;
+      readonly sideOnly?: boolean;
+    },
   ): Promise<void> {
     return withBindingMemoryLock(stateDir, store.bindingId, async () => {
-      const paths = await ensureMemoryDirectoryChain(stateDir, store.bindingId, true, ["versions"]);
+      const paths = await ensureMemoryDirectoryChain(
+        stateDir,
+        store.bindingId,
+        true,
+        options?.sideOnly === true ? [] : ["versions"],
+      );
       const { mainEncoded, overflowEncoded, sideEncoded, hasSideData } =
         await prepareExclusionsPayloadsUnlocked(store, options);
       if (options?.sideOnly !== true) {
@@ -3827,7 +3856,7 @@ export function memoryVersionStore(stateDir: string) {
     bindingId: string,
     sideThreadId: string,
   ): Promise<number> {
-    const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, true, ["versions"]);
+    const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, true, []);
     const current = await readSideExclusionsRaw(bindingId);
     const nextEpochs = [...(current.sideEpochs ?? [])];
     const idx = nextEpochs.findIndex((entry) => entry.threadId === sideThreadId);
@@ -4072,19 +4101,61 @@ export function memoryVersionStore(stateDir: string) {
           return true;
         }
       }
+      // Match contiguous word spans and short CJK substrings directly against contentHashes so
+      // legacy summaries like "Saved <forgotten claim> for holidays" redact deterministically even
+      // after v2.16.0 Forget deleted the plaintext claim!
+      const hasContentExcl =
+        input.exclusions.contentHashes.size > 0 ||
+        (input.exclusions.legacyContentHashes?.size ?? 0) > 0;
+      if (hasContentExcl) {
+        const words = text.trim().split(/\s+/u).filter(Boolean);
+        if (words.length >= 2 && words.length <= 40) {
+          const edgeTrimRe =
+            /^[\s"'`“”‘’()[\].,;:!?，。；：！？]+|[\s"'`“”‘’()[\].,;:!?，。；：！？]+$/gu;
+          for (let start = 0; start < words.length; start += 1) {
+            const maxEnd = Math.min(words.length, start + 24);
+            for (let end = start + 1; end <= maxEnd; end += 1) {
+              const span = words.slice(start, end).join(" ").replace(edgeTrimRe, "").trim();
+              if (!span) continue;
+              if (CJK_RE.test(span) ? span.length < 2 : span.length < 3) continue;
+              if (
+                input.exclusions.contentHashes.has(fingerprintMemoryContent(span)) ||
+                (input.exclusions.legacyContentHashes !== undefined &&
+                  input.exclusions.legacyContentHashes.has(sha256Hex(span.toLowerCase())))
+              ) {
+                return true;
+              }
+            }
+          }
+        }
+        if (CJK_RE.test(text) && text.length <= 80) {
+          let checks = 0;
+          const trimmedCjk = text.trim();
+          for (let start = 0; start < trimmedCjk.length && checks < 1200; start += 1) {
+            const maxEnd = Math.min(trimmedCjk.length, start + 40);
+            for (let end = start + 2; end <= maxEnd && checks < 1200; end += 1) {
+              const sub = trimmedCjk.slice(start, end).trim();
+              if (sub.length < 2) continue;
+              checks += 1;
+              if (
+                input.exclusions.contentHashes.has(fingerprintMemoryContent(sub)) ||
+                (input.exclusions.legacyContentHashes !== undefined &&
+                  input.exclusions.legacyContentHashes.has(sha256Hex(sub.toLowerCase())))
+              ) {
+                return true;
+              }
+            }
+          }
+        }
+      }
       return false;
     };
 
     const REDACTED_SNAPSHOT_SUMMARY = "Memory snapshot (redacted after forget)";
-    let scrubbedVersions = 0;
-    let manifestChanged = false;
-    const nextVersions: PavraMemoryVersionSummary[] = [];
-    for (const item of preparedDetails) {
+    const plannedItems = preparedDetails.map((item) => {
       const { summary, detail, redactedDetailContent, filtered } = item;
       const redactedSummary =
         redactMemorySecrets(summary.summary).text.trim().slice(0, 240) || "Updated MEMORY.md";
-      // Never un-redact an already-scrubbed detail summary when retrying after an interrupted
-      // manifest write!
       let nextSummaryText =
         detail !== null && detail.summary === REDACTED_SNAPSHOT_SUMMARY
           ? REDACTED_SNAPSHOT_SUMMARY
@@ -4095,6 +4166,51 @@ export function memoryVersionStore(stateDir: string) {
       ) {
         nextSummaryText = REDACTED_SNAPSHOT_SUMMARY;
       }
+      return { summary, detail, redactedDetailContent, filtered, nextSummaryText };
+    });
+
+    let nextDreaming = input.manifest.dreaming;
+    if (
+      input.manifest.dreaming.lastRunSummary &&
+      summaryMatchesExcluded(input.manifest.dreaming.lastRunSummary.summary)
+    ) {
+      nextDreaming = {
+        ...input.manifest.dreaming,
+        lastRunSummary: {
+          ...input.manifest.dreaming.lastRunSummary,
+          summary: "Dreaming run (redacted after forget)",
+        },
+      };
+    }
+
+    // Phase 2a: Durably persist summary redaction decisions in manifest.json BEFORE scrubbing any
+    // detail content on disk, so an injected I/O failure on any older detail never loses the terms
+    // needed to redact its summary on retry!
+    const preManifestSummaryChanged =
+      nextDreaming !== input.manifest.dreaming ||
+      plannedItems.some(
+        (item) =>
+          item.nextSummaryText === REDACTED_SNAPSHOT_SUMMARY &&
+          item.summary.summary !== REDACTED_SNAPSHOT_SUMMARY,
+      );
+    if (preManifestSummaryChanged) {
+      await writeManifestUnlocked({
+        ...input.manifest,
+        versions: plannedItems.map((item) =>
+          item.nextSummaryText === REDACTED_SNAPSHOT_SUMMARY &&
+          item.summary.summary !== REDACTED_SNAPSHOT_SUMMARY
+            ? { ...item.summary, summary: REDACTED_SNAPSHOT_SUMMARY }
+            : item.summary,
+        ),
+        dreaming: nextDreaming,
+      });
+    }
+
+    let scrubbedVersions = 0;
+    let manifestChanged = preManifestSummaryChanged;
+    const nextVersions: PavraMemoryVersionSummary[] = [];
+    for (const item of plannedItems) {
+      const { summary, detail, redactedDetailContent, filtered, nextSummaryText } = item;
       if (!detail) {
         if (nextSummaryText !== summary.summary) {
           manifestChanged = true;
@@ -4143,20 +4259,6 @@ export function memoryVersionStore(stateDir: string) {
       } else {
         nextVersions.push(summary);
       }
-    }
-    let nextDreaming = input.manifest.dreaming;
-    if (
-      input.manifest.dreaming.lastRunSummary &&
-      summaryMatchesExcluded(input.manifest.dreaming.lastRunSummary.summary)
-    ) {
-      manifestChanged = true;
-      nextDreaming = {
-        ...input.manifest.dreaming,
-        lastRunSummary: {
-          ...input.manifest.dreaming.lastRunSummary,
-          summary: "Dreaming run (redacted after forget)",
-        },
-      };
     }
     // Physically purge excluded pending conflicts (and their external payload files) so v2.16.0
     // downgrade subscriptions never expose forgotten text inside retained concurrent-edit conflicts!

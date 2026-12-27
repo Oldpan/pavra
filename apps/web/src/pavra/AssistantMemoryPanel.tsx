@@ -693,13 +693,21 @@ function AuthorizedMemoryPanel({
 
   const handleReloadIndexConflict = () => {
     if (!editingIndex) return;
-    // Prefer the fresher saveMemory conflict snapshot (e.g. C) over an older intermediate
-    // subscription snapshot (e.g. B) unless the subscription genuinely advanced AFTER the conflict!
+    // Compare exclusion counts before revision differences so a delayed older subscription
+    // snapshot with a lower exclusion count can NEVER override a newer post-Forget conflict!
+    const snapshotExclAhead =
+      snapshot !== null &&
+      editingIndex.latestExclusionCount !== undefined &&
+      snapshot.exclusionCount > editingIndex.latestExclusionCount;
+    const snapshotExclBehind =
+      snapshot !== null &&
+      editingIndex.latestExclusionCount !== undefined &&
+      snapshot.exclusionCount < editingIndex.latestExclusionCount;
     const snapshotAdvancedAfterConflict =
       snapshot !== null &&
+      !snapshotExclBehind &&
       (editingIndex.latestRevision === undefined ||
-        (editingIndex.latestExclusionCount !== undefined &&
-          snapshot.exclusionCount > editingIndex.latestExclusionCount) ||
+        snapshotExclAhead ||
         (editingIndex.conflictSnapshotRev !== undefined &&
           snapshot.revision !== editingIndex.conflictSnapshotRev &&
           snapshot.revision !== editingIndex.baseRevision));

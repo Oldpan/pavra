@@ -199,7 +199,9 @@ function MemoryDialog({ editor, close }: { readonly editor: Editor; readonly clo
             ) : null}
             {changed ? (
               <div role="alert" className="grid gap-2 text-sm">
-                <T>Memory changed elsewhere. Compare the latest version before saving.</T>
+                {!changed.readOnly && !changed.truncated ? (
+                  <T>Memory changed elsewhere. Compare the latest version before saving.</T>
+                ) : null}
                 <pre className="max-h-32 overflow-auto rounded-lg bg-muted p-3 whitespace-pre-wrap">
                   {changed.content || gt`Empty memory`}
                 </pre>

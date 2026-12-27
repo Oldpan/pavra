@@ -442,7 +442,9 @@ function MemorySheet({ editor, close }: { readonly editor: Editor; readonly clos
         ) : null}
         {changed ? (
           <View className="gap-3">
-            <AppText textRole="body">{gt`Memory changed elsewhere. Compare the latest version before saving.`}</AppText>
+            {!changed.readOnly && !changed.truncated ? (
+              <AppText textRole="body">{gt`Memory changed elsewhere. Compare the latest version before saving.`}</AppText>
+            ) : null}
             <AppText selectable textRole="footnote">
               {changed.content || gt`Empty memory`}
             </AppText>

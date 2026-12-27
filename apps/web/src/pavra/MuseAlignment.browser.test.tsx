@@ -2920,5 +2920,90 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       await expect.element(page.getByText(/changed elsewhere/i)).not.toBeInTheDocument();
       await expect.element(page.getByRole("textbox")).toHaveValue("My preserved unsaved draft");
     }
+
+    // Round 14 P2-6: Identity editor read-only conflict hides contradictory "changed elsewhere"
+    // guidance while keeping Save hidden, preserving draft, and offering Reload.
+    {
+      const baseRev = "b".repeat(64);
+      const { registry } = createHarness({
+        memoryHandler: (input) => {
+          if (input.action === "listIdentityFiles") {
+            return {
+              kind: "identityFiles",
+              files: [
+                {
+                  fileName: "MEMORY.md",
+                  exists: true,
+                  updatedAt: ISO,
+                  lineCount: 2,
+                  charCount: 30,
+                },
+              ],
+            };
+          }
+          if (input.action === "readIdentityFile") {
+            return {
+              kind: "identityFile",
+              file: {
+                fileName: "MEMORY.md",
+                exists: true,
+                content: "- Active fact",
+                revision: baseRev,
+                updatedAt: ISO,
+                lineCount: 1,
+                charCount: 13,
+              },
+            };
+          }
+          if (input.action === "saveIdentityFile") {
+            return {
+              kind: "identityFileSaved",
+              conflict: true,
+              file: {
+                fileName: "MEMORY.md",
+                exists: true,
+                content: "- Active fact",
+                revision: baseRev,
+                updatedAt: ISO,
+                lineCount: 1,
+                charCount: 13,
+                readOnly: true,
+              },
+            };
+          }
+          return { kind: "identityFiles", files: [] };
+        },
+      });
+      await using _idRoConflict = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantIdentityView
+              session={makeSession()}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              displayName="Pavra"
+              sideChatTitle={null}
+              identityLabel="Edit identity"
+              onEditIdentity={() => {}}
+              onCloseDialog={() => {}}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page
+        .getByRole("button", { name: /MEMORY/ })
+        .first()
+        .click();
+      await page.getByRole("textbox").fill("Unsaved Identity draft");
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect
+        .element(
+          page.getByText("This file contains hidden or redacted content and is opened read-only."),
+        )
+        .toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Reload" })).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Save" })).not.toBeInTheDocument();
+      await expect.element(page.getByText(/changed elsewhere/i)).not.toBeInTheDocument();
+      await expect.element(page.getByRole("textbox")).toHaveValue("Unsaved Identity draft");
+    }
   });
 });

@@ -449,15 +449,33 @@ export function AssistantIdentityView({
             <DialogPanel>
               {(editing.file.truncated || editing.file.readOnly) && (
                 <div
-                  role="status"
-                  className="mb-3 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
+                  role={editing.conflict ? "alert" : "status"}
+                  className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
                 >
-                  {editing.file.truncated
-                    ? pcopy.identityTruncatedReadOnly
-                    : pcopy.identityFilteredReadOnly}
+                  <span className="min-w-0 flex-1">
+                    {editing.file.truncated
+                      ? pcopy.identityTruncatedReadOnly
+                      : pcopy.identityFilteredReadOnly}
+                  </span>
+                  {editing.conflict && (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() =>
+                        setEditing({
+                          file: editing.file,
+                          draft: editing.file.content,
+                          conflict: false,
+                        })
+                      }
+                    >
+                      {copy.reload}
+                    </Button>
+                  )}
                 </div>
               )}
-              {editing.conflict && (
+              {editing.conflict && !editing.file.truncated && !editing.file.readOnly && (
                 <div
                   role="alert"
                   className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"

@@ -451,18 +451,36 @@ export function AssistantIdentityFilesPanel({
 
             {editing.file.truncated || editing.file.readOnly ? (
               <View
-                className="rounded-xl border p-3"
+                className="flex-row items-center justify-between gap-2 rounded-xl border p-3"
                 style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
               >
-                <Text className="text-xs text-warning-foreground">
+                <Text
+                  accessibilityRole={editing.conflict ? "alert" : "text"}
+                  className="min-w-0 flex-1 text-xs text-warning-foreground"
+                >
                   {editing.file.truncated
                     ? pCopy.identityTruncatedReadOnly
                     : pCopy.identityFilteredReadOnly}
                 </Text>
+                {editing.conflict ? (
+                  <Button
+                    size="compact"
+                    tone="secondary"
+                    disabled={busy}
+                    label={copy.reload}
+                    onPress={() =>
+                      setEditing({
+                        file: editing.file,
+                        draft: editing.file.content,
+                        conflict: false,
+                      })
+                    }
+                  />
+                ) : null}
               </View>
             ) : null}
 
-            {editing.conflict ? (
+            {editing.conflict && !editing.file.truncated && !editing.file.readOnly ? (
               <View
                 className="flex-row items-center justify-between gap-2 rounded-xl border p-3"
                 style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}

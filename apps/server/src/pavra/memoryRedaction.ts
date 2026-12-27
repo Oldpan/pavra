@@ -238,6 +238,26 @@ export function fingerprintMemoryContentCandidates(text: string): readonly strin
   return bulletCore === legacy ? [legacy] : [legacy, bulletCore];
 }
 
+/**
+ * Checks whether `text` matches any persisted exclusion hash, including legacy v2.16.0 hashes
+ * recorded for `• <text>` or `<n>) <text>` lines when the candidate arrives without that marker.
+ */
+export function matchesExcludedContentHash(
+  text: string,
+  contentHashes: ReadonlySet<string>,
+): boolean {
+  if (contentHashes.size === 0) return false;
+  if (contentHashes.has(fingerprintMemoryContent(text))) return true;
+  const core = normalizeMemoryBulletKey(text);
+  if (!core) return false;
+  if (contentHashes.has(sha256Hex("pavra-memory-content:" + core))) return true;
+  if (contentHashes.has(sha256Hex("pavra-memory-content:• " + core))) return true;
+  for (let n = 0; n <= 200; n += 1) {
+    if (contentHashes.has(sha256Hex(`pavra-memory-content:${n}) ${core}`))) return true;
+  }
+  return false;
+}
+
 export function stableSavedExcerptRef(
   source: {
     readonly kind: string;
@@ -311,7 +331,7 @@ export function filterExcludedMemoryLines(
     let excluded = false;
     if (exclusions.contentHashes.size > 0) {
       const withoutComment = trimmed.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
-      const strippedBullet = withoutComment.replace(/^[-*•]\s+/u, "").trim();
+      const strippedBullet = withoutComment.replace(/^(?:[-*+•]\s+|\d+[.)]\s+)/u, "").trim();
       const reflectionBody = strippedBullet.replace(/^\([^)]+\)\s+/u, "").trim();
       const dailyBody = strippedBullet.replace(/^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u, "").trim();
       const dailyCores = extractDailyCoreCandidates(dailyBody);
@@ -323,10 +343,7 @@ export function filterExcludedMemoryLines(
         dailyBody,
         ...dailyCores,
       ]) {
-        if (
-          cand.length > 0 &&
-          fingerprintMemoryContentCandidates(cand).some((h) => exclusions.contentHashes.has(h))
-        ) {
+        if (cand.length > 0 && matchesExcludedContentHash(cand, exclusions.contentHashes)) {
           excluded = true;
           break;
         }

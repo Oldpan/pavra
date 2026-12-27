@@ -52,10 +52,10 @@ import {
 } from "./memoryForget.ts";
 import {
   filterExcludedMemoryLines,
-  fingerprintMemoryContent,
   fingerprintMemoryContentCandidates,
   fingerprintSourceHandle,
   formatCanonicalMemoryBullet,
+  matchesExcludedContentHash,
   normalizeMemoryBulletKey,
   redactMemorySecrets,
   sha256Hex,
@@ -462,7 +462,7 @@ export const make = Effect.gen(function* () {
       content: filteredContent,
       ...(contentTruncated ? { contentTruncated: true } : {}),
       ...(contentReadOnly ? { contentReadOnly: true } : {}),
-      activeVersionId: manifest.activeVersionId,
+      activeVersionId: revision === manifest.currentRevision ? manifest.activeVersionId : null,
       versions: manifest.versions,
       claims: projectedClaims,
       conflicts: manifest.pendingConflicts.filter((c) => !isConflictExcluded(c, exclusions)),
@@ -630,9 +630,7 @@ export const make = Effect.gen(function* () {
       const isExcludedMessage =
         exclusions !== undefined &&
         (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
-          fingerprintMemoryContentCandidates(item.text).some((h) =>
-            exclusions.contentHashes.has(h),
-          ) ||
+          matchesExcludedContentHash(item.text, exclusions.contentHashes) ||
           filterExcludedMemoryLines(item.text, exclusions).removedCount > 0);
 
       if (item.type === "user_message") {
@@ -1267,7 +1265,7 @@ export const make = Effect.gen(function* () {
         const msgHandle = `message:${snippet.threadId}:${snippet.messageId}`;
         if (
           originLookup.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
-          originLookup.contentHashes.has(fingerprintMemoryContent(snippet.text)) ||
+          matchesExcludedContentHash(snippet.text, originLookup.contentHashes) ||
           filterExcludedMemoryLines(snippet.text, originLookup).removedCount > 0
         ) {
           return true;
@@ -1279,7 +1277,7 @@ export const make = Effect.gen(function* () {
         }
         for (const textVariant of snippet.pairedTextVariants ?? []) {
           if (
-            originLookup.contentHashes.has(fingerprintMemoryContent(textVariant)) ||
+            matchesExcludedContentHash(textVariant, originLookup.contentHashes) ||
             filterExcludedMemoryLines(textVariant, originLookup).removedCount > 0
           ) {
             return true;
@@ -2668,7 +2666,7 @@ export const make = Effect.gen(function* () {
             const liveLookup = buildExclusionLookup(liveExclStore, chat.threadId);
             if (
               liveLookup.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
-              liveLookup.contentHashes.has(fingerprintMemoryContent(snippet.text)) ||
+              matchesExcludedContentHash(snippet.text, liveLookup.contentHashes) ||
               filterExcludedMemoryLines(snippet.text, liveLookup).removedCount > 0
             ) {
               return false;

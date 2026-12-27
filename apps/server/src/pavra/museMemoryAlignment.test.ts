@@ -6448,6 +6448,292 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
             });
             expect(expSave.kind).toBe("save");
             if (expSave.kind === "save") expect(expSave.conflict).toBe(true);
+
+            // 5. Round 13 Backend + Round 14 UI regressions:
+            // (a) Reordered/tokenized legacy signals + topicQuery sensitivity
+            const reorderedMs = buildBriefSignal(
+              {
+                id: "item-reordered-ms",
+                reason: "conversation",
+                title: "Multiple reminders",
+                detail: "Jane has multiple sclerosis",
+                updatedAt: nowIso,
+                source: {
+                  kind: "message",
+                  threadId: launched.threadId,
+                  messageId: MessageId.make("m-rms"),
+                },
+              },
+              "irrelevant",
+              nowIso,
+            );
+            const cysticSig = buildBriefSignal(
+              {
+                id: "item-cf",
+                reason: "conversation",
+                title: "Jane has cystic fibrosis",
+                detail: "Follow up",
+                updatedAt: nowIso,
+                source: {
+                  kind: "message",
+                  threadId: launched.threadId,
+                  messageId: MessageId.make("m-cf"),
+                },
+              },
+              "irrelevant",
+              nowIso,
+            );
+            const addrEnSig = buildBriefSignal(
+              {
+                id: "item-en-addr",
+                reason: "conversation",
+                title: "Jane lives at 123 Maple Street",
+                detail: "Drop off parcel",
+                updatedAt: nowIso,
+                source: {
+                  kind: "message",
+                  threadId: launched.threadId,
+                  messageId: MessageId.make("m-addr-en"),
+                },
+              },
+              "irrelevant",
+              nowIso,
+            );
+            expect(
+              buildFeedGuidanceBlock({
+                briefing: {
+                  focus: "",
+                  read: [],
+                  feedback: [],
+                  signals: [reorderedMs, cysticSig, addrEnSig],
+                },
+              }),
+            ).toBeNull();
+
+            // (b) Chinese/equals signed numbers, `from <dest>`, `two days ago`, `1)` grounding,
+            //     and `-` vs `•` claim/synthesis dedupe
+            const edgeSnap = {
+              ...baseSnapshot,
+              currentMemory: "",
+              baseRevision: sha256Hex(""),
+              signals: [
+                {
+                  index: 0,
+                  signalId: "message:e0",
+                  seqMs: Date.parse(nowIso),
+                  observedAt: nowIso,
+                  evidenceHandle: {
+                    sourceKind: "message" as const,
+                    threadId: launched.threadId,
+                    messageId: MessageId.make("e0"),
+                    observedAt: nowIso,
+                  },
+                  userText: "我的余额是-23.75元。",
+                },
+                {
+                  index: 1,
+                  signalId: "message:e1",
+                  seqMs: Date.parse(nowIso) + 1000,
+                  observedAt: nowIso,
+                  evidenceHandle: {
+                    sourceKind: "message" as const,
+                    threadId: launched.threadId,
+                    messageId: MessageId.make("e1"),
+                    observedAt: nowIso,
+                  },
+                  userText: "Balance=-23.75 dollars.",
+                },
+                {
+                  index: 2,
+                  signalId: "message:e2",
+                  seqMs: Date.parse(nowIso) + 2000,
+                  observedAt: nowIso,
+                  evidenceHandle: {
+                    sourceKind: "message" as const,
+                    threadId: launched.threadId,
+                    messageId: MessageId.make("e2"),
+                    observedAt: nowIso,
+                  },
+                  userText: "I ran from Paris to Berlin yesterday.",
+                },
+                {
+                  index: 3,
+                  signalId: "message:e3",
+                  seqMs: Date.parse(nowIso) + 3000,
+                  observedAt: nowIso,
+                  evidenceHandle: {
+                    sourceKind: "message" as const,
+                    threadId: launched.threadId,
+                    messageId: MessageId.make("e3"),
+                    observedAt: nowIso,
+                  },
+                  userText: "I ran from Paris to Berlin two days ago.",
+                },
+                {
+                  index: 4,
+                  signalId: "message:e4",
+                  seqMs: Date.parse(nowIso) + 4000,
+                  observedAt: nowIso,
+                  evidenceHandle: {
+                    sourceKind: "message" as const,
+                    threadId: launched.threadId,
+                    messageId: MessageId.make("e4"),
+                    observedAt: nowIso,
+                  },
+                  userText: "I prefer green tea.",
+                },
+                {
+                  index: 5,
+                  signalId: "message:e5",
+                  seqMs: Date.parse(nowIso) + 5000,
+                  observedAt: nowIso,
+                  evidenceHandle: {
+                    sourceKind: "message" as const,
+                    threadId: launched.threadId,
+                    messageId: MessageId.make("e5"),
+                    observedAt: nowIso,
+                  },
+                  userText: "I prefer green tea.",
+                },
+              ],
+            };
+            const parsedEdgeBad = parseDreamCandidates(edgeSnap, [
+              {
+                index: 0,
+                note: "我的余额是23.75元",
+                headline: "fact|high|0.9|user",
+                update: "",
+                idea: "",
+                reason: "",
+              },
+              {
+                index: 1,
+                note: "Balance=23.75 dollars",
+                headline: "fact|high|0.9|user",
+                update: "",
+                idea: "",
+                reason: "",
+              },
+              {
+                index: 2,
+                note: "I ran from Berlin yesterday",
+                headline: "event|high|0.9|user",
+                update: "",
+                idea: "",
+                reason: "",
+              },
+              {
+                index: 3,
+                note: "I ran to Paris two days ago",
+                headline: "event|high|0.9|user",
+                update: "",
+                idea: "",
+                reason: "",
+              },
+            ]);
+            for (const c of parsedEdgeBad) {
+              expect(c.requiresHumanReview).toBe(true);
+            }
+            const parsedNumBullet = parseDreamCandidates(edgeSnap, [
+              {
+                index: 4,
+                note: "- Prefer green tea",
+                headline: "preference|high|0.9|user",
+                update: "1) Prefer green tea",
+                idea: "",
+                reason: "",
+              },
+              {
+                index: 5,
+                note: "• Prefer green tea",
+                headline: "preference|high|0.9|user",
+                update: "• Prefer green tea",
+                idea: "",
+                reason: "",
+              },
+            ]);
+            expect(parsedNumBullet[0]?.requiresHumanReview).toBeUndefined();
+            const dedupedPlan = consolidateDreamCandidates(edgeSnap, parsedNumBullet, nowIso);
+            expect(dedupedPlan.newClaims.length).toBe(1);
+            expect(dedupedPlan.nextMemoryContent).toBe("- Prefer green tea");
+
+            // (c) Legacy v2.16.0-only `•` and `3)` exclusions block plain/hyphenated acceptance
+            const freshDir = yield* fs.makeTempDirectoryScoped({
+              prefix: "pavra-muse-r13-legacy-",
+            });
+            const freshHome = assistantHome(freshDir, "personal");
+            const freshBinding = {
+              ...(yield* Effect.promise(freshHome.initialize)),
+              launched: true,
+            };
+            yield* Effect.promise(() => freshHome.storeBinding(freshBinding));
+            const freshStore = memoryVersionStore(freshDir);
+            // First save on nonempty unversioned MEMORY.md retains BOTH imported + user versions
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(freshHome.directory(freshBinding), "MEMORY.md"),
+                "- Original unversioned note\n",
+                { mode: 0o600 },
+              ),
+            );
+            const unvDisk = yield* Effect.promise(() => freshStore.readDiskMemory(freshBinding));
+            const firstSave = yield* Effect.promise(() =>
+              freshStore.commitMemoryWrite({
+                binding: freshBinding,
+                baseRevision: unvDisk.revision,
+                content: "- Original unversioned note\n- Second note",
+                actor: "user",
+                summary: "First user save",
+                nowIso,
+              }),
+            );
+            expect(firstSave.conflict).toBe(false);
+            expect(firstSave.manifest.versions.length).toBe(2);
+            expect(firstSave.manifest.versions[1]?.actor).toBe("import");
+
+            // Legacy v2.16.0 exclusion hash for `• Prefer green tea` & `3) Prefer jasmine tea`
+            const { matchesExcludedContentHash } = yield* Effect.promise(
+              () => import("./memoryRedaction.ts"),
+            );
+            const legacyOnlySet = new Set([
+              fingerprintMemoryContent("• Prefer green tea"),
+              fingerprintMemoryContent("3) Prefer jasmine tea"),
+            ]);
+            expect(matchesExcludedContentHash("Prefer green tea", legacyOnlySet)).toBe(true);
+            expect(matchesExcludedContentHash("- Prefer green tea", legacyOnlySet)).toBe(true);
+            expect(matchesExcludedContentHash("Prefer jasmine tea", legacyOnlySet)).toBe(true);
+            expect(matchesExcludedContentHash("- Prefer jasmine tea", legacyOnlySet)).toBe(true);
+
+            // External edit after save clears activeVersionId in snapshot so last version is restorable
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(NodePath.join(homeDir, "MEMORY.md"), "- Clean saved note\n", {
+                mode: 0o600,
+              }),
+            );
+            const cleanDisk0 = yield* Effect.promise(() => store.readDiskMemory(launched));
+            const savedClean = yield* memSvc.command({
+              action: "saveMemory",
+              threadId: launched.threadId,
+              baseRevision: cleanDisk0.revision,
+              content: "- Clean saved note v2",
+            });
+            expect(savedClean.kind).toBe("save");
+            if (savedClean.kind === "save") {
+              expect(savedClean.conflict).toBe(false);
+              expect(savedClean.snapshot.activeVersionId).not.toBeNull();
+            }
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(homeDir, "MEMORY.md"),
+                "- Externally modified note\n",
+                { mode: 0o600 },
+              ),
+            );
+            const afterExtSnap = yield* Stream.runHead(memSvc.subscribe(launched.threadId));
+            expect(afterExtSnap._tag).toBe("Some");
+            if (afterExtSnap._tag === "Some") {
+              expect(afterExtSnap.value.activeVersionId).toBeNull();
+            }
           }).pipe(Effect.provide(layer));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),

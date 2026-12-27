@@ -149,11 +149,38 @@ export function buildFeedGuidanceBlock(input: {
     return acc;
   };
   const LEGACY_TOKENIZED_ADDRESS_RE = /(?:寄给|寄到|送到|快递到|收货|住址|号楼|单元|门牌|栋楼)/u;
+  const LEGACY_TOKENIZED_EN_ADDRESS_RE =
+    /\b(?:lives?|resides?|address|home|mailing|shipping)\b.*\b(?:street|st|avenue|ave|road|rd|lane|ln|drive|dr|boulevard|blvd|court|ct|way|place|pl|terrace|ter|parkway|pkwy|circle|cir|apt|apartment|suite|unit)\b|\b(?:street|avenue|road|lane|drive|boulevard|court|terrace|parkway|apt|apartment)\b.*\b(?:lives?|resides?|address)\b/iu;
+  const SENSITIVE_TERM_PAIRS: readonly (readonly [string, string])[] = [
+    ["multiple", "sclerosis"],
+    ["cystic", "fibrosis"],
+    ["kidney", "failure"],
+    ["renal", "failure"],
+    ["heart", "failure"],
+    ["sickle", "cell"],
+    ["sleep", "apnea"],
+    ["muscular", "dystrophy"],
+    ["atrial", "fibrillation"],
+    ["anxiety", "disorder"],
+    ["blood", "pressure"],
+    ["birth", "control"],
+    ["social", "security"],
+    ["credit", "card"],
+    ["bank", "account"],
+    ["medical", "history"],
+    ["street", "address"],
+    ["home", "address"],
+    ["mailing", "address"],
+    ["shipping", "address"],
+  ];
   for (const signal of input.briefing?.signals ?? []) {
     const joined = signal.terms.join(" ");
     const stitchedHan = reconstructOverlappingHan(signal.terms);
+    const termSet = new Set(signal.terms.map((t) => t.trim().toLowerCase()).filter(Boolean));
     if (
       isSensitivePersonalClause(joined) ||
+      LEGACY_TOKENIZED_EN_ADDRESS_RE.test(joined) ||
+      SENSITIVE_TERM_PAIRS.some(([a, b]) => termSet.has(a) && termSet.has(b)) ||
       (stitchedHan.length > 0 &&
         (isSensitivePersonalClause(stitchedHan) ||
           LEGACY_TOKENIZED_ADDRESS_RE.test(stitchedHan))) ||

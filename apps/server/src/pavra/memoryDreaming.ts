@@ -29,6 +29,7 @@ import {
   formatCanonicalMemoryBullet,
   isForbiddenDreamMutation,
   isSensitiveBehaviorOrAuthorityEdit,
+  matchesExcludedContentHash,
   normalizeMemoryBulletKey,
   normalizeMemoryMatchText,
   redactMemorySecrets,
@@ -160,9 +161,10 @@ export async function buildDreamingSnapshot(input: {
   readonly nowIso: string;
 }): Promise<DreamingSnapshot | null> {
   const store = memoryVersionStore(input.stateDir);
+  await store.recoverPendingOnly(input.binding);
   const [manifest, disk, claimsStore, claimMetaEntries, exclusionsStore, mainConv] =
     await Promise.all([
-      store.reconcileWithDisk(input.binding, input.nowIso),
+      store.readManifestOrDefault(input.binding.id),
       store.readDiskMemory(input.binding),
       store.readClaims(input.binding.id),
       store.readClaimMetaEntries(input.binding.id),
@@ -458,14 +460,14 @@ const DREAM_GROUNDING_STOPWORDS = new Set([
 ]);
 
 function tokenSet(text: string): Set<string> {
-  const norm = normalizeMemoryMatchText(text)
+  const norm = normalizeMemoryBulletKey(text)
     .replace(/\u2212/gu, "-")
-    .replace(/(?<=^|[\s([{:;,/])-[$£€¥](?=\d)/gu, "-");
+    .replace(/(?<=^|[^a-z0-9.])-[$£€¥](?=\d)/gu, "-");
   const tokens = new Set<string>();
   // Preserve signed and decimal numeric literals (e.g. `-23.75`, `3.5`, `2.16.0`) as atomic
-  // values so `23.75` cannot match `-23.75` and `5.3` cannot match `3.5`.
+  // values across Latin, punctuation, and Han boundaries so `23.75` cannot match `-23.75`.
   for (const m of norm.matchAll(
-    /(?:(?<=^|[\s([{:;,/$£€¥])-\d+(?:\.\d+)*)|\d+(?:\.\d+)+|[a-z0-9]{2,}|\d+/gu,
+    /(?:(?<=^|[^a-z0-9.])-\d+(?:\.\d+)*)|\d+(?:\.\d+)+|[a-z0-9]{2,}|\d+/gu,
   )) {
     const tok = m[0];
     if (DREAM_GROUNDING_STOPWORDS.has(tok)) continue;
@@ -644,12 +646,24 @@ const COMPARATIVE_PREF_RE =
   /\b(?:prefer|prefers|preferred|choose|chooses|chose|favor|favors|favored|like|likes)\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,36}?)\s+(?:over|to|rather\s+than|instead\s+of|more\s+than)\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,36}?)(?=$|[.,;!?]|\s+(?:and|but|while|for|in|on|at|every|during|when)\b)/giu;
 const SIMPLE_PREF_RE =
   /\b(?:prefer|prefers|preferred|choose|chooses|chose|favor|favors|favored|like|likes)\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,36}?)(?=$|[.,;!?]|\s+(?:over|to|rather\s+than|instead\s+of|more\s+than|and|but|while|for|in|on|at|every|during|when)\b)/giu;
-const FROM_TO_DIRECTION_RE =
-  /\bfrom\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)\s+to\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:and|but|yesterday|today|tomorrow|tonight|now|recently|earlier|later|again|already|once|twice|daily|weekly|monthly|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|night|next|this|last|on|in|at|for|with|by|during|before|after|since|until|every)\b)/giu;
-const TO_FROM_DIRECTION_RE =
-  /\bto\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)\s+from\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:and|but|yesterday|today|tomorrow|tonight|now|recently|earlier|later|again|already|once|twice|daily|weekly|monthly|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|night|next|this|last|on|in|at|for|with|by|during|before|after|since|until|every)\b)/giu;
-const SIMPLE_TO_DEST_RE =
-  /\bto\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:from|and|but|yesterday|today|tomorrow|tonight|now|recently|earlier|later|again|already|once|twice|daily|weekly|monthly|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|night|next|this|last|on|in|at|for|with|by|during|before|after|since|until|every)\b)/giu;
+const DIRECTION_TAIL_BOUNDARY =
+  "(?:and|but|yesterday|today|tomorrow|tonight|now|recently|earlier|later|again|already|once|twice|daily|weekly|monthly|ago|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|night|next|this|last|on|in|at|for|with|by|during|before|after|since|until|every|(?:\\d+|one|two|three|four|five|six|seven|eight|nine|ten|a|an|several|few|many|couple)\\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?))";
+const FROM_TO_DIRECTION_RE = new RegExp(
+  `\\bfrom\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s-]{0,24}?)\\s+to\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s-]{0,24}?)(?=$|[.,;!?]|\\s+${DIRECTION_TAIL_BOUNDARY}\\b)`,
+  "giu",
+);
+const TO_FROM_DIRECTION_RE = new RegExp(
+  `\\bto\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s-]{0,24}?)\\s+from\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s-]{0,24}?)(?=$|[.,;!?]|\\s+${DIRECTION_TAIL_BOUNDARY}\\b)`,
+  "giu",
+);
+const SIMPLE_TO_DEST_RE = new RegExp(
+  `\\bto\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s-]{0,24}?)(?=$|[.,;!?]|\\s+(?:from|${DIRECTION_TAIL_BOUNDARY})\\b)`,
+  "giu",
+);
+const SIMPLE_FROM_ORIGIN_RE = new RegExp(
+  `\\bfrom\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s-]{0,24}?)(?=$|[.,;!?]|\\s+(?:to|${DIRECTION_TAIL_BOUNDARY})\\b)`,
+  "giu",
+);
 
 function filterSourceClausesForActor(sourceText: string, claimText: string): string {
   const claimMentionsThirdParty =
@@ -755,6 +769,16 @@ function simpleMovesRespectDirectionSource(
     );
     if (onlyOrigin) return false;
   }
+  for (const match of claimText.matchAll(SIMPLE_FROM_ORIGIN_RE)) {
+    const originTokens = tokenSet(match[1] ?? "");
+    if (originTokens.size === 0) continue;
+    const onlyDest = sourceMoves.some(
+      (sm) =>
+        setSupportedByStemmed(originTokens, sm.right) &&
+        !setSupportedByStemmed(originTokens, sm.left),
+    );
+    if (onlyDest) return false;
+  }
   return true;
 }
 
@@ -801,8 +825,8 @@ function overlapsSource(
   const effectiveSource = options?.strictUserEvidence
     ? filterSourceClausesForActor(declarativeSource, claimText)
     : declarativeSource;
-  const normSource = normalizeMemoryMatchText(effectiveSource);
-  const normClaim = normalizeMemoryMatchText(claimText);
+  const normSource = normalizeMemoryBulletKey(effectiveSource);
+  const normClaim = normalizeMemoryBulletKey(claimText);
   if (!normSource || !normClaim) return false;
   if (options?.strictUserEvidence) {
     if (hasNegationPolarity(effectiveSource) !== hasNegationPolarity(claimText)) return false;
@@ -1049,7 +1073,8 @@ export function consolidateDreamCandidates(
   const existingByNorm = new Map<string, PavraMemoryClaim>();
   const claimsList: PavraMemoryClaim[] = [...snapshot.activeClaims];
   for (const claim of claimsList) {
-    existingByNorm.set(normalizeMemoryMatchText(claim.text), claim);
+    const claimKey = normalizeMemoryBulletKey(claim.text);
+    if (claimKey) existingByNorm.set(claimKey, claim);
   }
 
   const newClaims: PavraMemoryClaim[] = [];
@@ -1067,11 +1092,7 @@ export function consolidateDreamCandidates(
 
   for (const candidate of candidates) {
     if (snapshot.rejectedFingerprints.has(candidate.sourceFingerprint)) continue;
-    if (
-      fingerprintMemoryContentCandidates(candidate.text).some((h) =>
-        snapshot.exclusions.contentHashes.has(h),
-      )
-    ) {
+    if (matchesExcludedContentHash(candidate.text, snapshot.exclusions.contentHashes)) {
       continue;
     }
     if (
@@ -1102,7 +1123,7 @@ export function consolidateDreamCandidates(
       continue;
     }
 
-    const norm = normalizeMemoryMatchText(candidate.text);
+    const norm = normalizeMemoryBulletKey(candidate.text);
     if (!norm || existingByNorm.has(norm)) continue;
 
     // Evaluate temporal expiry BEFORE accepting a new claim: past-expired facts are recorded
@@ -1235,9 +1256,7 @@ export function consolidateDreamCandidates(
 
       const formattedMemoryLine =
         candidate.memoryLine &&
-        !fingerprintMemoryContentCandidates(candidate.memoryLine).some((h) =>
-          snapshot.exclusions.contentHashes.has(h),
-        )
+        !matchesExcludedContentHash(candidate.memoryLine, snapshot.exclusions.contentHashes)
           ? formatCanonicalMemoryBullet(candidate.memoryLine)
           : undefined;
       const created: PavraMemoryClaim = {
@@ -1263,9 +1282,7 @@ export function consolidateDreamCandidates(
 
     if (
       candidate.memoryLine &&
-      !fingerprintMemoryContentCandidates(candidate.memoryLine).some((h) =>
-        snapshot.exclusions.contentHashes.has(h),
-      )
+      !matchesExcludedContentHash(candidate.memoryLine, snapshot.exclusions.contentHashes)
     ) {
       const formatted = formatCanonicalMemoryBullet(candidate.memoryLine);
       const bulletKey = normalizeMemoryBulletKey(formatted);
@@ -1334,7 +1351,8 @@ export async function commitDreamingPlan(input: {
 }): Promise<{ readonly summary: PavraDreamRunSummary; readonly manifest: MemoryManifest }> {
   return withBindingMemoryLock(input.stateDir, input.binding.id, async () => {
     const store = memoryVersionStore(input.stateDir);
-    const manifest = await store.reconcileWithDisk(input.binding, input.nowIso);
+    await store.recoverPendingOnly(input.binding);
+    const manifest = await store.readManifestOrDefault(input.binding.id);
 
     if (manifest.memoryPaused) {
       const summary: PavraDreamRunSummary = {
@@ -1367,8 +1385,14 @@ export async function commitDreamingPlan(input: {
       return { summary, manifest };
     }
 
-    // Re-read current exclusions under the shared write lock and filter every artifact.
-    const liveExclusions = buildExclusionLookup(await store.readExclusions(input.binding.id));
+    // Re-read exclusions, claims, and raw disk MEMORY.md under the binding lock BEFORE any
+    // reconciliation so externally added lines are never silently stripped before conflict check.
+    const [exclusionsStore, currentClaimsStore, claimMetaEntries] = await Promise.all([
+      store.readExclusions(input.binding.id),
+      store.readClaims(input.binding.id),
+      store.readClaimMetaEntries(input.binding.id),
+    ]);
+    const liveExclusions = buildExclusionLookup(exclusionsStore, input.binding.threadId);
     const allowedNewClaims = input.plan.newClaims.filter(
       (claim) => !isClaimExcluded(claim, liveExclusions),
     );
@@ -1381,9 +1405,26 @@ export async function commitDreamingPlan(input: {
     ).content;
 
     const disk = await store.readDiskMemory(input.binding);
+    const nowMs = Date.parse(input.nowIso);
+    const effectiveNowMs = Number.isFinite(nowMs)
+      ? nowMs
+      : DateTime.toEpochMillis(DateTime.nowUnsafe());
+    const diskRedacted = redactMemorySecrets(disk.content);
+    const diskExcluded = filterExcludedMemoryLines(diskRedacted.text, liveExclusions);
+    const diskExpired = filterExpiredClaimLines(
+      diskExcluded.content,
+      currentClaimsStore.claims,
+      effectiveNowMs,
+      claimMetaEntries,
+    );
+    const diskHasHiddenContent =
+      diskRedacted.redactedCount > 0 ||
+      diskExcluded.removedCount > 0 ||
+      diskExpired.removedCount > 0;
     const memoryChanged =
       filteredMemory !== input.snapshot.currentMemory && filteredMemory !== disk.content;
-    const concurrentEdit = memoryChanged && disk.revision !== input.snapshot.baseRevision;
+    const concurrentEdit =
+      memoryChanged && (disk.revision !== input.snapshot.baseRevision || diskHasHiddenContent);
 
     const existingConflicts = manifest.pendingConflicts;
     const queuedConflicts: PavraMemoryConflict[] = [...allowedConflicts];
@@ -1394,7 +1435,7 @@ export async function commitDreamingPlan(input: {
         reason: "concurrent_edit",
         createdAt: input.nowIso,
         baseRevision: input.snapshot.baseRevision,
-        currentText: disk.content,
+        currentText: diskExpired.content,
         candidateText: filteredMemory,
         summary: "MEMORY.md was edited while Dreaming ran",
         observedAt: input.snapshot.nextCursorAt,
@@ -1413,15 +1454,7 @@ export async function commitDreamingPlan(input: {
       ...existingConflicts,
     ].slice(0, PAVRA_MEMORY_CONFLICTS_MAX);
 
-    // Build claims, staged daily entries, reflection lines, and FULL active durable synthesis
-    // BEFORE committing so ALL derived artifacts are staged inside `pending-tx.json` and
-    // crash-recovered atomically (never published before staging, never silently swallowed!).
     let nextClaimsStore: Awaited<ReturnType<typeof store.readClaims>> | undefined;
-    const nowMs = Date.parse(input.nowIso);
-    const effectiveNowMs = Number.isFinite(nowMs)
-      ? nowMs
-      : DateTime.toEpochMillis(DateTime.nowUnsafe());
-    const currentClaimsStore = await store.readClaims(input.binding.id);
     const hasExpiredExisting = currentClaimsStore.claims.some(
       (c) => c.status === "active" && !isClaimEffective(c, effectiveNowMs),
     );
@@ -1500,14 +1533,27 @@ export async function commitDreamingPlan(input: {
     const shouldRebuildSynthesis =
       finalNewClaims.length > 0 || input.plan.supersededCount > 0 || hasExpiredExisting;
     const stagedSynthesisLines = shouldRebuildSynthesis
-      ? mergedClaims
-          .filter(
-            (c) =>
-              isClaimEffective(c, effectiveNowMs) &&
-              (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
-          )
-          .slice(0, 24)
-          .map((c) => formatCanonicalMemoryBullet(c.text))
+      ? (() => {
+          const seenKeys = new Set<string>();
+          const lines: string[] = [];
+          for (const claim of mergedClaims) {
+            if (
+              !isClaimEffective(claim, effectiveNowMs) ||
+              (claim.kind !== "preference" &&
+                claim.kind !== "boundary" &&
+                claim.kind !== "correction")
+            ) {
+              continue;
+            }
+            const bullet = formatCanonicalMemoryBullet(claim.text);
+            const key = normalizeMemoryBulletKey(bullet);
+            if (!key || seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            lines.push(bullet);
+            if (lines.length >= 24) break;
+          }
+          return lines;
+        })()
       : undefined;
 
     const dailyRunCount =
@@ -1564,6 +1610,7 @@ export async function commitDreamingPlan(input: {
     const tx = await store.commitDreamingTransaction({
       binding: input.binding,
       expectedBaseRevision: input.snapshot.baseRevision,
+      rollForwardOnCrash: true,
       nowIso: input.nowIso,
       ...(willWriteMemory
         ? {

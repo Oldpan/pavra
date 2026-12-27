@@ -39,6 +39,7 @@ import {
   fingerprintMemoryContent,
   fingerprintMemoryContentCandidates,
   fingerprintSourceHandle,
+  matchesExcludedContentHash,
   redactMemorySecrets,
   sha256Hex,
   type ExclusionLookup,
@@ -281,10 +282,11 @@ const PendingRollbackMetaSchema = Schema.Struct({
 });
 
 const PendingDreamingTxSchema = Schema.Struct({
-  version: Schema.Literal(1),
+  version: Schema.Literals([1, 2]),
   txId: uuid,
   bindingId: uuid,
   expectedBaseRevision: hex64,
+  policy: Schema.optionalKey(Schema.Literals(["roll_forward", "rollback_unless_committed"])),
   manifestHash: Schema.optionalKey(hex64),
   nowIso: Schema.optionalKey(IsoDateTime),
   memoryContent: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(PAVRA_MEMORY_CHARS))),
@@ -372,6 +374,7 @@ export function memoryStatePaths(stateDir: string, bindingId: string) {
     conflictsDir,
     manifestFile: NodePath.join(dir, "manifest.json"),
     pendingTxFile: NodePath.join(dir, "pending-tx.json"),
+    pendingTxV2File: NodePath.join(dir, "pending-tx-v2.json"),
     rollbackFile: (txId: string, part: string) => {
       if (!isUuid(txId) || !/^[a-z0-9-]+$/u.test(part)) {
         throw new AssistantFileError({ message: "Invalid rollback artifact identifier." });
@@ -649,13 +652,10 @@ export function filterExpiredClaimLines(
 }
 
 export function isClaimExcluded(claim: PavraMemoryClaim, lookup: ExclusionLookup): boolean {
-  if (fingerprintMemoryContentCandidates(claim.text).some((h) => lookup.contentHashes.has(h))) {
+  if (matchesExcludedContentHash(claim.text, lookup.contentHashes)) {
     return true;
   }
-  if (
-    claim.memoryLine &&
-    fingerprintMemoryContentCandidates(claim.memoryLine).some((h) => lookup.contentHashes.has(h))
-  ) {
+  if (claim.memoryLine && matchesExcludedContentHash(claim.memoryLine, lookup.contentHashes)) {
     return true;
   }
   if (lookup.sourceHandleHashes.has(fingerprintSourceHandle(`claim:${claim.claimId}`))) return true;
@@ -675,17 +675,13 @@ export function isConflictExcluded(
 ): boolean {
   if (
     conflict.candidateText.trim() &&
-    fingerprintMemoryContentCandidates(conflict.candidateText).some((h) =>
-      lookup.contentHashes.has(h),
-    )
+    matchesExcludedContentHash(conflict.candidateText, lookup.contentHashes)
   ) {
     return true;
   }
   if (
     conflict.currentText.trim() &&
-    fingerprintMemoryContentCandidates(conflict.currentText).some((h) =>
-      lookup.contentHashes.has(h),
-    )
+    matchesExcludedContentHash(conflict.currentText, lookup.contentHashes)
   ) {
     return true;
   }
@@ -1034,8 +1030,15 @@ export function memoryVersionStore(stateDir: string) {
   async function hasPendingTx(bindingId: string): Promise<boolean> {
     try {
       const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
-      await NodeFSP.lstat(paths.pendingTxFile);
-      return true;
+      for (const txFile of [paths.pendingTxV2File, paths.pendingTxFile]) {
+        try {
+          await NodeFSP.lstat(txFile);
+          return true;
+        } catch (cause) {
+          if (!isMissingFileError(cause)) return true;
+        }
+      }
+      return false;
     } catch (cause) {
       if (isMissingFileError(cause)) return false;
       return true;
@@ -1111,17 +1114,6 @@ export function memoryVersionStore(stateDir: string) {
       privateMode: true,
     });
     await replacePrivateFile(targetPath, raw, { syncDir: true });
-  }
-
-  function isTransientIoError(cause: unknown): boolean {
-    return (
-      cause instanceof Error &&
-      "code" in cause &&
-      typeof (cause as { code?: unknown }).code === "string" &&
-      ["EACCES", "EPERM", "EIO", "EBUSY", "EMFILE", "ENFILE", "EROFS"].includes(
-        (cause as { code: string }).code,
-      )
-    );
   }
 
   async function writeManifestUnlocked(manifest: MemoryManifest): Promise<void> {
@@ -1215,34 +1207,33 @@ export function memoryVersionStore(stateDir: string) {
     }
   }
 
-  async function recoverPendingTxUnlocked(binding: Binding): Promise<void> {
-    let paths: ReturnType<typeof memoryStatePaths>;
+  async function recoverSinglePendingTxFileUnlocked(
+    binding: Binding,
+    paths: ReturnType<typeof memoryStatePaths>,
+    txFilePath: string,
+  ): Promise<boolean> {
+    let rawPending: string;
     try {
-      paths = await ensureMemoryDirectoryChain(stateDir, binding.id, false);
+      rawPending = await readPrivateFile(txFilePath, {
+        maxBytes: MAX_PENDING_TX_BYTES,
+        privateMode: true,
+      });
     } catch (cause) {
-      if (isMissingFileError(cause)) return;
+      if (isMissingFileError(cause)) return false;
+      // Separate filesystem read errors (EAGAIN, ETIMEDOUT, EIO, EACCES, etc.) from decode errors:
+      // NEVER delete pending markers or rollback backups when reading fails!
       throw cause;
     }
     let tx: PendingDreamingTx;
     try {
-      const raw = await readPrivateFile(paths.pendingTxFile, {
-        maxBytes: MAX_PENDING_TX_BYTES,
-        privateMode: true,
-      });
-      tx = decodePendingTx(raw);
+      tx = decodePendingTx(rawPending);
       if (tx.bindingId !== binding.id) {
-        await NodeFSP.rm(paths.pendingTxFile, { force: true });
-        return;
+        await NodeFSP.rm(txFilePath, { force: true });
+        return true;
       }
-    } catch (cause) {
-      if (isMissingFileError(cause)) {
-        await cleanupRollbackFilesUnlocked(paths);
-        return;
-      }
-      if (isTransientIoError(cause)) throw cause;
-      await NodeFSP.rm(paths.pendingTxFile, { force: true });
-      await cleanupRollbackFilesUnlocked(paths);
-      return;
+    } catch {
+      await NodeFSP.rm(txFilePath, { force: true });
+      return true;
     }
 
     // Read live manifest strictly without swallowing I/O errors so an uncertain commit decision
@@ -1253,15 +1244,15 @@ export function memoryVersionStore(stateDir: string) {
       tx.rollback?.resolvedConflictId ?? tx.conflictClaimRollback?.resolvedConflictId;
     const alreadyCommitted =
       (tx.manifestHash !== undefined && liveManifestEntry?.rawHash === tx.manifestHash) ||
-      (tx.versionId !== undefined &&
-        (currentManifest?.versions.some((v) => v.versionId === tx.versionId) ?? false)) ||
-      (resolvedConflictId !== undefined &&
-        currentManifest !== null &&
-        !currentManifest.pendingConflicts.some((c) => c.conflictId === resolvedConflictId)) ||
-      (tx.rollback?.dreamingLastRunAt !== undefined &&
-        currentManifest !== null &&
-        currentManifest.dreaming.lastRunAt === tx.rollback.dreamingLastRunAt &&
-        currentManifest.dreaming.cursorSeq >= tx.manifest.dreaming.cursorSeq);
+      (tx.versionId !== undefined
+        ? (currentManifest?.versions.some((v) => v.versionId === tx.versionId) ?? false)
+        : (resolvedConflictId !== undefined &&
+            currentManifest !== null &&
+            !currentManifest.pendingConflicts.some((c) => c.conflictId === resolvedConflictId)) ||
+          (tx.rollback?.dreamingLastRunAt !== undefined &&
+            currentManifest !== null &&
+            currentManifest.dreaming.lastRunAt === tx.rollback.dreamingLastRunAt &&
+            currentManifest.dreaming.cursorSeq >= tx.manifest.dreaming.cursorSeq));
 
     if (alreadyCommitted) {
       const keptVersions = new Set(
@@ -1272,9 +1263,9 @@ export function memoryVersionStore(stateDir: string) {
         (currentManifest?.pendingConflicts ?? []).map((c) => c.conflictId),
       );
       await pruneOldConflicts(binding.id, keptConflicts);
-      await NodeFSP.rm(paths.pendingTxFile, { force: true });
+      await NodeFSP.rm(txFilePath, { force: true });
       await cleanupRollbackFilesUnlocked(paths, tx.txId);
-      return;
+      return true;
     }
 
     let abortRequested = false;
@@ -1296,8 +1287,9 @@ export function memoryVersionStore(stateDir: string) {
       }
     }
 
+    const rollbackOnly = tx.policy === "rollback_unless_committed" || abortRequested;
     const canRollForward =
-      !abortRequested &&
+      !rollbackOnly &&
       disk !== null &&
       (disk.revision === tx.expectedBaseRevision || disk.revision === tx.manifest.currentRevision);
 
@@ -1459,7 +1451,7 @@ export function memoryVersionStore(stateDir: string) {
         }
       }
       if (
-        abortRequested &&
+        rollbackOnly &&
         rollback?.memory &&
         disk !== null &&
         disk.revision === tx.manifest.currentRevision
@@ -1481,8 +1473,28 @@ export function memoryVersionStore(stateDir: string) {
         }
       }
     }
-    await NodeFSP.rm(paths.pendingTxFile, { force: true });
+    await NodeFSP.rm(txFilePath, { force: true });
     await cleanupRollbackFilesUnlocked(paths, tx.txId);
+    return true;
+  }
+
+  async function recoverPendingTxUnlocked(binding: Binding): Promise<void> {
+    let paths: ReturnType<typeof memoryStatePaths>;
+    try {
+      paths = await ensureMemoryDirectoryChain(stateDir, binding.id, false);
+    } catch (cause) {
+      if (isMissingFileError(cause)) return;
+      throw cause;
+    }
+    const handledV2 = await recoverSinglePendingTxFileUnlocked(
+      binding,
+      paths,
+      paths.pendingTxV2File,
+    );
+    const handledV1 = await recoverSinglePendingTxFileUnlocked(binding, paths, paths.pendingTxFile);
+    if (!handledV2 && !handledV1) {
+      await cleanupRollbackFilesUnlocked(paths);
+    }
   }
 
   async function recoverPendingOnly(binding: Binding): Promise<void> {
@@ -2522,9 +2534,9 @@ export function memoryVersionStore(stateDir: string) {
       // checking optimistic baseRevision!
       await recoverPendingTxUnlocked(input.binding);
       const current = await readDiskMemory(input.binding);
+      const loadedManifest = await readManifestRaw(input.binding.id);
       const existingManifest =
-        (await readManifestRaw(input.binding.id)) ??
-        defaultManifest(input.binding.id, current.revision);
+        loadedManifest ?? defaultManifest(input.binding.id, current.revision);
       if (input.baseRevision !== current.revision) {
         return {
           conflict: true,
@@ -2571,8 +2583,9 @@ export function memoryVersionStore(stateDir: string) {
           };
         }
       }
+      const needsInitialImport = loadedManifest === null && current.content.length > 0;
       const manifest =
-        existingManifest.currentRevision === current.revision
+        !needsInitialImport && existingManifest.currentRevision === current.revision
           ? existingManifest
           : await reconcileWithDiskUnlocked(input.binding, input.nowIso);
 
@@ -2655,13 +2668,14 @@ export function memoryVersionStore(stateDir: string) {
         });
       }
 
-      // 2. Stage durable pending transaction & pre-tx memory backup before mutating MEMORY.md.
+      // 2. Stage undo-by-default v2 transaction & pre-tx memory backup before mutating MEMORY.md.
       const txId = NodeCrypto.randomUUID();
       const pendingTx: PendingDreamingTx = {
-        version: 1,
+        version: 2,
         txId,
         bindingId: input.binding.id,
         expectedBaseRevision: current.revision,
+        policy: "rollback_unless_committed",
         manifestHash: sha256Hex(encoded),
         nowIso: input.nowIso,
         memoryContent: finalContent,
@@ -2679,18 +2693,14 @@ export function memoryVersionStore(stateDir: string) {
             syncDir: true,
           });
         }
-        await replacePrivateFile(paths.pendingTxFile, pendingRaw, { syncDir: true });
+        await replacePrivateFile(paths.pendingTxV2File, pendingRaw, { syncDir: true });
       } catch (cause) {
-        const removedPending = await NodeFSP.rm(paths.pendingTxFile, { force: true })
+        const removedPending = await NodeFSP.rm(paths.pendingTxV2File, { force: true })
           .then(() => true)
           .catch(() => false);
         if (removedPending) {
           await cleanupRollbackFilesUnlocked(paths, txId).catch(() => {});
           await NodeFSP.rm(paths.versionFile(versionId), { force: true }).catch(() => {});
-        } else {
-          await replacePrivateFile(paths.rollbackAbortFile(txId), "abort\n", {
-            syncDir: true,
-          }).catch(() => {});
         }
         throw cause;
       }
@@ -2704,8 +2714,12 @@ export function memoryVersionStore(stateDir: string) {
       } catch (cause) {
         const commitState = await classifyManifestCommit(paths.manifestFile, encoded);
         if (commitState === "committed") {
-          await NodeFSP.rm(paths.pendingTxFile, { force: true }).catch(() => {});
-          await cleanupRollbackFilesUnlocked(paths, txId).catch(() => {});
+          const removedPending = await NodeFSP.rm(paths.pendingTxV2File, { force: true })
+            .then(() => true)
+            .catch(() => false);
+          if (removedPending) {
+            await cleanupRollbackFilesUnlocked(paths, txId).catch(() => {});
+          }
           throw cause;
         }
         if (commitState === "uncertain") {
@@ -2724,19 +2738,19 @@ export function memoryVersionStore(stateDir: string) {
           }
         }
         if (rollbackOk) {
-          await NodeFSP.rm(paths.pendingTxFile, { force: true }).catch(() => {});
-          await cleanupRollbackFilesUnlocked(paths, txId).catch(() => {});
-          await NodeFSP.rm(paths.versionFile(versionId), { force: true }).catch(() => {});
-        } else {
-          await replacePrivateFile(paths.rollbackAbortFile(txId), "abort\n", {
-            syncDir: true,
-          }).catch(() => {});
+          const removedPending = await NodeFSP.rm(paths.pendingTxV2File, { force: true })
+            .then(() => true)
+            .catch(() => false);
+          if (removedPending) {
+            await cleanupRollbackFilesUnlocked(paths, txId).catch(() => {});
+            await NodeFSP.rm(paths.versionFile(versionId), { force: true }).catch(() => {});
+          }
         }
         throw cause;
       }
 
       // 4. Clear pending transaction marker & prune obsolete snapshots AFTER manifest commit.
-      await NodeFSP.rm(paths.pendingTxFile, { force: true });
+      await NodeFSP.rm(paths.pendingTxV2File, { force: true });
       await cleanupRollbackFilesUnlocked(paths, txId);
       await pruneOldVersions(input.binding.id, new Set(versions.map((v) => v.versionId)));
       await pruneOldConflicts(input.binding.id, keptConflictIds);
@@ -2777,6 +2791,7 @@ export function memoryVersionStore(stateDir: string) {
     readonly reflectionLines?: readonly string[];
     readonly synthesisLines?: readonly string[];
     readonly resolvedConflictId?: string;
+    readonly rollForwardOnCrash?: boolean;
     readonly conflictClaimRollback?: {
       readonly resolvedConflictId?: string;
       readonly addedClaimId: string;
@@ -2793,9 +2808,8 @@ export function memoryVersionStore(stateDir: string) {
       const nowIso = input.memoryUpdate?.nowIso ?? input.nowIso ?? "";
       await recoverPendingTxUnlocked(input.binding);
       const disk = await readDiskMemory(input.binding);
-      const existingManifest =
-        (await readManifestRaw(input.binding.id)) ??
-        defaultManifest(input.binding.id, disk.revision);
+      const loadedManifest = await readManifestRaw(input.binding.id);
+      const existingManifest = loadedManifest ?? defaultManifest(input.binding.id, disk.revision);
 
       if (
         (input.memoryUpdate || input.requireBaseRevisionMatch) &&
@@ -2804,8 +2818,39 @@ export function memoryVersionStore(stateDir: string) {
         return { conflict: true, manifest: existingManifest };
       }
 
+      if (input.memoryUpdate || input.requireBaseRevisionMatch) {
+        const [exclusionsStore, claimsStore, claimMetaEntries] = await Promise.all([
+          readExclusions(input.binding.id),
+          readClaims(input.binding.id),
+          readClaimMetaEntries(input.binding.id),
+        ]);
+        const lookup = buildExclusionLookup(exclusionsStore, input.binding.threadId);
+        const parsedNowMs = nowIso ? Date.parse(nowIso) : Number.NaN;
+        const effectiveNowMs = Number.isFinite(parsedNowMs)
+          ? parsedNowMs
+          : DateTime.toEpochMillis(DateTime.nowUnsafe());
+        const rawRedacted = redactMemorySecrets(disk.content);
+        const rawExcluded = filterExcludedMemoryLines(rawRedacted.text, lookup);
+        const rawExpired = filterExpiredClaimLines(
+          rawExcluded.content,
+          claimsStore.claims,
+          effectiveNowMs,
+          claimMetaEntries,
+        );
+        if (
+          rawRedacted.redactedCount > 0 ||
+          rawExcluded.removedCount > 0 ||
+          rawExpired.removedCount > 0
+        ) {
+          return { conflict: true, manifest: existingManifest };
+        }
+      }
+
+      const needsInitialImport = loadedManifest === null && disk.content.length > 0;
       const manifest =
-        nowIso && existingManifest.currentRevision !== disk.revision
+        input.memoryUpdate &&
+        nowIso &&
+        (needsInitialImport || existingManifest.currentRevision !== disk.revision)
           ? await reconcileWithDiskUnlocked(input.binding, nowIso)
           : existingManifest;
       const postDisk = manifest === existingManifest ? disk : await readDiskMemory(input.binding);
@@ -3022,18 +3067,25 @@ export function memoryVersionStore(stateDir: string) {
         }
       }
 
-      const resolvedConflictId =
+      const requestedConflictId =
         input.resolvedConflictId ?? input.conflictClaimRollback?.resolvedConflictId;
+      const resolvedConflictId =
+        requestedConflictId !== undefined &&
+        manifest.pendingConflicts.some((c) => c.conflictId === requestedConflictId)
+          ? requestedConflictId
+          : undefined;
       const dreamingLastRunAt =
         nextManifest.dreaming.lastRunAt &&
         nextManifest.dreaming.lastRunAt !== manifest.dreaming.lastRunAt
           ? nextManifest.dreaming.lastRunAt
           : undefined;
+      const txPolicy = input.rollForwardOnCrash ? "roll_forward" : "rollback_unless_committed";
       const pendingTx: PendingDreamingTx = {
-        version: 1,
+        version: 2,
         txId,
         bindingId: input.binding.id,
         expectedBaseRevision: postDisk.revision,
+        policy: txPolicy,
         manifestHash: sha256Hex(encoded),
         ...(nowIso ? { nowIso } : {}),
         ...(finalMemoryContent !== undefined ? { memoryContent: finalMemoryContent } : {}),
@@ -3087,9 +3139,9 @@ export function memoryVersionStore(stateDir: string) {
             syncDir: true,
           });
         }
-        await replacePrivateFile(paths.pendingTxFile, pendingRaw, { syncDir: true });
+        await replacePrivateFile(paths.pendingTxV2File, pendingRaw, { syncDir: true });
       } catch (cause) {
-        const removedPending = await NodeFSP.rm(paths.pendingTxFile, { force: true })
+        const removedPending = await NodeFSP.rm(paths.pendingTxV2File, { force: true })
           .then(() => true)
           .catch(() => false);
         if (removedPending) {
@@ -3099,7 +3151,7 @@ export function memoryVersionStore(stateDir: string) {
               () => {},
             );
           }
-        } else {
+        } else if (txPolicy === "roll_forward") {
           await replacePrivateFile(paths.rollbackAbortFile(txId), "abort\n", {
             syncDir: true,
           }).catch(() => {});
@@ -3187,8 +3239,12 @@ export function memoryVersionStore(stateDir: string) {
       } catch (cause) {
         const commitState = await classifyManifestCommit(paths.manifestFile, encoded);
         if (commitState === "committed") {
-          await NodeFSP.rm(paths.pendingTxFile, { force: true }).catch(() => {});
-          await cleanupRollbackFilesUnlocked(paths, txId).catch(() => {});
+          const removedPending = await NodeFSP.rm(paths.pendingTxV2File, { force: true })
+            .then(() => true)
+            .catch(() => false);
+          if (removedPending) {
+            await cleanupRollbackFilesUnlocked(paths, txId).catch(() => {});
+          }
           throw cause;
         }
         if (commitState === "uncertain") {
@@ -3225,14 +3281,22 @@ export function memoryVersionStore(stateDir: string) {
           await restoreFile(memoryPath, prevMemoryRaw);
         }
         if (rollbackOk) {
-          await NodeFSP.rm(paths.pendingTxFile, { force: true }).catch(() => {});
-          await cleanupRollbackFilesUnlocked(paths, txId).catch(() => {});
-          if (versionSummary) {
-            await NodeFSP.rm(paths.versionFile(versionSummary.versionId), { force: true }).catch(
-              () => {},
-            );
+          const removedPending = await NodeFSP.rm(paths.pendingTxV2File, { force: true })
+            .then(() => true)
+            .catch(() => false);
+          if (removedPending) {
+            await cleanupRollbackFilesUnlocked(paths, txId).catch(() => {});
+            if (versionSummary) {
+              await NodeFSP.rm(paths.versionFile(versionSummary.versionId), { force: true }).catch(
+                () => {},
+              );
+            }
+          } else if (txPolicy === "roll_forward") {
+            await replacePrivateFile(paths.rollbackAbortFile(txId), "abort\n", {
+              syncDir: true,
+            }).catch(() => {});
           }
-        } else {
+        } else if (txPolicy === "roll_forward") {
           await replacePrivateFile(paths.rollbackAbortFile(txId), "abort\n", {
             syncDir: true,
           }).catch(() => {});
@@ -3241,7 +3305,7 @@ export function memoryVersionStore(stateDir: string) {
       }
 
       // 4. Clear pending transaction marker & prune obsolete snapshots.
-      await NodeFSP.rm(paths.pendingTxFile, { force: true });
+      await NodeFSP.rm(paths.pendingTxV2File, { force: true });
       await cleanupRollbackFilesUnlocked(paths, txId);
       await pruneOldVersions(
         input.binding.id,

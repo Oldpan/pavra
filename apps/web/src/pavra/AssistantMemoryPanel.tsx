@@ -166,7 +166,10 @@ function AuthorizedMemoryPanel({
   );
   const [reindexing, setReindexing] = useState(false);
   const [versionPreview, setVersionPreview] = useState<PavraMemoryVersionDetail | null>(null);
-  const [rollbackTarget, setRollbackTarget] = useState<string | null>(null);
+  const [rollbackTarget, setRollbackTarget] = useState<{
+    readonly versionId: string;
+    readonly baseRevision: string;
+  } | null>(null);
   const [editingIndex, setEditingIndex] = useState<{
     readonly baseRevision: string;
     readonly draft: string;
@@ -307,15 +310,16 @@ function AuthorizedMemoryPanel({
       !snapshot ||
       !rollbackTarget ||
       snapshot.contentTruncated === true ||
-      snapshot.contentReadOnly === true
+      snapshot.contentReadOnly === true ||
+      snapshot.revision !== rollbackTarget.baseRevision
     ) {
       return;
     }
     const res = await send({
       action: "rollback",
       threadId: session.threadRef.threadId,
-      versionId: rollbackTarget,
-      baseRevision: snapshot.revision,
+      versionId: rollbackTarget.versionId,
+      baseRevision: rollbackTarget.baseRevision,
     });
     if (res?.kind === "rollback") {
       if (res.conflict) {
@@ -431,8 +435,12 @@ function AuthorizedMemoryPanel({
     });
     if (explainReqGenRef.current !== gen || session.threadRef.threadId !== reqThreadId) return;
     if (outcome._tag === "Success" && outcome.value.kind === "claimDetail") {
-      if (outcome.value.claim) setExplainedClaim(outcome.value.claim);
-      setExplainedPredecessors(outcome.value.predecessorChain ?? []);
+      if (outcome.value.claim) {
+        setExplainedClaim(outcome.value.claim);
+        setExplainedPredecessors(outcome.value.predecessorChain ?? []);
+      } else {
+        closeExplainedClaim();
+      }
     }
   };
 
@@ -939,7 +947,12 @@ function AuthorizedMemoryPanel({
                                       snapshot.contentTruncated === true ||
                                       snapshot.contentReadOnly === true
                                     }
-                                    onClick={() => setRollbackTarget(ver.versionId)}
+                                    onClick={() =>
+                                      setRollbackTarget({
+                                        versionId: ver.versionId,
+                                        baseRevision: snapshot.revision,
+                                      })
+                                    }
                                   >
                                     <RotateCcwIcon aria-hidden />
                                     {copy.rollbackAction}
@@ -1216,100 +1229,103 @@ function AuthorizedMemoryPanel({
       )}
 
       {/* Claim Provenance Dialog */}
-      {explainedClaim && (
-        <Dialog open onOpenChange={(open) => !open && closeExplainedClaim()}>
-          <DialogPopup className="sm:max-w-lg">
-            <DialogHeader>
-              <DialogTitle>{copy.provenanceTitle}</DialogTitle>
-            </DialogHeader>
-            <DialogPanel>
-              <div className="flex flex-col gap-3 text-sm">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Badge size="sm" variant="secondary">
-                    {memoryClaimKindLabel(explainedClaim.kind, copy)}
-                  </Badge>
-                  <Badge size="sm" variant="outline">
-                    {explainedClaim.speaker === "user" ? copy.speakerUser : copy.speakerObserved}
-                  </Badge>
-                  {explainedClaim.supersedesClaimId && (
-                    <Badge size="sm" variant="info">
-                      {copy.supersedes}
+      {explainedClaim &&
+        (!snapshot || snapshot.claims.some((c) => c.claimId === explainedClaim.claimId)) && (
+          <Dialog open onOpenChange={(open) => !open && closeExplainedClaim()}>
+            <DialogPopup className="sm:max-w-lg">
+              <DialogHeader>
+                <DialogTitle>{copy.provenanceTitle}</DialogTitle>
+              </DialogHeader>
+              <DialogPanel>
+                <div className="flex flex-col gap-3 text-sm">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge size="sm" variant="secondary">
+                      {memoryClaimKindLabel(explainedClaim.kind, copy)}
                     </Badge>
+                    <Badge size="sm" variant="outline">
+                      {explainedClaim.speaker === "user" ? copy.speakerUser : copy.speakerObserved}
+                    </Badge>
+                    {explainedClaim.supersedesClaimId && (
+                      <Badge size="sm" variant="info">
+                        {copy.supersedes}
+                      </Badge>
+                    )}
+                  </div>
+                  <p dir="auto" className="leading-relaxed wrap-anywhere">
+                    {explainedClaim.text}
+                  </p>
+                  {explainedClaim.quote && (
+                    <blockquote
+                      dir="auto"
+                      className="border-s-2 border-border ps-3 text-xs text-muted-foreground"
+                    >
+                      {explainedClaim.quote}
+                    </blockquote>
                   )}
+                  {explainedClaim.sourcePath && (
+                    <div className="text-xs text-muted-foreground tabular-nums">
+                      {explainedClaim.sourcePath}
+                      {explainedClaim.sourceLine !== undefined
+                        ? `:${explainedClaim.sourceLine}`
+                        : ""}
+                    </div>
+                  )}
+                  {explainedPredecessors.length > 0 && (
+                    <div className="flex flex-col gap-1.5 rounded-lg border border-border/60 bg-muted/20 p-2.5 text-xs">
+                      <div className="font-medium text-muted-foreground">{copy.supersedes}</div>
+                      {explainedPredecessors.map((prev) => (
+                        <div key={prev.claimId} className="text-muted-foreground line-through">
+                          {prev.text}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex flex-col gap-1.5">
+                    <div className="text-xs font-medium text-muted-foreground">
+                      {copy.evidenceCount} ({explainedClaim.evidenceHandles.length})
+                    </div>
+                    {explainedClaim.evidenceHandles.map((handle) => {
+                      const source = evidenceToPavraSource(handle);
+                      const handleKey = `${handle.sourceKind}:${handle.threadId ?? ""}:${handle.messageId ?? handle.noteId ?? handle.taskId ?? ""}:${handle.observedAt}`;
+                      return (
+                        <div
+                          key={handleKey}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 px-2.5 py-1.5 text-xs"
+                        >
+                          <span className="text-muted-foreground">
+                            {memoryEvidenceSourceLabel(handle.sourceKind, copy)} ·{" "}
+                            <TimelineRowTimestamp
+                              alwaysVisible
+                              createdAt={handle.observedAt}
+                              timestampFormat={timestampFormat}
+                            />
+                          </span>
+                          {source && (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              onClick={() => {
+                                closeExplainedClaim();
+                                session.openSource(source, explainedClaim.text);
+                              }}
+                            >
+                              {wcopy.source}
+                            </Button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-                <p dir="auto" className="leading-relaxed wrap-anywhere">
-                  {explainedClaim.text}
-                </p>
-                {explainedClaim.quote && (
-                  <blockquote
-                    dir="auto"
-                    className="border-s-2 border-border ps-3 text-xs text-muted-foreground"
-                  >
-                    {explainedClaim.quote}
-                  </blockquote>
-                )}
-                {explainedClaim.sourcePath && (
-                  <div className="text-xs text-muted-foreground tabular-nums">
-                    {explainedClaim.sourcePath}
-                    {explainedClaim.sourceLine !== undefined ? `:${explainedClaim.sourceLine}` : ""}
-                  </div>
-                )}
-                {explainedPredecessors.length > 0 && (
-                  <div className="flex flex-col gap-1.5 rounded-lg border border-border/60 bg-muted/20 p-2.5 text-xs">
-                    <div className="font-medium text-muted-foreground">{copy.supersedes}</div>
-                    {explainedPredecessors.map((prev) => (
-                      <div key={prev.claimId} className="text-muted-foreground line-through">
-                        {prev.text}
-                      </div>
-                    ))}
-                  </div>
-                )}
-                <div className="flex flex-col gap-1.5">
-                  <div className="text-xs font-medium text-muted-foreground">
-                    {copy.evidenceCount} ({explainedClaim.evidenceHandles.length})
-                  </div>
-                  {explainedClaim.evidenceHandles.map((handle) => {
-                    const source = evidenceToPavraSource(handle);
-                    const handleKey = `${handle.sourceKind}:${handle.threadId ?? ""}:${handle.messageId ?? handle.noteId ?? handle.taskId ?? ""}:${handle.observedAt}`;
-                    return (
-                      <div
-                        key={handleKey}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 px-2.5 py-1.5 text-xs"
-                      >
-                        <span className="text-muted-foreground">
-                          {memoryEvidenceSourceLabel(handle.sourceKind, copy)} ·{" "}
-                          <TimelineRowTimestamp
-                            alwaysVisible
-                            createdAt={handle.observedAt}
-                            timestampFormat={timestampFormat}
-                          />
-                        </span>
-                        {source && (
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            onClick={() => {
-                              closeExplainedClaim();
-                              session.openSource(source, explainedClaim.text);
-                            }}
-                          >
-                            {wcopy.source}
-                          </Button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </DialogPanel>
-            <DialogFooter>
-              <Button variant="outline" onClick={closeExplainedClaim}>
-                {wcopy.close}
-              </Button>
-            </DialogFooter>
-          </DialogPopup>
-        </Dialog>
-      )}
+              </DialogPanel>
+              <DialogFooter>
+                <Button variant="outline" onClick={closeExplainedClaim}>
+                  {wcopy.close}
+                </Button>
+              </DialogFooter>
+            </DialogPopup>
+          </Dialog>
+        )}
 
       {/* Forget Plan Preview Dialog */}
       {forgetPlan && (
@@ -1419,7 +1435,12 @@ function AuthorizedMemoryPanel({
                   disabled={
                     busy || snapshot.contentTruncated === true || snapshot.contentReadOnly === true
                   }
-                  onClick={() => setRollbackTarget(versionPreview.versionId)}
+                  onClick={() =>
+                    setRollbackTarget({
+                      versionId: versionPreview.versionId,
+                      baseRevision: snapshot.revision,
+                    })
+                  }
                 >
                   {copy.rollbackAction}
                 </Button>
@@ -1437,25 +1458,33 @@ function AuthorizedMemoryPanel({
               <DialogTitle>{copy.rollbackConfirmTitle}</DialogTitle>
               <DialogDescription>{copy.rollbackConfirmHint}</DialogDescription>
             </DialogHeader>
-            {snapshot && (snapshot.contentTruncated || snapshot.contentReadOnly) && (
-              <DialogPanel>
-                <div
-                  role="status"
-                  className="rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
-                >
-                  {snapshot.contentTruncated
-                    ? pcopy.identityTruncatedReadOnly
-                    : pcopy.identityFilteredReadOnly}
-                </div>
-              </DialogPanel>
-            )}
+            {snapshot &&
+              (snapshot.contentTruncated ||
+                snapshot.contentReadOnly ||
+                snapshot.revision !== rollbackTarget.baseRevision) && (
+                <DialogPanel>
+                  <div
+                    role="status"
+                    className="rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
+                  >
+                    {snapshot.contentTruncated
+                      ? pcopy.identityTruncatedReadOnly
+                      : snapshot.contentReadOnly
+                        ? pcopy.identityFilteredReadOnly
+                        : pcopy.identityConflictWarning}
+                  </div>
+                </DialogPanel>
+              )}
             <DialogFooter>
               <Button variant="outline" disabled={busy} onClick={() => setRollbackTarget(null)}>
                 {wcopy.cancel}
               </Button>
               <Button
                 disabled={
-                  busy || snapshot?.contentTruncated === true || snapshot?.contentReadOnly === true
+                  busy ||
+                  snapshot?.contentTruncated === true ||
+                  snapshot?.contentReadOnly === true ||
+                  (snapshot !== null && snapshot.revision !== rollbackTarget.baseRevision)
                 }
                 onClick={() => void handleConfirmRollback()}
               >

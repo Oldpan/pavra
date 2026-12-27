@@ -165,6 +165,11 @@ function AuthorizedMobileMemorySection({
     progress._tag === "Success" && progress.value.threadId === session.threadRef.threadId
       ? progress.value
       : null;
+  const latestSnapshotRef = useRef<PavraMemorySnapshot | null>(snapshot);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keep latest snapshot in a ref so native confirmation callbacks validate live revision and read-only state.
+  useEffect(() => {
+    latestSnapshotRef.current = snapshot;
+  }, [snapshot]);
 
   const send = async (input: PavraMemoryCommandInput) => {
     if (inFlight.current || busy) return null;
@@ -295,7 +300,11 @@ function AuthorizedMobileMemorySection({
       return;
     }
     const res = outcome.value;
-    if (res.kind === "claimDetail" && res.claim) {
+    if (res.kind === "claimDetail") {
+      if (!res.claim) {
+        closeClaimProvenance();
+        return;
+      }
       setExplainedClaim(res.claim);
       setExplainedPredecessors(res.predecessorChain ?? []);
       setExplainedSourceRef(
@@ -375,17 +384,35 @@ function AuthorizedMobileMemorySection({
     if (!snapshot || snapshot.contentTruncated === true || snapshot.contentReadOnly === true) {
       return;
     }
+    const capturedBaseRevision = snapshot.revision;
     void Dialog.confirm({
       title: copy.rollbackConfirmTitle,
       message: copy.rollbackConfirmHint,
       confirmText: copy.rollbackAction,
       cancelText: wcopy.cancel,
       onConfirm: () => {
+        const live = latestSnapshotRef.current;
+        if (
+          !live ||
+          live.contentTruncated === true ||
+          live.contentReadOnly === true ||
+          live.revision !== capturedBaseRevision
+        ) {
+          Dialog.alert(
+            live?.contentTruncated === true
+              ? pcopy.identityTruncatedReadOnly
+              : live?.contentReadOnly === true
+                ? pcopy.identityFilteredReadOnly
+                : pcopy.identityConflictWarning,
+          );
+          retry();
+          return;
+        }
         void send({
           action: "rollback",
           threadId: session.threadRef.threadId,
           versionId,
-          baseRevision: snapshot.revision,
+          baseRevision: capturedBaseRevision,
         }).then((res) => {
           if (res?.kind !== "rollback") return;
           if (res.conflict) {
@@ -1023,7 +1050,8 @@ function AuthorizedMobileMemorySection({
       ) : null}
 
       {/* Provenance Sheet */}
-      {explainedClaim ? (
+      {explainedClaim &&
+      (!snapshot || snapshot.claims.some((c) => c.claimId === explainedClaim.claimId)) ? (
         <Sheet title={copy.provenanceTitle} onClose={closeClaimProvenance}>
           <SheetScrollView className="px-4 pb-6">
             <View className="gap-3">

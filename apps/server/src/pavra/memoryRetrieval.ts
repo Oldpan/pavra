@@ -41,6 +41,7 @@ import {
   filterExcludedMemoryLines,
   fingerprintMemoryContent,
   fingerprintSourceHandle,
+  matchesExcludedContentHash,
   redactMemorySecrets,
   redactMemorySecretsPreservingLines,
   stableSavedExcerptRef,
@@ -793,7 +794,11 @@ function chunkTextForEmbedding(text: string): readonly string[] {
 }
 
 function isDocumentExcluded(doc: RetrievalDocument, exclusions: ExclusionLookup): boolean {
-  if (exclusions.contentHashes.has(fingerprintMemoryContent(doc.text))) return true;
+  if (
+    matchesExcludedContentHash(doc.text, exclusions.contentHashes, exclusions.legacyContentHashes)
+  ) {
+    return true;
+  }
   if (
     !/^memory:L\d+$/u.test(doc.ref) &&
     exclusions.sourceHandleHashes.has(fingerprintSourceHandle(doc.ref))
@@ -814,7 +819,15 @@ function isDocumentExcluded(doc: RetrievalDocument, exclusions: ExclusionLookup)
   }
   if (doc.excludedTextVariants) {
     for (const variant of doc.excludedTextVariants) {
-      if (exclusions.contentHashes.has(fingerprintMemoryContent(variant))) return true;
+      if (
+        matchesExcludedContentHash(
+          variant,
+          exclusions.contentHashes,
+          exclusions.legacyContentHashes,
+        )
+      ) {
+        return true;
+      }
       if (filterExcludedMemoryLines(variant, exclusions).removedCount > 0) return true;
     }
   }
@@ -1011,8 +1024,16 @@ async function loadScopedMemoryDocuments(input: {
           const safeLine = (redactedLines[i] ?? "").trim();
           if (!rawLine || !safeLine) continue;
           if (
-            exclusions.contentHashes.has(fingerprintMemoryContent(rawLine)) ||
-            exclusions.contentHashes.has(fingerprintMemoryContent(safeLine))
+            matchesExcludedContentHash(
+              rawLine,
+              exclusions.contentHashes,
+              exclusions.legacyContentHashes,
+            ) ||
+            matchesExcludedContentHash(
+              safeLine,
+              exclusions.contentHashes,
+              exclusions.legacyContentHashes,
+            )
           ) {
             continue;
           }
@@ -1240,7 +1261,11 @@ async function loadScopedMemoryDocuments(input: {
       const noteHandle = `note:${threadId}:${note.id}`;
       if (
         exclusions.sourceHandleHashes.has(fingerprintSourceHandle(noteHandle)) ||
-        exclusions.contentHashes.has(fingerprintMemoryContent(note.summary))
+        matchesExcludedContentHash(
+          note.summary,
+          exclusions.contentHashes,
+          exclusions.legacyContentHashes,
+        )
       ) {
         continue;
       }
@@ -1264,7 +1289,11 @@ async function loadScopedMemoryDocuments(input: {
     for (const row of shared.shared) {
       if (
         exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`summary:${row.id}`)) ||
-        exclusions.contentHashes.has(fingerprintMemoryContent(row.summary))
+        matchesExcludedContentHash(
+          row.summary,
+          exclusions.contentHashes,
+          exclusions.legacyContentHashes,
+        )
       ) {
         continue;
       }
@@ -1291,7 +1320,11 @@ async function loadScopedMemoryDocuments(input: {
           ? `message:${item.source.threadId}:${item.source.messageId}`
           : `task:${item.source.taskId}`;
       if (
-        exclusions.contentHashes.has(fingerprintMemoryContent(item.text)) ||
+        matchesExcludedContentHash(
+          item.text,
+          exclusions.contentHashes,
+          exclusions.legacyContentHashes,
+        ) ||
         exclusions.sourceHandleHashes.has(fingerprintSourceHandle(savedRef)) ||
         exclusions.sourceHandleHashes.has(fingerprintSourceHandle(srcHandle))
       ) {
@@ -1317,7 +1350,11 @@ async function loadScopedMemoryDocuments(input: {
       const rawText = goal.detail ? `${goal.title}: ${goal.detail}` : goal.title;
       const goalRef = `goal:${goal.id}`;
       if (
-        exclusions.contentHashes.has(fingerprintMemoryContent(rawText)) ||
+        matchesExcludedContentHash(
+          rawText,
+          exclusions.contentHashes,
+          exclusions.legacyContentHashes,
+        ) ||
         exclusions.sourceHandleHashes.has(fingerprintSourceHandle(goalRef))
       ) {
         continue;
@@ -1343,7 +1380,11 @@ async function loadScopedMemoryDocuments(input: {
       const rawText = item.preview ? `${item.title}: ${item.preview}` : item.title;
       const resRef = `result:${item.id}`;
       if (
-        exclusions.contentHashes.has(fingerprintMemoryContent(rawText)) ||
+        matchesExcludedContentHash(
+          rawText,
+          exclusions.contentHashes,
+          exclusions.legacyContentHashes,
+        ) ||
         exclusions.sourceHandleHashes.has(fingerprintSourceHandle(resRef))
       ) {
         continue;
@@ -1414,10 +1455,17 @@ async function loadScopedMemoryDocuments(input: {
         ) ||
         pairedTextVariants.some(
           (t) =>
-            snippetExclusions.contentHashes.has(fingerprintMemoryContent(t)) ||
-            filterExcludedMemoryLines(t, snippetExclusions).removedCount > 0,
+            matchesExcludedContentHash(
+              t,
+              snippetExclusions.contentHashes,
+              snippetExclusions.legacyContentHashes,
+            ) || filterExcludedMemoryLines(t, snippetExclusions).removedCount > 0,
         ) ||
-        snippetExclusions.contentHashes.has(fingerprintMemoryContent(redactedText)) ||
+        matchesExcludedContentHash(
+          redactedText,
+          snippetExclusions.contentHashes,
+          snippetExclusions.legacyContentHashes,
+        ) ||
         filterExcludedMemoryLines(redactedText, snippetExclusions).removedCount > 0;
       if (anyHalfExcluded) {
         continue;
@@ -2507,7 +2555,7 @@ export async function getScopedMemoryRef(input: {
     const lineMatch = /^memory:L(\d+)$/u.exec(ref);
     const isLineSuppressed = (line: string, lookup: ExclusionLookup) =>
       line.trim().length > 0 &&
-      (lookup.contentHashes.has(fingerprintMemoryContent(line)) ||
+      (matchesExcludedContentHash(line, lookup.contentHashes, lookup.legacyContentHashes) ||
         filterExpiredClaimLines(line, claimsStore.claims, nowMs, claimMetaEntries).removedCount >
           0);
     if (lineMatch) {
@@ -2602,7 +2650,11 @@ export async function getScopedMemoryRef(input: {
     }
     const savedRef = stableSavedExcerptRef(item.source, item.text);
     if (
-      exclusions.contentHashes.has(fingerprintMemoryContent(item.text)) ||
+      matchesExcludedContentHash(
+        item.text,
+        exclusions.contentHashes,
+        exclusions.legacyContentHashes,
+      ) ||
       exclusions.sourceHandleHashes.has(fingerprintSourceHandle(savedRef))
     ) {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
@@ -2616,8 +2668,11 @@ export async function getScopedMemoryRef(input: {
         ...sliceLinesBounded(redactMemorySecrets(item.text).text, input.startLine, input.endLine),
       },
       async (liveExclusions) =>
-        !liveExclusions.contentHashes.has(fingerprintMemoryContent(item.text)) &&
-        !liveExclusions.sourceHandleHashes.has(fingerprintSourceHandle(savedRef)),
+        !matchesExcludedContentHash(
+          item.text,
+          liveExclusions.contentHashes,
+          liveExclusions.legacyContentHashes,
+        ) && !liveExclusions.sourceHandleHashes.has(fingerprintSourceHandle(savedRef)),
       input.binding.threadId,
     );
   }

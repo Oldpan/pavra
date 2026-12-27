@@ -27,8 +27,8 @@ import { goalMetaStore, type StoredGoalMeta } from "./goalMetaStore.ts";
 import { conversationFile, pageFile, pageForEditor, sharedFile } from "./journalStore.ts";
 import {
   filterExcludedMemoryLines,
-  fingerprintMemoryContent,
   fingerprintSourceHandle,
+  matchesExcludedContentHash,
   redactMemorySecrets,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
@@ -232,7 +232,11 @@ function compactGoalsSection(
       const rawText = g.detail ? `${g.title}: ${g.detail}` : g.title;
       if (
         exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`goal:${g.id}`)) ||
-        exclusions.contentHashes.has(fingerprintMemoryContent(rawText))
+        matchesExcludedContentHash(
+          rawText,
+          exclusions.contentHashes,
+          exclusions.legacyContentHashes,
+        )
       ) {
         return false;
       }
@@ -297,7 +301,11 @@ async function personalSections(
           .filter(
             (row) =>
               !exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`summary:${row.id}`)) &&
-              !exclusions.contentHashes.has(fingerprintMemoryContent(row.summary)),
+              !matchesExcludedContentHash(
+                row.summary,
+                exclusions.contentHashes,
+                exclusions.legacyContentHashes,
+              ),
           )
           .map((row) =>
             redactMemorySecrets(
@@ -315,7 +323,12 @@ async function personalSections(
             (row) =>
               !exclusions.sourceHandleHashes.has(
                 fingerprintSourceHandle(`note:${threadId}:${row.id}`),
-              ) && !exclusions.contentHashes.has(fingerprintMemoryContent(row.summary)),
+              ) &&
+              !matchesExcludedContentHash(
+                row.summary,
+                exclusions.contentHashes,
+                exclusions.legacyContentHashes,
+              ),
           )
           .map((row) =>
             redactMemorySecrets(

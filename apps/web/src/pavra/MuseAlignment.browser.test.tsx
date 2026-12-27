@@ -150,6 +150,7 @@ function createHarness(options: {
     change: PavraWorkspaceChange,
   ) => PavraWorkspace | Promise<PavraWorkspace>;
   readonly initialMemory?: PavraMemorySnapshot;
+  readonly liveMemory?: boolean;
   readonly initialJournal?: PavraJournal;
   readonly initialWorkspace?: PavraWorkspace;
   readonly initialSpacePage?: PavraSpacePage;
@@ -189,9 +190,11 @@ function createHarness(options: {
   const memoryAtom = projectEnvironment.pavraMemoryAtom(threadRef);
   const journalAtom = projectEnvironment.pavraJournalAtom(threadRef);
   const workspaceAtom = projectEnvironment.pavraWorkspaceAtom(threadRef);
+  const memoryListeners = new Set<(next: PavraMemorySnapshot) => void>();
   const journalListeners = new Set<(next: PavraJournal) => void>();
   const workspaceListeners = new Set<(next: PavraWorkspace) => void>();
   const configListeners = new Set<(next: ServerConfigStreamEvent) => void>();
+  let latestMemory = options.initialMemory;
   let latestJournal = options.initialJournal;
   let latestWorkspace = options.initialWorkspace;
   let latestServerConfig = serverConfig;
@@ -216,6 +219,23 @@ function createHarness(options: {
             (listener) =>
               Effect.sync(() => {
                 configListeners.delete(listener);
+              }),
+          ),
+        ),
+      [WS_METHODS.pavraSubscribeMemory]: () =>
+        Stream.callback<PavraMemorySnapshot>((queue) =>
+          Effect.acquireRelease(
+            Effect.sync(() => {
+              if (latestMemory) Queue.offerUnsafe(queue, latestMemory);
+              const listener = (next: PavraMemorySnapshot) => {
+                Queue.offerUnsafe(queue, next);
+              };
+              memoryListeners.add(listener);
+              return listener;
+            }),
+            (listener) =>
+              Effect.sync(() => {
+                memoryListeners.delete(listener);
               }),
           ),
         ),
@@ -443,7 +463,7 @@ function createHarness(options: {
       seed(projectEnvironment.pavraWorkOverview.permissionAtom(ENV_ID), false),
       seed(projectEnvironment.pavraTasksAtom(threadRef), AsyncResult.success([]), true),
       ...(options.initialMemory
-        ? [seed(memoryAtom, AsyncResult.success(options.initialMemory), true)]
+        ? [seed(memoryAtom, AsyncResult.success(options.initialMemory), !options.liveMemory)]
         : []),
       ...(options.initialJournal
         ? [seed(journalAtom, AsyncResult.success(options.initialJournal), false)]
@@ -464,6 +484,10 @@ function createHarness(options: {
   });
 
   for (const atom of atoms) registry.mount(atom);
+  const pushMemory = (next: PavraMemorySnapshot) => {
+    latestMemory = next;
+    for (const listener of memoryListeners) listener(next);
+  };
   const pushWorkspace = (next: PavraWorkspace) => {
     latestWorkspace = next;
     for (const listener of workspaceListeners) listener(next);
@@ -477,7 +501,7 @@ function createHarness(options: {
     };
     for (const listener of configListeners) listener(event);
   };
-  return { registry, pushWorkspace, setMuseSupported };
+  return { registry, pushMemory, pushWorkspace, setMuseSupported };
 }
 
 describe("Muse 16.1 strict alignment (Web browser)", () => {
@@ -3171,6 +3195,111 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       await roPreviewBtn.click();
       const dialogRestore = page.getByRole("dialog").getByRole("button", { name: "Restore" });
       await expect.element(dialogRestore).toBeDisabled();
+    }
+
+    // Round 16 P2-1 & P2-2: Explain closes immediately when claimDetail returns claim:null (or
+    // snapshot drops claim), and Restore confirmation captures baseRevision & disables confirm on concurrent revision change.
+    {
+      const claimId = "00000000-0000-4000-8000-0000000000aa";
+      const v1 = "00000000-0000-4000-8000-000000000001";
+      const v2 = "00000000-0000-4000-8000-000000000002";
+      const revA = "a".repeat(64);
+      const revB = "b".repeat(64);
+      const rollbackCalls: Array<{ readonly versionId: string; readonly baseRevision: string }> =
+        [];
+      const snapA: PavraMemorySnapshot = {
+        bindingId: "11111111-1111-4111-8111-111111111111",
+        threadId: MAIN_THREAD,
+        scope: "main",
+        paused: false,
+        revision: revA,
+        content: "- Prefer sencha tea",
+        activeVersionId: v2,
+        versions: [
+          {
+            versionId: v2,
+            revision: revA,
+            createdAt: ISO,
+            actor: "user",
+            summary: "Current version",
+            lineCount: 1,
+            charCount: 19,
+          },
+          {
+            versionId: v1,
+            revision: "1".repeat(64),
+            createdAt: ISO,
+            actor: "import",
+            summary: "Older version",
+            lineCount: 1,
+            charCount: 16,
+          },
+        ],
+        claims: [
+          {
+            claimId,
+            kind: "preference",
+            salience: "high",
+            confidence: 0.9,
+            speaker: "user",
+            text: "Prefer sencha tea",
+            quote: "Removed private quote should never linger",
+            evidenceHandles: [{ sourceKind: "memory", observedAt: ISO }],
+            status: "active",
+            createdAt: ISO,
+            updatedAt: ISO,
+          },
+        ],
+        conflicts: [],
+        dreaming: { running: false, lastRunAt: null, lastRunSummary: null },
+        retrieval: {
+          embedding: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+          rerank: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+          activeMode: "lexical",
+          degradedToLexical: false,
+        },
+        exclusionCount: 0,
+      };
+      const { registry, pushMemory } = createHarness({
+        initialMemory: snapA,
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "explainClaim") {
+            return { kind: "claimDetail", claim: null, relatedConflicts: [] };
+          }
+          if (input.action === "rollback") {
+            rollbackCalls.push({ versionId: input.versionId, baseRevision: input.baseRevision });
+            return { kind: "rollback", conflict: false, restoredVersionId: v1, snapshot: snapA };
+          }
+          return { kind: "state", snapshot: snapA };
+        },
+      });
+      await using _r16Screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantMemoryPanel
+              session={makeSession()}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              initialExpanded
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: "Why remembered" }).click();
+      await expect
+        .element(page.getByText("Removed private quote should never linger"))
+        .not.toBeInTheDocument();
+
+      // Open Restore confirmation at revision A, then push clean revision B -> Confirm disables & shows conflict warning
+      await page.getByRole("button", { name: /Advanced/i }).click();
+      await page.getByRole("button", { name: /Version history/i }).click();
+      await page.getByRole("button", { name: "Restore" }).first().click();
+      const confirmBtn = page.getByRole("dialog").getByRole("button", { name: "Restore" });
+      await expect.element(confirmBtn).toBeEnabled();
+      pushMemory({ ...snapA, revision: revB, claims: [] });
+      await expect.element(confirmBtn).toBeDisabled();
+      await expect.element(page.getByRole("dialog").getByRole("status")).toBeVisible();
+      expect(rollbackCalls).toHaveLength(0);
     }
   });
 });

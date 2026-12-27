@@ -23,7 +23,9 @@ import {
   sideChatProjectId,
 } from "./assistantHome.ts";
 import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
+import { applyBriefChange } from "./briefing.ts";
 import { chatPinStore } from "./chatPinStore.ts";
+import { buildFeedGuidanceBlock } from "./feedBriefStore.ts";
 import { feedTasteFile, projectMuseFeedAndIdeas } from "./feedTasteStore.ts";
 import {
   goalEventsHash,
@@ -7376,6 +7378,915 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
             const memAfter = yield* Effect.promise(() => NodeFSP.readFile(dedupMemPath, "utf8"));
             expect(memAfter.match(/green tea/giu)).toHaveLength(1);
           }).pipe(Effect.provide(dedupSvcLayer));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "Round 15/16 regressions: redacted concurrent_edit, privacy-aware roll-forward & multi-version rejected downgrade repair, non-destructive Forget & staging guard, bullet private-note & daily quote exclusions, editorial privacy, mixed directional grounding, cross-run & expired conflict resolution, persistent cleanup resilience, and LRU legacy exclusion cache",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const nowIso = "2026-12-27T11:30:00.000Z";
+          const pastIso = "2026-12-20T00:00:00.000Z";
+
+          // 1. Editorial privacy (R15 #8 + UI R16 P1-2 + R15 P3-2)
+          const topicId = "topic-r15";
+          const editorialThreadId = ThreadId.make("pavra-main-editorial-r15");
+          const mkJournal = (title: string, detail: string, topicQuery?: string) => ({
+            version: 1 as const,
+            bindingId: "binding-editorial-r15",
+            threadId: editorialThreadId,
+            sequence: 1,
+            processedAt: null,
+            acknowledged: [],
+            refresh: [],
+            notes: [],
+            feed: [
+              {
+                id: "a".repeat(64),
+                title,
+                detail,
+                reason: "topic" as const,
+                source: topicQuery
+                  ? ({
+                      kind: "news" as const,
+                      topicId,
+                      url: "https://example.com/item",
+                      publisher: "Example",
+                      publishedAt: nowIso,
+                    } as const)
+                  : ({
+                      kind: "message" as const,
+                      threadId: editorialThreadId,
+                      messageId: MessageId.make("msg-1"),
+                    } as const),
+                updatedAt: nowIso,
+              },
+            ],
+            ideas: [],
+            reminders: [],
+            ignored: [],
+            topics: topicQuery
+              ? [
+                  {
+                    id: topicId,
+                    query: topicQuery,
+                    enabled: true,
+                    lastCheckedAt: null,
+                    failed: false,
+                  },
+                ]
+              : [],
+            preferences: {
+              autoNotes: true,
+              autoBriefs: true,
+              importantReminders: true,
+              quietFrom: 1320,
+              quietUntil: 480,
+            },
+            briefing: { read: [], feedback: [], signals: [], focus: "" },
+          });
+          for (const [title, detail, topicQuery] of [
+            ["Daily digest", "General news", "I am allergic to peanuts"],
+            ["Daily digest", "General news", "My daughter is allergic to peanuts"],
+            ["Daily digest", "General news", "我有偏头痛"],
+            ["Daily digest", "General news", "张三有偏头痛"],
+            ["Daily digest", "General news", "王芳做了肾移植"],
+          ] as const) {
+            const conv = mkJournal(title, detail, topicQuery);
+            const next = applyBriefChange(
+              conv,
+              conv,
+              { action: "briefFeedback", itemId: "a".repeat(64), kind: "irrelevant" },
+              nowIso,
+            );
+            expect(next && next !== "unchanged").toBe(true);
+            const guidance = buildFeedGuidanceBlock({
+              feedBriefText: undefined,
+              briefing: next && next !== "unchanged" ? next.briefing : undefined,
+              savedExcerpts: [],
+              tasteSignals: null,
+            });
+            expect(guidance ?? "").not.toContain("allergic");
+            expect(guidance ?? "").not.toContain("peanuts");
+            expect(guidance ?? "").not.toContain("daughter");
+            expect(guidance ?? "").not.toContain("偏头");
+            expect(guidance ?? "").not.toContain("头痛");
+            expect(guidance ?? "").not.toContain("肾移");
+            expect(guidance ?? "").not.toContain("移植");
+          }
+          // Legacy v2.16.0 signals (sanitizedV2 absent) with stopword-dropped / 8-term truncated tokens
+          const legacyGuidance = buildFeedGuidanceBlock({
+            feedBriefText: undefined,
+            briefing: {
+              read: [],
+              feedback: [],
+              focus: "",
+              signals: [
+                {
+                  itemId: "b".repeat(64),
+                  kind: "irrelevant",
+                  sourceKind: "news",
+                  reason: "topic",
+                  terms: ["daily", "summary", "weather", "report", "send", "mail", "jane", "maple"],
+                  updatedAt: nowIso,
+                },
+                {
+                  itemId: "c".repeat(64),
+                  kind: "irrelevant",
+                  sourceKind: "news",
+                  reason: "topic",
+                  terms: ["jane", "heart"],
+                  updatedAt: nowIso,
+                },
+              ],
+            },
+            savedExcerpts: [],
+            tasteSignals: null,
+          });
+          expect(legacyGuidance).toBeNull();
+          // Benign Chinese recurring purchase with adjacent fields MUST still pass
+          const benignConv = mkJournal("消费", "购物", "每天买2袋咖啡豆");
+          const benignNext = applyBriefChange(
+            benignConv,
+            benignConv,
+            { action: "briefFeedback", itemId: "a".repeat(64), kind: "irrelevant" },
+            nowIso,
+          );
+          expect(benignNext && benignNext !== "unchanged").toBe(true);
+          const benignGuidance = buildFeedGuidanceBlock({
+            feedBriefText: undefined,
+            briefing: benignNext && benignNext !== "unchanged" ? benignNext.briefing : undefined,
+            savedExcerpts: [],
+            tasteSignals: null,
+          });
+          expect(benignGuidance ?? "").toContain("咖啡");
+
+          // 2. Mixed directional route + modifier tails + unknown adverb grounding (R15 #9)
+          const mkDirSnap = (text: string) => ({
+            jobId: NodeCrypto.randomUUID(),
+            bindingId: NodeCrypto.randomUUID(),
+            baseRevision: sha256Hex(""),
+            exclusionEpoch: 0,
+            currentMemory: "",
+            policyVersion: 1 as const,
+            cursorAt: null,
+            cursorSeq: 0,
+            cursorLastId: null,
+            nextCursorAt: nowIso,
+            nextCursorSeq: 1,
+            nextCursorLastId: "sig-0",
+            signals: [
+              {
+                index: 0,
+                signalId: "sig-0",
+                seqMs: Date.parse(nowIso),
+                observedAt: nowIso,
+                evidenceHandle: { sourceKind: "memory" as const, observedAt: nowIso },
+                userText: text,
+              },
+            ],
+            activeClaims: [],
+            exclusions: { contentHashes: new Set<string>(), sourceHandleHashes: new Set<string>() },
+            rejectedFingerprints: new Set<string>(),
+          });
+          const mixedSnap = mkDirSnap("I walked from Rome to Milan. I ran to Paris.");
+          const mixedPlan = consolidateDreamCandidates(
+            mixedSnap,
+            parseDreamCandidates(mixedSnap, [
+              {
+                index: 0,
+                headline: "fact|high|auto|user",
+                note: "I walked from Rome to Milan. I ran from Paris.",
+                reason: "I walked from Rome to Milan. I ran to Paris.",
+                update: "- I walked from Rome to Milan. I ran from Paris.",
+                idea: "",
+              },
+            ]),
+            nowIso,
+          );
+          expect(mixedPlan.newClaims).toHaveLength(0);
+          expect(mixedPlan.conflicts.length).toBeGreaterThanOrEqual(1);
+
+          for (const tail of ["alone yesterday", "nonstop yesterday", "unassisted yesterday"]) {
+            const tailSnap = mkDirSnap(`I ran from Paris to Berlin ${tail}.`);
+            const tailPlan = consolidateDreamCandidates(
+              tailSnap,
+              parseDreamCandidates(tailSnap, [
+                {
+                  index: 0,
+                  headline: "fact|high|auto|user",
+                  note: `I ran to Paris ${tail}.`,
+                  reason: `I ran from Paris to Berlin ${tail}.`,
+                  update: `- I ran to Paris ${tail}.`,
+                  idea: "",
+                },
+              ]),
+              nowIso,
+            );
+            expect(tailPlan.newClaims).toHaveLength(0);
+            expect(tailPlan.conflicts.length).toBeGreaterThanOrEqual(1);
+          }
+
+          // 3. Dreaming concurrent_edit redacts synthetic password field before queuing/persisting (R15 #1)
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-muse-r15-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = { ...(yield* Effect.promise(home.initialize)), launched: true };
+          yield* Effect.promise(() => home.storeBinding(binding));
+          const homeDir = home.directory(binding);
+          const memPath = NodePath.join(homeDir, "MEMORY.md");
+          const secretToken = "P4ssw0rd_Synth_Token_998877";
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(memPath, `- Prefer quiet flights\n- password=${secretToken}\n`, {
+              mode: 0o600,
+            }),
+          );
+          const snapSecret = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir,
+              binding,
+              mainThreadId: binding.threadId,
+              exchanges: [
+                {
+                  request: {
+                    threadId: binding.threadId,
+                    messageId: MessageId.make("m-secret-u1"),
+                    text: "I prefer matcha lattes in the afternoon.",
+                    updatedAt: "2026-12-27T11:29:00.000Z",
+                  },
+                  answer: {
+                    threadId: binding.threadId,
+                    messageId: MessageId.make("m-secret-a1"),
+                    text: "Noted your afternoon matcha preference.",
+                    updatedAt: nowIso,
+                  },
+                },
+              ],
+              nowIso,
+            }),
+          );
+          expect(snapSecret).not.toBeNull();
+          expect(snapSecret!.currentMemory).not.toContain(secretToken);
+          const secretPlan = consolidateDreamCandidates(
+            snapSecret!,
+            parseDreamCandidates(snapSecret!, [
+              {
+                index: 0,
+                headline: "preference|high|auto|user",
+                note: "Prefer matcha lattes in the afternoon",
+                reason: "I prefer matcha lattes in the afternoon.",
+                update: "- Prefer matcha lattes in the afternoon",
+                idea: "",
+              },
+            ]),
+            nowIso,
+          );
+          const committedSecret = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot: snapSecret!,
+              plan: secretPlan,
+              startedAt: nowIso,
+              nowIso,
+              nowDate: nowIso.slice(0, 10),
+            }),
+          );
+          const concurrentConflict = committedSecret.manifest.pendingConflicts.find(
+            (c) => c.reason === "concurrent_edit",
+          );
+          expect(concurrentConflict).toBeDefined();
+          expect(concurrentConflict?.currentText).not.toContain(secretToken);
+          expect(concurrentConflict?.candidateText).not.toContain(secretToken);
+          expect(concurrentConflict?.candidateMemoryContent ?? "").not.toContain(secretToken);
+          const rawManifestOnDisk = yield* Effect.promise(() =>
+            NodeFSP.readFile(memoryStatePaths(stateDir, binding.id).manifestFile, "utf8"),
+          );
+          expect(rawManifestOnDisk).not.toContain(secretToken);
+
+          // 4. Roll-forward MUST NOT overwrite newer Pause / Forget privacy state (R15 #2)
+          const rfDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-muse-r15-rf-" });
+          const rfHome = assistantHome(rfDir, "personal");
+          const rfBinding = { ...(yield* Effect.promise(rfHome.initialize)), launched: true };
+          yield* Effect.promise(() => rfHome.storeBinding(rfBinding));
+          const rfStore = memoryVersionStore(rfDir);
+          const rfMemPath = NodePath.join(rfHome.directory(rfBinding), "MEMORY.md");
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(rfMemPath, "- Baseline fact\n", { mode: 0o600 }),
+          );
+          const rfInit = yield* Effect.promise(() => rfStore.recover(rfBinding, nowIso));
+          const rfDisk0 = yield* Effect.promise(() => rfStore.readDiskMemory(rfBinding));
+          const rfClaimId = NodeCrypto.randomUUID();
+          const rfStaged = yield* Effect.promise(() =>
+            rfStore
+              .commitDreamingTransaction({
+                binding: rfBinding,
+                expectedBaseRevision: rfDisk0.revision,
+                rollForwardOnCrash: true,
+                nowIso,
+                memoryUpdate: {
+                  content: "- Baseline fact\n- Prefer hibiscus tea",
+                  summary: "Dreaming roll-forward",
+                  nowIso,
+                },
+                claimsStore: {
+                  version: 1,
+                  bindingId: rfBinding.id,
+                  claims: [
+                    {
+                      claimId: rfClaimId,
+                      kind: "preference",
+                      salience: "high",
+                      confidence: 0.9,
+                      speaker: "user",
+                      text: "Prefer hibiscus tea",
+                      memoryLine: "- Prefer hibiscus tea",
+                      evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                      status: "active",
+                      createdAt: nowIso,
+                      updatedAt: nowIso,
+                    },
+                  ],
+                },
+                buildNextManifest: (m) => m,
+                simulateCrashAfterStage: async () => {
+                  throw new Error("SIMULATED_INTERRUPT");
+                },
+              })
+              .then(
+                () => false,
+                () => true,
+              ),
+          );
+          expect(rfStaged).toBe(true);
+          // Simulate v2.16.0 setPaused(true) + Forget bumping exclusionEpoch after interrupt
+          yield* Effect.promise(() =>
+            rfStore.writeManifest({
+              ...rfInit,
+              memoryPaused: true,
+              pausedRanges: [{ from: nowIso, until: null }],
+              exclusionEpoch: 1,
+            }),
+          );
+          yield* Effect.promise(() =>
+            rfStore.writeExclusions({
+              version: 1,
+              bindingId: rfBinding.id,
+              exclusions: [
+                {
+                  id: NodeCrypto.randomUUID(),
+                  scopeKey: `binding:${rfBinding.id}`,
+                  contentHash: fingerprintMemoryContent("Prefer hibiscus tea"),
+                  createdAt: nowIso,
+                },
+              ],
+            }),
+          );
+          yield* Effect.promise(() => rfStore.recoverPendingOnly(rfBinding));
+          const rfManifestAfter = yield* Effect.promise(() =>
+            rfStore.readManifestOrDefault(rfBinding.id),
+          );
+          const rfDiskAfter = yield* Effect.promise(() => rfStore.readDiskMemory(rfBinding));
+          expect(rfManifestAfter.memoryPaused).toBe(true);
+          expect(rfManifestAfter.pausedRanges?.length).toBe(1);
+          expect(rfManifestAfter.exclusionEpoch).toBe(1);
+          expect(rfDiskAfter.content).not.toContain("hibiscus");
+
+          // 5. Rejected downgrade history repair: index > 0 after intervening save AND retry after memory already restored (R15 #3)
+          const rejTxId = NodeCrypto.randomUUID();
+          const rejVerId = NodeCrypto.randomUUID();
+          const spuriousId = NodeCrypto.randomUUID();
+          const newerSaveId = NodeCrypto.randomUUID();
+          const rejContent = "- Baseline fact\n- Rejected write";
+          const rejRev = sha256Hex(rejContent);
+          const newerContent = "- Baseline fact\n- Legit v2.16 owner save";
+          const newerRev = sha256Hex(newerContent);
+          const rfPaths = memoryStatePaths(rfDir, rfBinding.id);
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(rfPaths.rollbackFile(rejTxId, "memory"), rfDisk0.content, {
+              mode: 0o600,
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              rfPaths.pendingTxV2File,
+              JSON.stringify({
+                version: 2,
+                txId: rejTxId,
+                bindingId: rfBinding.id,
+                expectedBaseRevision: rfDisk0.revision,
+                policy: "rollback_unless_committed",
+                nowIso,
+                memoryContent: rejContent,
+                versionId: rejVerId,
+                rollback: { memory: { state: "file", backupPart: "memory" } },
+                manifest: {
+                  ...rfInit,
+                  activeVersionId: rejVerId,
+                  currentRevision: rejRev,
+                },
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          const spuriousSummary = {
+            versionId: spuriousId,
+            revision: rejRev,
+            createdAt: nowIso,
+            actor: "import" as const,
+            summary: "Imported rejected edit",
+            lineCount: 2,
+            charCount: rejContent.length,
+          };
+          const newerSummary = {
+            versionId: newerSaveId,
+            revision: newerRev,
+            createdAt: "2026-12-27T11:31:00.000Z",
+            actor: "user" as const,
+            summary: "Owner save",
+            lineCount: 2,
+            charCount: newerContent.length,
+          };
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              rfPaths.versionFile(spuriousId),
+              JSON.stringify({ ...spuriousSummary, content: rejContent }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() => NodeFSP.writeFile(rfMemPath, newerContent, { mode: 0o600 }));
+          yield* Effect.promise(() =>
+            rfStore.writeManifest({
+              ...rfManifestAfter,
+              activeVersionId: newerSaveId,
+              currentRevision: newerRev,
+              versions: [newerSummary, spuriousSummary, ...rfInit.versions],
+            }),
+          );
+          yield* Effect.promise(() => rfStore.recoverPendingOnly(rfBinding));
+          const afterDowngradeRepair = yield* Effect.promise(() =>
+            rfStore.readManifestOrDefault(rfBinding.id),
+          );
+          expect(afterDowngradeRepair.versions.some((v) => v.versionId === spuriousId)).toBe(false);
+          expect(afterDowngradeRepair.versions.some((v) => v.versionId === newerSaveId)).toBe(true);
+          expect(yield* Effect.promise(() => NodeFSP.readFile(rfMemPath, "utf8"))).toBe(
+            newerContent,
+          );
+
+          // 6. External edit during staging returns conflict:true and preserves disk (R15 #5)
+          const preStageDisk = yield* Effect.promise(() => rfStore.readDiskMemory(rfBinding));
+          const extDuringStage = "- External edit written during staging\n";
+          const stageRes = yield* Effect.promise(() =>
+            rfStore.commitDreamingTransaction({
+              binding: rfBinding,
+              expectedBaseRevision: preStageDisk.revision,
+              requireBaseRevisionMatch: true,
+              nowIso,
+              memoryUpdate: {
+                content: "- Should conflict instead of clobbering",
+                summary: "Should conflict",
+                nowIso,
+              },
+              buildNextManifest: (m) => m,
+              simulateCrashAfterStage: async () => {
+                await NodeFSP.writeFile(rfMemPath, extDuringStage, { mode: 0o600 });
+              },
+            }),
+          );
+          expect(stageRes.conflict).toBe(true);
+          expect(yield* Effect.promise(() => NodeFSP.readFile(rfMemPath, "utf8"))).toBe(
+            extDuringStage,
+          );
+
+          // 7. Full service regressions: non-destructive side & stale Forget, main Forget on filtered MEMORY.md,
+          //    bullet private-note Forget + daily quote exclusion after claim pruning, cross-run conflict dedup,
+          //    expired active claim conflict acceptance, and persistent cleanup resilience (R15 #4, #6, #7, #10, #11)
+          const svcDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-muse-r15-svc-" });
+          const svcHome = assistantHome(svcDir, "personal");
+          const svcBinding = { ...(yield* Effect.promise(svcHome.initialize)), launched: true };
+          yield* Effect.promise(() => svcHome.storeBinding(svcBinding));
+          const svcStore = memoryVersionStore(svcDir);
+          const svcHomeDir = svcHome.directory(svcBinding);
+          const svcMemPath = NodePath.join(svcHomeDir, "MEMORY.md");
+          const sideTid = sideChatThreadId(NodeCrypto.randomUUID());
+
+          const svcLayer = Layer.effect(
+            PavraMemoryService.PavraMemoryService,
+            PavraMemoryService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir: svcDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(svcBinding),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: svcBinding,
+                    projectId:
+                      tid === svcBinding.threadId
+                        ? svcBinding.projectId
+                        : sideChatProjectId(svcBinding, tid),
+                    archived: false,
+                    threadId: tid,
+                  }),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getTimelinePage: () =>
+                  Effect.succeed({ items: [], hasMore: false, hasEarlier: false }),
+                getThreadShell: (tid: ThreadId) =>
+                  Effect.succeed({
+                    id: tid,
+                    archivedAt: null,
+                    deletedAt: null,
+                    activeRunId: null,
+                    latestRunCompletedAt: null,
+                    latestUserMessageAt: null,
+                  }),
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () => Effect.succeed(null),
+              } as unknown as JournalWriter.JournalWriter["Service"]),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const memSvc = yield* PavraMemoryService.PavraMemoryService;
+
+            // 7a. Side-chat Forget & stale main Forget NEVER rewrite unrelated filtered main MEMORY.md
+            const filteredMainRaw = "- Prefer oolong tea\n- api_key=sk-ant-999888777666555444\n";
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(svcMemPath, filteredMainRaw, { mode: 0o600 }),
+            );
+            const sideConv = conversationFile(svcDir, svcBinding, sideTid);
+            const sideBase = yield* Effect.promise(() => sideConv.read());
+            yield* Effect.promise(() =>
+              sideConv.write({
+                ...sideBase,
+                sequence: 1,
+                notes: [
+                  {
+                    id: "1".repeat(64),
+                    summary: "Side note about kite surfing",
+                    source: { kind: "message", threadId: sideTid, messageId: MessageId.make("m1") },
+                    updatedAt: nowIso,
+                  },
+                ],
+              }),
+            );
+            const sidePlan = yield* memSvc.command({
+              action: "planForget",
+              threadId: sideTid,
+              query: "kite surfing",
+            });
+            expect(sidePlan.kind).toBe("forgetPlan");
+            if (sidePlan.kind === "forgetPlan") {
+              yield* memSvc.command({
+                action: "executeForget",
+                threadId: sideTid,
+                planId: sidePlan.plan.planId,
+                targetIds: sidePlan.plan.targets.map((t) => t.targetId),
+              });
+            }
+            expect(yield* Effect.promise(() => NodeFSP.readFile(svcMemPath, "utf8"))).toBe(
+              filteredMainRaw,
+            );
+
+            // 7b. Main Forget selecting MEMORY line + matching private note on filtered MEMORY.md succeeds cleanly
+            const mainConv = conversationFile(svcDir, svcBinding, svcBinding.threadId);
+            const mainBase = yield* Effect.promise(() => mainConv.read());
+            yield* Effect.promise(() =>
+              mainConv.write({
+                ...mainBase,
+                sequence: 1,
+                notes: [
+                  {
+                    id: "2".repeat(64),
+                    summary: "Prefer oolong tea",
+                    source: {
+                      kind: "message",
+                      threadId: svcBinding.threadId,
+                      messageId: MessageId.make("m-oolong"),
+                    },
+                    updatedAt: nowIso,
+                  },
+                  {
+                    id: "3".repeat(64),
+                    summary: "• Prefer jasmine tea",
+                    source: {
+                      kind: "message",
+                      threadId: svcBinding.threadId,
+                      messageId: MessageId.make("m-jas-1"),
+                    },
+                    updatedAt: nowIso,
+                  },
+                  {
+                    id: "4".repeat(64),
+                    summary: "Prefer jasmine tea",
+                    source: {
+                      kind: "message",
+                      threadId: svcBinding.threadId,
+                      messageId: MessageId.make("m-jas-2"),
+                    },
+                    updatedAt: nowIso,
+                  },
+                ],
+              }),
+            );
+            const oolongPlan = yield* memSvc.command({
+              action: "planForget",
+              threadId: svcBinding.threadId,
+              query: "oolong",
+            });
+            expect(oolongPlan.kind).toBe("forgetPlan");
+            if (oolongPlan.kind === "forgetPlan") {
+              const execRes = yield* memSvc.command({
+                action: "executeForget",
+                threadId: svcBinding.threadId,
+                planId: oolongPlan.plan.planId,
+                targetIds: oolongPlan.plan.targets.map((t) => t.targetId),
+              });
+              expect(execRes.kind).toBe("forgetReceipt");
+            }
+            const memAfterOolong = yield* Effect.promise(() =>
+              NodeFSP.readFile(svcMemPath, "utf8"),
+            );
+            expect(memAfterOolong).not.toContain("oolong");
+
+            // 7c. Forgetting bullet-form private note (`• Prefer jasmine tea`) blocks independently sourced
+            //     plain-text note, claims quoting it, explainClaim, AND daily quote search after claim pruning!
+            const quoteClaimId = NodeCrypto.randomUUID();
+            yield* Effect.promise(() =>
+              svcStore.writeClaims({
+                version: 1,
+                bindingId: svcBinding.id,
+                claims: [
+                  {
+                    claimId: quoteClaimId,
+                    kind: "preference",
+                    salience: "high",
+                    confidence: 0.9,
+                    speaker: "user",
+                    text: "Evening tea routine",
+                    quote: "Prefer jasmine tea",
+                    evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                    status: "active",
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                  },
+                ],
+              }),
+            );
+            const dailyAnchor = yield* Effect.promise(() =>
+              appendDailyMemoryEntry({
+                stateDir: svcDir,
+                binding: svcBinding,
+                threadId: svcBinding.threadId,
+                observedAt: nowIso,
+                speaker: "user",
+                kind: "preference",
+                text: "Evening tea routine",
+                quote: "Prefer jasmine tea",
+                handleKey: "note:independent:999",
+                claimId: quoteClaimId,
+              }),
+            );
+            const jasPlan = yield* memSvc.command({
+              action: "planForget",
+              threadId: svcBinding.threadId,
+              query: "jasmine tea",
+            });
+            expect(jasPlan.kind).toBe("forgetPlan");
+            if (jasPlan.kind === "forgetPlan") {
+              const bulletOnly = jasPlan.plan.targets.filter(
+                (t) => t.locationKind === "private_note" && t.excerpt.includes("•"),
+              );
+              expect(bulletOnly.length).toBeGreaterThanOrEqual(1);
+              yield* memSvc.command({
+                action: "executeForget",
+                threadId: svcBinding.threadId,
+                planId: jasPlan.plan.planId,
+                targetIds: bulletOnly.map((t) => t.targetId),
+              });
+            }
+            // Prune claims.json (simulating a subsequent unrelated Dreaming cycle)
+            yield* Effect.promise(() =>
+              svcStore.writeClaims({ version: 1, bindingId: svcBinding.id, claims: [] }),
+            );
+            const dailySearch = yield* Effect.promise(() =>
+              searchScopedMemory({
+                stateDir: svcDir,
+                binding: svcBinding,
+                threadId: svcBinding.threadId,
+                query: "jasmine tea",
+                kinds: ["daily_note", "private_note", "claim"],
+              }),
+            );
+            expect(dailySearch.results).toHaveLength(0);
+            const dailyGet = yield* Effect.promise(() =>
+              getScopedMemoryRef({
+                stateDir: svcDir,
+                binding: svcBinding,
+                threadId: svcBinding.threadId,
+                ref: `daily_note:${svcBinding.threadId}:${dailyAnchor.sourcePath.replace(/^memory\//u, "")}:${dailyAnchor.entryId}`,
+              }),
+            );
+            expect(dailyGet.found).toBe(false);
+
+            // 7d. Cross-run conflict deduplication (`- Prefer sencha` then `• Prefer sencha`) + expired active claim acceptance
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(svcMemPath, "- Baseline memory\n", { mode: 0o600 }),
+            );
+            const expClaimId = NodeCrypto.randomUUID();
+            yield* Effect.promise(() =>
+              svcStore.writeClaims({
+                version: 1,
+                bindingId: svcBinding.id,
+                claims: [
+                  {
+                    claimId: expClaimId,
+                    kind: "preference",
+                    salience: "high",
+                    confidence: 0.9,
+                    speaker: "user",
+                    text: "Prefer sencha",
+                    memoryLine: "- Prefer sencha",
+                    evidenceHandles: [{ sourceKind: "memory", observedAt: pastIso }],
+                    status: "active",
+                    validUntil: pastIso,
+                    createdAt: pastIso,
+                    updatedAt: pastIso,
+                  },
+                ],
+              }),
+            );
+            const s1 = yield* Effect.promise(() =>
+              buildDreamingSnapshot({
+                stateDir: svcDir,
+                binding: svcBinding,
+                mainThreadId: svcBinding.threadId,
+                exchanges: [
+                  {
+                    request: {
+                      threadId: svcBinding.threadId,
+                      messageId: MessageId.make("m-sencha-1-u"),
+                      text: "Maybe I prefer sencha",
+                      updatedAt: "2026-12-27T11:25:00.000Z",
+                    },
+                    answer: {
+                      threadId: svcBinding.threadId,
+                      messageId: MessageId.make("m-sencha-1-a"),
+                      text: "Okay",
+                      updatedAt: "2026-12-27T11:26:00.000Z",
+                    },
+                  },
+                ],
+                nowIso,
+              }),
+            );
+            expect(s1).not.toBeNull();
+            const cfBase = {
+              conflictId: NodeCrypto.randomUUID(),
+              reason: "contradiction" as const,
+              createdAt: nowIso,
+              baseRevision: s1!.baseRevision,
+              currentText: "",
+              candidateText: "- Prefer sencha",
+              summary: "Run 1",
+              observedAt: nowIso,
+              evidenceHandles: [{ sourceKind: "memory" as const, observedAt: nowIso }],
+              claimKind: "preference" as const,
+              speaker: "user" as const,
+              sourceFingerprint: sha256Hex("sencha-run-1"),
+            };
+            yield* Effect.promise(() =>
+              commitDreamingPlan({
+                stateDir: svcDir,
+                binding: svcBinding,
+                snapshot: s1!,
+                plan: {
+                  nextMemoryContent: s1!.currentMemory,
+                  memoryChanged: false,
+                  newClaims: [],
+                  updatedClaims: s1!.activeClaims,
+                  conflicts: [cfBase],
+                  supersededCount: 0,
+                },
+                startedAt: nowIso,
+                nowIso,
+                nowDate: nowIso.slice(0, 10),
+              }),
+            );
+            const s2 = yield* Effect.promise(() =>
+              buildDreamingSnapshot({
+                stateDir: svcDir,
+                binding: svcBinding,
+                mainThreadId: svcBinding.threadId,
+                exchanges: [
+                  {
+                    request: {
+                      threadId: svcBinding.threadId,
+                      messageId: MessageId.make("m-sencha-2-u"),
+                      text: "Also maybe prefer sencha",
+                      updatedAt: "2026-12-27T11:27:00.000Z",
+                    },
+                    answer: {
+                      threadId: svcBinding.threadId,
+                      messageId: MessageId.make("m-sencha-2-a"),
+                      text: "Okay",
+                      updatedAt: "2026-12-27T11:28:00.000Z",
+                    },
+                  },
+                ],
+                nowIso,
+              }),
+            );
+            expect(s2).not.toBeNull();
+            const r2 = yield* Effect.promise(() =>
+              commitDreamingPlan({
+                stateDir: svcDir,
+                binding: svcBinding,
+                snapshot: s2!,
+                plan: {
+                  nextMemoryContent: s2!.currentMemory,
+                  memoryChanged: false,
+                  newClaims: [],
+                  updatedClaims: s2!.activeClaims,
+                  conflicts: [
+                    {
+                      ...cfBase,
+                      conflictId: NodeCrypto.randomUUID(),
+                      candidateText: "• Prefer sencha",
+                      summary: "Run 2",
+                      sourceFingerprint: sha256Hex("sencha-run-2"),
+                    },
+                  ],
+                  supersededCount: 0,
+                },
+                startedAt: nowIso,
+                nowIso,
+                nowDate: nowIso.slice(0, 10),
+              }),
+            );
+            const senchaConflicts = r2.manifest.pendingConflicts.filter((c) =>
+              c.candidateText.toLowerCase().includes("sencha"),
+            );
+            expect(senchaConflicts).toHaveLength(1);
+
+            // Accepting that conflict replaces the expired active claim so 1 effective active claim & visible bullet remain
+            const snapAfterAccept = yield* memSvc.command({
+              action: "resolveConflict",
+              threadId: svcBinding.threadId,
+              conflictId: senchaConflicts[0]!.conflictId,
+              decision: "accept_candidate",
+            });
+            expect(snapAfterAccept.kind).toBe("state");
+            if (snapAfterAccept.kind === "state") {
+              const activeSencha = snapAfterAccept.snapshot.claims.filter(
+                (c) => c.status === "active" && c.text.toLowerCase().includes("sencha"),
+              );
+              expect(activeSencha).toHaveLength(1);
+              expect(snapAfterAccept.snapshot.content).toContain("- Prefer sencha");
+              expect(snapAfterAccept.snapshot.contentReadOnly ?? false).toBe(false);
+            }
+          }).pipe(Effect.provide(svcLayer));
+
+          // 8. Legacy exclusion cache handles >64 legacy hashes and >4096 distinct candidates with LRU eviction (R15 P3-1 / UI R16 P2-4)
+          const sixtyFiveLegacy = new Set<string>(
+            Array.from({ length: 65 }, (_, i) =>
+              fingerprintMemoryContent(`• Legacy forgotten item ${i}`),
+            ),
+          );
+          const twoThousandLines = Array.from(
+            { length: 2_000 },
+            (_, i) => `- Ordinary memory note line ${i}`,
+          ).join("\n");
+          // Warm across rebuilt lookup objects and verify exact matching for the 65th legacy bullet
+          filterExcludedMemoryLines(twoThousandLines, {
+            contentHashes: sixtyFiveLegacy,
+            legacyContentHashes: sixtyFiveLegacy,
+            sourceHandleHashes: new Set(),
+          });
+          const rebuiltSixtyFive = new Set<string>(sixtyFiveLegacy);
+          const filteredWarm = filterExcludedMemoryLines(
+            `${twoThousandLines}\n- Legacy forgotten item 64`,
+            {
+              contentHashes: rebuiltSixtyFive,
+              legacyContentHashes: rebuiltSixtyFive,
+              sourceHandleHashes: new Set(),
+            },
+          );
+          expect(filteredWarm.removedCount).toBe(1);
+          expect(filteredWarm.content).not.toContain("Legacy forgotten item 64");
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

@@ -43,8 +43,8 @@ import {
 import { conversationFile, pageForEditor, type Conversation } from "./journalStore.ts";
 import {
   filterExcludedMemoryLines,
-  fingerprintMemoryContent,
   fingerprintSourceHandle,
+  matchesExcludedContentHash,
   stableSavedExcerptRef,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
@@ -424,7 +424,15 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 return true;
               }
             }
-            if (exclusions.contentHashes.has(fingerprintMemoryContent(entry.text))) return true;
+            if (
+              matchesExcludedContentHash(
+                entry.text,
+                exclusions.contentHashes,
+                exclusions.legacyContentHashes,
+              )
+            ) {
+              return true;
+            }
             return filterExcludedMemoryLines(entry.text, exclusions).removedCount > 0;
           };
           const safeSavedExcerpts = ws.saved
@@ -439,8 +447,16 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 }
                 const fullGoalText = g.detail ? `${g.title}: ${g.detail}` : g.title;
                 if (
-                  exclusions.contentHashes.has(fingerprintMemoryContent(fullGoalText)) ||
-                  exclusions.contentHashes.has(fingerprintMemoryContent(g.title)) ||
+                  matchesExcludedContentHash(
+                    fullGoalText,
+                    exclusions.contentHashes,
+                    exclusions.legacyContentHashes,
+                  ) ||
+                  matchesExcludedContentHash(
+                    g.title,
+                    exclusions.contentHashes,
+                    exclusions.legacyContentHashes,
+                  ) ||
                   filterExcludedMemoryLines(fullGoalText, exclusions).removedCount > 0
                 ) {
                   return false;

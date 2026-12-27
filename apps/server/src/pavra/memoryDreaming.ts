@@ -329,7 +329,7 @@ export async function buildDreamingSnapshot(input: {
     ? nowMs
     : DateTime.toEpochMillis(DateTime.nowUnsafe());
   const filteredDiskMemory = filterExpiredClaimLines(
-    filterExcludedMemoryLines(disk.content, exclusions).content,
+    filterExcludedMemoryLines(redactMemorySecrets(disk.content).text, exclusions).content,
     claimsStore.claims,
     effectiveNowMs,
     claimMetaEntries,
@@ -679,7 +679,7 @@ const COMPARATIVE_PREF_RE =
 const SIMPLE_PREF_RE =
   /\b(?:prefer|prefers|preferred|choose|chooses|chose|favor|favors|favored|like|likes)\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,36}?)(?=$|[.,;!?]|\s+(?:over|to|rather\s+than|instead\s+of|more\s+than|and|but|while|for|in|on|at|every|during|when)\b)/giu;
 const DIRECTION_TAIL_BOUNDARY =
-  "(?:and|but|early|late|just|around|about|roughly|nearly|almost|shortly|right|yesterday|today|tomorrow|tonight|now|recently|earlier|later|again|already|once|twice|daily|weekly|monthly|ago|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|night|next|this|last|on|in|at|for|with|by|during|before|after|since|until|every|(?:\\d+|one|two|three|four|five|six|seven|eight|nine|ten|a|an|several|few|many|couple)\\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?))";
+  "(?:and|but|alone|together|nonstop|directly|straight|quickly|slowly|fast|back|home|out|away|here|there|solo|barefoot|uphill|downhill|indoors|outdoors|first|then|instead|too|also|either|only|still|even|well|hard|far|long|often|always|never|sometimes|usually|early|late|just|around|about|roughly|nearly|almost|shortly|right|yesterday|today|tomorrow|tonight|now|recently|earlier|later|again|already|once|twice|daily|weekly|monthly|ago|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|night|next|this|last|on|in|at|for|with|by|during|before|after|since|until|every|(?:\\d+|one|two|three|four|five|six|seven|eight|nine|ten|a|an|several|few|many|couple)\\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?))";
 const FROM_TO_DIRECTION_RE = new RegExp(
   `\\bfrom\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s-]{0,24}?)\\s+to\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s-]{0,24}?)(?=$|[.,;!?]|\\s+${DIRECTION_TAIL_BOUNDARY}\\b)`,
   "giu",
@@ -790,8 +790,18 @@ function simplePrefsRespectComparativeSource(
 function extractSingleDirections(text: string, regex: RegExp): readonly Set<string>[] {
   const out: Set<string>[] = [];
   for (const match of text.matchAll(regex)) {
-    const toks = tokenSet(match[1] ?? "");
+    const raw = (match[1] ?? "").trim();
+    const toks = tokenSet(raw);
     if (toks.size > 0) out.push(toks);
+    const words = raw.replace(/^(?:the|a|an)\s+/iu, "").split(/\s+/u);
+    if (words.length >= 2) {
+      const head1 = tokenSet(words[0] ?? "");
+      if (head1.size > 0 && head1.size < toks.size) out.push(head1);
+    }
+    if (words.length >= 3) {
+      const head2 = tokenSet(`${words[0] ?? ""} ${words[1] ?? ""}`);
+      if (head2.size > 0 && head2.size < toks.size) out.push(head2);
+    }
   }
   return out;
 }
@@ -805,28 +815,17 @@ function simpleMovesRespectDirectionSource(
   const sourceSimpleFrom = extractSingleDirections(effectiveSource, SIMPLE_FROM_ORIGIN_RE);
   const claimSimpleTo = extractSingleDirections(claimText, SIMPLE_TO_DEST_RE);
   const claimSimpleFrom = extractSingleDirections(claimText, SIMPLE_FROM_ORIGIN_RE);
+  const isOriginInSource = (toks: ReadonlySet<string>) =>
+    sourceMoves.some((sm) => setSupportedByStemmed(toks, sm.left)) ||
+    sourceSimpleFrom.some((sf) => setSupportedByStemmed(toks, sf));
+  const isDestInSource = (toks: ReadonlySet<string>) =>
+    sourceMoves.some((sm) => setSupportedByStemmed(toks, sm.right)) ||
+    sourceSimpleTo.some((st) => setSupportedByStemmed(toks, st));
   for (const destTokens of claimSimpleTo) {
-    const onlyOriginPaired = sourceMoves.some(
-      (sm) =>
-        setSupportedByStemmed(destTokens, sm.left) && !setSupportedByStemmed(destTokens, sm.right),
-    );
-    const onlyOriginUnpaired =
-      sourceSimpleFrom.some((sf) => setSupportedByStemmed(destTokens, sf)) &&
-      !sourceSimpleTo.some((st) => setSupportedByStemmed(destTokens, st)) &&
-      !sourceMoves.some((sm) => setSupportedByStemmed(destTokens, sm.right));
-    if (onlyOriginPaired || onlyOriginUnpaired) return false;
+    if (isOriginInSource(destTokens) && !isDestInSource(destTokens)) return false;
   }
   for (const originTokens of claimSimpleFrom) {
-    const onlyDestPaired = sourceMoves.some(
-      (sm) =>
-        setSupportedByStemmed(originTokens, sm.right) &&
-        !setSupportedByStemmed(originTokens, sm.left),
-    );
-    const onlyDestUnpaired =
-      sourceSimpleTo.some((st) => setSupportedByStemmed(originTokens, st)) &&
-      !sourceSimpleFrom.some((sf) => setSupportedByStemmed(originTokens, sf)) &&
-      !sourceMoves.some((sm) => setSupportedByStemmed(originTokens, sm.left));
-    if (onlyDestPaired || onlyDestUnpaired) return false;
+    if (isDestInSource(originTokens) && !isOriginInSource(originTokens)) return false;
   }
   return true;
 }
@@ -898,9 +897,10 @@ function overlapsSource(
     }
     const sourceMoves = extractDirectedMovePairs(effectiveSource);
     const claimMoves = extractDirectedMovePairs(claimText);
-    if (claimMoves.length > 0) {
-      if (!directedPairsSupported(claimMoves, sourceMoves)) return false;
-    } else if (!simpleMovesRespectDirectionSource(claimText, sourceMoves, effectiveSource)) {
+    if (claimMoves.length > 0 && !directedPairsSupported(claimMoves, sourceMoves)) {
+      return false;
+    }
+    if (!simpleMovesRespectDirectionSource(claimText, sourceMoves, effectiveSource)) {
       return false;
     }
     if (!numericClausesSupported(claimText, effectiveSource)) return false;
@@ -1490,7 +1490,7 @@ export async function commitDreamingPlan(input: {
       (conflict) => !isConflictExcluded(conflict, liveExclusions),
     );
     const filteredMemory = filterExcludedMemoryLines(
-      input.plan.nextMemoryContent,
+      redactMemorySecrets(input.plan.nextMemoryContent).text,
       liveExclusions,
     ).content;
 
@@ -1512,7 +1512,9 @@ export async function commitDreamingPlan(input: {
       diskExcluded.removedCount > 0 ||
       diskExpired.removedCount > 0;
     const memoryChanged =
-      filteredMemory !== input.snapshot.currentMemory && filteredMemory !== disk.content;
+      filteredMemory !== input.snapshot.currentMemory &&
+      filteredMemory !== disk.content &&
+      filteredMemory !== diskExpired.content;
     const concurrentEdit =
       memoryChanged && (disk.revision !== input.snapshot.baseRevision || diskHasHiddenContent);
 
@@ -1537,12 +1539,30 @@ export async function commitDreamingPlan(input: {
       });
     }
 
-    const mergedConflicts = [
-      ...queuedConflicts.filter(
-        (c) => !existingConflicts.some((old) => old.sourceFingerprint === c.sourceFingerprint),
-      ),
-      ...existingConflicts,
-    ].slice(0, PAVRA_MEMORY_CONFLICTS_MAX);
+    const existingConflictKeys = new Set(
+      existingConflicts
+        .filter((old) => old.reason !== "concurrent_edit")
+        .map((old) => normalizeMemoryBulletKey(old.candidateText))
+        .filter(Boolean),
+    );
+    const seenNewConflictKeys = new Set<string>();
+    const dedupedQueued = queuedConflicts.filter((c) => {
+      if (existingConflicts.some((old) => old.sourceFingerprint === c.sourceFingerprint)) {
+        return false;
+      }
+      if (c.reason !== "concurrent_edit") {
+        const key = normalizeMemoryBulletKey(c.candidateText);
+        if (key && (existingConflictKeys.has(key) || seenNewConflictKeys.has(key))) {
+          return false;
+        }
+        if (key) seenNewConflictKeys.add(key);
+      }
+      return true;
+    });
+    const mergedConflicts = [...dedupedQueued, ...existingConflicts].slice(
+      0,
+      PAVRA_MEMORY_CONFLICTS_MAX,
+    );
 
     let nextClaimsStore: Awaited<ReturnType<typeof store.readClaims>> | undefined;
     const hasExpiredExisting = currentClaimsStore.claims.some(

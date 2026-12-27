@@ -282,13 +282,13 @@ export function applyBriefChange(
         item.title,
         item.detail,
         topicQuery ?? "",
-        [item.title, item.detail, topicQuery ?? ""].join(" "),
+        [item.title, item.detail, topicQuery ?? ""].filter(Boolean).join("\n"),
       ];
-      const safeSignal =
-        rawSignal &&
-        signalSources.some((part) => part.trim().length > 0 && isSensitivePersonalClause(part))
-          ? { ...rawSignal, terms: [] }
-          : rawSignal;
+      const safeSignal = rawSignal
+        ? signalSources.some((part) => part.trim().length > 0 && isSensitivePersonalClause(part))
+          ? { ...rawSignal, terms: [], sanitizedV2: true as const }
+          : { ...rawSignal, sanitizedV2: true as const }
+        : null;
       const nextSignals = safeSignal
         ? [safeSignal, ...withoutOldSignal].slice(0, PAVRA_BRIEF_SIGNALS_MAX)
         : withoutOldSignal;

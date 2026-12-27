@@ -241,25 +241,24 @@ export function fingerprintMemoryContentCandidates(text: string): readonly strin
 const legacyHashMatchCache = new WeakMap<ReadonlySet<string>, Map<string, boolean>>();
 const legacyHashByKeyCache = new Map<string, Map<string, boolean>>();
 const MAX_LEGACY_SET_CACHES = 16;
-const MAX_LEGACY_CACHE_ENTRIES = 4_096;
+const MAX_LEGACY_CACHE_ENTRIES = 16_384;
 
 function getLegacyMatchCache(legacySet: ReadonlySet<string>): Map<string, boolean> {
   const existing = legacyHashMatchCache.get(legacySet);
   if (existing) return existing;
-  let cache: Map<string, boolean> | undefined;
-  if (legacySet.size <= 64) {
-    const key = Array.from(legacySet).sort().join(",");
-    cache = legacyHashByKeyCache.get(key);
-    if (!cache) {
-      if (legacyHashByKeyCache.size >= MAX_LEGACY_SET_CACHES) {
-        const oldestKey = legacyHashByKeyCache.keys().next().value;
-        if (oldestKey !== undefined) legacyHashByKeyCache.delete(oldestKey);
-      }
-      cache = new Map<string, boolean>();
-      legacyHashByKeyCache.set(key, cache);
-    }
+  const sorted = Array.from(legacySet).sort();
+  const key = sorted.length <= 8 ? sorted.join(",") : sha256Hex(sorted.join(","));
+  let cache = legacyHashByKeyCache.get(key);
+  if (cache) {
+    legacyHashByKeyCache.delete(key);
+    legacyHashByKeyCache.set(key, cache);
   } else {
+    if (legacyHashByKeyCache.size >= MAX_LEGACY_SET_CACHES) {
+      const oldestKey = legacyHashByKeyCache.keys().next().value;
+      if (oldestKey !== undefined) legacyHashByKeyCache.delete(oldestKey);
+    }
     cache = new Map<string, boolean>();
+    legacyHashByKeyCache.set(key, cache);
   }
   legacyHashMatchCache.set(legacySet, cache);
   return cache;
@@ -267,7 +266,7 @@ function getLegacyMatchCache(legacySet: ReadonlySet<string>): Map<string, boolea
 
 /**
  * Checks whether `text` matches any persisted exclusion hash, expanding legacy v2.16.0
- * `• <text>` / `0)..200) <text>` hashes only against un-normalized legacy entries with caching.
+ * `• <text>` / `0)..200) <text>` hashes only against un-normalized legacy entries with LRU caching.
  */
 export function matchesExcludedContentHash(
   text: string,
@@ -289,6 +288,8 @@ export function matchesExcludedContentHash(
   const cache = getLegacyMatchCache(legacySet);
   const cached = cache.get(core);
   if (cached !== undefined) {
+    cache.delete(core);
+    cache.set(core, cached);
     return cached;
   }
   let matched = legacySet.has(sha256Hex("pavra-memory-content:• " + core));
@@ -300,9 +301,11 @@ export function matchesExcludedContentHash(
       }
     }
   }
-  if (cache.size < MAX_LEGACY_CACHE_ENTRIES) {
-    cache.set(core, matched);
+  if (cache.size >= MAX_LEGACY_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
   }
+  cache.set(core, matched);
   return matched;
 }
 
@@ -362,6 +365,21 @@ export function extractDailyCoreCandidates(dailyBody: string): readonly string[]
   return out;
 }
 
+/**
+ * Extracts quoted suffix texts from a generated daily memory body (`text: "quote"` or
+ * `text — "quote"`) so forgotten quotes remain excluded even after associated claims are pruned.
+ */
+export function extractDailyQuoteCandidates(dailyBody: string): readonly string[] {
+  const trimmed = dailyBody.trim();
+  if (!trimmed.endsWith('"')) return [];
+  const out: string[] = [];
+  for (const match of trimmed.matchAll(/(?:\s+[—-]\s+|:\s+)"/gu)) {
+    const quoted = trimmed.slice(match.index + match[0].length, -1).trim();
+    if (quoted.length > 0) out.push(quoted);
+  }
+  return out;
+}
+
 export function filterExcludedMemoryLines(
   content: string,
   exclusions: ExclusionLookup,
@@ -390,9 +408,18 @@ export function filterExcludedMemoryLines(
         ? strippedBullet.replace(/^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u, "").trim()
         : strippedBullet;
       const dailyCores = dailyBody.endsWith('"') ? extractDailyCoreCandidates(dailyBody) : [];
+      const dailyQuotes = dailyBody.endsWith('"') ? extractDailyQuoteCandidates(dailyBody) : [];
       const candidates =
-        dailyCores.length > 0
-          ? [trimmed, withoutComment, strippedBullet, reflectionBody, dailyBody, ...dailyCores]
+        dailyCores.length > 0 || dailyQuotes.length > 0
+          ? [
+              trimmed,
+              withoutComment,
+              strippedBullet,
+              reflectionBody,
+              dailyBody,
+              ...dailyCores,
+              ...dailyQuotes,
+            ]
           : [trimmed, withoutComment, strippedBullet, reflectionBody, dailyBody];
       let lastRaw = "";
       const seenKeys = new Set<string>();

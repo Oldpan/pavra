@@ -465,7 +465,29 @@ export const make = Effect.gen(function* () {
       activeVersionId: revision === manifest.currentRevision ? manifest.activeVersionId : null,
       versions: manifest.versions,
       claims: projectedClaims,
-      conflicts: manifest.pendingConflicts.filter((c) => !isConflictExcluded(c, exclusions)),
+      conflicts: manifest.pendingConflicts
+        .filter((c) => !isConflictExcluded(c, exclusions))
+        .map((c) => {
+          const safeCurrent = redactMemorySecrets(c.currentText).text;
+          const safeCandidate = redactMemorySecrets(c.candidateText).text;
+          const safeMem =
+            c.candidateMemoryContent !== undefined
+              ? redactMemorySecrets(c.candidateMemoryContent).text
+              : undefined;
+          if (
+            safeCurrent === c.currentText &&
+            safeCandidate === c.candidateText &&
+            safeMem === c.candidateMemoryContent
+          ) {
+            return c;
+          }
+          return {
+            ...c,
+            currentText: safeCurrent,
+            candidateText: safeCandidate,
+            ...(safeMem !== undefined ? { candidateMemoryContent: safeMem } : {}),
+          };
+        }),
       dreaming: {
         running: activeDreamJobs.has(binding.id),
         lastRunAt: manifest.dreaming.lastRunAt,
@@ -1591,6 +1613,7 @@ export const make = Effect.gen(function* () {
                 // before building the canonical bullet, deduplicate, and commit atomically.
                 const disk = yield* files(() => store.readDiskMemory(binding));
                 const claimsStore = yield* files(() => store.readClaims(binding.id));
+                const claimMetaEntries = yield* files(() => store.readClaimMetaEntries(binding.id));
                 const existingClaim = target.existingClaimId
                   ? claimsStore.claims.find((c) => c.claimId === target.existingClaimId)
                   : undefined;
@@ -1671,18 +1694,56 @@ export const make = Effect.gen(function* () {
                   bulletKey.length > 0
                     ? claimsStore.claims.find(
                         (c) =>
-                          c.status === "active" &&
+                          isClaimEffective(c, nowMs) &&
                           c.claimId !== target.existingClaimId &&
                           normalizeMemoryBulletKey(c.memoryLine ?? c.text) === bulletKey,
                       )
                     : undefined;
+                const replacedExpiredClaimIds = new Set<string>();
+                if (bulletKey.length > 0) {
+                  for (const c of claimsStore.claims) {
+                    if (
+                      c.claimId !== matchingActiveClaim?.claimId &&
+                      !isClaimEffective(c, nowMs) &&
+                      (c.status === "expired" || c.validUntil !== undefined) &&
+                      normalizeMemoryBulletKey(c.memoryLine ?? c.text) === bulletKey
+                    ) {
+                      replacedExpiredClaimIds.add(c.claimId);
+                    }
+                  }
+                  const bulletHashes = new Set(fingerprintMemoryContentCandidates(bullet));
+                  for (const meta of claimMetaEntries) {
+                    if (meta.claimId === matchingActiveClaim?.claimId) continue;
+                    const metaExpiresAt = meta.validUntil
+                      ? Date.parse(meta.validUntil)
+                      : Number.NaN;
+                    const isMetaExpired =
+                      meta.expired === true ||
+                      (Number.isFinite(metaExpiresAt) && metaExpiresAt <= nowMs);
+                    if (!isMetaExpired) continue;
+                    if (
+                      (meta.textHash !== undefined && bulletHashes.has(meta.textHash)) ||
+                      (meta.bulletTextHash !== undefined &&
+                        bulletHashes.has(meta.bulletTextHash)) ||
+                      (meta.memoryLine !== undefined &&
+                        normalizeMemoryBulletKey(meta.memoryLine) === bulletKey)
+                    ) {
+                      replacedExpiredClaimIds.add(meta.claimId);
+                    }
+                  }
+                }
                 const updatedExistingClaims = claimsStore.claims
                   .filter((c) => matchingActiveClaim !== undefined || c.claimId !== acceptedClaimId)
-                  .map((c) =>
-                    c.claimId === target.existingClaimId
-                      ? { ...c, status: "superseded" as const, updatedAt: nowIso }
-                      : c,
-                  );
+                  .map((c) => {
+                    if (c.claimId === target.existingClaimId) {
+                      return { ...c, status: "superseded" as const, updatedAt: nowIso };
+                    }
+                    if (replacedExpiredClaimIds.has(c.claimId)) {
+                      const { validUntil: _dropExpiry, ...rest } = c;
+                      return { ...rest, status: "superseded" as const, updatedAt: nowIso };
+                    }
+                    return c;
+                  });
                 const allNextClaims: PavraMemoryClaim[] = matchingActiveClaim
                   ? updatedExistingClaims
                   : [
@@ -1746,6 +1807,9 @@ export const make = Effect.gen(function* () {
                       : {}),
                     claimsStore: { ...claimsStore, claims: boundedClaims },
                     ...(rolledOffMeta.length > 0 ? { rolledOffClaimMeta: rolledOffMeta } : {}),
+                    ...(replacedExpiredClaimIds.size > 0
+                      ? { purgeClaimMetaIds: replacedExpiredClaimIds }
+                      : {}),
                     ...(matchingActiveClaim === undefined
                       ? {
                           conflictClaimRollback: {

@@ -688,11 +688,21 @@ export async function buildForgetPlan(input: {
         handleKeys.some((h) => effectiveHandles.has(h));
       if (hit) {
         const extraHandles = [...handleKeys];
-        // Also exclude the quoted variant string if present so quoted claim text is tombstoned too!
+        // Also exclude the quoted variant string AND raw quote so forgotten quotes never reappear!
         const quotedText = claim.quote ? `${claim.text} (${claim.quote})` : undefined;
         const claimHashes = new Set<string>(fingerprintMemoryContentCandidates(claim.text));
         if (claim.memoryLine) {
           for (const h of fingerprintMemoryContentCandidates(claim.memoryLine)) {
+            claimHashes.add(h);
+          }
+        }
+        if (claim.quote) {
+          for (const h of fingerprintMemoryContentCandidates(claim.quote)) {
+            claimHashes.add(h);
+          }
+        }
+        if (quotedText) {
+          for (const h of fingerprintMemoryContentCandidates(quotedText)) {
             claimHashes.add(h);
           }
         }
@@ -906,13 +916,15 @@ export async function buildForgetPlan(input: {
         effectiveHandles.has(noteHandle) ||
         effectiveHandles.has(msgHandle);
       if (hit) {
+        const noteHashes = fingerprintMemoryContentCandidates(note.summary);
         push({
           targetId: `private_note:${conv.threadId}:${note.id}`,
           locationKind: "private_note",
           label: "Private note",
           excerpt: note.summary.slice(0, 400),
           sourceHandle: noteHandle,
-          contentHash: fingerprintMemoryContent(note.summary),
+          contentHash: noteHashes[0]!,
+          ...(noteHashes.length > 1 ? { extraContentHashes: noteHashes.slice(1) } : {}),
           privateNoteId: note.id,
           privateNoteThreadId: conv.threadId,
           expectedNoteSummary: note.summary,
@@ -1324,6 +1336,21 @@ export async function executeForgetSweep(input: {
           addContentHash(h);
         }
       }
+      if (target.expectedNoteSummary) {
+        for (const h of fingerprintMemoryContentCandidates(target.expectedNoteSummary)) {
+          addContentHash(h);
+        }
+      }
+      if (target.expectedSharedSummary) {
+        for (const h of fingerprintMemoryContentCandidates(target.expectedSharedSummary)) {
+          addContentHash(h);
+        }
+      }
+      if (target.excerpt && target.excerpt !== "[REDACTED]") {
+        for (const h of fingerprintMemoryContentCandidates(target.excerpt)) {
+          addContentHash(h);
+        }
+      }
       if (target.claimId) {
         const matchedClaim = claimsStore.claims.find((c) => c.claimId === target.claimId);
         if (matchedClaim) {
@@ -1332,6 +1359,16 @@ export async function executeForgetSweep(input: {
           }
           if (matchedClaim.memoryLine) {
             for (const h of fingerprintMemoryContentCandidates(matchedClaim.memoryLine)) {
+              addContentHash(h);
+            }
+          }
+          if (matchedClaim.quote) {
+            for (const h of fingerprintMemoryContentCandidates(matchedClaim.quote)) {
+              addContentHash(h);
+            }
+            for (const h of fingerprintMemoryContentCandidates(
+              `${matchedClaim.text} (${matchedClaim.quote})`,
+            )) {
               addContentHash(h);
             }
           }
@@ -1359,8 +1396,9 @@ export async function executeForgetSweep(input: {
   if (hasWorkspaceTargets) {
     await withBindingMemoryLock(stateDir, binding.id, async () => {
       const store = memoryVersionStore(stateDir);
-      const disk = await store.readDiskMemory(binding);
-      const manifest = await store.reconcileWithDisk(binding, nowIso);
+      await store.recoverPendingOnly(binding);
+      const disk = memoryLineTargets.length > 0 ? await store.readDiskMemory(binding) : null;
+      const manifest = await store.readManifestOrDefault(binding.id);
       const claimsStore = await store.readClaims(binding.id);
       const exclusionsStore = await store.readExclusions(binding.id);
       const exclusionScopeKey =
@@ -1376,7 +1414,7 @@ export async function executeForgetSweep(input: {
           exclusions: [...proposedExclusions, ...exclusionsStore.exclusions],
         });
       }
-      if (memoryLineTargets.length > 0) {
+      if (memoryLineTargets.length > 0 && disk !== null) {
         if (disk.revision !== storedPlan.memoryBaseRevision) {
           throw stalePreviewError("MEMORY.md changed since this forget preview was created.");
         }
@@ -1661,12 +1699,14 @@ export async function executeForgetSweep(input: {
       const store = memoryVersionStore(stateDir);
 
       // 0. Revalidate EVERY selected target under the shared write lock BEFORE writing exclusions
-      // or mutating ANY file. A stale preview fails cleanly with zero side effects.
-      const disk = await store.readDiskMemory(binding);
-      const manifest = await store.reconcileWithDisk(binding, nowIso);
+      // or mutating ANY file (using recoverPendingOnly so side Forget & stale previews NEVER
+      // destructively rewrite unrelated main MEMORY.md!).
+      await store.recoverPendingOnly(binding);
+      const disk = memoryLineTargets.length > 0 ? await store.readDiskMemory(binding) : null;
+      const manifest = await store.readManifestOrDefault(binding.id);
       const claimsStore = await store.readClaims(binding.id);
 
-      if (memoryLineTargets.length > 0) {
+      if (memoryLineTargets.length > 0 && disk !== null) {
         if (disk.revision !== storedPlan.memoryBaseRevision) {
           throw stalePreviewError("MEMORY.md changed since this forget preview was created.");
         }
@@ -2016,7 +2056,7 @@ export async function executeForgetSweep(input: {
       let removedConflicts = 0;
       let latestManifest = manifest;
 
-      if (lineIndices.size > 0) {
+      if (lineIndices.size > 0 && disk !== null) {
         const lines = disk.content.split(/\r\n?|\n/u);
         const expandedMemoryIndices = expandPemBlockLineIndices(lines, lineIndices);
         const keptLines = lines.filter((_, idx) => {

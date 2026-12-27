@@ -157,6 +157,7 @@ export const PavraBriefSignal = Schema.Struct({
   terms: Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(32))).check(
     Schema.isMaxLength(8),
   ),
+  sanitizedV2: Schema.optionalKey(Schema.Literal(true)),
   updatedAt: IsoDateTime,
 });
 export type PavraBriefSignal = typeof PavraBriefSignal.Type;

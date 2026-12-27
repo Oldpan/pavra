@@ -174,21 +174,95 @@ export function buildFeedGuidanceBlock(input: {
     ["mailing", "address"],
     ["shipping", "address"],
   ];
+  const LEGACY_AMBIGUOUS_DELIVERY_OR_ADDR_TERMS = new Set([
+    "send",
+    "mail",
+    "mailing",
+    "deliver",
+    "delivery",
+    "ship",
+    "shipping",
+    "parcel",
+    "package",
+    "lives",
+    "resides",
+    "address",
+    "street",
+    "avenue",
+    "ave",
+    "road",
+    "lane",
+    "drive",
+    "boulevard",
+    "blvd",
+    "apt",
+    "apartment",
+    "suite",
+  ]);
+  const LEGACY_AMBIGUOUS_MEDICAL_OR_KIN_TERMS = new Set([
+    "heart",
+    "kidney",
+    "renal",
+    "liver",
+    "lung",
+    "pulmonary",
+    "cardiac",
+    "hepatic",
+    "coronary",
+    "respiratory",
+    "brain",
+    "thyroid",
+    "pancreas",
+    "pancreatic",
+    "stomach",
+    "blood",
+    "spine",
+    "marrow",
+    "organ",
+    "daughter",
+    "son",
+    "wife",
+    "husband",
+    "mom",
+    "mother",
+    "dad",
+    "father",
+    "sister",
+    "brother",
+    "partner",
+    "grandma",
+    "grandpa",
+    "child",
+    "kid",
+  ]);
+  const LEGACY_ZH_AMBIGUOUS_RE =
+    /(?:寄给|寄到|送到|快递|发货|收货|住址|住在|家住|家在|地址|号楼|单元|门牌|偏头|头痛|移植|心衰|肾衰|肝衰|住院|看病|手术|吃药|服药)/u;
   for (const signal of input.briefing?.signals ?? []) {
     const joined = signal.terms.join(" ");
     const stitchedHan = reconstructOverlappingHan(signal.terms);
     const termSet = new Set(signal.terms.map((t) => t.trim().toLowerCase()).filter(Boolean));
+    const isCulinaryKidney =
+      (termSet.has("bean") ||
+        termSet.has("beans") ||
+        termSet.has("recipe") ||
+        termSet.has("recipes")) &&
+      !termSet.has("failure");
     const hasStopwordStrippedMedicalTerm =
-      ((termSet.has("kidney") || termSet.has("renal")) &&
-        !termSet.has("bean") &&
-        !termSet.has("beans") &&
-        !termSet.has("recipe") &&
-        !termSet.has("recipes")) ||
+      ((termSet.has("kidney") || termSet.has("renal")) && !isCulinaryKidney) ||
       termSet.has("cardiac") ||
       termSet.has("pulmonary") ||
       termSet.has("hepatic") ||
       termSet.has("coronary");
+    const isAmbiguousLegacySignal =
+      signal.sanitizedV2 !== true &&
+      (Array.from(termSet).some(
+        (t) =>
+          LEGACY_AMBIGUOUS_DELIVERY_OR_ADDR_TERMS.has(t) ||
+          (LEGACY_AMBIGUOUS_MEDICAL_OR_KIN_TERMS.has(t) && !(t === "kidney" && isCulinaryKidney)),
+      ) ||
+        (stitchedHan.length > 0 && LEGACY_ZH_AMBIGUOUS_RE.test(stitchedHan)));
     if (
+      isAmbiguousLegacySignal ||
       isSensitivePersonalClause(joined) ||
       LEGACY_TOKENIZED_EN_ADDRESS_RE.test(joined) ||
       hasStopwordStrippedMedicalTerm ||

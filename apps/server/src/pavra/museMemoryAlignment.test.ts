@@ -16,8 +16,10 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as ServerConfig from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import {
@@ -11179,6 +11181,412 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
             );
             expect(sideSweep23.removedHomeNotes).toBe(1);
           }
+
+          // (11) Round 24 Backend + Round 25 UI-Server regressions:
+          //   - P1-5, P1-6, P2-1 + UI-R25 P1: Medical stent punctuation/removal/restenosis/English
+          //     implants, legacy split measurement tokenization, and benign consumer stand preservation!
+          const r20Now = "2026-12-27T11:30:00.000Z";
+          {
+            const blockedR24 = [
+              "王芳的支架（DES，2.5mm）：已植入",
+              "王芳的支架（DES）已取出",
+              "Wang Fang received a retinal implant",
+              "王芳的支架，已植入",
+              "王芳的支架（DES，2.5mm），昨天已植入。",
+              "王芳的支架（DES，直径2.5mm）：昨天已植入",
+              "王芳的支架（DES，2.5mm）发生了再狭窄",
+            ];
+            for (const text of blockedR24) {
+              expect(sanitizeSavedExcerptForEditorial(text)).toBeNull();
+              const g =
+                buildFeedGuidanceBlock({
+                  savedExcerpts: [text],
+                }) ?? "";
+              expect(g).not.toContain("王芳");
+              expect(g).not.toContain("retinal");
+              expect(g).not.toContain("再狭窄");
+            }
+            // Legacy split measurement tokens ("手机支架" + "王芳2.5毫米支架") MUST be blocked,
+            // while benign consumer stands ("厨房置物支架", "安装厨房置物支架") MUST stay eligible!
+            const legacySplitGuidance =
+              buildFeedGuidanceBlock({
+                briefing: {
+                  focus: "",
+                  read: [],
+                  feedback: [],
+                  signals: [
+                    {
+                      itemId: "r24-split-mm",
+                      kind: "irrelevant",
+                      sourceKind: "message",
+                      reason: "topic",
+                      terms: ["2.5", "王芳", "手机", "机支", "支架", "毫米", "米支"],
+                      updatedAt: r20Now,
+                    },
+                    {
+                      itemId: "r24-kitchen-1",
+                      kind: "irrelevant",
+                      sourceKind: "message",
+                      reason: "topic",
+                      terms: ["厨房", "房置", "置物", "物支", "支架"],
+                      updatedAt: r20Now,
+                    },
+                    {
+                      itemId: "r24-kitchen-2",
+                      kind: "irrelevant",
+                      sourceKind: "message",
+                      reason: "topic",
+                      terms: ["安装", "装厨", "厨房", "房置", "置物", "物支", "支架"],
+                      updatedAt: r20Now,
+                    },
+                  ],
+                },
+              }) ?? "";
+            expect(legacySplitGuidance).not.toContain("王芳");
+            expect(legacySplitGuidance).not.toContain("毫米");
+            expect(legacySplitGuidance).toContain("厨房");
+            expect(legacySplitGuidance).toContain("置物");
+          }
+
+          //   - P1-1 + P1-2: Durable summary redaction survives stale-detail retry, trailing-period
+          //     English claims, and tail Chinese spans in 60+ char summaries!
+          {
+            const p24Dir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r24-sum-" });
+            const p24Mgr = assistantHome(p24Dir, "personal");
+            const p24Bind = yield* Effect.promise(() => p24Mgr.initialize());
+            const p24Store = memoryVersionStore(p24Dir);
+            const p24Home = p24Mgr.directory(p24Bind);
+            const p24Paths = memoryStatePaths(p24Dir, p24Bind.id);
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(NodePath.join(p24Home, "MEMORY.md"), "- Base\n", { mode: 0o600 }),
+            );
+            const m0 = yield* Effect.promise(() => p24Store.reconcileWithDisk(p24Bind, r20Now));
+            const c1 = yield* Effect.promise(() =>
+              p24Store.commitMemoryWrite({
+                binding: p24Bind,
+                baseRevision: m0.currentRevision,
+                content: "- Base\n- Period note\n",
+                actor: "user",
+                summary: "Saved Prefers quiet forest lodges. For later",
+                nowIso: r20Now,
+              }),
+            );
+            const longZhSummary =
+              "这是一条用于测试历史版本摘要末尾长中文跨度匹配的较长摘要记录信息内容并且包含每周三去康复中心";
+            const c2 = yield* Effect.promise(() =>
+              p24Store.commitMemoryWrite({
+                binding: p24Bind,
+                baseRevision: c1.manifest.currentRevision,
+                content: "- Base\n- Period note\n- Tail zh note\n",
+                actor: "user",
+                summary: longZhSummary,
+                nowIso: r20Now,
+              }),
+            );
+            const c3 = yield* Effect.promise(() =>
+              p24Store.commitMemoryWrite({
+                binding: p24Bind,
+                baseRevision: c2.manifest.currentRevision,
+                content: "- Base\n- Period note\n- Tail zh note\n- Interruption test\n",
+                actor: "user",
+                summary: "Memory snapshot (redacted after forget)",
+                nowIso: r20Now,
+              }),
+            );
+            // Simulate interrupted Phase 2a: manifest has REDACTED summary on c3, while its detail
+            // file on disk STILL holds an unredacted legacy summary!
+            const c3DetailPath = p24Paths.versionFile(c3.versionId!);
+            const c3DetailRaw = JSON.parse(
+              yield* Effect.promise(() => NodeFSP.readFile(c3DetailPath, "utf8")),
+            ) as Record<string, unknown>;
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                c3DetailPath,
+                JSON.stringify({
+                  ...c3DetailRaw,
+                  summary: "Stale unredacted detail summary that must never return",
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            // Write exclusions for both trailing-period English claim and tail Chinese span
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                p24Paths.exclusionsFile,
+                JSON.stringify({
+                  version: 1,
+                  bindingId: p24Bind.id,
+                  exclusions: [
+                    {
+                      id: NodeCrypto.randomUUID(),
+                      scopeKey: `binding:${p24Bind.id}`,
+                      contentHash: fingerprintMemoryContent("Prefers quiet forest lodges."),
+                      createdAt: r20Now,
+                    },
+                    {
+                      id: NodeCrypto.randomUUID(),
+                      scopeKey: `binding:${p24Bind.id}`,
+                      contentHash: fingerprintMemoryContent("每周三去康复中心"),
+                      createdAt: r20Now,
+                    },
+                  ],
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            yield* Effect.promise(() => p24Store.recoverPendingOnly(p24Bind));
+            const healed = yield* Effect.promise(() => p24Store.readManifestOrDefault(p24Bind.id));
+            for (const vid of [c1.versionId!, c2.versionId!, c3.versionId!]) {
+              const summaryRow = healed.versions.find((v) => v.versionId === vid);
+              expect(summaryRow?.summary).toBe("Memory snapshot (redacted after forget)");
+              const detailRow = yield* Effect.promise(() => p24Store.readVersion(p24Bind.id, vid));
+              expect(detailRow?.summary).toBe("Memory snapshot (redacted after forget)");
+            }
+          }
+
+          //   - P1-3 + P1-4: Side-chat compaction at 16,383 handles rejects without dropping new
+          //     contentHash, AND side epoch write near 4 MiB byte cap rejects cleanly without
+          //     corrupting side-exclusions.json!
+          {
+            const p24SideDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r24-sidecap-" });
+            const p24SideMgr = assistantHome(p24SideDir, "personal");
+            const p24SideBind = yield* Effect.promise(() => p24SideMgr.initialize());
+            const p24SideStore = memoryVersionStore(p24SideDir);
+            const p24SidePaths = memoryStatePaths(p24SideDir, p24SideBind.id);
+            const sideTid24 = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}${NodeCrypto.randomUUID()}`);
+            yield* Effect.promise(() =>
+              NodeFSP.mkdir(p24SidePaths.dir, { recursive: true, mode: 0o700 }),
+            );
+            const sideHandles = Array.from({ length: 16_383 }, (_, idx) => ({
+              id: NodeCrypto.randomUUID(),
+              scopeKey: `thread:${sideTid24}`,
+              sourceHandleHash: sha256Hex(`side-handle-${idx}`),
+              createdAt: r20Now,
+            }));
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                p24SidePaths.sideExclusionsFile,
+                JSON.stringify({
+                  version: 1,
+                  bindingId: p24SideBind.id,
+                  sideEpochs: [{ threadId: sideTid24, epoch: 1 }],
+                  exclusions: sideHandles,
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            const dailyDir24 = yield* Effect.promise(() =>
+              sideChatDailyMemoryDir(p24SideDir, p24SideBind, sideTid24, true),
+            );
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(dailyDir24, "2026-12-27.md"),
+                "- [10:00:00] (fact) Side full capacity daily note\n",
+                { mode: 0o600 },
+              ),
+            );
+            const plan24Cap = yield* Effect.promise(() =>
+              buildForgetPlan({
+                stateDir: p24SideDir,
+                binding: p24SideBind,
+                threadId: sideTid24,
+                query: "Side full capacity",
+                nowIso: r20Now,
+              }),
+            );
+            const capErr = yield* Effect.promise(() =>
+              executeForgetSweep({
+                stateDir: p24SideDir,
+                binding: p24SideBind,
+                storedPlan: plan24Cap,
+                targetIds: plan24Cap.plan.targets.map((t) => t.targetId),
+                nowIso: r20Now,
+              }).then(
+                () => null,
+                (err) => err as Error,
+              ),
+            );
+            expect(capErr).not.toBeNull();
+            expect(capErr?.message).toMatch(/limit reached/iu);
+
+            // P1-4: Near 4 MiB byte cap, forgetting in a second side chat rejects cleanly before
+            // mutating the daily note and leaves side-exclusions.json 100% readable!
+            const sideTid24B = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}${NodeCrypto.randomUUID()}`);
+            const byteFillEntries = [
+              ...Array.from({ length: 7_632 }, (_, idx) => ({
+                id: NodeCrypto.randomUUID(),
+                scopeKey: `thread:${sideTid24}`,
+                contentHash: sha256Hex(`side-norm-${idx}`),
+                normalizedV2: true as const,
+                createdAt: r20Now,
+              })),
+              ...Array.from({ length: 8_750 }, (_, idx) => ({
+                id: NodeCrypto.randomUUID(),
+                scopeKey: `thread:${sideTid24}`,
+                sourceHandleHash: sha256Hex(`side-byte-h-${idx}`),
+                createdAt: r20Now,
+              })),
+            ];
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                p24SidePaths.sideExclusionsFile,
+                JSON.stringify({
+                  version: 1,
+                  bindingId: p24SideBind.id,
+                  sideEpochs: [{ threadId: sideTid24, epoch: 1 }],
+                  exclusions: byteFillEntries,
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            const dailyDir24B = yield* Effect.promise(() =>
+              sideChatDailyMemoryDir(p24SideDir, p24SideBind, sideTid24B, true),
+            );
+            const dailyFile24B = NodePath.join(dailyDir24B, "2026-12-27.md");
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(dailyFile24B, "- [10:00:00] (fact) Byte cap side note\n", {
+                mode: 0o600,
+              }),
+            );
+            const plan24Byte = yield* Effect.promise(() =>
+              buildForgetPlan({
+                stateDir: p24SideDir,
+                binding: p24SideBind,
+                threadId: sideTid24B,
+                query: "Byte cap side note",
+                nowIso: r20Now,
+              }),
+            );
+            const byteErr = yield* Effect.promise(() =>
+              executeForgetSweep({
+                stateDir: p24SideDir,
+                binding: p24SideBind,
+                storedPlan: plan24Byte,
+                targetIds: plan24Byte.plan.targets.map((t) => t.targetId),
+                nowIso: r20Now,
+              }).then(
+                () => null,
+                (err) => err as Error,
+              ),
+            );
+            expect(byteErr).not.toBeNull();
+            expect(byteErr?.message).toMatch(/maximum safe size/iu);
+            // Store remains completely readable and recoverPendingOnly succeeds!
+            const sideReadAfter = yield* Effect.promise(() =>
+              p24SideStore.readSideExclusions(p24SideBind.id),
+            );
+            expect(sideReadAfter.exclusions.length).toBe(byteFillEntries.length);
+            yield* Effect.promise(() => p24SideStore.recoverPendingOnly(p24SideBind));
+          }
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "Round 25 UI P2-5: natural claim expiry wakes already-open idle subscribe() stream on tick",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const expDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r25-exp-wake-" });
+          const expMgr = assistantHome(expDir, "personal");
+          const expBind = {
+            ...(yield* Effect.promise(() => expMgr.initialize())),
+            launched: true,
+          };
+          yield* Effect.promise(() => expMgr.storeBinding(expBind));
+          const expStore = memoryVersionStore(expDir);
+          const t0 = Date.parse("2026-12-27T12:00:00.000Z");
+          yield* TestClock.setTime(t0);
+          const tempClaimId = NodeCrypto.randomUUID();
+          yield* Effect.promise(() =>
+            expStore.writeClaims({
+              version: 1,
+              bindingId: expBind.id,
+              claims: [
+                {
+                  claimId: tempClaimId,
+                  kind: "fact",
+                  salience: "medium",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Short-lived hotel booking",
+                  evidenceHandles: [
+                    { sourceKind: "memory", observedAt: "2026-12-27T12:00:00.000Z" },
+                  ],
+                  status: "active",
+                  validUntil: "2026-12-27T12:00:01.000Z",
+                  createdAt: "2026-12-27T12:00:00.000Z",
+                  updatedAt: "2026-12-27T12:00:00.000Z",
+                },
+              ],
+            }),
+          );
+          const expLayer = Layer.effect(
+            PavraMemoryService.PavraMemoryService,
+            PavraMemoryService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir: expDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(expBind),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: expBind,
+                    projectId: expBind.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getTimelinePage: () =>
+                  Effect.succeed({ items: [], hasMore: false, hasEarlier: false }),
+                getThreadShell: (tid: ThreadId) =>
+                  Effect.succeed({
+                    id: tid,
+                    archivedAt: null,
+                    deletedAt: null,
+                    activeRunId: null,
+                    latestRunCompletedAt: null,
+                    latestUserMessageAt: null,
+                  }),
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () => Effect.succeed(null),
+              } as unknown as JournalWriter.JournalWriter["Service"]),
+            ),
+          );
+          yield* Effect.gen(function* () {
+            const memSvc = yield* PavraMemoryService.PavraMemoryService;
+            const q = yield* Queue.unbounded<string>();
+            yield* Effect.forkScoped(
+              memSvc
+                .subscribe(expBind.threadId)
+                .pipe(
+                  Stream.runForEach((snap) =>
+                    Queue.offer(
+                      q,
+                      snap.claims.find((c) => c.claimId === tempClaimId)?.status ?? "missing",
+                    ).pipe(Effect.asVoid),
+                  ),
+                ),
+            );
+            const firstStatus = yield* Queue.take(q);
+            expect(firstStatus).toBe("active");
+            yield* TestClock.adjust("2 minutes");
+            yield* memSvc.tick;
+            const nextStatus = yield* Queue.take(q);
+            expect(nextStatus).toBe("expired");
+          }).pipe(Effect.provide(expLayer));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

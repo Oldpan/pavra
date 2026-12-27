@@ -2101,14 +2101,46 @@ export async function executeForgetSweep(input: {
       const newlyRequestedContentHashes = new Set(
         newExclusions.flatMap((e) => (e.contentHash ? [e.contentHash] : [])),
       );
+      const lineIndices = new Set(memoryLineTargets.map((t) => t.memoryLineIndex!));
+      const sideEpochThreadIdsToBump: string[] = [];
+      if (
+        storedPlan.scope === "side" &&
+        selected.length > 0 &&
+        !(lineIndices.size > 0 && disk !== null)
+      ) {
+        sideEpochThreadIdsToBump.push(storedPlan.threadId);
+      } else if (storedPlan.scope === "main" && selected.length > 0) {
+        const affectedSideThreadIds = new Set<string>();
+        for (const target of selected) {
+          if (target.privateNoteThreadId && target.privateNoteThreadId !== binding.threadId) {
+            affectedSideThreadIds.add(target.privateNoteThreadId);
+          }
+          if (target.homeNoteThreadId && target.homeNoteThreadId !== binding.threadId) {
+            affectedSideThreadIds.add(target.homeNoteThreadId);
+          }
+          if (
+            target.workspaceResultThreadId &&
+            target.workspaceResultThreadId !== binding.threadId
+          ) {
+            affectedSideThreadIds.add(target.workspaceResultThreadId);
+          }
+        }
+        sideEpochThreadIdsToBump.push(...affectedSideThreadIds);
+      }
 
-      if (newExclusions.length > 0) {
+      if (newExclusions.length > 0 || sideEpochThreadIdsToBump.length > 0) {
         await store.validateExclusionsCapacity(
           {
             ...exclusionsStore,
             exclusions: [...newExclusions, ...exclusionsStore.exclusions],
           },
-          { extraProtectedContentHashes: newlyRequestedContentHashes, sideOnly: !isMainScope },
+          {
+            extraProtectedContentHashes: newlyRequestedContentHashes,
+            sideOnly: !isMainScope,
+            ...(sideEpochThreadIdsToBump.length > 0
+              ? { bumpSideEpochThreadIds: sideEpochThreadIdsToBump }
+              : {}),
+          },
         );
       }
 
@@ -2122,7 +2154,6 @@ export async function executeForgetSweep(input: {
 
       // Include both explicitly selected conflict targets AND any pending conflicts whose full
       // hydrated payload contains newly forgotten content so downgrade readers never expose them.
-      const lineIndices = new Set(memoryLineTargets.map((t) => t.memoryLineIndex!));
       const updatedExclLookup = buildExclusionLookup(
         updatedExclusionsStore,
         storedPlan.scope === "side" ? storedPlan.threadId : undefined,
@@ -2441,13 +2472,20 @@ export async function executeForgetSweep(input: {
         }
       }
 
-      // 3. Persist opaque exclusion tombstones & bump epoch when MEMORY.md was not already updated.
+      // 3. Persist opaque exclusion tombstones & bump epoch atomically when MEMORY.md was not updated.
       memoryMutationsStarted = true;
       if (newExclusions.length > 0) {
         await store.writeExclusions(updatedExclusionsStore, {
           extraProtectedContentHashes: newlyRequestedContentHashes,
           sideOnly: !isMainScope,
+          ...(sideEpochThreadIdsToBump.length > 0
+            ? { bumpSideEpochThreadIds: sideEpochThreadIdsToBump }
+            : {}),
         });
+      } else {
+        for (const sideTid of sideEpochThreadIdsToBump) {
+          await store.bumpSideExclusionEpochUnlocked(binding.id, sideTid);
+        }
       }
 
       if (committedForgetMemory) {
@@ -2470,38 +2508,6 @@ export async function executeForgetSweep(input: {
           pendingConflicts: keptConflicts,
         };
         await store.writeManifest(latestManifest);
-      } else if (
-        !(lineIndices.size > 0 && disk !== null) &&
-        selected.length > 0 &&
-        storedPlan.scope === "side"
-      ) {
-        // Side-only Forget bumps ONLY the side chat's isolated epoch in `side-exclusions.json`
-        // so unrelated main Dreaming runs are never cancelled or paused!
-        await store.bumpSideExclusionEpochUnlocked(binding.id, storedPlan.threadId);
-      }
-
-      // When main-chat Forget removes content belonging to one or more side chats (notes, feed,
-      // ideas, side daily logs, or side saved results), advance ONLY those affected side chats'
-      // isolated epochs so their open Forget previews invalidate without exposing main counts!
-      if (storedPlan.scope === "main" && selected.length > 0) {
-        const affectedSideThreadIds = new Set<string>();
-        for (const target of selected) {
-          if (target.privateNoteThreadId && target.privateNoteThreadId !== binding.threadId) {
-            affectedSideThreadIds.add(target.privateNoteThreadId);
-          }
-          if (target.homeNoteThreadId && target.homeNoteThreadId !== binding.threadId) {
-            affectedSideThreadIds.add(target.homeNoteThreadId);
-          }
-          if (
-            target.workspaceResultThreadId &&
-            target.workspaceResultThreadId !== binding.threadId
-          ) {
-            affectedSideThreadIds.add(target.workspaceResultThreadId);
-          }
-        }
-        for (const sideTid of affectedSideThreadIds) {
-          await store.bumpSideExclusionEpochUnlocked(binding.id, sideTid);
-        }
       }
 
       // 3b. Scrub any Pavra-owned live MEMORY.md lines linked to forgotten claims (without ever

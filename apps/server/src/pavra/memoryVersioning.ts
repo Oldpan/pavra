@@ -71,6 +71,7 @@ const MAX_REJECTED_CANDIDATES = 128;
 const MAX_EXCLUSIONS = 16_384;
 const MAX_PAUSED_RANGES = 128;
 const INLINE_CONFLICT_PREVIEW_CHARS = 400;
+const REDACTED_SNAPSHOT_SUMMARY = "Memory snapshot (redacted after forget)";
 
 const RejectedCandidate = Schema.Struct({
   fingerprint: hex64,
@@ -2940,11 +2941,13 @@ export function memoryVersionStore(stateDir: string) {
       const actualRev = sha256Hex(detail.content);
       const actualLines = countMemoryLines(detail.content);
       const actualChars = detail.content.length;
+      const syncedSummary =
+        summary.summary === REDACTED_SNAPSHOT_SUMMARY ? REDACTED_SNAPSHOT_SUMMARY : detail.summary;
       if (
         summary.revision !== actualRev ||
         summary.lineCount !== actualLines ||
         summary.charCount !== actualChars ||
-        summary.summary !== detail.summary
+        summary.summary !== syncedSummary
       ) {
         changed = true;
         if (
@@ -2964,7 +2967,7 @@ export function memoryVersionStore(stateDir: string) {
         nextVersions.push({
           ...summary,
           revision: actualRev,
-          summary: detail.summary,
+          summary: syncedSummary,
           lineCount: actualLines,
           charCount: actualChars,
         });
@@ -3609,12 +3612,37 @@ export function memoryVersionStore(stateDir: string) {
     return deduped;
   }
 
+  function applySideEpochBumps(
+    existingEpochs: SideMemoryExclusionsStore["sideEpochs"],
+    bumpThreadIds: readonly string[] | undefined,
+  ): SideMemoryExclusionsStore["sideEpochs"] {
+    if (!bumpThreadIds || bumpThreadIds.length === 0) {
+      return existingEpochs && existingEpochs.length > 0 ? existingEpochs : undefined;
+    }
+    const nextEpochs = [...(existingEpochs ?? [])];
+    const seen = new Set<string>();
+    for (const sideThreadId of bumpThreadIds) {
+      if (!sideThreadId || seen.has(sideThreadId)) continue;
+      seen.add(sideThreadId);
+      const idx = nextEpochs.findIndex((entry) => entry.threadId === sideThreadId);
+      const nextEpoch = idx >= 0 ? nextEpochs[idx]!.epoch + 1 : 1;
+      if (idx >= 0) {
+        nextEpochs[idx] = { threadId: sideThreadId, epoch: nextEpoch };
+      } else {
+        nextEpochs.unshift({ threadId: sideThreadId, epoch: nextEpoch });
+      }
+    }
+    const sliced = nextEpochs.slice(0, 1024);
+    return sliced.length > 0 ? sliced : undefined;
+  }
+
   async function prepareExclusionsPayloadsUnlocked(
     store: MemoryExclusionsStore,
     options?: {
       readonly extraProtectedContentHashes?: ReadonlySet<string>;
       readonly allowRecoveryOverflow?: boolean;
       readonly sideOnly?: boolean;
+      readonly bumpSideEpochThreadIds?: readonly string[];
     },
   ): Promise<{
     readonly mainPayload: MemoryExclusionsStore;
@@ -3737,20 +3765,35 @@ export function memoryVersionStore(stateDir: string) {
 
     let finalSide = dedupeScopedExclusions(sideRaw);
     if (finalSide.length > MAX_EXCLUSIONS) {
-      const handleProtected = finalSide.filter((e) => e.sourceHandleHash !== undefined);
-      const optionalSide = finalSide.filter((e) => e.sourceHandleHash === undefined);
-      if (handleProtected.length > MAX_EXCLUSIONS) {
+      const extraSideProtected = options?.extraProtectedContentHashes ?? new Set<string>();
+      const protectedSide: MemoryExclusionEntry[] = [];
+      const optionalSide: MemoryExclusionEntry[] = [];
+      for (const entry of finalSide) {
+        if (
+          entry.sourceHandleHash !== undefined ||
+          (entry.contentHash !== undefined && extraSideProtected.has(entry.contentHash))
+        ) {
+          protectedSide.push(entry);
+        } else {
+          optionalSide.push(entry);
+        }
+      }
+      if (protectedSide.length > MAX_EXCLUSIONS) {
         throw new AssistantFileError({
           message: "Side exclusion tombstone storage limit reached.",
         });
       }
       finalSide = [
-        ...handleProtected,
-        ...optionalSide.slice(0, MAX_EXCLUSIONS - handleProtected.length),
+        ...protectedSide,
+        ...optionalSide.slice(0, MAX_EXCLUSIONS - protectedSide.length),
       ];
     }
 
     const existingSide = await readSideExclusionsRaw(store.bindingId);
+    const nextSideEpochs = applySideEpochBumps(
+      existingSide.sideEpochs,
+      options?.bumpSideEpochThreadIds,
+    );
     const mainPayload: MemoryExclusionsStore = {
       version: 1,
       bindingId: store.bindingId,
@@ -3783,9 +3826,7 @@ export function memoryVersionStore(stateDir: string) {
     const sidePayload: SideMemoryExclusionsStore = {
       version: 1,
       bindingId: store.bindingId,
-      ...(existingSide.sideEpochs && existingSide.sideEpochs.length > 0
-        ? { sideEpochs: existingSide.sideEpochs }
-        : {}),
+      ...(nextSideEpochs && nextSideEpochs.length > 0 ? { sideEpochs: nextSideEpochs } : {}),
       exclusions: finalSide,
     };
     const sideEncoded = encodeSideExclusions(sidePayload) + "\n";
@@ -3795,8 +3836,7 @@ export function memoryVersionStore(stateDir: string) {
       });
     }
     const hasSideData =
-      finalSide.length > 0 ||
-      (existingSide.sideEpochs !== undefined && existingSide.sideEpochs.length > 0);
+      finalSide.length > 0 || (nextSideEpochs !== undefined && nextSideEpochs.length > 0);
     return { mainPayload, mainEncoded, overflowEncoded, sidePayload, sideEncoded, hasSideData };
   }
 
@@ -3808,6 +3848,7 @@ export function memoryVersionStore(stateDir: string) {
     options?: {
       readonly extraProtectedContentHashes?: ReadonlySet<string>;
       readonly sideOnly?: boolean;
+      readonly bumpSideEpochThreadIds?: readonly string[];
     },
   ): Promise<void> {
     await withBindingMemoryLock(stateDir, store.bindingId, async () => {
@@ -3825,6 +3866,7 @@ export function memoryVersionStore(stateDir: string) {
     options?: {
       readonly extraProtectedContentHashes?: ReadonlySet<string>;
       readonly sideOnly?: boolean;
+      readonly bumpSideEpochThreadIds?: readonly string[];
     },
   ): Promise<void> {
     return withBindingMemoryLock(stateDir, store.bindingId, async () => {
@@ -3858,19 +3900,19 @@ export function memoryVersionStore(stateDir: string) {
   ): Promise<number> {
     const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, true, []);
     const current = await readSideExclusionsRaw(bindingId);
-    const nextEpochs = [...(current.sideEpochs ?? [])];
-    const idx = nextEpochs.findIndex((entry) => entry.threadId === sideThreadId);
-    const nextEpoch = idx >= 0 ? nextEpochs[idx]!.epoch + 1 : 1;
-    if (idx >= 0) {
-      nextEpochs[idx] = { threadId: sideThreadId, epoch: nextEpoch };
-    } else {
-      nextEpochs.unshift({ threadId: sideThreadId, epoch: nextEpoch });
-    }
+    const nextEpochs = applySideEpochBumps(current.sideEpochs, [sideThreadId]) ?? [];
+    const nextEpoch = nextEpochs.find((entry) => entry.threadId === sideThreadId)?.epoch ?? 1;
     const nextStore: SideMemoryExclusionsStore = {
       ...current,
-      sideEpochs: nextEpochs.slice(0, 1024),
+      sideEpochs: nextEpochs,
     };
-    await replacePrivateFile(paths.sideExclusionsFile, encodeSideExclusions(nextStore) + "\n", {
+    const encoded = encodeSideExclusions(nextStore) + "\n";
+    if (Buffer.byteLength(encoded, "utf8") > MAX_EXCLUSIONS_BYTES) {
+      throw new AssistantFileError({
+        message: "Side exclusion tombstone file exceeds maximum safe size.",
+      });
+    }
+    await replacePrivateFile(paths.sideExclusionsFile, encoded, {
       syncDir: true,
     });
     return nextEpoch;
@@ -3885,22 +3927,21 @@ export function memoryVersionStore(stateDir: string) {
       // Always advance and retain a durable per-thread epoch on side-chat deletion (even if the
       // side chat had 0 prior exclusions) so any in-flight semantic reindex/search immediately
       // detects the deletion inside `writeIfFenced` and never restores deleted-side vectors!
-      const nextEpochs = [...(side.sideEpochs ?? [])];
-      const existingIdx = nextEpochs.findIndex((entry) => entry.threadId === sideThreadId);
-      const bumpedEpoch = existingIdx >= 0 ? nextEpochs[existingIdx]!.epoch + 1 : 1;
-      if (existingIdx >= 0) {
-        nextEpochs[existingIdx] = { threadId: sideThreadId, epoch: bumpedEpoch };
-      } else {
-        nextEpochs.unshift({ threadId: sideThreadId, epoch: bumpedEpoch });
-      }
-      await ensureMemoryDirectoryChain(stateDir, bindingId, true, ["versions"]);
+      const nextEpochs = applySideEpochBumps(side.sideEpochs, [sideThreadId]) ?? [];
       const nextSide: SideMemoryExclusionsStore = {
         version: 1,
         bindingId,
-        sideEpochs: nextEpochs.slice(0, 1024),
+        sideEpochs: nextEpochs,
         exclusions: keptSide,
       };
-      await replacePrivateFile(paths.sideExclusionsFile, encodeSideExclusions(nextSide) + "\n", {
+      const encodedSide = encodeSideExclusions(nextSide) + "\n";
+      if (Buffer.byteLength(encodedSide, "utf8") > MAX_EXCLUSIONS_BYTES) {
+        throw new AssistantFileError({
+          message: "Side exclusion tombstone file exceeds maximum safe size.",
+        });
+      }
+      await ensureMemoryDirectoryChain(stateDir, bindingId, true, []);
+      await replacePrivateFile(paths.sideExclusionsFile, encodedSide, {
         syncDir: true,
       });
       // Also strip any legacy thread-scoped entries matching this exact side thread in exclusions.json.
@@ -4108,42 +4149,42 @@ export function memoryVersionStore(stateDir: string) {
         input.exclusions.contentHashes.size > 0 ||
         (input.exclusions.legacyContentHashes?.size ?? 0) > 0;
       if (hasContentExcl) {
+        const matchesDirectHash = (candidate: string): boolean => {
+          if (!candidate) return false;
+          if (CJK_RE.test(candidate) ? candidate.length < 2 : candidate.length < 3) return false;
+          return (
+            input.exclusions.contentHashes.has(fingerprintMemoryContent(candidate)) ||
+            (input.exclusions.legacyContentHashes !== undefined &&
+              input.exclusions.legacyContentHashes.has(sha256Hex(candidate.toLowerCase())))
+          );
+        };
         const words = text.trim().split(/\s+/u).filter(Boolean);
-        if (words.length >= 2 && words.length <= 40) {
+        if (words.length >= 2 && words.length <= 80) {
+          const wrapperTrimRe = /^[\s"'`“”‘’()[\],;:，；：]+|[\s"'`“”‘’()[\],;:，；：]+$/gu;
           const edgeTrimRe =
             /^[\s"'`“”‘’()[\].,;:!?，。；：！？]+|[\s"'`“”‘’()[\].,;:!?，。；：！？]+$/gu;
           for (let start = 0; start < words.length; start += 1) {
-            const maxEnd = Math.min(words.length, start + 24);
+            const maxEnd = Math.min(words.length, start + 32);
             for (let end = start + 1; end <= maxEnd; end += 1) {
-              const span = words.slice(start, end).join(" ").replace(edgeTrimRe, "").trim();
-              if (!span) continue;
-              if (CJK_RE.test(span) ? span.length < 2 : span.length < 3) continue;
-              if (
-                input.exclusions.contentHashes.has(fingerprintMemoryContent(span)) ||
-                (input.exclusions.legacyContentHashes !== undefined &&
-                  input.exclusions.legacyContentHashes.has(sha256Hex(span.toLowerCase())))
-              ) {
-                return true;
-              }
+              const rawSpan = words.slice(start, end).join(" ").trim();
+              if (matchesDirectHash(rawSpan)) return true;
+              const wrapped = rawSpan.replace(wrapperTrimRe, "").trim();
+              if (wrapped !== rawSpan && matchesDirectHash(wrapped)) return true;
+              const trimmed = wrapped.replace(edgeTrimRe, "").trim();
+              if (trimmed !== wrapped && matchesDirectHash(trimmed)) return true;
             }
           }
         }
-        if (CJK_RE.test(text) && text.length <= 80) {
-          let checks = 0;
+        if (CJK_RE.test(text) && text.length <= 240) {
           const trimmedCjk = text.trim();
-          for (let start = 0; start < trimmedCjk.length && checks < 1200; start += 1) {
-            const maxEnd = Math.min(trimmedCjk.length, start + 40);
-            for (let end = start + 2; end <= maxEnd && checks < 1200; end += 1) {
-              const sub = trimmedCjk.slice(start, end).trim();
-              if (sub.length < 2) continue;
-              checks += 1;
-              if (
-                input.exclusions.contentHashes.has(fingerprintMemoryContent(sub)) ||
-                (input.exclusions.legacyContentHashes !== undefined &&
-                  input.exclusions.legacyContentHashes.has(sha256Hex(sub.toLowerCase())))
-              ) {
-                return true;
-              }
+          const len = trimmedCjk.length;
+          for (let start = 0; start < len - 1; start += 1) {
+            if (/\s/u.test(trimmedCjk[start]!)) continue;
+            const maxEnd = Math.min(len, start + 64);
+            for (let end = start + 2; end <= maxEnd; end += 1) {
+              if (/\s/u.test(trimmedCjk[end - 1]!)) continue;
+              const sub = trimmedCjk.slice(start, end);
+              if (matchesDirectHash(sub)) return true;
             }
           }
         }
@@ -4151,13 +4192,13 @@ export function memoryVersionStore(stateDir: string) {
       return false;
     };
 
-    const REDACTED_SNAPSHOT_SUMMARY = "Memory snapshot (redacted after forget)";
     const plannedItems = preparedDetails.map((item) => {
       const { summary, detail, redactedDetailContent, filtered } = item;
       const redactedSummary =
         redactMemorySecrets(summary.summary).text.trim().slice(0, 240) || "Updated MEMORY.md";
       let nextSummaryText =
-        detail !== null && detail.summary === REDACTED_SNAPSHOT_SUMMARY
+        summary.summary === REDACTED_SNAPSHOT_SUMMARY ||
+        (detail !== null && detail.summary === REDACTED_SNAPSHOT_SUMMARY)
           ? REDACTED_SNAPSHOT_SUMMARY
           : redactedSummary;
       if (

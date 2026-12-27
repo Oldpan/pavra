@@ -327,6 +327,11 @@ function AuthorizedMemoryPanel({
     dismissedPrivateOverlay = true;
   }
   if (editingIndex !== null) {
+    const knownMaxExclusionCount = Math.max(
+      editingIndex.exclusionCount,
+      editingIndex.latestExclusionCount ?? editingIndex.exclusionCount,
+      editingIndex.targetExclusionCount ?? editingIndex.exclusionCount,
+    );
     if (snapshot === null || snapshot.bindingId !== editingIndex.bindingId) {
       setEditingIndex(null);
       dismissedPrivateOverlay = true;
@@ -339,9 +344,17 @@ function AuthorizedMemoryPanel({
         ...restEditing,
         exclusionCount: snapshot.exclusionCount,
       });
+    } else if (snapshot.exclusionCount < knownMaxExclusionCount) {
+      // Ignore delayed subscription snapshots whose exclusion count is strictly behind already-known
+      // conflict/reload state so stale B (excl=1) can NEVER overwrite newer conflict C (excl=2)!
     } else if (
       snapshot.exclusionCount !== editingIndex.exclusionCount &&
-      snapshot.exclusionCount !== editingIndex.targetExclusionCount
+      snapshot.exclusionCount !== editingIndex.targetExclusionCount &&
+      !(
+        editingIndex.conflict === true &&
+        editingIndex.latestExclusionCount !== undefined &&
+        snapshot.exclusionCount === editingIndex.latestExclusionCount
+      )
     ) {
       if (editingIndex.draft === editingIndex.initialContent) {
         setEditingIndex(null);
@@ -654,22 +667,27 @@ function AuthorizedMemoryPanel({
       }
       if (res.conflict) {
         const seenSnapRev = liveSnap.revision;
-        setEditingIndex((current) =>
-          current
-            ? {
-                ...current,
-                conflict: true,
-                conflictSnapshotRev: seenSnapRev,
-                latestRevision: res.snapshot.revision,
-                latestContent: res.snapshot.content,
-                latestExclusionCount: res.snapshot.exclusionCount,
-                ...(res.snapshot.contentTruncated ? { truncated: true } : {}),
-                ...(res.snapshot.contentReadOnly || res.snapshot.contentTruncated
-                  ? { readOnly: true }
-                  : {}),
-              }
-            : null,
-        );
+        setEditingIndex((current) => {
+          if (!current) return null;
+          if (
+            current.latestExclusionCount !== undefined &&
+            res.snapshot.exclusionCount < current.latestExclusionCount
+          ) {
+            return current;
+          }
+          return {
+            ...current,
+            conflict: true,
+            conflictSnapshotRev: seenSnapRev,
+            latestRevision: res.snapshot.revision,
+            latestContent: res.snapshot.content,
+            latestExclusionCount: res.snapshot.exclusionCount,
+            ...(res.snapshot.contentTruncated ? { truncated: true } : {}),
+            ...(res.snapshot.contentReadOnly || res.snapshot.contentTruncated
+              ? { readOnly: true }
+              : {}),
+          };
+        });
       } else {
         setEditingIndex((current) => {
           if (!current) return null;

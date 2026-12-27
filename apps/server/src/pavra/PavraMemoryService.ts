@@ -327,6 +327,7 @@ export const make = Effect.gen(function* () {
   >();
   const forgetPlans = new Map<string, StoredForgetPlan>();
   const recoveredBindings = new Set<string>();
+  const lastNotifiedExpiredClaimKeys = new Map<string, string>();
 
   const cancelActiveDreamJob = Effect.fn("PavraMemoryService.cancelActiveDreamJob")(function* (
     bindingId: string,
@@ -2314,12 +2315,14 @@ export const make = Effect.gen(function* () {
           case "readLibraryFile": {
             const exclusionsStore = yield* files(() => store.readExclusions(binding.id));
             const exclusions = buildExclusionLookup(exclusionsStore);
+            const readNowMs = DateTime.toEpochMillis(yield* DateTime.now);
             const read = yield* files(() =>
               readAssistantLibraryFile({
                 stateDir,
                 binding,
                 path: input.path,
                 exclusions,
+                nowMs: readNowMs,
               }),
             );
             return { kind: "libraryFileContent" as const, ...read };
@@ -2872,6 +2875,24 @@ export const make = Effect.gen(function* () {
       Effect.ignore,
     );
     yield* captureSideDailyLogsForBinding(binding.value).pipe(Effect.ignore);
+    // Wake idle memory subscribers whenever any time-bounded claim naturally crosses `validUntil`
+    // so open Identity/Library previews and active claim lists update even without new messages.
+    const tickNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const claimsStore = yield* files(() => store.readClaims(binding.value.id)).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    if (claimsStore) {
+      const expiredKey = claimsStore.claims
+        .filter((c) => c.status === "active" && !isClaimEffective(c, tickNowMs))
+        .map((c) => c.claimId)
+        .toSorted()
+        .join(",");
+      const prevKey = lastNotifiedExpiredClaimKeys.get(binding.value.id) ?? "";
+      if (expiredKey !== prevKey) {
+        lastNotifiedExpiredClaimKeys.set(binding.value.id, expiredKey);
+        yield* notify;
+      }
+    }
   });
 
   const run: Effect.Effect<never> = tick.pipe(

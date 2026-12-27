@@ -5,6 +5,7 @@ import {
   type PavraIdentityFileDetail,
   type PavraIdentityFileName,
   type PavraIdentityFileSummary,
+  type PavraMemorySnapshot,
 } from "@t3tools/contracts/pavraMemory";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
@@ -46,6 +47,38 @@ import { useAtomCommand } from "~/state/use-atom-command";
 const SOUL_FILENAME = "SOUL.md" as const;
 const MEMORY_FILENAME = "MEMORY.md" as const;
 
+function snapshotClaimStateIds(snap: PavraMemorySnapshot | null): {
+  readonly activeIds: readonly string[];
+  readonly expiredIds: readonly string[];
+} {
+  if (!snap) return { activeIds: [], expiredIds: [] };
+  const activeIds: string[] = [];
+  const expiredIds: string[] = [];
+  for (const claim of snap.claims) {
+    if (claim.status === "active") activeIds.push(claim.claimId);
+    else if (claim.status === "expired") expiredIds.push(claim.claimId);
+  }
+  return { activeIds, expiredIds };
+}
+
+function hasClaimExpiryDelta(
+  prevActiveIds: readonly string[],
+  prevExpiredIds: readonly string[],
+  snap: PavraMemorySnapshot,
+): boolean {
+  const curActive = new Set<string>();
+  const curExpired: string[] = [];
+  for (const claim of snap.claims) {
+    if (claim.status === "active") curActive.add(claim.claimId);
+    else if (claim.status === "expired") curExpired.push(claim.claimId);
+  }
+  if (prevActiveIds.some((id) => !curActive.has(id))) {
+    return true;
+  }
+  const prevExpired = new Set(prevExpiredIds);
+  return curExpired.some((id) => !prevExpired.has(id));
+}
+
 interface IdentityEditorState {
   readonly file: PavraIdentityFileDetail;
   readonly draft: string;
@@ -55,6 +88,8 @@ interface IdentityEditorState {
   readonly baselineSnapContent: string | null;
   readonly baselineSnapReadOnly: boolean;
   readonly baselineSnapTruncated: boolean;
+  readonly baselineActiveClaimIds: readonly string[];
+  readonly baselineExpiredClaimIds: readonly string[];
   readonly conflict: boolean;
   readonly needsServerReload?: boolean;
 }
@@ -141,6 +176,7 @@ export function AssistantIdentityView({
     }
   }
   if (editing !== null && liveMemorySnapshot !== null) {
+    const snapClaimIds = snapshotClaimStateIds(liveMemorySnapshot);
     if (editing.bindingId === null) {
       const fileFresherExpiry =
         editing.file.fileName === MEMORY_FILENAME &&
@@ -164,7 +200,9 @@ export function AssistantIdentityView({
         editing.file.fileName === MEMORY_FILENAME &&
         (sameRevDiverged ||
           (liveMemorySnapshot.revision !== editing.file.revision &&
-            liveMemorySnapshot.exclusionCount > 0));
+            (liveMemorySnapshot.exclusionCount > 0 ||
+              liveMemorySnapshot.contentReadOnly === true ||
+              snapClaimIds.expiredIds.length > 0)));
       const standingNeedsRevalidation =
         editing.file.fileName !== MEMORY_FILENAME && liveMemorySnapshot.exclusionCount > 0;
       if (memoryDiverged) {
@@ -178,6 +216,8 @@ export function AssistantIdentityView({
             baselineSnapContent: liveMemorySnapshot.content,
             baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
             baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
+            baselineActiveClaimIds: snapClaimIds.activeIds,
+            baselineExpiredClaimIds: snapClaimIds.expiredIds,
             conflict: true,
             file: {
               ...editing.file,
@@ -201,6 +241,8 @@ export function AssistantIdentityView({
             baselineSnapContent: liveMemorySnapshot.content,
             baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
             baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
+            baselineActiveClaimIds: snapClaimIds.activeIds,
+            baselineExpiredClaimIds: snapClaimIds.expiredIds,
             conflict: true,
             needsServerReload: true,
           });
@@ -213,6 +255,8 @@ export function AssistantIdentityView({
           baselineSnapContent: liveMemorySnapshot.content,
           baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
           baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
+          baselineActiveClaimIds: snapClaimIds.activeIds,
+          baselineExpiredClaimIds: snapClaimIds.expiredIds,
         });
       }
     } else if (liveMemorySnapshot.bindingId !== editing.bindingId) {
@@ -230,6 +274,8 @@ export function AssistantIdentityView({
           baselineSnapContent: liveMemorySnapshot.content,
           baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
           baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
+          baselineActiveClaimIds: snapClaimIds.activeIds,
+          baselineExpiredClaimIds: snapClaimIds.expiredIds,
           conflict: true,
           file: {
             ...editing.file,
@@ -248,18 +294,32 @@ export function AssistantIdentityView({
           baselineSnapContent: liveMemorySnapshot.content,
           baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
           baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
+          baselineActiveClaimIds: snapClaimIds.activeIds,
+          baselineExpiredClaimIds: snapClaimIds.expiredIds,
           conflict: true,
           needsServerReload: true,
         });
       }
     } else if (
       editing.file.fileName === MEMORY_FILENAME &&
-      liveMemorySnapshot.revision === editing.file.revision &&
-      (liveMemorySnapshot.content !== editing.baselineSnapContent ||
-        (liveMemorySnapshot.contentReadOnly === true) !== editing.baselineSnapReadOnly ||
-        (liveMemorySnapshot.contentTruncated === true) !== editing.baselineSnapTruncated)
+      (hasClaimExpiryDelta(
+        editing.baselineActiveClaimIds,
+        editing.baselineExpiredClaimIds,
+        liveMemorySnapshot,
+      ) ||
+        (liveMemorySnapshot.revision === editing.file.revision &&
+          (liveMemorySnapshot.content !== editing.baselineSnapContent ||
+            (liveMemorySnapshot.contentReadOnly === true) !== editing.baselineSnapReadOnly ||
+            (liveMemorySnapshot.contentTruncated === true) !== editing.baselineSnapTruncated)))
     ) {
+      const claimExpired = hasClaimExpiryDelta(
+        editing.baselineActiveClaimIds,
+        editing.baselineExpiredClaimIds,
+        liveMemorySnapshot,
+      );
       const snapMatchesCurrentFile =
+        !claimExpired &&
+        liveMemorySnapshot.revision === editing.file.revision &&
         liveMemorySnapshot.content === editing.file.content &&
         (!liveMemorySnapshot.contentReadOnly ||
           editing.file.readOnly === true ||
@@ -271,8 +331,11 @@ export function AssistantIdentityView({
           baselineSnapContent: liveMemorySnapshot.content,
           baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
           baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
+          baselineActiveClaimIds: snapClaimIds.activeIds,
+          baselineExpiredClaimIds: snapClaimIds.expiredIds,
         });
       } else if (
+        claimExpired ||
         (liveMemorySnapshot.contentReadOnly === true &&
           editing.file.readOnly !== true &&
           editing.file.truncated !== true) ||
@@ -288,6 +351,8 @@ export function AssistantIdentityView({
             baselineSnapContent: liveMemorySnapshot.content,
             baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
             baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
+            baselineActiveClaimIds: snapClaimIds.activeIds,
+            baselineExpiredClaimIds: snapClaimIds.expiredIds,
             conflict: true,
             file: {
               ...editing.file,
@@ -456,12 +521,25 @@ export function AssistantIdentityView({
         return;
       }
       if (fileName === MEMORY_FILENAME && currentSnap !== null) {
+        const openClaimIds = snapshotClaimStateIds(openSnap);
+        const claimExpiredInFlight = hasClaimExpiryDelta(
+          openClaimIds.activeIds,
+          openClaimIds.expiredIds,
+          currentSnap,
+        );
         const snapChangedInFlight =
           openSnap === null ||
           openSnap.revision !== currentSnap.revision ||
           openSnapContent !== currentSnap.content ||
           openSnapReadOnly !== (currentSnap.contentReadOnly === true) ||
-          openSnapTruncated !== (currentSnap.contentTruncated === true);
+          openSnapTruncated !== (currentSnap.contentTruncated === true) ||
+          claimExpiredInFlight;
+        const divergentDifferentRevision =
+          currentSnap.revision !== outcome.value.file.revision &&
+          snapChangedInFlight &&
+          (currentSnap.contentReadOnly === true ||
+            currentSnap.exclusionCount > 0 ||
+            claimExpiredInFlight);
         const isStaleMemoryRead =
           currentSnap.revision === outcome.value.file.revision
             ? (currentSnap.contentReadOnly === true &&
@@ -469,16 +547,22 @@ export function AssistantIdentityView({
                 outcome.value.file.truncated !== true) ||
               (currentSnap.contentTruncated === true && outcome.value.file.truncated !== true) ||
               (snapChangedInFlight &&
-                currentSnap.contentReadOnly === true &&
-                currentSnap.content !== outcome.value.file.content) ||
+                (currentSnap.contentReadOnly === true || claimExpiredInFlight) &&
+                (currentSnap.content !== outcome.value.file.content || claimExpiredInFlight)) ||
               (openExclusionCount === null &&
                 currentSnap.exclusionCount > 0 &&
                 currentSnap.content !== outcome.value.file.content)
-            : openExclusionCount === null && currentSnap.exclusionCount > 0;
+            : (openExclusionCount === null && currentSnap.exclusionCount > 0) ||
+              divergentDifferentRevision;
         if (isStaleMemoryRead) {
-          // If a pre-hydration MEMORY.md read collided with the first snapshot (e.g. fresh 2nd
-          // expiry during hydration), perform a one-shot revalidation against the server!
-          if (!revalidated && openExclusionCount === null) {
+          // If a pre-hydration or concurrent-expiry MEMORY.md read collided with a newer filtered
+          // snapshot, perform a one-shot revalidation against the server before giving up!
+          if (
+            !revalidated &&
+            (openExclusionCount === null ||
+              divergentDifferentRevision ||
+              (snapChangedInFlight && claimExpiredInFlight))
+          ) {
             await openIdentityFile(fileName, true);
             setBusy(false);
             return;
@@ -497,6 +581,7 @@ export function AssistantIdentityView({
         }
       }
       if (!revalidated) setBusy(false);
+      const curClaimIds = snapshotClaimStateIds(currentSnap);
       setEditing({
         file: outcome.value.file,
         draft: outcome.value.file.content,
@@ -506,6 +591,8 @@ export function AssistantIdentityView({
         baselineSnapContent: currentSnap?.content ?? null,
         baselineSnapReadOnly: currentSnap?.contentReadOnly === true,
         baselineSnapTruncated: currentSnap?.contentTruncated === true,
+        baselineActiveClaimIds: curClaimIds.activeIds,
+        baselineExpiredClaimIds: curClaimIds.expiredIds,
         conflict: false,
       });
     } else {
@@ -554,25 +641,40 @@ export function AssistantIdentityView({
       saveExclusionCount !== null &&
       liveSnap !== null &&
       liveSnap.exclusionCount !== saveExclusionCount;
-    if (gen !== capabilityGenRef.current || hydratedWithExclusions || exclusionsChanged) {
-      // Discard obsolete Save response after a same-binding Forget (or first hydration with
-      // exclusions) while retaining the preserved conflict draft!
+    if (gen !== capabilityGenRef.current) {
       return;
     }
     if (outcome._tag === "Success" && outcome.value.kind === "identityFileSaved") {
       if (outcome.value.conflict) {
-        setEditing({
-          ...editing,
-          file: outcome.value.file,
-          draft: editing.draft,
-          conflict: true,
+        const conflictFile = outcome.value.file;
+        // Always surface a real Save conflict (preserving any stricter read-only/truncated
+        // conflict state already established by hydration or Forget) so Identity MEMORY never
+        // leaves Save enabled with no conflict warning!
+        setEditing((prev) => {
+          if (!prev) return null;
+          const keepPrevFile =
+            prev.conflict && (prev.file.readOnly === true || prev.file.truncated === true);
+          return {
+            ...prev,
+            file: keepPrevFile ? prev.file : conflictFile,
+            draft: prev.draft,
+            conflict: true,
+          };
         });
+        return;
+      }
+      if (hydratedWithExclusions || exclusionsChanged) {
+        // Discard obsolete non-conflict Save success after a same-binding Forget (or first
+        // hydration with exclusions) while retaining the preserved conflict draft!
         return;
       }
       setEditing(null);
       setReloadTick((n) => n + 1);
       toastManager.add({ type: "success", title: pcopy.identitySaveSuccess });
     } else {
+      if (hydratedWithExclusions || exclusionsChanged) {
+        return;
+      }
       toastManager.add({ type: "error", title: copy.saveError });
     }
   };
@@ -797,6 +899,7 @@ export function AssistantIdentityView({
                           void openIdentityFile(editing.file.fileName);
                           return;
                         }
+                        const reloadClaimIds = snapshotClaimStateIds(liveMemorySnapshot);
                         setEditing({
                           file: editing.file,
                           draft: editing.file.content,
@@ -807,6 +910,8 @@ export function AssistantIdentityView({
                           baselineSnapContent: liveMemorySnapshot?.content ?? null,
                           baselineSnapReadOnly: liveMemorySnapshot?.contentReadOnly === true,
                           baselineSnapTruncated: liveMemorySnapshot?.contentTruncated === true,
+                          baselineActiveClaimIds: reloadClaimIds.activeIds,
+                          baselineExpiredClaimIds: reloadClaimIds.expiredIds,
                           conflict: false,
                         });
                       }}
@@ -831,6 +936,7 @@ export function AssistantIdentityView({
                         void openIdentityFile(editing.file.fileName);
                         return;
                       }
+                      const reloadClaimIds = snapshotClaimStateIds(liveMemorySnapshot);
                       setEditing({
                         file: editing.file,
                         draft: editing.file.content,
@@ -841,6 +947,8 @@ export function AssistantIdentityView({
                         baselineSnapContent: liveMemorySnapshot?.content ?? null,
                         baselineSnapReadOnly: liveMemorySnapshot?.contentReadOnly === true,
                         baselineSnapTruncated: liveMemorySnapshot?.contentTruncated === true,
+                        baselineActiveClaimIds: reloadClaimIds.activeIds,
+                        baselineExpiredClaimIds: reloadClaimIds.expiredIds,
                         conflict: false,
                       });
                     }}

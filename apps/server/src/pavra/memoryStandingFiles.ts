@@ -1182,6 +1182,7 @@ export async function readAssistantLibraryFile(input: {
   readonly binding: Binding;
   readonly path: string;
   readonly exclusions: ExclusionLookup;
+  readonly nowMs?: number;
 }): Promise<{
   readonly path: string;
   readonly content: string;
@@ -1234,11 +1235,12 @@ export async function readAssistantLibraryFile(input: {
       versionStore.readClaimMetaEntries(input.binding.id),
     ]);
     if (claimsStore.claims.length > 0 || claimMetaEntries.length > 0) {
+      const effectiveNowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
       if (isClaimBackedMemoryPath) {
         const expRes = filterExpiredClaimLines(
           filtered,
           claimsStore.claims,
-          DateTime.toEpochMillis(DateTime.nowUnsafe()),
+          effectiveNowMs,
           claimMetaEntries,
         );
         filtered = expRes.content;
@@ -1248,14 +1250,13 @@ export async function readAssistantLibraryFile(input: {
         // `claim:<uuid>` references (whether wrapped in HTML comments or bare) so plain user
         // notes like packing lists stay untouched.
         const lines = filtered.split(/\r\n?|\n/u);
-        const nowMs = DateTime.toEpochMillis(DateTime.nowUnsafe());
         const keptLines: string[] = [];
         for (const line of lines) {
           if (/\bclaim:[0-9a-f-]{36}\b/iu.test(line)) {
             const lineRes = filterExpiredClaimLines(
               line,
               claimsStore.claims,
-              nowMs,
+              effectiveNowMs,
               claimMetaEntries,
             );
             if (lineRes.removedCount > 0) {

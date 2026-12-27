@@ -188,6 +188,7 @@ export function AssistantIdentityFilesPanel({
     if (
       !editing ||
       editing.file.truncated === true ||
+      editing.file.readOnly === true ||
       busy ||
       !canInspectIdentityFiles ||
       !isIdentityInspectLive()
@@ -448,13 +449,15 @@ export function AssistantIdentityFilesPanel({
               </View>
             ) : null}
 
-            {editing.file.truncated ? (
+            {editing.file.truncated || editing.file.readOnly ? (
               <View
                 className="rounded-xl border p-3"
                 style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
               >
                 <Text className="text-xs text-warning-foreground">
-                  {pCopy.identityTruncatedReadOnly}
+                  {editing.file.truncated
+                    ? pCopy.identityTruncatedReadOnly
+                    : pCopy.identityFilteredReadOnly}
                 </Text>
               </View>
             ) : null}
@@ -489,11 +492,11 @@ export function AssistantIdentityFilesPanel({
             <AppTextInput
               multiline
               maxLength={PAVRA_IDENTITY_FILE_MAX_CHARS}
-              editable={!busy && editing.file.truncated !== true}
+              editable={!busy && editing.file.truncated !== true && editing.file.readOnly !== true}
               accessibilityLabel={editing.file.fileName}
               value={editing.draft}
               onChangeText={(draft) => {
-                if (editing.file.truncated) return;
+                if (editing.file.truncated || editing.file.readOnly) return;
                 setEditing({ ...editing, draft });
               }}
               textAlignVertical="top"
@@ -509,10 +512,10 @@ export function AssistantIdentityFilesPanel({
               <Button
                 tone="secondary"
                 disabled={busy}
-                label={editing.file.truncated ? copy.close : copy.cancel}
+                label={editing.file.truncated || editing.file.readOnly ? copy.close : copy.cancel}
                 onPress={() => setEditing(null)}
               />
-              {!editing.file.truncated ? (
+              {!editing.file.truncated && !editing.file.readOnly ? (
                 <Button
                   tone="contrast"
                   loading={busy}

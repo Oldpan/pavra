@@ -153,6 +153,8 @@ function AuthorizedMobileMemorySection({
     readonly conflict?: boolean;
     readonly latestRevision?: string;
     readonly latestContent?: string;
+    readonly truncated?: boolean;
+    readonly readOnly?: boolean;
   } | null>(null);
   const [retrievalDraft, setRetrievalDraft] = useState<RetrievalConfigDraft | null>(null);
   const [retrievalTest, setRetrievalTest] = useState<PavraRetrievalTestResult | null>(null);
@@ -553,7 +555,7 @@ function AuthorizedMobileMemorySection({
                             <Button
                               tone="primary"
                               size="compact"
-                              disabled={busy}
+                              disabled={busy || snapshot.contentTruncated === true}
                               label={copy.acceptCandidate}
                               onPress={() =>
                                 void handleResolveConflict(conflict, "accept_candidate")
@@ -759,6 +761,10 @@ function AuthorizedMobileMemorySection({
                             baseRevision: snapshot.revision,
                             draft: snapshot.content,
                             conflict: false,
+                            ...(snapshot.contentTruncated ? { truncated: true } : {}),
+                            ...(snapshot.contentReadOnly || snapshot.contentTruncated
+                              ? { readOnly: true }
+                              : {}),
                           })
                         }
                       />
@@ -1131,6 +1137,18 @@ function AuthorizedMobileMemorySection({
         >
           <SheetScrollView className="px-4 pb-6">
             <View className="gap-3">
+              {editingIndex.truncated || editingIndex.readOnly ? (
+                <View
+                  className="rounded-xl border p-3"
+                  style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+                >
+                  <Text className="text-xs text-warning-foreground">
+                    {editingIndex.truncated
+                      ? pcopy.identityTruncatedReadOnly
+                      : pcopy.identityFilteredReadOnly}
+                  </Text>
+                </View>
+              ) : null}
               {editingIndex.conflict ? (
                 <View
                   className="flex-row items-center justify-between gap-2 rounded-xl border p-3"
@@ -1156,10 +1174,18 @@ function AuthorizedMobileMemorySection({
                         snapshot && snapshot.revision !== editingIndex.baseRevision
                           ? snapshot.content
                           : (editingIndex.latestContent ?? editingIndex.draft);
+                      const latestTruncated =
+                        snapshot?.contentTruncated === true || editingIndex.truncated === true;
+                      const latestReadOnly =
+                        latestTruncated ||
+                        snapshot?.contentReadOnly === true ||
+                        editingIndex.readOnly === true;
                       setEditingIndex({
                         baseRevision: latestRev,
                         draft: latestText,
                         conflict: false,
+                        ...(latestTruncated ? { truncated: true } : {}),
+                        ...(latestReadOnly ? { readOnly: true } : {}),
                       });
                       retry();
                     }}
@@ -1168,59 +1194,76 @@ function AuthorizedMobileMemorySection({
               ) : null}
               <AppTextInput
                 multiline
-                editable={!busy}
+                editable={
+                  !busy && editingIndex.truncated !== true && editingIndex.readOnly !== true
+                }
                 maxLength={PAVRA_MEMORY_CHARS}
                 className="min-h-48 rounded-xl border p-3 text-sm text-foreground"
                 style={{ borderColor: theme.controlBorder, textAlignVertical: "top" }}
                 value={editingIndex.draft}
                 onChangeText={(draft) =>
-                  setEditingIndex((current) => (current ? { ...current, draft } : null))
+                  setEditingIndex((current) =>
+                    current && !current.truncated && !current.readOnly
+                      ? { ...current, draft }
+                      : current,
+                  )
                 }
               />
               <Text className="text-xs text-foreground-muted">
                 {editingIndex.draft.trimEnd().split(/\r\n?|\n/u).length}/{PAVRA_MEMORY_LINES} ·{" "}
                 {editingIndex.draft.length}/{PAVRA_MEMORY_CHARS}
               </Text>
-              <Button
-                tone="primary"
-                disabled={
-                  busy ||
-                  editingIndex.conflict === true ||
-                  editingIndex.draft.trimEnd().split(/\r\n?|\n/u).length > PAVRA_MEMORY_LINES
-                }
-                label={wcopy.save}
-                onPress={() => {
-                  const submittedBaseRevision = editingIndex.baseRevision;
-                  const submittedDraft = editingIndex.draft;
-                  void send({
-                    action: "saveMemory",
-                    threadId: session.threadRef.threadId,
-                    baseRevision: submittedBaseRevision,
-                    content: submittedDraft,
-                  }).then((res) => {
-                    if (res?.kind !== "save") return;
-                    setEditingIndex((current) => {
-                      if (!current) return null;
-                      if (res.conflict) {
-                        return {
-                          ...current,
-                          conflict: true,
-                          latestRevision: res.snapshot.revision,
-                          latestContent: res.snapshot.content,
-                        };
-                      }
-                      if (current.draft !== submittedDraft) {
-                        return {
-                          ...current,
-                          baseRevision: res.snapshot.revision,
-                          conflict: false,
-                        };
-                      }
-                      return null;
+              {!editingIndex.truncated && !editingIndex.readOnly ? (
+                <Button
+                  tone="primary"
+                  disabled={
+                    busy ||
+                    editingIndex.conflict === true ||
+                    editingIndex.draft.trimEnd().split(/\r\n?|\n/u).length > PAVRA_MEMORY_LINES
+                  }
+                  label={wcopy.save}
+                  onPress={() => {
+                    if (editingIndex.truncated || editingIndex.readOnly) return;
+                    const submittedBaseRevision = editingIndex.baseRevision;
+                    const submittedDraft = editingIndex.draft;
+                    void send({
+                      action: "saveMemory",
+                      threadId: session.threadRef.threadId,
+                      baseRevision: submittedBaseRevision,
+                      content: submittedDraft,
+                    }).then((res) => {
+                      if (res?.kind !== "save") return;
+                      setEditingIndex((current) => {
+                        if (!current) return null;
+                        if (res.conflict) {
+                          return {
+                            ...current,
+                            conflict: true,
+                            latestRevision: res.snapshot.revision,
+                            latestContent: res.snapshot.content,
+                            ...(res.snapshot.contentTruncated ? { truncated: true } : {}),
+                            ...(res.snapshot.contentReadOnly || res.snapshot.contentTruncated
+                              ? { readOnly: true }
+                              : {}),
+                          };
+                        }
+                        if (current.draft !== submittedDraft) {
+                          return {
+                            ...current,
+                            baseRevision: res.snapshot.revision,
+                            conflict: false,
+                            ...(res.snapshot.contentTruncated ? { truncated: true } : {}),
+                            ...(res.snapshot.contentReadOnly || res.snapshot.contentTruncated
+                              ? { readOnly: true }
+                              : {}),
+                          };
+                        }
+                        return null;
+                      });
                     });
-                  });
-                }}
-              />
+                  }}
+                />
+              ) : null}
             </View>
           </SheetScrollView>
         </Sheet>

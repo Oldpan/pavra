@@ -205,27 +205,30 @@ export function goalMetaStore(stateDir: string) {
         }
         if (workspaceRevision >= pending.expectedWorkspaceRevision) {
           const liveGoal = await readWorkspaceGoalSnapshot(bindingId, pending.goalId);
-          if (liveGoal.available) {
-            let committed = false;
-            if (pending.action === "remove") {
-              committed = !liveGoal.exists;
-            } else if (liveGoal.exists) {
-              if (pending.expectedGoalUpdatedAt !== undefined) {
-                committed = liveGoal.updatedAt === pending.expectedGoalUpdatedAt;
-              } else if (pending.expectCreated === true) {
-                committed = true;
-              } else if (pending.previousGoalUpdatedAt !== undefined) {
-                committed =
-                  liveGoal.updatedAt !== undefined &&
-                  liveGoal.updatedAt !== pending.previousGoalUpdatedAt;
-              } else {
-                committed = true;
-              }
+          // Fail closed when the workspace snapshot cannot be read: never promote an unverified
+          // pending goal-meta patch without positive proof from workspaces/<bindingId>.json.
+          if (!liveGoal.available) {
+            return readRaw(bindingId);
+          }
+          let committed = false;
+          if (pending.action === "remove") {
+            committed = !liveGoal.exists;
+          } else if (liveGoal.exists) {
+            if (pending.expectedGoalUpdatedAt !== undefined) {
+              committed = liveGoal.updatedAt === pending.expectedGoalUpdatedAt;
+            } else if (pending.expectCreated === true) {
+              committed = true;
+            } else if (pending.previousGoalUpdatedAt !== undefined) {
+              committed =
+                liveGoal.updatedAt !== undefined &&
+                liveGoal.updatedAt !== pending.previousGoalUpdatedAt;
+            } else {
+              committed = true;
             }
-            if (!committed) {
-              await clearPending(bindingId);
-              return readRaw(bindingId);
-            }
+          }
+          if (!committed) {
+            await clearPending(bindingId);
+            return readRaw(bindingId);
           }
           const current = await readRaw(bindingId);
           const promoted =

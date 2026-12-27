@@ -171,6 +171,8 @@ function AuthorizedMemoryPanel({
     readonly conflict?: boolean;
     readonly latestRevision?: string;
     readonly latestContent?: string;
+    readonly truncated?: boolean;
+    readonly readOnly?: boolean;
   } | null>(null);
   const [retrievalDraft, setRetrievalDraft] = useState<RetrievalConfigDraft | null>(null);
   const [retrievalTest, setRetrievalTest] = useState<PavraRetrievalTestResult | null>(null);
@@ -304,23 +306,55 @@ function AuthorizedMemoryPanel({
   };
 
   const handleSaveIndex = async () => {
-    if (!isMainChat || !editingIndex || editingIndex.conflict) return;
+    if (
+      !isMainChat ||
+      !editingIndex ||
+      editingIndex.conflict ||
+      editingIndex.truncated === true ||
+      editingIndex.readOnly === true
+    ) {
+      return;
+    }
+    const submittedBaseRevision = editingIndex.baseRevision;
+    const submittedDraft = editingIndex.draft;
     const res = await send({
       action: "saveMemory",
       threadId: session.threadRef.threadId,
-      baseRevision: editingIndex.baseRevision,
-      content: editingIndex.draft,
+      baseRevision: submittedBaseRevision,
+      content: submittedDraft,
     });
     if (res?.kind === "save") {
       if (res.conflict) {
-        setEditingIndex({
-          ...editingIndex,
-          conflict: true,
-          latestRevision: res.snapshot.revision,
-          latestContent: res.snapshot.content,
-        });
+        setEditingIndex((current) =>
+          current
+            ? {
+                ...current,
+                conflict: true,
+                latestRevision: res.snapshot.revision,
+                latestContent: res.snapshot.content,
+                ...(res.snapshot.contentTruncated ? { truncated: true } : {}),
+                ...(res.snapshot.contentReadOnly || res.snapshot.contentTruncated
+                  ? { readOnly: true }
+                  : {}),
+              }
+            : null,
+        );
       } else {
-        setEditingIndex(null);
+        setEditingIndex((current) => {
+          if (!current) return null;
+          if (current.draft !== submittedDraft) {
+            return {
+              ...current,
+              baseRevision: res.snapshot.revision,
+              conflict: false,
+              ...(res.snapshot.contentTruncated ? { truncated: true } : {}),
+              ...(res.snapshot.contentReadOnly || res.snapshot.contentTruncated
+                ? { readOnly: true }
+                : {}),
+            };
+          }
+          return null;
+        });
         toastManager.add({ type: "success", title: gt`Memory saved` });
       }
     }
@@ -336,10 +370,15 @@ function AuthorizedMemoryPanel({
       snapshot && snapshot.revision !== editingIndex.baseRevision
         ? snapshot.content
         : (editingIndex.latestContent ?? editingIndex.draft);
+    const latestTruncated = snapshot?.contentTruncated === true || editingIndex.truncated === true;
+    const latestReadOnly =
+      latestTruncated || snapshot?.contentReadOnly === true || editingIndex.readOnly === true;
     setEditingIndex({
       baseRevision: latestRev,
       draft: latestText,
       conflict: false,
+      ...(latestTruncated ? { truncated: true } : {}),
+      ...(latestReadOnly ? { readOnly: true } : {}),
     });
     retry();
   };
@@ -648,7 +687,7 @@ function AuthorizedMemoryPanel({
                               </Button>
                               <Button
                                 size="xs"
-                                disabled={busy}
+                                disabled={busy || snapshot.contentTruncated === true}
                                 onClick={() =>
                                   void handleResolveConflict(conflict, "accept_candidate")
                                 }
@@ -891,6 +930,10 @@ function AuthorizedMemoryPanel({
                             baseRevision: snapshot.revision,
                             draft: snapshot.content,
                             conflict: false,
+                            ...(snapshot.contentTruncated ? { truncated: true } : {}),
+                            ...(snapshot.contentReadOnly || snapshot.contentTruncated
+                              ? { readOnly: true }
+                              : {}),
                           })
                         }
                       >
@@ -1341,6 +1384,16 @@ function AuthorizedMemoryPanel({
               <DialogTitle>{copy.editIndexTitle}</DialogTitle>
             </DialogHeader>
             <DialogPanel>
+              {(editingIndex.truncated || editingIndex.readOnly) && (
+                <div
+                  role="status"
+                  className="mb-3 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
+                >
+                  {editingIndex.truncated
+                    ? pcopy.identityTruncatedReadOnly
+                    : pcopy.identityFilteredReadOnly}
+                </div>
+              )}
               {editingIndex.conflict && (
                 <div
                   role="alert"
@@ -1361,11 +1414,13 @@ function AuthorizedMemoryPanel({
                 rows={10}
                 maxLength={PAVRA_MEMORY_CHARS}
                 value={editingIndex.draft}
+                readOnly={editingIndex.truncated === true || editingIndex.readOnly === true}
                 disabled={busy}
                 aria-label={copy.editIndexTitle}
-                onChange={(event) =>
-                  setEditingIndex({ ...editingIndex, draft: event.target.value })
-                }
+                onChange={(event) => {
+                  if (editingIndex.truncated || editingIndex.readOnly) return;
+                  setEditingIndex({ ...editingIndex, draft: event.target.value });
+                }}
               />
               <div className="mt-1.5 flex justify-between text-xs text-muted-foreground tabular-nums">
                 <span>
@@ -1378,18 +1433,20 @@ function AuthorizedMemoryPanel({
             </DialogPanel>
             <DialogFooter>
               <Button variant="outline" disabled={busy} onClick={() => setEditingIndex(null)}>
-                {wcopy.cancel}
+                {editingIndex.truncated || editingIndex.readOnly ? wcopy.close : wcopy.cancel}
               </Button>
-              <Button
-                disabled={
-                  busy ||
-                  editingIndex.conflict === true ||
-                  editingIndex.draft.trimEnd().split(/\r\n?|\n/u).length > PAVRA_MEMORY_LINES
-                }
-                onClick={() => void handleSaveIndex()}
-              >
-                {wcopy.save}
-              </Button>
+              {!editingIndex.truncated && !editingIndex.readOnly && (
+                <Button
+                  disabled={
+                    busy ||
+                    editingIndex.conflict === true ||
+                    editingIndex.draft.trimEnd().split(/\r\n?|\n/u).length > PAVRA_MEMORY_LINES
+                  }
+                  onClick={() => void handleSaveIndex()}
+                >
+                  {wcopy.save}
+                </Button>
+              )}
             </DialogFooter>
           </DialogPopup>
         </Dialog>

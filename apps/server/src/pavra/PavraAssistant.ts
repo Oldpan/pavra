@@ -105,7 +105,12 @@ import { feedTasteFile } from "./feedTasteStore.ts";
 import { goalMetaStore } from "./goalMetaStore.ts";
 import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
 import { readStandingIdentityFile } from "./memoryStandingFiles.ts";
-import type { WorkspaceForgetRequest, WorkspaceForgetResult } from "./memoryForget.ts";
+import {
+  mergeWorkspaceForgetRollback,
+  type WorkspaceForgetRequest,
+  type WorkspaceForgetResult,
+  type WorkspaceForgetRollback,
+} from "./memoryForget.ts";
 import { routineGoalLinksStore } from "./routinesStore.ts";
 import { filterExcludedMemoryLines, stableSavedExcerptRef } from "./memoryRedaction.ts";
 import { removeSideChatMemoryDir } from "./memoryStandingFiles.ts";
@@ -171,6 +176,10 @@ export class PavraAssistant extends Context.Service<
       binding: Binding,
       request: WorkspaceForgetRequest,
     ) => Effect.Effect<WorkspaceForgetResult, OrchestrationDispatchCommandError>;
+    readonly restoreForgottenWorkspaceItems?: (
+      binding: Binding,
+      rollback: WorkspaceForgetRollback,
+    ) => Effect.Effect<void, OrchestrationDispatchCommandError>;
     readonly displayName?: () => Effect.Effect<string>;
     readonly notifyChatActivity?: (threadId: ThreadId) => Effect.Effect<void>;
   }
@@ -1797,8 +1806,12 @@ export const make = Effect.gen(function* () {
                         ? ("completed" as const)
                         : ("active" as const)
                       : undefined;
+                  const nextGoal = outcome.next.goals.find((entry) => entry.id === change.id);
                   return {
                     goalId: change.id,
+                    previousGoalUpdatedAt: prevGoal?.updatedAt,
+                    expectedGoalUpdatedAt: nextGoal?.updatedAt,
+                    expectCreated: !prevGoal,
                     patch: {
                       ...(change.origin !== undefined ? { origin: change.origin } : {}),
                       ...(change.category !== undefined ? { category: change.category } : {}),
@@ -1820,6 +1833,15 @@ export const make = Effect.gen(function* () {
                 goalMetaPatch.goalId,
                 goalMetaPatch.patch,
                 current.revision,
+                {
+                  ...(goalMetaPatch.previousGoalUpdatedAt !== undefined
+                    ? { previousGoalUpdatedAt: goalMetaPatch.previousGoalUpdatedAt }
+                    : {}),
+                  ...(goalMetaPatch.expectedGoalUpdatedAt !== undefined
+                    ? { expectedGoalUpdatedAt: goalMetaPatch.expectedGoalUpdatedAt }
+                    : {}),
+                  ...(goalMetaPatch.expectCreated ? { expectCreated: true } : {}),
+                },
               ),
             );
           } else if (change.action === "removeGoal") {
@@ -1952,11 +1974,12 @@ export const make = Effect.gen(function* () {
         if (role !== "personal") {
           return home.readMemory(binding);
         }
-        // Reconcile disk and filter active Forget exclusions + expired claims (including rolled-off
-        // claim-meta sidecar entries!) on legacy read path; preserve required `conflict: false` to
-        // satisfy PavraAssistantSnapshot contract! Also support externally overgrown MEMORY.md via
-        // bounded read-only standing-file preview so legacy reads do not crash.
+        // Recover any staged pending Dreaming transaction FIRST so the first read after a crash
+        // sees committed claims & claim-meta before filtering Forget exclusions + expired claims!
+        // Preserve required `conflict: false` to satisfy PavraAssistantSnapshot contract, and
+        // support externally overgrown MEMORY.md via bounded read-only standing-file preview.
         const memStore = memoryVersionStore(config.stateDir);
+        await memStore.recover(binding, nowIso);
         const [exclusionsStore, claimsStore, claimMetaEntries] = await Promise.all([
           memStore.readExclusions(binding.id),
           memStore.readClaims(binding.id),
@@ -1964,7 +1987,6 @@ export const make = Effect.gen(function* () {
         ]);
         const exclusions = buildExclusionLookup(exclusionsStore, binding.threadId);
         try {
-          await memStore.reconcileWithDisk(binding, nowIso);
           const disk = await home.readMemory(binding);
           const exclusionFiltered = filterExcludedMemoryLines(disk.content, exclusions).content;
           const content = filterExpiredClaimLines(
@@ -2069,7 +2091,57 @@ export const make = Effect.gen(function* () {
           row.goalId && request.goalIds.has(row.goalId) ? { ...row, goalId: null } : row,
         );
       const removedResults = currentResults.length - keptResults.length;
+      let rollback: WorkspaceForgetRollback | undefined;
       if (removedSaved > 0 || removedGoals > 0 || removedResults > 0) {
+        const preGoalMeta =
+          removedGoals > 0
+            ? yield* files(() => goalMeta.read(binding.id, liveWorkspace.revision)).pipe(
+                Effect.orElseSucceed(() => null),
+              )
+            : null;
+        const preRoutineLinks =
+          removedGoals > 0
+            ? yield* files(() => routineGoalLinksStore(config.stateDir).read(binding)).pipe(
+                Effect.orElseSucceed(() => null),
+              )
+            : null;
+        rollback = {
+          removedSaved: liveWorkspace.saved.filter((item) =>
+            request.savedRefs.has(stableSavedExcerptRef(item.source, item.text)),
+          ),
+          removedGoals: liveWorkspace.goals.filter((g) => request.goalIds.has(g.id)),
+          removedResults: currentResults.filter(
+            (item) => request.resultIdsByThread.get(item.threadId)?.has(item.id) ?? false,
+          ),
+          detachedChildParents: liveWorkspace.goals
+            .filter(
+              (g) => !request.goalIds.has(g.id) && g.parentId && request.goalIds.has(g.parentId),
+            )
+            .map((g) => ({ id: g.id, parentId: g.parentId!, updatedAt: g.updatedAt })),
+          unlinkedResultGoals: currentResults
+            .filter(
+              (r) =>
+                !(request.resultIdsByThread.get(r.threadId)?.has(r.id) ?? false) &&
+                r.goalId &&
+                request.goalIds.has(r.goalId),
+            )
+            .map((r) => ({ threadId: r.threadId, id: r.id, goalId: r.goalId! })),
+          removedGoalMeta: preGoalMeta
+            ? preGoalMeta.entries.filter((e) => request.goalIds.has(e.goalId))
+            : [],
+          removedRoutineLinks: preRoutineLinks
+            ? preRoutineLinks.routines.filter((r) => request.goalIds.has(r.goalId))
+            : [],
+          removedProposalLinks: preRoutineLinks
+            ? preRoutineLinks.proposals.filter((p) => request.goalIds.has(p.goalId))
+            : [],
+          removedTrackingWatches: (liveWorkspace.tracking?.watches ?? []).filter((w) =>
+            request.goalIds.has(w.goalId),
+          ),
+          removedTrackingChecks: (liveWorkspace.tracking?.checks ?? []).filter((c) =>
+            request.goalIds.has(c.goalId),
+          ),
+        };
         let nextTracking = liveWorkspace.tracking;
         for (const goalId of request.goalIds) {
           nextTracking = pruneTrackingForGoalChange(nextTracking, {
@@ -2097,7 +2169,53 @@ export const make = Effect.gen(function* () {
           ).pipe(Effect.ignore);
         }
       }
-      return { removedSaved, removedGoals, removedResults };
+      return { removedSaved, removedGoals, removedResults, ...(rollback ? { rollback } : {}) };
+    },
+    serial.withPermits(1),
+    Effect.mapError(toWorkspaceError),
+  );
+
+  const restoreForgottenWorkspaceItems = Effect.fn("PavraAssistant.restoreForgottenWorkspaceItems")(
+    function* (binding: Binding, rollback: WorkspaceForgetRollback) {
+      const liveWs = yield* files(() => workspaceStore.read(binding));
+      const restoredWs = mergeWorkspaceForgetRollback(liveWs, rollback);
+      yield* commitWorkspace(binding, restoredWs);
+      for (const entry of rollback.removedGoalMeta) {
+        yield* files(() =>
+          goalMeta.upsert(binding.id, entry.goalId, {
+            origin: entry.origin,
+            status: entry.status,
+            category: entry.category,
+            completedAt: entry.completedAt,
+            lastEventAt: entry.lastEventAt,
+          }),
+        );
+      }
+      if (rollback.removedRoutineLinks.length > 0 || rollback.removedProposalLinks.length > 0) {
+        const linksStore = routineGoalLinksStore(config.stateDir);
+        const curLinks = yield* files(() => linksStore.read(binding));
+        const existingRoutineKeys = new Set(curLinks.routines.map((r) => `${r.threadId}:${r.id}`));
+        const existingProposalKeys = new Set(
+          curLinks.proposals.map((p) => `${p.threadId}:${p.id}`),
+        );
+        yield* files(() =>
+          linksStore.write(binding, {
+            ...curLinks,
+            routines: [
+              ...rollback.removedRoutineLinks.filter(
+                (r) => !existingRoutineKeys.has(`${r.threadId}:${r.id}`),
+              ),
+              ...curLinks.routines,
+            ],
+            proposals: [
+              ...rollback.removedProposalLinks.filter(
+                (p) => !existingProposalKeys.has(`${p.threadId}:${p.id}`),
+              ),
+              ...curLinks.proposals,
+            ],
+          }),
+        );
+      }
     },
     serial.withPermits(1),
     Effect.mapError(toWorkspaceError),
@@ -2115,6 +2233,7 @@ export const make = Effect.gen(function* () {
     updateWorkspace,
     commitPage,
     removeForgottenWorkspaceItems,
+    restoreForgottenWorkspaceItems,
     displayName,
     notifyChatActivity,
     features: () => ({

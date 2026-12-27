@@ -603,17 +603,26 @@ export function assistantTurnContextDelivery(
           if (supervisor) {
             rawMemoryContent = (await home.readMemory(binding)).content;
           } else {
-            // Filter Forget exclusions and expired claims before injecting MEMORY.md; fail closed
-            // on corrupt metadata, and fall back to bounded standing reads if externally oversized.
+            // Recover any staged pending Dreaming transaction FIRST so the first read after a
+            // crash sees committed claims & claim-meta before filtering Forget exclusions and
+            // expired claims; fail closed on corrupt metadata, and fall back to bounded standing
+            // reads if externally oversized.
             const versionStore = memoryVersionStore(stateDir);
-            const [exclusionsStore, claimsAndMeta] = await Promise.all([
-              versionStore.readExclusions(binding.id),
-              Promise.all([
-                versionStore.readClaims(binding.id),
-                versionStore.readClaimMetaEntries(binding.id),
-              ]).catch(() => null),
-            ]);
-            if (claimsAndMeta === null) {
+            const nowIsoForRecovery = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
+            const recoveredOk = await versionStore
+              .recover(binding, nowIsoForRecovery)
+              .then(() => true)
+              .catch(() => false);
+            const [exclusionsStore, claimsAndMeta] = recoveredOk
+              ? await Promise.all([
+                  versionStore.readExclusions(binding.id),
+                  Promise.all([
+                    versionStore.readClaims(binding.id),
+                    versionStore.readClaimMetaEntries(binding.id),
+                  ]).catch(() => null),
+                ])
+              : [null, null];
+            if (exclusionsStore === null || claimsAndMeta === null) {
               rawMemoryContent = null;
             } else {
               const [claimsStore, claimMetaEntries] = claimsAndMeta;

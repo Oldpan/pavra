@@ -242,30 +242,36 @@ export async function readStandingIdentityFile(input: {
   const filePath = NodePath.join(homeDir, input.fileName);
   try {
     const { raw, revision, updatedAt, oversized } = await readBoundedStandingPrivateFile(filePath);
-    const redactedRaw = redactMemorySecretsPreservingLines(raw).text;
-    const exclusionFiltered = input.exclusions
-      ? filterExcludedMemoryLines(redactedRaw, input.exclusions).content
-      : redactedRaw;
-    let filtered = exclusionFiltered;
+    const redactedRes = redactMemorySecretsPreservingLines(raw);
+    const exclRes = input.exclusions
+      ? filterExcludedMemoryLines(redactedRes.text, input.exclusions)
+      : { content: redactedRes.text, removedCount: 0 };
+    let filtered = exclRes.content;
+    let expiredRemovedCount = 0;
     if (input.fileName === "MEMORY.md") {
       const claimMetaEntries =
         input.claimMetaEntries ??
         (await memoryVersionStore(input.stateDir).readClaimMetaEntries(input.binding.id));
       if ((input.claims && input.claims.length > 0) || claimMetaEntries.length > 0) {
-        filtered = filterExpiredClaimLines(
-          exclusionFiltered,
+        const expRes = filterExpiredClaimLines(
+          exclRes.content,
           input.claims ?? [],
           input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe()),
           claimMetaEntries,
-        ).content;
+        );
+        filtered = expRes.content;
+        expiredRemovedCount = expRes.removedCount;
       }
     }
+    const lossyPreview =
+      redactedRes.redactedCount > 0 || exclRes.removedCount > 0 || expiredRemovedCount > 0;
     const exceedsChars =
       raw.length > PAVRA_IDENTITY_FILE_MAX_CHARS || filtered.length > PAVRA_IDENTITY_FILE_MAX_CHARS;
     const rawMemoryLinesExceeded =
       input.fileName === "MEMORY.md" &&
       raw.trimEnd().split(/\r\n?|\n/u).length > PAVRA_MEMORY_LINES;
     const truncated = oversized || exceedsChars || rawMemoryLinesExceeded;
+    const readOnly = truncated || lossyPreview;
     let bounded = filtered;
     if (filtered.length > PAVRA_IDENTITY_FILE_MAX_CHARS) {
       let cut = PAVRA_IDENTITY_FILE_MAX_CHARS;
@@ -281,6 +287,7 @@ export async function readStandingIdentityFile(input: {
       lineCount: countMemoryLines(bounded),
       charCount: bounded.length,
       ...(truncated ? { truncated: true } : {}),
+      ...(readOnly ? { readOnly: true } : {}),
     };
   } catch (cause) {
     if (isMissingFileError(cause)) {
@@ -350,9 +357,12 @@ export async function saveStandingIdentityFile(input: {
   if (input.baseRevision !== current.revision) {
     return { file: current, conflict: true };
   }
-  if (current.truncated === true) {
+  if (current.truncated === true || current.readOnly === true) {
     throw new AssistantFileError({
-      message: `${input.fileName} exceeds the ${PAVRA_IDENTITY_FILE_MAX_CHARS}-character in-place edit limit and is read-only.`,
+      message:
+        current.truncated === true
+          ? `${input.fileName} exceeds the ${PAVRA_IDENTITY_FILE_MAX_CHARS}-character in-place edit limit and is read-only.`
+          : `${input.fileName} contains hidden or redacted content and is read-only.`,
     });
   }
   const redacted = redactMemorySecrets(input.content).text;
@@ -1023,18 +1033,31 @@ function isClaimBackedSystemLibraryPath(parts: readonly string[]): boolean {
   const lowerRel = parts.join("/").toLowerCase();
   if (lowerRel === "memory.md") return true;
   if (lowerRel === "dreams/alignment/derived/alignment_synthesis.md") return true;
+  // Cover actual Dreaming reflection paths (`dreams/YYYY-MM-DD.md`), legacy/nested
+  // `dreams/reflections/*.md`, and case variants on APFS (`.MD`).
   if (
-    parts.length === 3 &&
+    parts.length >= 2 &&
     parts[0]!.toLowerCase() === "dreams" &&
-    parts[1]!.toLowerCase() === "reflections" &&
-    parts[2]!.toLowerCase().endsWith(".md")
+    parts[parts.length - 1]!.toLowerCase().endsWith(".md")
   ) {
     return true;
   }
   return (
     parts.length === 2 &&
     parts[0]!.toLowerCase() === "memory" &&
-    /^\d{4}-\d{2}-\d{2}\.md$/u.test(parts[1]!)
+    /^\d{4}-\d{2}-\d{2}\.md$/iu.test(parts[1]!)
+  );
+}
+
+function isProtectedSystemLibraryFolder(parts: readonly string[]): boolean {
+  if (parts.length === 0) return false;
+  const first = parts[0]!.toLowerCase();
+  if (parts.length === 1 && (first === "memory" || first === "dreams")) return true;
+  const lowerRel = parts.join("/").toLowerCase();
+  return (
+    lowerRel === "dreams/alignment" ||
+    lowerRel === "dreams/alignment/derived" ||
+    lowerRel === "dreams/reflections"
   );
 }
 
@@ -1097,9 +1120,14 @@ export async function listAssistantLibraryFiles(input: {
             sizeBytes: isFile ? Math.max(0, stat.size) : 0,
             updatedAt: stat.mtime.toISOString(),
             ...(ext ? { extension: ext.slice(0, 32) } : {}),
-            // List-level readOnly governs file management (Rename/Delete) and applies ONLY to
-            // reserved standing files; binary text-edit protection is enforced by read/write APIs.
-            ...(isReservedStandingLibraryPath(rel.split("/")) ? { readOnly: true } : {}),
+            // List-level readOnly governs file management (Rename/Delete) and protects reserved
+            // standing identity files, system memory/dream logs, and system memory/dream folders;
+            // user notes (including memory/packing-list.md) and binary files stay manageable.
+            ...(isReservedStandingLibraryPath(rel.split("/")) ||
+            isClaimBackedSystemLibraryPath(rel.split("/")) ||
+            isProtectedSystemLibraryFolder(rel.split("/"))
+              ? { readOnly: true }
+              : {}),
           });
         }
       }
@@ -1170,25 +1198,57 @@ export async function readAssistantLibraryFile(input: {
     };
   }
   const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(rawBuf);
-  const redacted = redactMemorySecretsPreservingLines(raw).text;
-  let filtered = filterExcludedMemoryLines(redacted, input.exclusions).content;
+  const redactedRes = redactMemorySecretsPreservingLines(raw);
+  const exclRes = filterExcludedMemoryLines(redactedRes.text, input.exclusions);
+  let filtered = exclRes.content;
+  let expiredRemovedCount = 0;
   const isClaimBackedMemoryPath = isClaimBackedSystemLibraryPath(parts);
-  if (isClaimBackedMemoryPath) {
+  const hasExplicitClaimTags = /<!--[^>]*\bclaim:[0-9a-f-]{36}\b[^>]*-->/iu.test(filtered);
+  if (isClaimBackedMemoryPath || hasExplicitClaimTags) {
     const versionStore = memoryVersionStore(input.stateDir);
     const [claimsStore, claimMetaEntries] = await Promise.all([
       versionStore.readClaims(input.binding.id),
       versionStore.readClaimMetaEntries(input.binding.id),
     ]);
     if (claimsStore.claims.length > 0 || claimMetaEntries.length > 0) {
-      filtered = filterExpiredClaimLines(
-        filtered,
-        claimsStore.claims,
-        DateTime.toEpochMillis(DateTime.nowUnsafe()),
-        claimMetaEntries,
-      ).content;
+      if (isClaimBackedMemoryPath) {
+        const expRes = filterExpiredClaimLines(
+          filtered,
+          claimsStore.claims,
+          DateTime.toEpochMillis(DateTime.nowUnsafe()),
+          claimMetaEntries,
+        );
+        filtered = expRes.content;
+        expiredRemovedCount = expRes.removedCount;
+      } else {
+        // For renamed/copied logs outside system paths, filter ONLY lines carrying explicit
+        // generated `<!-- ... claim:<uuid> ... -->` tags so plain user notes stay untouched.
+        const lines = filtered.split(/\r\n?|\n/u);
+        const nowMs = DateTime.toEpochMillis(DateTime.nowUnsafe());
+        const keptLines: string[] = [];
+        for (const line of lines) {
+          if (/<!--[^>]*\bclaim:[0-9a-f-]{36}\b[^>]*-->/iu.test(line)) {
+            const lineRes = filterExpiredClaimLines(
+              line,
+              claimsStore.claims,
+              nowMs,
+              claimMetaEntries,
+            );
+            if (lineRes.removedCount > 0) {
+              expiredRemovedCount += lineRes.removedCount;
+              continue;
+            }
+          }
+          keptLines.push(line);
+        }
+        if (expiredRemovedCount > 0) {
+          filtered = keptLines.join("\n");
+        }
+      }
     }
   }
-  const lossyPreview = filtered !== raw;
+  const lossyPreview =
+    redactedRes.redactedCount > 0 || exclRes.removedCount > 0 || expiredRemovedCount > 0;
   const truncated =
     Buffer.byteLength(raw, "utf8") > MAX_LIBRARY_FILE_BYTES ||
     Buffer.byteLength(filtered, "utf8") > MAX_LIBRARY_FILE_BYTES;
@@ -1277,11 +1337,34 @@ export async function writeAssistantLibraryFile(input: {
           message: "Oversized files cannot be edited in Library.",
         });
       }
-      const existingFiltered = filterExcludedMemoryLines(
-        redactMemorySecretsPreservingLines(existingRaw).text,
-        input.exclusions,
-      ).content;
-      if (existingFiltered !== existingRaw) {
+      const existingRedacted = redactMemorySecretsPreservingLines(existingRaw);
+      const existingExcl = filterExcludedMemoryLines(existingRedacted.text, input.exclusions);
+      let existingExpiredRemoved = 0;
+      if (/<!--[^>]*\bclaim:[0-9a-f-]{36}\b[^>]*-->/iu.test(existingExcl.content)) {
+        const versionStore = memoryVersionStore(input.stateDir);
+        const [claimsStore, claimMetaEntries] = await Promise.all([
+          versionStore.readClaims(input.binding.id),
+          versionStore.readClaimMetaEntries(input.binding.id),
+        ]);
+        if (claimsStore.claims.length > 0 || claimMetaEntries.length > 0) {
+          const nowMs = DateTime.toEpochMillis(DateTime.nowUnsafe());
+          for (const line of existingExcl.content.split(/\r\n?|\n/u)) {
+            if (/<!--[^>]*\bclaim:[0-9a-f-]{36}\b[^>]*-->/iu.test(line)) {
+              existingExpiredRemoved += filterExpiredClaimLines(
+                line,
+                claimsStore.claims,
+                nowMs,
+                claimMetaEntries,
+              ).removedCount;
+            }
+          }
+        }
+      }
+      if (
+        existingRedacted.redactedCount > 0 ||
+        existingExcl.removedCount > 0 ||
+        existingExpiredRemoved > 0
+      ) {
         throw new AssistantFileError({
           message: "Files with filtered or redacted content are read-only in Library.",
         });
@@ -1372,8 +1455,17 @@ export async function renameAssistantLibraryFile(input: {
   if (fromRel === toRel || toRel.toLowerCase().startsWith(`${fromRel.toLowerCase()}/`)) {
     throw new AssistantFileError({ message: "Choose a different destination path." });
   }
-  if (isReservedStandingLibraryPath(fromParts) || isReservedStandingLibraryPath(toParts)) {
-    throw new AssistantFileError({ message: "System identity files cannot be renamed." });
+  if (
+    isReservedStandingLibraryPath(fromParts) ||
+    isReservedStandingLibraryPath(toParts) ||
+    isClaimBackedSystemLibraryPath(fromParts) ||
+    isClaimBackedSystemLibraryPath(toParts) ||
+    isProtectedSystemLibraryFolder(fromParts) ||
+    isProtectedSystemLibraryFolder(toParts)
+  ) {
+    throw new AssistantFileError({
+      message: "System memory and identity files cannot be renamed.",
+    });
   }
   const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false);
   const fromParent =
@@ -1432,9 +1524,13 @@ export async function deleteAssistantLibraryFile(input: {
     throw new AssistantFileError({ message: "Provide a path to delete." });
   }
   const rel = parts.join("/");
-  if (isReservedStandingLibraryPath(parts)) {
+  if (
+    isReservedStandingLibraryPath(parts) ||
+    isClaimBackedSystemLibraryPath(parts) ||
+    isProtectedSystemLibraryFolder(parts)
+  ) {
     throw new AssistantFileError({
-      message: "System identity files cannot be deleted from Library.",
+      message: "System memory and identity files cannot be deleted from Library.",
     });
   }
   const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false);

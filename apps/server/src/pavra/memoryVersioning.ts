@@ -573,9 +573,17 @@ export function filterExpiredClaimLines(
     }
     const withoutComment = trimmed.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
     const strippedBullet = withoutComment.replace(/^[-*•]\s+/u, "").trim();
+    const reflectionBody = strippedBullet.replace(/^\([^)]+\)\s+/u, "").trim();
     const dailyBody = strippedBullet.replace(/^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u, "").trim();
-    const dailyCore = dailyBody.replace(/\s+[—-]\s+"[^"]*"\s*$/u, "").trim();
-    const candidates = [trimmed, withoutComment, strippedBullet, dailyBody, dailyCore];
+    const dailyCore = dailyBody.replace(/(?:\s+[—-]\s+|:\s+)"[^"]*"\s*$/u, "").trim();
+    const candidates = [
+      trimmed,
+      withoutComment,
+      strippedBullet,
+      reflectionBody,
+      dailyBody,
+      dailyCore,
+    ];
     if (
       matchedClaimId ||
       candidates.some((cand) => cand.length > 0 && expiredNorms.has(fingerprintMemoryContent(cand)))
@@ -1350,13 +1358,18 @@ export function memoryVersionStore(stateDir: string) {
     }
   }
 
-  async function writeClaimsUnlocked(
+  async function prepareClaimsAndMetaUnlocked(
     store: MemoryClaimsStore,
     options?: {
       readonly purgeClaimMetaIds?: ReadonlySet<string>;
       readonly extraMetaEntries?: readonly ClaimMetaEntry[];
+      readonly reserveClaimsAnchorBytes?: number;
     },
-  ): Promise<void> {
+  ): Promise<{
+    readonly paths: ReturnType<typeof memoryStatePaths>;
+    readonly encoded: string;
+    readonly encodedMeta: string | null;
+  }> {
     const paths = await ensureMemoryDirectoryChain(stateDir, store.bindingId, true, ["versions"]);
     const boundedClaims = store.claims.slice(0, PAVRA_MEMORY_CLAIMS_MAX);
     const bounded: MemoryClaimsStore = {
@@ -1364,11 +1377,15 @@ export function memoryVersionStore(stateDir: string) {
       claims: boundedClaims,
     };
     const encoded = encodeClaims(bounded) + "\n";
-    if (Buffer.byteLength(encoded, "utf8") > MAX_CLAIMS_BYTES) {
+    if (
+      Buffer.byteLength(encoded, "utf8") + (options?.reserveClaimsAnchorBytes ?? 0) >
+      MAX_CLAIMS_BYTES
+    ) {
       throw new AssistantFileError({ message: "Memory claims store exceeds size limit." });
     }
-    // Prepare and validate `claim-meta.json` BEFORE writing `claims.json` so a metadata failure
-    // can NEVER leave `claims.json` and `claim-meta.json` out of sync!
+    // Prepare and validate `claim-meta.json` BEFORE writing `claims.json` (and before staging a
+    // Dreaming transaction) so size/count limits NEVER leave `pending-tx.json` stuck or
+    // `claims.json` and `claim-meta.json` out of sync!
     const existingMeta = await readClaimMetaRaw(store.bindingId).catch((cause) => {
       if (isMissingFileError(cause)) return new Map<string, ClaimMetaEntry>();
       throw cause;
@@ -1418,11 +1435,27 @@ export function memoryVersionStore(stateDir: string) {
       }
     }
     const allMetaEntries = Array.from(nextMetaMap.values());
+    const encodeMeta = (entries: readonly ClaimMetaEntry[]): string | null =>
+      entries.length > 0
+        ? encodeClaimMeta({
+            version: 1,
+            bindingId: store.bindingId,
+            entries,
+          }) + "\n"
+        : null;
+
     let metaEntries = allMetaEntries;
-    if (allMetaEntries.length > MAX_CLAIM_META_ENTRIES) {
+    let encodedMeta =
+      allMetaEntries.length <= MAX_CLAIM_META_ENTRIES ? encodeMeta(allMetaEntries) : null;
+    const needsCompaction =
+      allMetaEntries.length > MAX_CLAIM_META_ENTRIES ||
+      (encodedMeta !== null && Buffer.byteLength(encodedMeta, "utf8") > MAX_CLAIM_META_BYTES);
+
+    if (needsCompaction) {
       // Protect EVERY expired/timed claim whose linked copy still exists on disk in MEMORY.md,
-      // ALIGNMENT_SYNTHESIS.md, or daily memory logs; prioritize active + standing-file entries
-      // first and bound strictly to MAX_CLAIM_META_ENTRIES so encoding never fails.
+      // ALIGNMENT_SYNTHESIS.md, nightly reflections, or daily memory logs; prioritize active +
+      // standing-file entries first, then daily-backed entries, then compact unbacked history
+      // strictly within BOTH MAX_CLAIM_META_ENTRIES and MAX_CLAIM_META_BYTES.
       const standingDiskHashes = new Set<string>();
       const standingDiskClaimIds = new Set<string>();
       const dailyDiskHashes = new Set<string>();
@@ -1437,10 +1470,14 @@ export function memoryVersionStore(stateDir: string) {
             hashTarget.add(fingerprintMemoryContent(stripped));
           }
           const bulletStripped = stripped
-            .replace(/^[-*]\s+(?:\[[^\]]+\]\s+)?(?:\([^)]+\)\s+)?/u, "")
+            .replace(/^[-*•]\s+(?:\[\d{2}:\d{2}:\d{2}\]\s+)?(?:\([^)]+\)\s+)?/u, "")
             .trim();
           if (bulletStripped && bulletStripped !== stripped) {
             hashTarget.add(fingerprintMemoryContent(bulletStripped));
+          }
+          const dailyCore = bulletStripped.replace(/(?:\s+[—-]\s+|:\s+)"[^"]*"\s*$/u, "").trim();
+          if (dailyCore && dailyCore !== bulletStripped) {
+            hashTarget.add(fingerprintMemoryContent(dailyCore));
           }
           for (const match of trimmed.matchAll(/claim:([0-9a-f-]{36})/giu)) {
             idTarget.add(match[1]!.toLowerCase());
@@ -1452,6 +1489,21 @@ export function memoryVersionStore(stateDir: string) {
         NodePath.join(assistantDir, "MEMORY.md"),
         NodePath.join(assistantDir, "dreams", "alignment", "derived", "ALIGNMENT_SYNTHESIS.md"),
       ];
+      for (const dreamsSubdir of [
+        NodePath.join(assistantDir, "dreams"),
+        NodePath.join(assistantDir, "dreams", "reflections"),
+      ]) {
+        try {
+          const reflEntries = await NodeFSP.readdir(dreamsSubdir, { withFileTypes: true });
+          for (const ent of reflEntries) {
+            if (ent.isFile() && ent.name.toLowerCase().endsWith(".md")) {
+              standingFilesToScan.push(NodePath.join(dreamsSubdir, ent.name));
+            }
+          }
+        } catch {
+          // Ignore missing dreams/ directory safely.
+        }
+      }
       for (const filePath of standingFilesToScan) {
         try {
           const text = await readPrivateFile(filePath, { maxBytes: 256 * 1024 });
@@ -1505,22 +1557,49 @@ export function memoryVersionStore(stateDir: string) {
           tier3Rest.push(entry);
         }
       }
-      metaEntries = [...tier1Standing, ...tier2Daily, ...tier3Rest].slice(
-        0,
-        MAX_CLAIM_META_ENTRIES,
+      const requiredBacked = [...tier1Standing, ...tier2Daily];
+      if (requiredBacked.length > MAX_CLAIM_META_ENTRIES) {
+        throw new AssistantFileError({ message: "Claim metadata store exceeds size limit." });
+      }
+      const shellOverhead = Buffer.byteLength(
+        JSON.stringify({ version: 1, bindingId: store.bindingId, entries: [] }) + "\n",
+        "utf8",
       );
+      const packed: ClaimMetaEntry[] = [];
+      let usedBytes = shellOverhead;
+      for (const entry of requiredBacked) {
+        const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 1;
+        if (usedBytes + entryBytes > MAX_CLAIM_META_BYTES) {
+          throw new AssistantFileError({ message: "Claim metadata store exceeds size limit." });
+        }
+        packed.push(entry);
+        usedBytes += entryBytes;
+      }
+      // Pack unbacked historical entries (tier3Rest) only while BOTH count and byte limits hold.
+      for (const entry of tier3Rest) {
+        if (packed.length >= MAX_CLAIM_META_ENTRIES) break;
+        const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 1;
+        if (usedBytes + entryBytes > MAX_CLAIM_META_BYTES) break;
+        packed.push(entry);
+        usedBytes += entryBytes;
+      }
+      metaEntries = packed;
+      encodedMeta = encodeMeta(metaEntries);
     }
-    const encodedMeta =
-      metaEntries.length > 0
-        ? encodeClaimMeta({
-            version: 1,
-            bindingId: store.bindingId,
-            entries: metaEntries,
-          }) + "\n"
-        : null;
     if (encodedMeta !== null && Buffer.byteLength(encodedMeta, "utf8") > MAX_CLAIM_META_BYTES) {
       throw new AssistantFileError({ message: "Claim metadata store exceeds size limit." });
     }
+    return { paths, encoded, encodedMeta };
+  }
+
+  async function writeClaimsUnlocked(
+    store: MemoryClaimsStore,
+    options?: {
+      readonly purgeClaimMetaIds?: ReadonlySet<string>;
+      readonly extraMetaEntries?: readonly ClaimMetaEntry[];
+    },
+  ): Promise<void> {
+    const { paths, encoded, encodedMeta } = await prepareClaimsAndMetaUnlocked(store, options);
     if (encodedMeta !== null) {
       await replacePrivateFile(paths.claimMetaFile, encodedMeta, { syncDir: true });
     } else {
@@ -2210,6 +2289,16 @@ export function memoryVersionStore(stateDir: string) {
       const subdirs: ("versions" | "conflicts")[] =
         externalPayloads.length > 0 ? ["versions", "conflicts"] : ["versions"];
       const paths = await ensureMemoryDirectoryChain(stateDir, input.binding.id, true, subdirs);
+
+      // 0. Pre-validate claims & claim-meta count and UTF-8 byte limits BEFORE staging
+      // `pending-tx.json` or writing `MEMORY.md`, so oversized stores fail cleanly with zero
+      // disk mutations and never leave a stuck unrecoverable `pending-tx.json`!
+      if (input.claimsStore) {
+        await prepareClaimsAndMetaUnlocked(input.claimsStore, {
+          ...(input.rolledOffClaimMeta ? { extraMetaEntries: input.rolledOffClaimMeta } : {}),
+          reserveClaimsAnchorBytes: (input.dailyEntries?.length ?? 0) * 160,
+        });
+      }
 
       // 1. Write immutable snapshot artifacts first.
       if (versionSummary && finalMemoryContent !== undefined) {

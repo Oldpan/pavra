@@ -2710,5 +2710,133 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       await expect.element(page.getByRole("button", { name: "Edit" })).not.toBeInTheDocument();
       expect(writeCount).toBe(0);
     }
+
+    // 6. Round 9 P1-1, P1-2, P2-5: Redacted Identity file opens read-only (no Save),
+    // and oversized/lossy Advanced Memory opens read-only and disables Accept proposed!
+    {
+      let saveIdentityCalls = 0;
+      let saveMemoryCalls = 0;
+      const { registry } = createHarness({
+        initialWorkspace: makeWorkspace({ revision: 1 }),
+        liveServerConfig: true,
+        initialMemory: {
+          bindingId: "11111111-1111-4111-8111-111111111111",
+          threadId: MAIN_THREAD,
+          scope: "main",
+          paused: false,
+          revision: "d".repeat(64),
+          content: "- Filtered preview line",
+          contentTruncated: true,
+          contentReadOnly: true,
+          activeVersionId: null,
+          versions: [],
+          claims: [],
+          conflicts: [
+            {
+              conflictId: "33333333-3333-4333-8333-333333333333",
+              reason: "contradiction",
+              createdAt: ISO,
+              baseRevision: "d".repeat(64),
+              summary: "Proposed update",
+              currentText: "Old fact",
+              candidateText: "New proposed fact",
+              sourceFingerprint: "e".repeat(64),
+              evidenceHandles: [],
+              observedAt: ISO,
+            },
+          ],
+          dreaming: { running: false, lastRunAt: null, lastRunSummary: null },
+          retrieval: {
+            embedding: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+            rerank: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+            activeMode: "lexical",
+            degradedToLexical: false,
+          },
+          exclusionCount: 0,
+        },
+        memoryHandler: (input) => {
+          if (input.action === "listIdentityFiles") {
+            return {
+              kind: "identityFiles",
+              files: [
+                {
+                  fileName: "SOUL.md",
+                  exists: true,
+                  updatedAt: ISO,
+                  lineCount: 2,
+                  charCount: 40,
+                },
+              ],
+            };
+          }
+          if (input.action === "readIdentityFile") {
+            return {
+              kind: "identityFile",
+              file: {
+                fileName: "SOUL.md",
+                exists: true,
+                content: "# Soul\nToken: [REDACTED]",
+                revision: "f".repeat(64),
+                updatedAt: ISO,
+                lineCount: 2,
+                charCount: 24,
+                readOnly: true,
+              },
+            };
+          }
+          if (input.action === "saveIdentityFile") {
+            saveIdentityCalls += 1;
+          }
+          if (input.action === "saveMemory") {
+            saveMemoryCalls += 1;
+          }
+          return { kind: "identityFiles", files: [] };
+        },
+      });
+      await using idScreen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantIdentityView
+              session={makeSession()}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              displayName="Pavra"
+              sideChatTitle={null}
+              identityLabel="Edit identity"
+              onEditIdentity={() => {}}
+              onCloseDialog={() => {}}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: /SOUL/ }).first().click();
+      await expect
+        .element(
+          page.getByText("This file contains hidden or redacted content and is opened read-only."),
+        )
+        .toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Save" })).not.toBeInTheDocument();
+      await idScreen.unmount();
+
+      await using _memScreen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantMemoryPanel
+              session={makeSession()}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              initialExpanded
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await expect.element(page.getByRole("button", { name: /Accept proposed/i })).toBeDisabled();
+      await page.getByRole("button", { name: /Advanced/i }).click();
+      await page.getByRole("button", { name: /Edit memory notes/i }).click();
+      await expect
+        .element(page.getByText("This file exceeds the safe edit limit and is opened read-only."))
+        .toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Save" })).not.toBeInTheDocument();
+      expect(saveIdentityCalls).toBe(0);
+      expect(saveMemoryCalls).toBe(0);
+    }
   });
 });

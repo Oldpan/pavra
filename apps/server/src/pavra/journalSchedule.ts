@@ -543,16 +543,79 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
         // for an unrelated routine brief or topic card!
         const urgentOnlyMode =
           !manualRegenerate && !regularEditionCheck.allowed && editionCheck.allowed;
-        const URGENT_STOPWORDS = new Set(["the", "and", "for", "with", "from", "this", "that"]);
-        const itemMatchesUrgentSignal = (item: {
-          readonly reason: string;
-          readonly title: string;
-          readonly detail: string;
-        }): boolean => {
+        const URGENT_STOPWORDS = new Set([
+          "the",
+          "and",
+          "for",
+          "with",
+          "from",
+          "this",
+          "that",
+          "your",
+          "my",
+          "our",
+          "about",
+          "into",
+          "onto",
+          "to",
+          "of",
+          "in",
+          "on",
+          "at",
+          "by",
+          "is",
+          "be",
+          "it",
+        ]);
+        const URGENT_GENERIC_VERBS = new Set([
+          "call",
+          "check",
+          "review",
+          "update",
+          "plan",
+          "send",
+          "make",
+          "fix",
+          "buy",
+          "get",
+          "set",
+          "run",
+          "open",
+          "read",
+          "write",
+          "meet",
+          "talk",
+          "pay",
+          "renew",
+          "submit",
+          "file",
+          "schedule",
+          "book",
+          "finish",
+          "complete",
+          "start",
+          "work",
+          "help",
+          "remind",
+          "follow",
+          "up",
+          "todo",
+          "task",
+          "note",
+          "goal",
+        ]);
+        const itemMatchesUrgentSignal = (
+          item: {
+            readonly reason: string;
+            readonly title: string;
+            readonly detail: string;
+          },
+          dueGoals: typeof dueActiveGoals = dueActiveGoals,
+        ): boolean => {
           if (item.reason === "waiting" || item.reason === "failed") return true;
-          if (dueActiveGoals.length === 0) return false;
+          if (dueGoals.length === 0) return false;
           const hay = `${item.title} ${item.detail}`.toLowerCase();
-          return dueActiveGoals.some((g) => {
+          return dueGoals.some((g) => {
             const normTitle = g.title.trim().toLowerCase();
             if (normTitle.length < 2) return false;
             if (/^[a-z0-9\s]+$/u.test(normTitle)) {
@@ -564,12 +627,14 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
             } else if (hay.includes(normTitle)) {
               return true;
             }
-            const tokens = Array.from(
-              normTitle.matchAll(/\p{Script=Han}{2,}|[a-z0-9]{3,}/gu),
+            const allTokens = Array.from(
+              normTitle.matchAll(/\p{Script=Han}{2,}|[a-z0-9]{2,}/gu),
               (m) => m[0],
             ).filter((tok) => !URGENT_STOPWORDS.has(tok));
-            if (tokens.length === 0) return false;
-            return tokens.every((tok) =>
+            if (allTokens.length === 0) return false;
+            const topicTokens = allTokens.filter((tok) => !URGENT_GENERIC_VERBS.has(tok));
+            const requiredTokens = topicTokens.length > 0 ? topicTokens : allTokens;
+            return requiredTokens.every((tok) =>
               /^\p{Script=Han}+$/u.test(tok)
                 ? hay.includes(tok)
                 : new RegExp(`\\b${tok.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}\\b`, "u").test(hay),
@@ -764,28 +829,52 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 if (!live || stamp(live) !== key || latest.processedAt !== before.processedAt)
                   return false as const;
               }
-              // Re-read live exclusions and live cadence policy INSIDE the journal lock right
-              // before publication so mid-synthesis Forget or cadence tightening is never bypassed!
+              // Re-read live exclusions, live active due goals, AND live regular/urgent cadence
+              // policy INSIDE the journal lock right before publication so mid-synthesis Forget,
+              // goal pausing, or cadence tightening (e.g. dailyEditionsMax -> 0) is never bypassed!
               const liveExclusionsStore = yield* file(() =>
                 versionStore.readExclusions(binding.id),
               );
               const liveExclusions = buildExclusionLookup(liveExclusionsStore, id);
               const commitNowIso = DateTime.formatIso(yield* DateTime.now);
-              const isUrgent = Boolean(options.urgent);
+              const isUrgentRequested = Boolean(options.urgent);
+              let isUrgent = false;
               let livePolicy = editionCheck.policy;
+              let liveUrgentOnlyMode = false;
+              let liveDueActiveGoals = dueActiveGoals;
               if (options.proactivePublish) {
-                const liveCadence = yield* file(() =>
-                  proactiveStore.canEmitEdition({
-                    nowIso: commitNowIso,
-                    urgent: isUrgent,
-                    manual: manualRegenerate,
-                    convSequence: latest.sequence,
-                  }),
+                const liveEditorialState = yield* loadLiveEditorialContext(liveExclusions);
+                liveDueActiveGoals = liveEditorialState.activeGoals.filter(
+                  (g) => g.followUp?.threadId === id && g.followUp.state === "due",
                 );
+                const liveHasUrgentSignal =
+                  liveDueActiveGoals.length > 0 ||
+                  latest.feed.some((item) => item.reason === "waiting" || item.reason === "failed");
+                isUrgent = isUrgentRequested && liveHasUrgentSignal;
+                const [liveRegularCadence, liveCadence] = yield* Effect.all([
+                  file(() =>
+                    proactiveStore.canEmitEdition({
+                      nowIso: commitNowIso,
+                      urgent: false,
+                      manual: manualRegenerate,
+                      convSequence: latest.sequence,
+                    }),
+                  ),
+                  file(() =>
+                    proactiveStore.canEmitEdition({
+                      nowIso: commitNowIso,
+                      urgent: isUrgent,
+                      manual: manualRegenerate,
+                      convSequence: latest.sequence,
+                    }),
+                  ),
+                ]);
                 livePolicy = liveCadence.policy;
                 if (!liveCadence.allowed) {
                   return { next: latest, feedChanged: false, blockedByCadence: true } as const;
                 }
+                liveUrgentOnlyMode =
+                  !manualRegenerate && !liveRegularCadence.allowed && liveCadence.allowed;
               }
               const rawNext = apply(latest, liveExclusions, livePolicy);
               if (rawNext === latest) {
@@ -797,16 +886,18 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               let next = rawNext;
               let addedFeedItems = next.feed.filter((item) => !priorFeedIds.has(item.id));
               let addedIdeaItems = next.ideas.filter((item) => !priorIdeaIds.has(item.id));
-              // When regular edition budget is exhausted, allow ONLY newly added Feed items that
-              // genuinely address an urgent signal (dropping unrelated cards even in a mixed batch,
-              // and never publishing non-urgent Ideas on an urgent-only slot)!
+              // When regular edition budget is exhausted (at start OR tightened mid-synthesis),
+              // allow ONLY newly added Feed items that genuinely address a LIVE urgent signal
+              // (dropping unrelated cards even in a mixed batch, and never publishing Ideas)!
               if (
                 options.proactivePublish &&
                 !manualRegenerate &&
-                urgentOnlyMode &&
+                liveUrgentOnlyMode &&
                 addedFeedItems.length + addedIdeaItems.length > 0
               ) {
-                const urgentAddedFeed = addedFeedItems.filter(itemMatchesUrgentSignal);
+                const urgentAddedFeed = addedFeedItems.filter((item) =>
+                  itemMatchesUrgentSignal(item, liveDueActiveGoals),
+                );
                 if (urgentAddedFeed.length === 0) {
                   return { next: latest, feedChanged: false, blockedByCadence: true } as const;
                 }
@@ -1022,9 +1113,30 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                     yield* file(() => versionStore.readExclusions(binding.id)),
                     id,
                   );
-                  // Reload live workspace saved excerpts, goals, brief, and taste AFTER recent()
-                  // and Stage 1 so any Forget completed mid-tick NEVER leaks into Stage 2 prompts!
-                  const liveEditCtx = yield* loadLiveEditorialContext(preEditExcl);
+                  // Reload live conversation (for prior headlines!), workspace saved excerpts,
+                  // goals, brief, and taste AFTER recent() and Stage 1 so any Forget or goal
+                  // pause completed mid-tick NEVER leaks into Stage 2 prompts or bypasses cadence!
+                  const [liveLocalForEdit, liveEditCtx] = yield* Effect.all([
+                    file(localFile.read),
+                    loadLiveEditorialContext(preEditExcl),
+                  ]);
+                  const liveDueGoalsNow = liveEditCtx.activeGoals.filter(
+                    (g) => g.followUp?.threadId === id && g.followUp.state === "due",
+                  );
+                  const liveUrgentNow =
+                    liveDueGoalsNow.length > 0 ||
+                    liveLocalForEdit.feed.some(
+                      (item) => item.reason === "waiting" || item.reason === "failed",
+                    );
+                  const stage2NowIso = DateTime.formatIso(yield* DateTime.now);
+                  const stage2Cadence = yield* file(() =>
+                    proactiveStore.canEmitEdition({
+                      nowIso: stage2NowIso,
+                      urgent: liveUrgentNow,
+                      manual: manualRegenerate,
+                      convSequence: liveLocalForEdit.sequence,
+                    }),
+                  );
                   const liveFreshForEdit = eligibleExchanges(
                     before,
                     fresh,
@@ -1032,9 +1144,9 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                     preEditExcl,
                   );
                   const liveEditorialBatch =
-                    liveFreshForEdit.length > 0
+                    stage2Cadence.allowed && liveFreshForEdit.length > 0
                       ? digestBatch(
-                          before,
+                          liveLocalForEdit,
                           liveFreshForEdit,
                           started - idleMs,
                           liveEditCtx.guidance,
@@ -1058,7 +1170,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                       {
                         checkPaused: true,
                         proactivePublish: true,
-                        urgent: hasUrgentSignal,
+                        urgent: liveUrgentNow,
                         editorialLinks: collectedLinks,
                       },
                       (local, liveExclusions, livePolicy) => {
@@ -1124,9 +1236,12 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 yield* file(() => versionStore.readExclusions(binding.id)),
                 id,
               );
-              const liveRegenCtx = yield* loadLiveEditorialContext(preRegenExcl);
+              const [liveLocalForRegen, liveRegenCtx] = yield* Effect.all([
+                file(localFile.read),
+                loadLiveEditorialContext(preRegenExcl),
+              ]);
               const liveRegenBatch = regenerateDigestBatch(
-                before,
+                liveLocalForRegen,
                 pairs,
                 liveRegenCtx.guidance,
                 pausedRanges,

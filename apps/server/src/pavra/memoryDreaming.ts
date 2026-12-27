@@ -562,7 +562,9 @@ function stemEnglishToken(token: string): string {
 }
 
 function extractDeclarativeUserText(userText: string): string {
-  const segments = userText.match(/[^.。!！?？\n]+[.。!！?？\n]*/gu) ?? [];
+  // Keep decimal numbers (e.g. `3.5 miles`, `v2.16.0`) intact when splitting sentences!
+  const segments =
+    userText.match(/(?:[^.。!！?？\n]|\.(?=\d))+(?:[。!！?？\n]+|\.(?!\d))?/gu) ?? [];
   const kept: string[] = [];
   for (const rawSeg of segments) {
     const seg = rawSeg.trim();
@@ -635,8 +637,10 @@ const SIMPLE_PREF_RE =
   /\b(?:prefer|prefers|preferred|choose|chooses|chose|favor|favors|favored|like|likes)\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,36}?)(?=$|[.,;!?]|\s+(?:over|to|rather\s+than|instead\s+of|more\s+than|and|but|while|for|in|on|at|every|during|when)\b)/giu;
 const FROM_TO_DIRECTION_RE =
   /\bfrom\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)\s+to\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
+const TO_FROM_DIRECTION_RE =
+  /\b(?:moved|relocated|moving|relocating|headed|heading|traveling|travelling|going|flew|flying|commut(?:e|es|ed|ing)|driv(?:e|es|ing)|drove|switched|switching)\s+to\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)\s+from\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
 const SIMPLE_TO_DEST_RE =
-  /\b(?:moved|relocated|moving|relocating|headed|heading|traveling|travelling|going)\s+to\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
+  /\b(?:moved|relocated|moving|relocating|headed|heading|traveling|travelling|going|flew|flying|commut(?:e|es|ed|ing)|driv(?:e|es|ing)|drove|switched|switching)\s+to\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:from|and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
 
 function filterSourceClausesForActor(sourceText: string, claimText: string): string {
   const claimMentionsThirdParty =
@@ -664,6 +668,23 @@ function extractDirectedPairs(
     const right = tokenSet(match[2] ?? "");
     if (left.size > 0 && right.size > 0) {
       pairs.push({ left, right });
+    }
+  }
+  return pairs;
+}
+
+function extractDirectedMovePairs(
+  text: string,
+): readonly { readonly left: Set<string>; readonly right: Set<string> }[] {
+  const pairs: { readonly left: Set<string>; readonly right: Set<string> }[] = [
+    ...extractDirectedPairs(text, FROM_TO_DIRECTION_RE),
+  ];
+  for (const match of text.matchAll(TO_FROM_DIRECTION_RE)) {
+    // Normalize `to <dest> from <origin>` into canonical `(left=origin, right=dest)`.
+    const dest = tokenSet(match[1] ?? "");
+    const origin = tokenSet(match[2] ?? "");
+    if (origin.size > 0 && dest.size > 0) {
+      pairs.push({ left: origin, right: dest });
     }
   }
   return pairs;
@@ -793,8 +814,8 @@ function overlapsSource(
     } else if (sourceComps.length > 0) {
       if (!simplePrefsRespectComparativeSource(claimText, sourceComps)) return false;
     }
-    const sourceMoves = extractDirectedPairs(effectiveSource, FROM_TO_DIRECTION_RE);
-    const claimMoves = extractDirectedPairs(claimText, FROM_TO_DIRECTION_RE);
+    const sourceMoves = extractDirectedMovePairs(effectiveSource);
+    const claimMoves = extractDirectedMovePairs(claimText);
     if (claimMoves.length > 0) {
       if (!directedPairsSupported(claimMoves, sourceMoves)) return false;
     } else if (sourceMoves.length > 0) {

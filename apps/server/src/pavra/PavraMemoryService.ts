@@ -47,6 +47,7 @@ import {
   type JournalForgetRequest,
   type StoredForgetPlan,
   type WorkspaceForgetRequest,
+  type WorkspaceForgetRollback,
 } from "./memoryForget.ts";
 import {
   filterExcludedMemoryLines,
@@ -81,7 +82,6 @@ import {
   applyPauseTransition,
   buildExclusionLookup,
   countMemoryLines,
-  filterExpiredClaimLines,
   isClaimEffective,
   isClaimExcluded,
   isConflictExcluded,
@@ -400,6 +400,9 @@ export const make = Effect.gen(function* () {
     const now = yield* DateTime.now;
     const nowIso = DateTime.formatIso(now);
     const nowMs = DateTime.toEpochMillis(now);
+    // Recover any staged pending Dreaming transaction AND reconcile disk FIRST so the very
+    // first snapshot after recovery always reads freshly committed claims & claim-meta!
+    const manifest = yield* files(() => store.recover(binding, nowIso));
     const [
       claimsStore,
       claimMetaEntries,
@@ -418,27 +421,11 @@ export const make = Effect.gen(function* () {
       ]),
     );
     const exclusions = buildExclusionLookup(exclusionsStore);
-    // Reconcile disk sequentially BEFORE reading MEMORY.md; if an externally overgrown regular
-    // MEMORY.md exceeds safe edit limits (200 lines or 16,000 chars), fall back to bounded
-    // read-only standing-file preview so the Memory panel still loads its controls cleanly!
-    const { manifest, revision, filteredContent } = yield* files(async () => {
-      try {
-        const reconciled = await store.reconcileWithDisk(binding, nowIso);
-        const disk = await store.readDiskMemory(binding);
-        const exclusionFiltered = filterExcludedMemoryLines(disk.content, exclusions).content;
-        const expiryFiltered = filterExpiredClaimLines(
-          exclusionFiltered,
-          claimsStore.claims,
-          nowMs,
-          claimMetaEntries,
-        ).content;
-        return {
-          manifest: reconciled,
-          revision: disk.revision,
-          filteredContent: expiryFiltered,
-        };
-      } catch (cause) {
-        if (!isAssistantFileError(cause)) throw cause;
+    // Read MEMORY.md with bounded fallback for externally overgrown files (>200 lines or >16,000
+    // chars) AND detect lossy previews (redacted secrets / excluded / expired lines) so both Web
+    // and Mobile keep the raw index read-only instead of offering an unsavable or lossy Save!
+    const { revision, filteredContent, contentTruncated, contentReadOnly } = yield* files(
+      async () => {
         const detail = await readStandingIdentityFile({
           stateDir,
           binding,
@@ -448,15 +435,14 @@ export const make = Effect.gen(function* () {
           claimMetaEntries,
           nowMs,
         });
-        if (detail.truncated !== true) throw cause;
-        const recovered = await store.recover(binding, nowIso);
         return {
-          manifest: recovered,
           revision: detail.revision,
           filteredContent: detail.content,
+          contentTruncated: detail.truncated === true,
+          contentReadOnly: detail.readOnly === true || detail.truncated === true,
         };
-      }
-    });
+      },
+    );
     const projectedClaims = claimsStore.claims
       .filter((c) => c.status !== "forgotten" && !isClaimExcluded(c, exclusions))
       .map((c) =>
@@ -471,6 +457,8 @@ export const make = Effect.gen(function* () {
       paused: manifest.memoryPaused,
       revision,
       content: filteredContent,
+      ...(contentTruncated ? { contentTruncated: true } : {}),
+      ...(contentReadOnly ? { contentReadOnly: true } : {}),
       activeVersionId: manifest.activeVersionId,
       versions: manifest.versions,
       claims: projectedClaims,
@@ -1390,18 +1378,68 @@ export const make = Effect.gen(function* () {
             return { kind: "state" as const, snapshot: yield* buildSnapshot(input.threadId) };
           }
           case "saveMemory": {
-            const outcome = yield* files(() =>
-              store.commitMemoryWrite({
+            yield* files(() => store.recover(binding, nowIso));
+            const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
+              Promise.all([
+                store.readExclusions(binding.id),
+                store.readClaims(binding.id),
+                store.readClaimMetaEntries(binding.id),
+              ]),
+            );
+            const exclusions = buildExclusionLookup(exclusionsStore);
+            const currentDetail = yield* files(() =>
+              readStandingIdentityFile({
+                stateDir,
                 binding,
-                baseRevision: input.baseRevision,
-                content: input.content,
-                actor: "user",
-                operator: "owner",
-                summary: input.summary?.trim() || "Manual MEMORY.md edit",
-                nowIso,
-                enforceExclusions: true,
+                fileName: "MEMORY.md",
+                exclusions,
+                claims: claimsStore.claims,
+                claimMetaEntries,
+                nowMs,
               }),
             );
+            if (input.baseRevision !== currentDetail.revision) {
+              return {
+                kind: "save" as const,
+                conflict: true,
+                snapshot: yield* buildSnapshot(input.threadId),
+              };
+            }
+            if (currentDetail.truncated === true || currentDetail.readOnly === true) {
+              return yield* failed(
+                currentDetail.truncated === true
+                  ? "MEMORY.md exceeds the safe in-place edit limit and is read-only."
+                  : "MEMORY.md contains hidden or filtered content and is read-only.",
+              );
+            }
+            const outcome = yield* files(async () => {
+              try {
+                return await store.commitMemoryWrite({
+                  binding,
+                  baseRevision: input.baseRevision,
+                  content: input.content,
+                  actor: "user",
+                  operator: "owner",
+                  summary: input.summary?.trim() || "Manual MEMORY.md edit",
+                  nowIso,
+                  enforceExclusions: true,
+                });
+              } catch (cause) {
+                const refreshed = await readStandingIdentityFile({
+                  stateDir,
+                  binding,
+                  fileName: "MEMORY.md",
+                  exclusions,
+                  claims: claimsStore.claims,
+                  claimMetaEntries,
+                  nowMs,
+                }).catch(() => null);
+                if (refreshed && refreshed.revision !== input.baseRevision) {
+                  return { conflict: true };
+                }
+                throw cause;
+              }
+            });
             if (!outcome.conflict) yield* notify;
             return {
               kind: "save" as const,
@@ -1461,35 +1499,11 @@ export const make = Effect.gen(function* () {
                   }),
                 );
               } else {
-                const claimsStore = yield* files(() => store.readClaims(binding.id));
-                const nextClaims: PavraMemoryClaim[] = [
-                  {
-                    claimId: NodeCrypto.randomUUID(),
-                    kind: target.claimKind ?? "preference",
-                    salience: "high",
-                    confidence: 0.9,
-                    speaker: "user",
-                    text: target.candidateText.slice(0, 500),
-                    evidenceHandles:
-                      target.evidenceHandles.length > 0
-                        ? target.evidenceHandles
-                        : [{ sourceKind: "memory", observedAt: target.observedAt }],
-                    status: "active",
-                    ...(target.existingClaimId
-                      ? { supersedesClaimId: target.existingClaimId }
-                      : {}),
-                    createdAt: nowIso,
-                    updatedAt: nowIso,
-                  },
-                  ...claimsStore.claims.map((c) =>
-                    c.claimId === target.existingClaimId
-                      ? { ...c, status: "superseded" as const, updatedAt: nowIso }
-                      : c,
-                  ),
-                ];
-                yield* files(() => store.writeClaims({ ...claimsStore, claims: nextClaims }));
-
+                // Validate disk MEMORY.md FIRST (before mutating claims.json!) so an oversized
+                // or unreadable MEMORY.md fails atomically with ZERO partial claim writes or
+                // duplicate claims on retry!
                 const disk = yield* files(() => store.readDiskMemory(binding));
+                const claimsStore = yield* files(() => store.readClaims(binding.id));
                 const lines = disk.content ? disk.content.split(/\r\n?|\n/u) : [];
                 const bullet = target.candidateText.startsWith("- ")
                   ? target.candidateText
@@ -1520,8 +1534,33 @@ export const make = Effect.gen(function* () {
                     }
                   }
                 }
+                const nextClaims: PavraMemoryClaim[] = [
+                  {
+                    claimId: NodeCrypto.randomUUID(),
+                    kind: target.claimKind ?? "preference",
+                    salience: "high",
+                    confidence: 0.9,
+                    speaker: "user",
+                    text: target.candidateText.slice(0, 500),
+                    evidenceHandles:
+                      target.evidenceHandles.length > 0
+                        ? target.evidenceHandles
+                        : [{ sourceKind: "memory", observedAt: target.observedAt }],
+                    status: "active",
+                    ...(target.existingClaimId
+                      ? { supersedesClaimId: target.existingClaimId }
+                      : {}),
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                  },
+                  ...claimsStore.claims.map((c) =>
+                    c.claimId === target.existingClaimId
+                      ? { ...c, status: "superseded" as const, updatedAt: nowIso }
+                      : c,
+                  ),
+                ];
                 if (nextMemoryContent !== null) {
-                  yield* files(() =>
+                  const writeOutcome = yield* files(() =>
                     store.commitMemoryWrite({
                       binding,
                       baseRevision: disk.revision,
@@ -1534,7 +1573,12 @@ export const make = Effect.gen(function* () {
                       manifestTransform: (m) => ({ ...m, pendingConflicts: remaining }),
                     }),
                   );
+                  if (writeOutcome.conflict) {
+                    return yield* failed("MEMORY.md changed while resolving this conflict. Retry.");
+                  }
+                  yield* files(() => store.writeClaims({ ...claimsStore, claims: nextClaims }));
                 } else {
+                  yield* files(() => store.writeClaims({ ...claimsStore, claims: nextClaims }));
                   yield* files(() =>
                     store.writeManifest({ ...manifest, pendingConflicts: remaining }),
                   );
@@ -1615,6 +1659,7 @@ export const make = Effect.gen(function* () {
                   type MsgEntry = { readonly messageId: string; readonly runId: string | null };
                   const allRows: MsgEntry[] = [];
                   let matched: MsgEntry | null = null;
+                  let scanIncomplete = false;
                   while (scannedCount < maxScan) {
                     const pageResult = yield* threads
                       .getTimelinePage(targetThreadId, {
@@ -1623,7 +1668,10 @@ export const make = Effect.gen(function* () {
                         view: "messages",
                       })
                       .pipe(Effect.result);
-                    if (pageResult._tag === "Failure") break;
+                    if (pageResult._tag === "Failure") {
+                      scanIncomplete = true;
+                      break;
+                    }
                     const page = pageResult.success;
                     if (page.items.length === 0) break;
                     for (const row of page.items) {
@@ -1643,14 +1691,23 @@ export const make = Effect.gen(function* () {
                     scannedCount += page.items.length;
                     if (matched && (!matched.runId || !page.hasEarlier)) break;
                     if (!page.hasEarlier) break;
+                    if (scannedCount >= maxScan) {
+                      scanIncomplete = true;
+                      break;
+                    }
                     const minPos = page.items.reduce(
                       (min, row) => (row.position < min ? row.position : min),
                       Number.POSITIVE_INFINITY,
                     );
-                    if (!Number.isFinite(minPos) || minPos === beforePosition) break;
+                    if (!Number.isFinite(minPos) || minPos === beforePosition) {
+                      scanIncomplete = true;
+                      break;
+                    }
                     beforePosition = minPos;
                   }
-                  if (!matched) return { exists: false } as const;
+                  if (!matched) {
+                    return scanIncomplete ? null : ({ exists: false } as const);
+                  }
                   const pairedHandles = new Set<string>([
                     `message:${targetThreadId}:${matched.messageId}`,
                     `chat:${targetThreadId}:${matched.messageId}`,
@@ -1663,7 +1720,11 @@ export const make = Effect.gen(function* () {
                       }
                     }
                   }
-                  return { exists: true, pairedHandles: Array.from(pairedHandles) } as const;
+                  return {
+                    exists: true,
+                    pairedHandles: Array.from(pairedHandles),
+                    ...(scanIncomplete ? { incomplete: true } : {}),
+                  } as const;
                 }),
               );
             const storedPlan = yield* files(() =>
@@ -1707,6 +1768,10 @@ export const make = Effect.gen(function* () {
               ? (request: WorkspaceForgetRequest) =>
                   runWithServices(assistant.removeForgottenWorkspaceItems!(binding, request))
               : undefined;
+            const restoreWorkspaceTargets = assistant.restoreForgottenWorkspaceItems
+              ? (rollback: WorkspaceForgetRollback) =>
+                  runWithServices(assistant.restoreForgottenWorkspaceItems!(binding, rollback))
+              : undefined;
 
             const receipt = yield* files(() =>
               executeForgetSweep({
@@ -1717,6 +1782,7 @@ export const make = Effect.gen(function* () {
                 nowIso,
                 ...(removeJournalTargets ? { removeJournalTargets } : {}),
                 ...(removeWorkspaceTargets ? { removeWorkspaceTargets } : {}),
+                ...(restoreWorkspaceTargets ? { restoreWorkspaceTargets } : {}),
               }),
             );
             forgetPlans.delete(input.planId);
@@ -1787,6 +1853,7 @@ export const make = Effect.gen(function* () {
             return { kind: "state" as const, snapshot: yield* buildSnapshot(input.threadId) };
           }
           case "listIdentityFiles": {
+            yield* files(() => store.recover(binding, nowIso));
             const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
               Promise.all([
                 store.readExclusions(binding.id),
@@ -1808,6 +1875,7 @@ export const make = Effect.gen(function* () {
             return { kind: "identityFiles" as const, files: list };
           }
           case "readIdentityFile": {
+            yield* files(() => store.recover(binding, nowIso));
             const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
               Promise.all([
                 store.readExclusions(binding.id),
@@ -1830,6 +1898,7 @@ export const make = Effect.gen(function* () {
             return { kind: "identityFile" as const, file: detail };
           }
           case "saveIdentityFile": {
+            yield* files(() => store.recover(binding, nowIso));
             const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
               Promise.all([
                 store.readExclusions(binding.id),
@@ -1857,9 +1926,11 @@ export const make = Effect.gen(function* () {
                   conflict: true,
                 };
               }
-              if (currentDetail.truncated === true) {
+              if (currentDetail.truncated === true || currentDetail.readOnly === true) {
                 return yield* failed(
-                  "MEMORY.md exceeds the safe in-place edit limit and is read-only.",
+                  currentDetail.truncated === true
+                    ? "MEMORY.md exceeds the safe in-place edit limit and is read-only."
+                    : "MEMORY.md contains hidden or filtered content and is read-only.",
                 );
               }
               const outcome = yield* files(async () => {

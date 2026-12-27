@@ -16,7 +16,12 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ServerConfig from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
-import { assistantHome, sideChatHome, sideChatProjectId } from "./assistantHome.ts";
+import {
+  assistantHome,
+  sideChatAllowedRoots,
+  sideChatHome,
+  sideChatProjectId,
+} from "./assistantHome.ts";
 import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
 import { chatPinStore } from "./chatPinStore.ts";
 import { feedTasteFile, projectMuseFeedAndIdeas } from "./feedTasteStore.ts";
@@ -38,8 +43,16 @@ import {
   parseDreamCandidates,
 } from "./memoryDreaming.ts";
 import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
-import { buildForgetPlan, executeForgetSweep } from "./memoryForget.ts";
-import { fingerprintMemoryContent, stableSavedExcerptRef } from "./memoryRedaction.ts";
+import {
+  buildForgetPlan,
+  executeForgetSweep,
+  mergeWorkspaceForgetRollback,
+} from "./memoryForget.ts";
+import {
+  filterExcludedMemoryLines,
+  fingerprintMemoryContent,
+  stableSavedExcerptRef,
+} from "./memoryRedaction.ts";
 import {
   explainScopedClaims,
   getScopedMemoryRef,
@@ -4624,5 +4637,529 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           "entertainment",
         ]);
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "Astra R8 Backend (C, D, E, G, I, J, K, L, O) + R9 UI/Service (lossy read-only, dreams/YYYY-MM-DD.md, quoted daily exclusions, atomic conflict accept, first-snapshot recovery)",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r8-r9-verify-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launched = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launched));
+          const homeDir = home.directory(launched);
+          const store = memoryVersionStore(stateDir);
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const nowIso = "2026-12-27T08:00:00.000Z";
+          const nowMs = Date.parse(nowIso);
+
+          // C: Case-colliding side chats strictly isolate allowed roots (never accept sibling's legacy dir)
+          const rawUuid = "11111111-2222-4333-8444-aaaaaaaaaaaa";
+          const upperTid = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}${rawUuid.toUpperCase()}`);
+          const lowerTid = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}${rawUuid.toLowerCase()}`);
+          const upperDir = yield* Effect.promise(() =>
+            sideChatHome(stateDir, launched, upperTid, true),
+          );
+          const lowerDir = yield* Effect.promise(() =>
+            sideChatHome(stateDir, launched, lowerTid, true),
+          );
+          expect(lowerDir).not.toBe(upperDir);
+          const lowerAllowed = yield* Effect.promise(() =>
+            sideChatAllowedRoots(stateDir, launched, lowerTid),
+          );
+          expect(lowerAllowed).toEqual([lowerDir]);
+          const upperAllowed = yield* Effect.promise(() =>
+            sideChatAllowedRoots(stateDir, launched, upperTid),
+          );
+          expect(upperAllowed).toEqual([upperDir]);
+
+          // D: digestBatch & regenerateDigestBatch exclude forgotten headlines from priorHeadlines
+          const conv0 = yield* Effect.promise(() =>
+            conversationFile(stateDir, launched, launched.threadId).read(),
+          );
+          const convWithForgottenFeed = {
+            ...conv0,
+            feed: [
+              {
+                id: "feed-forgotten-1",
+                title: "ForgottenMarker headline",
+                detail: "Details about ForgottenMarker",
+                reason: "conversation" as const,
+                source: {
+                  kind: "message" as const,
+                  threadId: launched.threadId,
+                  messageId: "m-forgotten-headline",
+                },
+                updatedAt: nowIso,
+              },
+            ],
+          };
+          const exclForgottenHeadline = buildExclusionLookup({
+            version: 1,
+            bindingId: launched.id,
+            exclusions: [
+              {
+                id: NodeCrypto.randomUUID(),
+                scopeKey: `binding:${launched.id}`,
+                contentHash: fingerprintMemoryContent("ForgottenMarker headline"),
+                createdAt: nowIso,
+              },
+            ],
+          });
+          const sampleExchange = [
+            {
+              request: {
+                threadId: launched.threadId,
+                messageId: "m-fresh-u",
+                text: "Planning a weekend coastal photography itinerary in autumn",
+                updatedAt: "2026-12-27T07:50:00.000Z",
+              },
+              answer: {
+                threadId: launched.threadId,
+                messageId: "m-fresh-a",
+                text: "Here are scenic coastal viewpoints and golden hour tips.",
+                updatedAt: "2026-12-27T07:50:10.000Z",
+              },
+            },
+          ];
+          const editBatch = digestBatch(
+            convWithForgottenFeed,
+            sampleExchange,
+            Date.parse("2026-12-27T07:00:00.000Z"),
+            null,
+            { feedOnly: true, exclusions: exclForgottenHeadline },
+          );
+          expect(editBatch).not.toBeNull();
+          expect(editBatch!.prompt).not.toContain("ForgottenMarker headline");
+          const regenBatch = regenerateDigestBatch(
+            convWithForgottenFeed,
+            sampleExchange,
+            null,
+            undefined,
+            exclForgottenHeadline,
+          );
+          expect(regenBatch).not.toBeNull();
+          expect(regenBatch!.prompt).not.toContain("ForgottenMarker headline");
+
+          // E: Surgical mergeWorkspaceForgetRollback preserves concurrent pause on another watch
+          // and never re-introduces tracking for a concurrently removed unrelated goal
+          const goalA = NodeCrypto.randomUUID();
+          const goalB = NodeCrypto.randomUUID();
+          const goalC = NodeCrypto.randomUUID();
+          const wsLive = yield* Effect.promise(() => wsStore.read(launched));
+          const liveWithConcurrentEdits = {
+            ...wsLive,
+            revision: wsLive.revision + 2,
+            goals: [
+              {
+                id: goalB,
+                title: "Goal B",
+                detail: "",
+                spaceId: null,
+                completed: false,
+                source: null,
+                updatedAt: nowIso,
+              },
+            ],
+            tracking: {
+              watches: [
+                {
+                  goalId: goalB,
+                  threadId: launched.threadId,
+                  paused: true,
+                  schedule: { startAt: nowIso, timeZone: "UTC", repeat: "daily" as const },
+                  nextAt: "2026-12-28T08:00:00.000Z",
+                  staleDays: 3 as const,
+                },
+              ],
+              checks: [],
+            },
+          };
+          const mergedRollback = mergeWorkspaceForgetRollback(liveWithConcurrentEdits, {
+            removedSaved: [],
+            removedGoals: [
+              {
+                id: goalA,
+                title: "Goal A",
+                detail: "",
+                spaceId: null,
+                completed: false,
+                source: null,
+                updatedAt: nowIso,
+              },
+            ],
+            removedResults: [],
+            detachedChildParents: [],
+            unlinkedResultGoals: [],
+            removedGoalMeta: [],
+            removedRoutineLinks: [],
+            removedProposalLinks: [],
+            removedTrackingWatches: [
+              {
+                goalId: goalA,
+                threadId: launched.threadId,
+                paused: false,
+                schedule: { startAt: nowIso, timeZone: "UTC", repeat: "daily" as const },
+                nextAt: "2026-12-28T08:00:00.000Z",
+                staleDays: 3 as const,
+              },
+              {
+                // Concurrently deleted unrelated goalC MUST NOT be reintroduced into tracking!
+                goalId: goalC,
+                threadId: launched.threadId,
+                paused: false,
+                schedule: { startAt: nowIso, timeZone: "UTC", repeat: "daily" as const },
+                nextAt: "2026-12-28T08:00:00.000Z",
+                staleDays: 3 as const,
+              },
+            ],
+            removedTrackingChecks: [],
+          });
+          expect(mergedRollback.goals.map((g) => g.id)).toContain(goalA);
+          expect(mergedRollback.tracking?.watches.find((w) => w.goalId === goalB)?.paused).toBe(
+            true,
+          );
+          expect(mergedRollback.tracking?.watches.some((w) => w.goalId === goalA)).toBe(true);
+          expect(mergedRollback.tracking?.watches.some((w) => w.goalId === goalC)).toBe(false);
+
+          // G: Editorial privacy catches ZH third-party meds/address, hyphenated egg-freezing, dosage,
+          // while allowing benign "I take notes every day"
+          expect(sanitizeSavedExcerptForEditorial("张三 服用阿莫西林")).toBeNull();
+          expect(sanitizeSavedExcerptForEditorial("李明，住在朝阳区")).toBeNull();
+          expect(
+            sanitizeSavedExcerptForEditorial("Schedule my egg-freezing appointment"),
+          ).toBeNull();
+          expect(sanitizeSavedExcerptForEditorial("I take 10 mg of amlodipine daily")).toBeNull();
+          expect(sanitizeSavedExcerptForEditorial("I take notes every day")).toBe(
+            "I take notes every day",
+          );
+
+          // I: Decimal statements pass without review; reversed `to New York from New Jersey` rejected!
+          const dreamSnap = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir,
+              binding: launched,
+              mainThreadId: launched.threadId,
+              exchanges: [
+                {
+                  request: {
+                    threadId: launched.threadId,
+                    messageId: "m-move-u",
+                    text: "I moved from New York to New Jersey last month.",
+                    updatedAt: "2026-12-27T07:40:00.000Z",
+                  },
+                  answer: {
+                    threadId: launched.threadId,
+                    messageId: "m-move-a",
+                    text: "Hope the move went smoothly!",
+                    updatedAt: "2026-12-27T07:40:05.000Z",
+                  },
+                },
+                {
+                  request: {
+                    threadId: launched.threadId,
+                    messageId: "m-dec-u",
+                    text: "I run 3.5 miles every Monday.",
+                    updatedAt: "2026-12-27T07:41:00.000Z",
+                  },
+                  answer: {
+                    threadId: launched.threadId,
+                    messageId: "m-dec-a",
+                    text: "Great consistency!",
+                    updatedAt: "2026-12-27T07:41:05.000Z",
+                  },
+                },
+              ],
+              nowIso,
+            }),
+          );
+          expect(dreamSnap).not.toBeNull();
+          const parsedDream = parseDreamCandidates(dreamSnap!, [
+            {
+              index: 0,
+              note: "I moved to New York from New Jersey",
+              headline: "fact|high|0.9|user",
+              update: "I moved to New York from New Jersey",
+              idea: "",
+              reason: "moved from New York to New Jersey",
+            },
+            {
+              index: 1,
+              note: "I run 3.5 miles every Monday.",
+              headline: "fact|high|0.9|user",
+              update: "I run 3.5 miles every Monday.",
+              idea: "",
+              reason: "I run 3.5 miles every Monday.",
+            },
+          ]);
+          expect(parsedDream.find((c) => c.text.includes("New York"))?.requiresHumanReview).toBe(
+            true,
+          );
+          expect(
+            parsedDream.find((c) => c.text.includes("3.5 miles"))?.requiresHumanReview,
+          ).not.toBe(true);
+
+          // J & R9-P2: Nightly reflections (`dreams/YYYY-MM-DD.md`), `.MD` case variants, rename protection,
+          // AND quoted daily entries (`: "quote"`) filter cleanly on both expiration and content exclusion!
+          const expClaimId = NodeCrypto.randomUUID();
+          const expFactText = "Temporary conference pass expires Friday";
+          yield* Effect.promise(() =>
+            store.writeClaims({
+              version: 1,
+              bindingId: launched.id,
+              claims: [
+                {
+                  claimId: expClaimId,
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: expFactText,
+                  evidenceHandles: [
+                    { sourceKind: "memory", observedAt: "2026-12-20T09:00:00.000Z" },
+                  ],
+                  validUntil: "2026-12-25T00:00:00.000Z",
+                  status: "expired",
+                  createdAt: "2026-12-20T09:00:00.000Z",
+                  updatedAt: "2026-12-20T09:00:00.000Z",
+                },
+              ],
+            }),
+          );
+          yield* Effect.promise(() =>
+            writeDreamReflectionFiles({
+              stateDir,
+              binding: launched,
+              nowIso,
+              reflectionLines: [
+                `- (fact/user) ${expFactText}`,
+                "- (fact/user) Active standing note",
+              ],
+              synthesisLines: [],
+            }),
+          );
+          const reflRead = yield* Effect.promise(() =>
+            readAssistantLibraryFile({
+              stateDir,
+              binding: launched,
+              path: "dreams/2026-12-27.md",
+              exclusions: buildExclusionLookup({
+                version: 1,
+                bindingId: launched.id,
+                exclusions: [],
+              }),
+            }),
+          );
+          expect(reflRead.content).not.toContain(expFactText);
+          expect(reflRead.content).toContain("Active standing note");
+          expect(reflRead.readOnly).toBe(true);
+
+          yield* Effect.promise(() =>
+            appendDailyMemoryEntry({
+              stateDir,
+              binding: launched,
+              threadId: launched.threadId,
+              observedAt: nowIso,
+              speaker: "user",
+              kind: "fact",
+              text: "Quoted exclusion test fact",
+              quote: "exact user quote",
+              handleKey: `message:${launched.threadId}:m-quote-1`,
+            }),
+          );
+          const quotedDailyExcl = buildExclusionLookup({
+            version: 1,
+            bindingId: launched.id,
+            exclusions: [
+              {
+                id: NodeCrypto.randomUUID(),
+                scopeKey: `binding:${launched.id}`,
+                contentHash: fingerprintMemoryContent("Quoted exclusion test fact"),
+                createdAt: nowIso,
+              },
+            ],
+          });
+          const dailyReadUpperExt = yield* Effect.promise(() =>
+            readAssistantLibraryFile({
+              stateDir,
+              binding: launched,
+              path: "memory/2026-12-27.MD",
+              exclusions: quotedDailyExcl,
+            }),
+          );
+          expect(dailyReadUpperExt.content).not.toContain("Quoted exclusion test fact");
+          expect(dailyReadUpperExt.readOnly).toBe(true);
+          const renameDailyRejected = yield* Effect.promise(() =>
+            renameAssistantLibraryFile({
+              stateDir,
+              binding: launched,
+              fromPath: "memory/2026-12-27.md",
+              toPath: "memory/trip.md",
+            }).then(
+              () => false,
+              () => true,
+            ),
+          );
+          expect(renameDailyRejected).toBe(true);
+
+          // R9 P1-2: Redacted SOUL.md opens readOnly and rejects unchanged saves
+          const soulSecret = "sk-live-secret-token-9876543210abcdef";
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(homeDir, "SOUL.md"), `# Soul\nToken: ${soulSecret}\n`, {
+              mode: 0o600,
+            }),
+          );
+          const soulDetail = yield* Effect.promise(() =>
+            readStandingIdentityFile({
+              stateDir,
+              binding: launched,
+              fileName: "SOUL.md",
+            }),
+          );
+          expect(soulDetail.content).not.toContain(soulSecret);
+          expect(soulDetail.readOnly).toBe(true);
+          const soulSaveRejected = yield* Effect.promise(() =>
+            saveStandingIdentityFile({
+              stateDir,
+              binding: launched,
+              fileName: "SOUL.md",
+              baseRevision: soulDetail.revision,
+              content: soulDetail.content,
+            }).then(
+              () => false,
+              () => true,
+            ),
+          );
+          expect(soulSaveRejected).toBe(true);
+          const soulStillOnDisk = yield* Effect.promise(() =>
+            NodeFSP.readFile(NodePath.join(homeDir, "SOUL.md"), "utf8"),
+          );
+          expect(soulStillOnDisk).toContain(soulSecret);
+
+          // K: Unreadable workspace fails closed during goalMeta pending recovery (never promotes!)
+          yield* Effect.promise(() => wsStore.write(launched, wsLive));
+          const gMeta = goalMetaStore(stateDir);
+          const gIdK = NodeCrypto.randomUUID();
+          yield* Effect.promise(() =>
+            gMeta.stagePending(
+              launched.id,
+              99,
+              "upsert",
+              gIdK,
+              { status: "completed", completedAt: nowIso },
+              98,
+              { expectedGoalUpdatedAt: nowIso },
+            ),
+          );
+          const wsFilePath = NodePath.join(stateDir, "pavra", "workspaces", `${launched.id}.json`);
+          const origWsRaw = yield* Effect.promise(() => NodeFSP.readFile(wsFilePath, "utf8"));
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(wsFilePath, "{corrupt json", { mode: 0o600 }),
+          );
+          const unreadMeta = yield* Effect.promise(() => gMeta.read(launched.id, 99));
+          expect(unreadMeta.entries.some((e) => e.goalId === gIdK)).toBe(false);
+          yield* Effect.promise(() => NodeFSP.writeFile(wsFilePath, origWsRaw, { mode: 0o600 }));
+
+          // R8 L: Real verified retrieval caches paired handles, so incomplete page-2 verifyChatMessage
+          // STILL targets BOTH halves in buildForgetPlan!
+          const pairMsgU = "msg-pair-u-1";
+          const pairMsgA = "msg-pair-a-1";
+          const pairSearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding: launched,
+              threadId: launched.threadId,
+              query: "UniquePairToken7788",
+              chatHistory: [
+                {
+                  threadId: launched.threadId,
+                  messageId: pairMsgU,
+                  runId: "run-pair-1",
+                  role: "user",
+                  text: "UniquePairToken7788 user request details",
+                  observedAt: nowIso,
+                },
+                {
+                  threadId: launched.threadId,
+                  messageId: pairMsgA,
+                  runId: "run-pair-1",
+                  role: "assistant",
+                  text: "UniquePairToken7788 assistant answer details",
+                  observedAt: nowIso,
+                },
+              ],
+            }),
+          );
+          expect(pairSearch.results.length).toBeGreaterThan(0);
+          yield* Effect.promise(() =>
+            appendDailyMemoryEntry({
+              stateDir,
+              binding: launched,
+              threadId: launched.threadId,
+              observedAt: nowIso,
+              speaker: "user",
+              kind: "fact",
+              text: "Paired user half daily note",
+              handleKey: `message:${launched.threadId}:${pairMsgU}`,
+            }),
+          );
+          yield* Effect.promise(() =>
+            appendDailyMemoryEntry({
+              stateDir,
+              binding: launched,
+              threadId: launched.threadId,
+              observedAt: nowIso,
+              speaker: "observed",
+              kind: "fact",
+              text: "Paired assistant half daily note",
+              handleKey: `message:${launched.threadId}:${pairMsgA}`,
+            }),
+          );
+          const incompletePlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding: launched,
+              threadId: launched.threadId,
+              sourceHandle: `chat:${launched.threadId}:${pairMsgU}`,
+              nowIso,
+              verifyChatMessage: async () => ({
+                exists: true,
+                pairedHandles: [`message:${launched.threadId}:${pairMsgU}`],
+                incomplete: true,
+              }),
+            }),
+          );
+          expect(
+            incompletePlan.targets.some((t) => t.excerpt.includes("Paired user half daily note")),
+          ).toBe(true);
+          expect(
+            incompletePlan.targets.some((t) =>
+              t.excerpt.includes("Paired assistant half daily note"),
+            ),
+          ).toBe(true);
+
+          // Verify filterExcludedMemoryLines strips reflection prefix AND colon-quote suffix
+          const reflExcl = buildExclusionLookup({
+            version: 1,
+            bindingId: launched.id,
+            exclusions: [
+              {
+                id: NodeCrypto.randomUUID(),
+                scopeKey: `binding:${launched.id}`,
+                contentHash: fingerprintMemoryContent("Secret reflection line"),
+                createdAt: nowIso,
+              },
+            ],
+          });
+          expect(
+            filterExcludedMemoryLines("- (fact/user) Secret reflection line\n- Keep", reflExcl)
+              .content,
+          ).toBe("- Keep");
+          void nowMs;
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
   );
 });

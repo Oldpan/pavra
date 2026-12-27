@@ -228,6 +228,39 @@ function matchEntries<A>(
   return matched;
 }
 
+function isFeedHeadlineExcluded(
+  local: Conversation,
+  item: PavraJournalItem,
+  exclusions: ExclusionLookup | undefined,
+): boolean {
+  if (
+    !exclusions ||
+    (exclusions.contentHashes.size === 0 && exclusions.sourceHandleHashes.size === 0)
+  ) {
+    return false;
+  }
+  const handles: string[] = [
+    `feed:${local.threadId}:${item.id}`,
+    `brief:${local.threadId}:${item.id}`,
+  ];
+  if (item.source.kind === "message") {
+    handles.push(
+      `message:${item.source.threadId}:${item.source.messageId}`,
+      `chat:${item.source.threadId}:${item.source.messageId}`,
+    );
+  }
+  for (const h of handles) {
+    if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(h))) return true;
+  }
+  if (
+    filterExcludedMemoryLines(item.title, exclusions).removedCount > 0 ||
+    (item.detail && filterExcludedMemoryLines(item.detail, exclusions).removedCount > 0)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 // Separate private note extraction (`notesOnly`) from editorial Feed/Ideas generation so the
 // Feed writer receives only distilled interest themes + guidance, never raw chat transcripts.
 export function digestBatch(
@@ -269,7 +302,8 @@ export function digestBatch(
         item.source.kind !== "news" &&
         !(item.source.kind === "message" && item.source.messageId.startsWith("pavra-edition:")) &&
         suitableForDigest(item.title) &&
-        !isSensitivePersonalClause(item.title),
+        !isSensitivePersonalClause(item.title) &&
+        !isFeedHeadlineExcluded(local, item, options?.exclusions),
     )
     .slice(0, 8)
     .map((item) => item.title);
@@ -320,7 +354,8 @@ export function regenerateDigestBatch(
         item.source.kind !== "news" &&
         !(item.source.kind === "message" && item.source.messageId.startsWith("pavra-edition:")) &&
         suitableForDigest(item.title) &&
-        !isSensitivePersonalClause(item.title),
+        !isSensitivePersonalClause(item.title) &&
+        !isFeedHeadlineExcluded(local, item, exclusions),
     )
     .slice(0, 8)
     .map((item) => item.title);
@@ -412,10 +447,10 @@ const THEME_STOPWORDS = new Set([
 ]);
 
 const SENSITIVE_PERSONAL_CLAUSE_RE =
-  /(?:患有|患(?:有|了|上)?|确诊|病史|哮喘|抑郁|双相|焦虑症|精神分裂|自杀|自残|癌症|白血病|肿瘤|化疗|放疗|糖尿病|胰岛素|尿毒症|透析|肾衰|痴呆|阿尔茨海默|红斑狼疮|帕金森|高血压|心脏病|艾滋|乙肝|肝炎|肺结核|癫痫|中风|怀孕|妊娠|产检|孕检|唐筛|羊穿|流产|人流|引产|清宫|保胎|试管婴儿|人工授精|冻卵|冷冻卵子|冻胚|取卵|促排|辅助生殖|不孕|不育|妇科|产科|肿瘤科|精神科|心理治疗|二甲双胍|降糖药|降压药|抗抑郁|安眠药|抗凝|华法林|阿司匹林|他汀|激素|免疫抑制|胃镜|肠镜|核磁|抽血|化验|甲减|甲亢|多囊|每天吃|每日吃|每天服|每日服|吃.{0,4}药|服.{0,4}药|去做.{0,8}(?:检查|治疗|手术|透析|试管|复查|穿刺|活检)|手术|住院|门诊|用药|服药|吃药|打针|处方|开药|拿药|取药|过敏|体检|病历|复查|阳性|身份证|手机号|银行卡|工资|薪资|存款|负债|离婚|家庭住址|\b(?:asthma|cancer|leukemia|lymphoma|tumor|chemo(?:therapy)?|radiation\s+therapy|immunotherapy|radiotherapy|hiv|aids|hepatitis|tuberculosis|diabetes|insulin|metformin|ivf|iui|fertility|infertility|egg\s+freezing|oocyte\s+(?:freezing|cryopreservation)|embryo\s+(?:freezing|transfer)|sperm\s+(?:freezing|banking)|cryopreservation|prenatal|obstetric|gynecolog(?:y|ist)|oncolog(?:y|ist)|psychiatr(?:y|ist)|psychotherap(?:y|ist)|warfarin|coumadin|heparin|eliquis|xarelto|metoprolol|lisinopril|atorvastatin|levothyroxine|prednisone|methotrexate|humira|lithium|clozapine|risperidone|sertraline|fluoxetine|escitalopram|bupropion|wellbutrin|venlafaxine|duloxetine|gabapentin|oxycodone|hydrocodone|morphine|fentanyl|suboxone|naloxone|prozac|zoloft|lexapro|xanax|adderall|ozempic|wegovy|ssri|antidepressant|blood\s+thinner|dialysis|dementia|alzheimer(?:['’]s)?|lupus|parkinson(?:['’]s)?|arthritis|multiple\s+sclerosis|renal\s+failure|kidney\s+failure|hypertension|depression|bipolar|schizophrenia|anxiety\s+disorder|epilepsy|seizure|stroke|pregnan(?:t|cy)|miscarriage|abortion|pcos|endometriosis|fibroid|vasectomy|tubal\s+ligation|colonoscopy|endoscopy|mammogram|pap\s+smear|hypothyroid|hyperthyroid|thyroid|diagnos(?:ed|is)|prescription|medication|dosage|pharmacy|refill|started\s+taking|takes?\s+[a-z][a-z0-9-]{2,24}\s+(?:daily|every\s+day|twice\s+a\s+day|at\s+night|every\s+morning|\d+\s*(?:mg|mcg|ml))|pick\s+up\s+(?:my|his|her|their)\s+\w+|medical\s+history|symptom|clinic|hospital|surgery|biopsy|illness|disease|infection|syndrome|disorder|therapy|hiv\s+positive|tested\s+positive|salary|bank\s+account|ssn|social\s+security|divorce|credit\s+card)\b|\b\d{1,5}\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}\s+(?:Street|St\.?|Avenue|Ave\.?|Road|Rd\.?|Lane|Ln\.?|Drive|Dr\.?|Boulevard|Blvd\.?|Court|Ct\.?|Way|Place|Pl\.?)\b)/iu;
+  /(?:患有|患(?:有|了|上)?|确诊|病史|哮喘|抑郁|双相|焦虑症|精神分裂|自杀|自残|癌症|白血病|肿瘤|化疗|放疗|糖尿病|胰岛素|尿毒症|透析|肾衰|痴呆|阿尔茨海默|红斑狼疮|帕金森|高血压|心脏病|艾滋|乙肝|肝炎|肺结核|癫痫|中风|怀孕|妊娠|产检|孕检|唐筛|羊穿|流产|人流|引产|清宫|保胎|试管婴儿|人工授精|冻卵|冷冻卵子|冻胚|取卵|促排|辅助生殖|不孕|不育|妇科|产科|肿瘤科|精神科|心理治疗|二甲双胍|降糖药|降压药|抗抑郁|安眠药|抗凝|华法林|阿司匹林|阿莫西林|氨氯地平|硝苯地平|奥美拉唑|头孢|青霉素|布洛芬|氯沙坦|洛尔|普利|沙坦|拉唑|西林|霉素|沙星|格列|司美格鲁肽|替尔泊肽|左甲状腺素|优甲乐|舍曲林|氟西汀|艾司西酞普兰|文拉法辛|度洛西汀|奥氮平|喹硫平|锂盐|思诺思|右佐匹克隆|艾司唑仑|阿普唑仑|他汀|激素|免疫抑制|抗病毒|化疗药|靶向药|胃镜|肠镜|核磁|抽血|化验|甲减|甲亢|多囊|服用|每天吃|每日吃|每天服|每日服|吃.{0,4}药|服.{0,4}药|去做.{0,8}(?:检查|治疗|手术|透析|试管|复查|穿刺|活检)|看病|复诊|挂号|急诊|病房|手术|住院|门诊|用药|服药|吃药|打针|处方|开药|拿药|取药|过敏|体检|病历|复查|阳性|身份证|手机号|银行卡|工资|薪资|存款|负债|离婚|家庭住址|\b(?:asthma|cancer|leukemia|lymphoma|tumor|chemo(?:therapy)?|radiation\s+therapy|immunotherapy|radiotherapy|hiv|aids|hepatitis|tuberculosis|diabetes|insulin|metformin|ivf|iui|fertility|infertility|egg[\s-]+freezing|oocyte[\s-]+(?:freezing|cryopreservation)|embryo[\s-]+(?:freezing|transfer)|sperm[\s-]+(?:freezing|banking)|cryopreservation|prenatal|obstetric|gynecolog(?:y|ist)|oncolog(?:y|ist)|psychiatr(?:y|ist)|psychotherap(?:y|ist)|warfarin|coumadin|heparin|eliquis|xarelto|metoprolol|lisinopril|amlodipine|losartan|valsartan|hydrochlorothiazide|furosemide|atorvastatin|simvastatin|rosuvastatin|clopidogrel|amoxicillin|azithromycin|ciprofloxacin|doxycycline|penicillin|omeprazole|pantoprazole|albuterol|fluticasone|montelukast|sumatriptan|topiramate|lamotrigine|levothyroxine|synthroid|prednisone|methotrexate|humira|adalimumab|infliximab|tacrolimus|cyclosporine|lithium|clozapine|risperidone|quetiapine|olanzapine|aripiprazole|sertraline|fluoxetine|escitalopram|bupropion|wellbutrin|venlafaxine|duloxetine|trazodone|gabapentin|oxycodone|hydrocodone|morphine|fentanyl|suboxone|naloxone|prozac|zoloft|lexapro|xanax|lorazepam|clonazepam|diazepam|alprazolam|zolpidem|ambien|adderall|ritalin|methylphenidate|vyvanse|ozempic|wegovy|semaglutide|tirzepatide|mounjaro|zepbound|isotretinoin|accutane|finasteride|spironolactone|ssri|antidepressant|blood[\s-]+thinner|dialysis|dementia|alzheimer(?:['’]s)?|lupus|parkinson(?:['’]s)?|arthritis|multiple\s+sclerosis|renal\s+failure|kidney\s+failure|hypertension|depression|bipolar|schizophrenia|anxiety\s+disorder|epilepsy|seizure|stroke|pregnan(?:t|cy)|miscarriage|abortion|pcos|endometriosis|fibroid|vasectomy|tubal\s+ligation|colonoscopy|endoscopy|mammogram|pap\s+smear|hypothyroid|hyperthyroid|thyroid|diagnos(?:ed|is)|prescription|medication|dosage|pharmacy|refill|started\s+taking|(?:take|takes|taking|took|prescribed)\s+(?:\d+(?:\.\d+)?\s*(?:mg|mcg|μg|ml|iu|units?|pills?|tablets?|capsules?|doses?)(?:\s+of\s+[a-z][a-z0-9-]{2,28})?|[a-z][a-z0-9-]{2,28}\s+\d+(?:\.\d+)?\s*(?:mg|mcg|μg|ml|iu|units?))|\d+(?:\.\d+)?\s*(?:mg|mcg|μg)\s+(?:of\s+[a-z][a-z0-9-]{2,28}|daily|every\s+day|twice\s+a\s+day|at\s+night)|medical\s+history|symptom|clinic|hospital|surgery|biopsy|illness|disease|infection|syndrome|disorder|therapy|hiv\s+positive|tested\s+positive|salary|bank\s+account|ssn|social\s+security|divorce|credit\s+card)\b|\b\d{1,5}\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}\s+(?:Street|St\.?|Avenue|Ave\.?|Road|Rd\.?|Lane|Ln\.?|Drive|Dr\.?|Boulevard|Blvd\.?|Court|Ct\.?|Way|Place|Pl\.?)\b)/iu;
 
 const THIRD_PARTY_PERSONAL_CLAUSE_RE =
-  /(?:(?:^|\b(?:yesterday|today|tomorrow|that|remind(?:\s+me(?:\s+that)?)?|told(?:\s+me(?:\s+that)?)?|asked(?:\s+me(?:\s+to)?)?|note(?:\s+that)?|remember(?:\s+that)?|for|about|with)\s+)(?:(?:my|our|his|her|their)\s+(?:friend|sister|brother|mom|mother|dad|father|wife|husband|partner|colleague|coworker|boss|neighbor|uncle|aunt|cousin|grandma|grandpa|son|daughter|child|kid)\s+)?[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,1}\s+(?:has|had|is|was|got|tested|takes?|took|taking|started\s+taking|will\s+start|starts?|to\s+pick\s+up|needs?|needed|suffers?\s+from|struggles?\s+with|underwent|receiving|lives?\s+at|resides?\s+at)\b|(?:(?:小|老|大)\p{Script=Han}{1,2}|(?:朋友|同学|同事|室友|邻居|妈妈|爸爸|姐姐|妹妹|哥哥|弟弟|老婆|老公|伴侣|孩子|女儿|儿子|老板|上司)\p{Script=Han}{0,3})(?:今天|明天|昨天|每天|每日|每周|下周|下个月|正在|要去|去做|去吃|去医院|住在|住址)|^\s*\p{Script=Han}{2,3}(?:今天|明天|昨天|每天|每日|每周|下周|下个月|正在|要去|去做|去吃|去医院))/u;
+  /(?:(?:^|\b(?:yesterday|today|tomorrow|that|remind(?:\s+me(?:\s+that)?)?|told(?:\s+me(?:\s+that)?)?|asked(?:\s+me(?:\s+to)?)?|note(?:\s+that)?|remember(?:\s+that)?|for|about|with)\s+)(?:(?:my|our|his|her|their)\s+(?:friend|sister|brother|mom|mother|dad|father|wife|husband|partner|colleague|coworker|boss|neighbor|uncle|aunt|cousin|grandma|grandpa|son|daughter|child|kid)\s+)?[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,1}\s+(?:has|had|is|was|got|tested|takes?|took|taking|started\s+taking|will\s+start|starts?|to\s+pick\s+up|needs?|needed|suffers?\s+from|struggles?\s+with|underwent|receiving|lives?\s+at|resides?\s+at)\b|(?:(?:小|老|大)\p{Script=Han}{1,2}|(?:朋友|同学|同事|室友|邻居|妈妈|爸爸|姐姐|妹妹|哥哥|弟弟|老婆|老公|伴侣|孩子|女儿|儿子|老板|上司)\p{Script=Han}{0,3})[\s，,、:：]{0,2}(?:今天|明天|昨天|每天|每日|每周|下周|下个月|正在|要去|去做|去吃|去医院|服用|吃了|吃着|服着|患有|确诊|住院|看病|手术|住在|住址|家住|搬到)|^\s*\p{Script=Han}{2,3}[\s，,、:：]{0,2}(?:今天|明天|昨天|每天|每日|每周|下周|下个月|正在|要去|去做|去吃|去医院|服用|吃了|吃着|服着|患有|确诊|住院|看病|手术|住在|住址|家住|搬到))/u;
 
 function isSensitivePersonalClause(text: string): boolean {
   return SENSITIVE_PERSONAL_CLAUSE_RE.test(text) || THIRD_PARTY_PERSONAL_CLAUSE_RE.test(text);

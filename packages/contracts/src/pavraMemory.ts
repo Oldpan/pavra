@@ -282,6 +282,7 @@ export const PavraIdentityFileDetail = Schema.Struct({
   lineCount: NonNegativeInt,
   charCount: NonNegativeInt,
   truncated: Schema.optionalKey(Schema.Boolean),
+  readOnly: Schema.optionalKey(Schema.Boolean),
 });
 export type PavraIdentityFileDetail = typeof PavraIdentityFileDetail.Type;
 
@@ -329,6 +330,8 @@ export const PavraMemorySnapshot = Schema.Struct({
   paused: Schema.Boolean,
   revision: hex64,
   content: Schema.String.check(Schema.isMaxLength(PAVRA_MEMORY_CHARS)),
+  contentTruncated: Schema.optionalKey(Schema.Boolean),
+  contentReadOnly: Schema.optionalKey(Schema.Boolean),
   activeVersionId: Schema.NullOr(uuid),
   versions: Schema.Array(PavraMemoryVersionSummary).check(
     Schema.isMaxLength(PAVRA_MEMORY_VERSIONS_MAX),

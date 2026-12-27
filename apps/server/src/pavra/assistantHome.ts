@@ -276,18 +276,29 @@ export async function sideChatAllowedRoots(
     .update(threadId)
     .digest("hex")
     .slice(0, 12);
-  const isolatedDirectory = NodePath.join(owner, `${id}-${isolatedSuffix}`);
+  const isolatedName = `${id}-${isolatedSuffix}`;
+  const isolatedDirectory = NodePath.join(owner, isolatedName);
 
-  const allowed: string[] = [];
-  for (const candidate of [isolatedDirectory, legacyDirectory]) {
-    try {
-      await ensureLocalDirectory(candidate, false);
-      allowed.push(candidate);
-    } catch (cause) {
-      if (!isMissingFileError(cause)) throw cause;
-    }
+  // Use exact directory-entry names from `readdir(owner)` so case-insensitive filesystems (APFS)
+  // never treat a differently cased sibling directory as a valid root for this threadId. When an
+  // isolated collision-proof root exists for this exact threadId, accept ONLY that isolated root.
+  let exactEntries: Set<string>;
+  try {
+    exactEntries = new Set(await NodeFSP.readdir(owner, { encoding: "utf8" }));
+  } catch (cause) {
+    if (isMissingFileError(cause)) return [];
+    throw cause;
   }
-  return allowed;
+
+  if (exactEntries.has(isolatedName)) {
+    await ensureLocalDirectory(isolatedDirectory, false);
+    return [isolatedDirectory];
+  }
+  if (exactEntries.has(id)) {
+    await ensureLocalDirectory(legacyDirectory, false);
+    return [legacyDirectory];
+  }
+  return [];
 }
 
 const HEX_64 = /^[a-f0-9]{64}$/;

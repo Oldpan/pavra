@@ -272,9 +272,17 @@ export function filterExcludedMemoryLines(
     if (exclusions.contentHashes.size > 0) {
       const withoutComment = trimmed.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
       const strippedBullet = withoutComment.replace(/^[-*•]\s+/u, "").trim();
+      const reflectionBody = strippedBullet.replace(/^\([^)]+\)\s+/u, "").trim();
       const dailyBody = strippedBullet.replace(/^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u, "").trim();
-      const dailyCore = dailyBody.replace(/\s+[—-]\s+"[^"]*"\s*$/u, "").trim();
-      for (const cand of [trimmed, withoutComment, strippedBullet, dailyBody, dailyCore]) {
+      const dailyCore = dailyBody.replace(/(?:\s+[—-]\s+|:\s+)"[^"]*"\s*$/u, "").trim();
+      for (const cand of [
+        trimmed,
+        withoutComment,
+        strippedBullet,
+        reflectionBody,
+        dailyBody,
+        dailyCore,
+      ]) {
         if (cand.length > 0 && exclusions.contentHashes.has(fingerprintMemoryContent(cand))) {
           excluded = true;
           break;

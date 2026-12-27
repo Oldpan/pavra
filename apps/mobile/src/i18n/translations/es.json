@@ -3771,6 +3771,7 @@
   "fc72cfabac146930": "Saved identity file.",
   "5d32d8008877b465": "This file changed elsewhere. Reload the latest version before saving.",
   "f798324abfb1d7ba": "This file exceeds the safe edit limit and is opened read-only.",
+  "63aa2d59ad5b0577": "This file contains hidden or redacted content and is opened read-only.",
   "14f9b66f56f7c722": "Binary file: text preview is unavailable.",
   "e7dce0820a35881d": "Rebuild semantic index",
   "f291dab69c0e8bca": "Reindexing…",

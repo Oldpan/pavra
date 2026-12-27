@@ -205,6 +205,7 @@ export function AssistantIdentityView({
     if (
       !editing ||
       editing.file.truncated === true ||
+      editing.file.readOnly === true ||
       busy ||
       !canInspectIdentityFiles ||
       !isIdentityInspectLive()
@@ -446,12 +447,14 @@ export function AssistantIdentityView({
               </DialogDescription>
             </DialogHeader>
             <DialogPanel>
-              {editing.file.truncated && (
+              {(editing.file.truncated || editing.file.readOnly) && (
                 <div
                   role="status"
                   className="mb-3 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
                 >
-                  {pcopy.identityTruncatedReadOnly}
+                  {editing.file.truncated
+                    ? pcopy.identityTruncatedReadOnly
+                    : pcopy.identityFilteredReadOnly}
                 </div>
               )}
               {editing.conflict && (
@@ -480,11 +483,11 @@ export function AssistantIdentityView({
                 rows={14}
                 maxLength={PAVRA_IDENTITY_FILE_MAX_CHARS}
                 value={editing.draft}
-                readOnly={editing.file.truncated === true}
+                readOnly={editing.file.truncated === true || editing.file.readOnly === true}
                 disabled={busy}
                 aria-label={editing.file.fileName}
                 onChange={(event) => {
-                  if (editing.file.truncated) return;
+                  if (editing.file.truncated || editing.file.readOnly) return;
                   setEditing({ ...editing, draft: event.target.value });
                 }}
               />
@@ -494,9 +497,9 @@ export function AssistantIdentityView({
             </DialogPanel>
             <DialogFooter>
               <Button variant="outline" disabled={busy} onClick={() => setEditing(null)}>
-                {editing.file.truncated ? copy.close : copy.cancel}
+                {editing.file.truncated || editing.file.readOnly ? copy.close : copy.cancel}
               </Button>
-              {!editing.file.truncated && (
+              {!editing.file.truncated && !editing.file.readOnly && (
                 <Button disabled={busy || editing.conflict} onClick={() => void saveIdentityFile()}>
                   {copy.save}
                 </Button>

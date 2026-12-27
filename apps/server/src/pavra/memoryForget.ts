@@ -11,7 +11,7 @@ import {
   type PavraMemoryForgetReceipt,
   type PavraMemoryForgetTarget,
 } from "@t3tools/contracts/pavraMemory";
-import { isPavraSideChat } from "@t3tools/contracts/pavraWorkspace";
+import { isPavraSideChat, PAVRA_TRACKING_LIMITS } from "@t3tools/contracts/pavraWorkspace";
 import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import {
   AssistantFileError,
@@ -22,7 +22,7 @@ import {
   readPrivateFile,
   replacePrivateFile,
 } from "./assistantHome.ts";
-import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
+import { assistantWorkspaceStore, type StoredWorkspace } from "./assistantWorkspace.ts";
 import { feedTasteFile } from "./feedTasteStore.ts";
 import { pruneTrackingForGoalChange } from "./goalChecks.ts";
 import { goalMetaStore } from "./goalMetaStore.ts";
@@ -159,10 +159,153 @@ export interface WorkspaceForgetRequest {
   readonly expectedWorkspaceRevision: number;
 }
 
+export interface WorkspaceForgetRollback {
+  readonly removedSaved: StoredWorkspace["saved"];
+  readonly removedGoals: StoredWorkspace["goals"];
+  readonly removedResults: NonNullable<StoredWorkspace["results"]>;
+  readonly detachedChildParents: readonly {
+    readonly id: string;
+    readonly parentId: string;
+    readonly updatedAt: string;
+  }[];
+  readonly unlinkedResultGoals: readonly {
+    readonly threadId: ThreadId;
+    readonly id: string;
+    readonly goalId: string;
+  }[];
+  readonly removedGoalMeta: readonly Awaited<
+    ReturnType<ReturnType<typeof goalMetaStore>["read"]>
+  >["entries"][number][];
+  readonly removedRoutineLinks: readonly Awaited<
+    ReturnType<ReturnType<typeof routineGoalLinksStore>["read"]>
+  >["routines"][number][];
+  readonly removedProposalLinks: readonly Awaited<
+    ReturnType<ReturnType<typeof routineGoalLinksStore>["read"]>
+  >["proposals"][number][];
+  readonly removedTrackingWatches: readonly NonNullable<
+    StoredWorkspace["tracking"]
+  >["watches"][number][];
+  readonly removedTrackingChecks: readonly NonNullable<
+    StoredWorkspace["tracking"]
+  >["checks"][number][];
+}
+
 export interface WorkspaceForgetResult {
   readonly removedSaved: number;
   readonly removedGoals: number;
   readonly removedResults: number;
+  readonly rollback?: WorkspaceForgetRollback;
+}
+
+/**
+ * Surgically merges ONLY the workspace rows removed by an aborted Forget back into the live
+ * workspace snapshot, preserving concurrent edits/pauses on unrelated goals & watches and never
+ * re-introducing tracking rows for goals that no longer exist.
+ */
+export function mergeWorkspaceForgetRollback(
+  liveWs: StoredWorkspace,
+  rollback: WorkspaceForgetRollback,
+): StoredWorkspace {
+  const existingSaved = new Set(
+    liveWs.saved.map((item) => stableSavedExcerptRef(item.source, item.text)),
+  );
+  const restoredSaved = [
+    ...rollback.removedSaved.filter(
+      (item) => !existingSaved.has(stableSavedExcerptRef(item.source, item.text)),
+    ),
+    ...liveWs.saved,
+  ];
+  const existingGoalIds = new Set(liveWs.goals.map((g) => g.id));
+  const newlyRestoredGoals = rollback.removedGoals.filter((g) => !existingGoalIds.has(g.id));
+  const restoredGoalById = new Map(
+    [...newlyRestoredGoals, ...liveWs.goals].map((g) => [g.id, g] as const),
+  );
+  const detachedParentById = new Map(
+    rollback.detachedChildParents.map((entry) => [entry.id, entry] as const),
+  );
+  const reattachedLiveGoals = liveWs.goals.map((g) => {
+    const detached = detachedParentById.get(g.id);
+    if (!detached || g.parentId) return g;
+    const parent = restoredGoalById.get(detached.parentId);
+    if (
+      !parent ||
+      parent.parentId ||
+      parent.spaceId !== g.spaceId ||
+      (parent.completed && !g.completed)
+    ) {
+      return g;
+    }
+    return { ...g, parentId: detached.parentId, updatedAt: detached.updatedAt };
+  });
+  const restoredGoals = [...newlyRestoredGoals, ...reattachedLiveGoals];
+  const finalGoalById = new Map(restoredGoals.map((g) => [g.id, g] as const));
+
+  const existingResKeys = new Set((liveWs.results ?? []).map((r) => `${r.threadId}:${r.id}`));
+  const unlinkedResultByKey = new Map(
+    rollback.unlinkedResultGoals.map(
+      (entry) => [`${entry.threadId}:${entry.id}`, entry.goalId] as const,
+    ),
+  );
+  const relinkedLiveResults = (liveWs.results ?? []).map((r) => {
+    const prevGoalId = unlinkedResultByKey.get(`${r.threadId}:${r.id}`);
+    if (!prevGoalId || r.goalId !== null || !finalGoalById.has(prevGoalId)) return r;
+    return { ...r, goalId: prevGoalId };
+  });
+  const restoredRemovedResults = rollback.removedResults
+    .filter((r) => !existingResKeys.has(`${r.threadId}:${r.id}`))
+    .map((r) => (r.goalId && !finalGoalById.has(r.goalId) ? { ...r, goalId: null } : r));
+  const restoredResults = [...restoredRemovedResults, ...relinkedLiveResults];
+
+  let nextTracking = liveWs.tracking;
+  if (rollback.removedTrackingWatches.length > 0 || rollback.removedTrackingChecks.length > 0) {
+    const liveWatches = liveWs.tracking?.watches ?? [];
+    const liveChecks = liveWs.tracking?.checks ?? [];
+    const seenWatchKeys = new Set(liveWatches.map((w) => `${w.threadId}\0${w.goalId}`));
+    const watchCountByThread = new Map<ThreadId, number>();
+    for (const w of liveWatches) {
+      watchCountByThread.set(w.threadId, (watchCountByThread.get(w.threadId) ?? 0) + 1);
+    }
+    const mergedWatches = [...liveWatches];
+    for (const watch of rollback.removedTrackingWatches) {
+      const goal = finalGoalById.get(watch.goalId);
+      if (!goal || goal.completed) continue;
+      const key = `${watch.threadId}\0${watch.goalId}`;
+      if (seenWatchKeys.has(key)) continue;
+      const count = watchCountByThread.get(watch.threadId) ?? 0;
+      if (count >= PAVRA_TRACKING_LIMITS.watches || mergedWatches.length >= 1024) continue;
+      seenWatchKeys.add(key);
+      watchCountByThread.set(watch.threadId, count + 1);
+      mergedWatches.push(watch);
+    }
+    const seenCheckKeys = new Set(liveChecks.map((c) => `${c.threadId}\0${c.goalId}\0${c.at}`));
+    const checkCountByThread = new Map<ThreadId, number>();
+    for (const c of liveChecks) {
+      checkCountByThread.set(c.threadId, (checkCountByThread.get(c.threadId) ?? 0) + 1);
+    }
+    const mergedChecks = [...liveChecks];
+    for (const check of rollback.removedTrackingChecks) {
+      if (!finalGoalById.has(check.goalId)) continue;
+      const key = `${check.threadId}\0${check.goalId}\0${check.at}`;
+      if (seenCheckKeys.has(key)) continue;
+      const count = checkCountByThread.get(check.threadId) ?? 0;
+      if (count >= PAVRA_TRACKING_LIMITS.checks || mergedChecks.length >= 2048) continue;
+      seenCheckKeys.add(key);
+      checkCountByThread.set(check.threadId, count + 1);
+      mergedChecks.push(check);
+    }
+    nextTracking = { watches: mergedWatches, checks: mergedChecks };
+  }
+
+  return {
+    ...liveWs,
+    revision: liveWs.revision + 1,
+    saved: restoredSaved,
+    goals: restoredGoals,
+    ...(liveWs.results !== undefined || restoredResults.length > 0
+      ? { results: restoredResults }
+      : {}),
+    ...(nextTracking !== undefined ? { tracking: nextTracking } : {}),
+  };
 }
 
 export interface JournalForgetRequest {
@@ -246,7 +389,11 @@ export async function buildForgetPlan(input: {
   readonly verifyChatMessage?: (
     targetThreadId: ThreadId,
     messageId: string,
-  ) => Promise<{ readonly exists: boolean; readonly pairedHandles?: readonly string[] } | null>;
+  ) => Promise<{
+    readonly exists: boolean;
+    readonly pairedHandles?: readonly string[];
+    readonly incomplete?: boolean;
+  } | null>;
   readonly nowIso: string;
 }): Promise<StoredForgetPlan> {
   const { stateDir, binding, threadId, nowIso } = input;
@@ -297,6 +444,7 @@ export async function buildForgetPlan(input: {
   let verifiedAuthorizedChat: {
     readonly exists: boolean;
     readonly pairedHandles?: readonly string[];
+    readonly incomplete?: boolean;
   } | null = null;
   let verifiedChatAllHandles: readonly string[] = [];
   if (authorizedChatRef) {
@@ -305,23 +453,29 @@ export async function buildForgetPlan(input: {
         .verifyChatMessage(authorizedChatRef.threadId, authorizedChatRef.messageId)
         .catch(() => null);
     }
-    if (!verifiedAuthorizedChat) {
-      const cached = lookupVerifiedChatRetrievalRef(
-        stateDir,
-        binding.id,
-        authorizedChatRef.threadId,
-        authorizedChatRef.messageId,
-      );
-      if (cached) {
-        verifiedAuthorizedChat = { exists: true, pairedHandles: cached.pairedHandles };
-      }
+    const cachedVerifiedChat = lookupVerifiedChatRetrievalRef(
+      stateDir,
+      binding.id,
+      authorizedChatRef.threadId,
+      authorizedChatRef.messageId,
+    );
+    if (!verifiedAuthorizedChat && cachedVerifiedChat) {
+      verifiedAuthorizedChat = { exists: true, pairedHandles: cachedVerifiedChat.pairedHandles };
     }
     if (verifiedAuthorizedChat?.exists) {
       const expanded = new Set<string>([
         authorizedChatRef.messageHandle,
         authorizedChatRef.chatHandle,
       ]);
-      for (const rawPaired of verifiedAuthorizedChat.pairedHandles ?? []) {
+      const rawPairedSources: readonly string[] = [
+        ...(verifiedAuthorizedChat.pairedHandles ?? []),
+        ...(cachedVerifiedChat &&
+        (verifiedAuthorizedChat.incomplete ||
+          (verifiedAuthorizedChat.pairedHandles?.length ?? 0) <= 2)
+          ? cachedVerifiedChat.pairedHandles
+          : []),
+      ];
+      for (const rawPaired of rawPairedSources) {
         const paired = rawPaired.trim();
         if (!paired) continue;
         expanded.add(paired);
@@ -951,6 +1105,7 @@ export async function executeForgetSweep(input: {
   readonly removeWorkspaceTargets?: (
     request: WorkspaceForgetRequest,
   ) => Promise<WorkspaceForgetResult>;
+  readonly restoreWorkspaceTargets?: (rollback: WorkspaceForgetRollback) => Promise<void>;
 }): Promise<PavraMemoryForgetReceipt> {
   const { stateDir, binding, storedPlan, nowIso } = input;
   const selectedIds = new Set(input.targetIds);
@@ -1230,39 +1385,7 @@ export async function executeForgetSweep(input: {
   // lock order. Snapshot removed items so pre-mutation validation failures compensate cleanly.
   let workspaceRemovedShared = 0;
   let workspaceRemovedPrivate = 0;
-  let workspaceRollbackState: {
-    readonly removedSaved: readonly Awaited<
-      ReturnType<ReturnType<typeof assistantWorkspaceStore>["read"]>
-    >["saved"][number][];
-    readonly removedGoals: readonly Awaited<
-      ReturnType<ReturnType<typeof assistantWorkspaceStore>["read"]>
-    >["goals"][number][];
-    readonly removedResults: readonly NonNullable<
-      Awaited<ReturnType<ReturnType<typeof assistantWorkspaceStore>["read"]>>["results"]
-    >[number][];
-    readonly detachedChildParents: ReadonlyArray<{
-      readonly id: string;
-      readonly parentId: string;
-      readonly updatedAt: string;
-    }>;
-    readonly unlinkedResultGoals: ReadonlyArray<{
-      readonly threadId: ThreadId;
-      readonly id: string;
-      readonly goalId: string;
-    }>;
-    readonly removedGoalMeta: readonly Awaited<
-      ReturnType<ReturnType<typeof goalMetaStore>["read"]>
-    >["entries"][number][];
-    readonly removedRoutineLinks: readonly Awaited<
-      ReturnType<ReturnType<typeof routineGoalLinksStore>["read"]>
-    >["routines"][number][];
-    readonly removedProposalLinks: readonly Awaited<
-      ReturnType<ReturnType<typeof routineGoalLinksStore>["read"]>
-    >["proposals"][number][];
-    readonly previousTracking: Awaited<
-      ReturnType<ReturnType<typeof assistantWorkspaceStore>["read"]>
-    >["tracking"];
-  } | null = null;
+  let workspaceRollbackState: WorkspaceForgetRollback | null = null;
   if (hasWorkspaceTargets) {
     const wsStore = assistantWorkspaceStore(stateDir);
     const liveWorkspace = await wsStore.read(binding);
@@ -1351,6 +1474,13 @@ export async function executeForgetSweep(input: {
       ? preRoutineLinks.proposals.filter((p) => goalIdsToRemove.has(p.goalId))
       : [];
 
+    const snapRemovedTrackingWatches = (liveWorkspace.tracking?.watches ?? []).filter((w) =>
+      goalIdsToRemove.has(w.goalId),
+    );
+    const snapRemovedTrackingChecks = (liveWorkspace.tracking?.checks ?? []).filter((c) =>
+      goalIdsToRemove.has(c.goalId),
+    );
+
     if (input.removeWorkspaceTargets) {
       const wsRes = await input.removeWorkspaceTargets({
         savedRefs: savedRefsToRemove,
@@ -1361,7 +1491,7 @@ export async function executeForgetSweep(input: {
       workspaceRemovedShared = wsRes.removedSaved + wsRes.removedGoals;
       workspaceRemovedPrivate = wsRes.removedResults;
       if (wsRes.removedSaved > 0 || wsRes.removedGoals > 0 || wsRes.removedResults > 0) {
-        workspaceRollbackState = {
+        workspaceRollbackState = wsRes.rollback ?? {
           removedSaved: snapRemovedSaved,
           removedGoals: snapRemovedGoals,
           removedResults: snapRemovedResults,
@@ -1370,7 +1500,8 @@ export async function executeForgetSweep(input: {
           removedGoalMeta: snapRemovedGoalMeta,
           removedRoutineLinks: snapRemovedRoutineLinks,
           removedProposalLinks: snapRemovedProposalLinks,
-          previousTracking: liveWorkspace.tracking,
+          removedTrackingWatches: snapRemovedTrackingWatches,
+          removedTrackingChecks: snapRemovedTrackingChecks,
         };
       }
     } else {
@@ -1427,7 +1558,8 @@ export async function executeForgetSweep(input: {
           removedGoalMeta: snapRemovedGoalMeta,
           removedRoutineLinks: snapRemovedRoutineLinks,
           removedProposalLinks: snapRemovedProposalLinks,
-          previousTracking: liveWorkspace.tracking,
+          removedTrackingWatches: snapRemovedTrackingWatches,
+          removedTrackingChecks: snapRemovedTrackingChecks,
         };
       }
     }
@@ -1967,98 +2099,55 @@ export async function executeForgetSweep(input: {
   } catch (err) {
     if (!memoryMutationsStarted && workspaceRollbackState) {
       try {
-        const wsStore = assistantWorkspaceStore(stateDir);
-        const liveWs = await wsStore.read(binding);
-        const existingSaved = new Set(
-          liveWs.saved.map((item) => stableSavedExcerptRef(item.source, item.text)),
-        );
-        const restoredSaved = [
-          ...workspaceRollbackState.removedSaved.filter(
-            (item) => !existingSaved.has(stableSavedExcerptRef(item.source, item.text)),
-          ),
-          ...liveWs.saved,
-        ];
-        const existingGoalIds = new Set(liveWs.goals.map((g) => g.id));
-        const detachedParentById = new Map(
-          workspaceRollbackState.detachedChildParents.map((entry) => [entry.id, entry] as const),
-        );
-        const reattachedLiveGoals = liveWs.goals.map((g) => {
-          const detached = detachedParentById.get(g.id);
-          if (!detached || g.parentId) return g;
-          return { ...g, parentId: detached.parentId, updatedAt: detached.updatedAt };
-        });
-        const restoredGoals = [
-          ...workspaceRollbackState.removedGoals.filter((g) => !existingGoalIds.has(g.id)),
-          ...reattachedLiveGoals,
-        ];
-        const existingResKeys = new Set((liveWs.results ?? []).map((r) => `${r.threadId}:${r.id}`));
-        const unlinkedResultByKey = new Map(
-          workspaceRollbackState.unlinkedResultGoals.map(
-            (entry) => [`${entry.threadId}:${entry.id}`, entry.goalId] as const,
-          ),
-        );
-        const relinkedLiveResults = (liveWs.results ?? []).map((r) => {
-          const prevGoalId = unlinkedResultByKey.get(`${r.threadId}:${r.id}`);
-          if (!prevGoalId || r.goalId !== null) return r;
-          return { ...r, goalId: prevGoalId };
-        });
-        const restoredResults = [
-          ...workspaceRollbackState.removedResults.filter(
-            (r) => !existingResKeys.has(`${r.threadId}:${r.id}`),
-          ),
-          ...relinkedLiveResults,
-        ];
-        await wsStore.write(binding, {
-          ...liveWs,
-          revision: liveWs.revision + 1,
-          saved: restoredSaved,
-          goals: restoredGoals,
-          ...(liveWs.results !== undefined || restoredResults.length > 0
-            ? { results: restoredResults }
-            : {}),
-          ...(workspaceRollbackState.previousTracking !== undefined
-            ? { tracking: workspaceRollbackState.previousTracking }
-            : {}),
-        });
-        if (workspaceRollbackState.removedGoalMeta.length > 0) {
-          const meta = goalMetaStore(stateDir);
-          for (const entry of workspaceRollbackState.removedGoalMeta) {
-            await meta.upsert(binding.id, entry.goalId, {
-              origin: entry.origin,
-              status: entry.status,
-              category: entry.category,
-              completedAt: entry.completedAt,
-              lastEventAt: entry.lastEventAt,
+        if (input.restoreWorkspaceTargets) {
+          await input.restoreWorkspaceTargets(workspaceRollbackState);
+        } else {
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const liveWs = await wsStore.read(binding);
+          await wsStore.write(
+            binding,
+            mergeWorkspaceForgetRollback(liveWs, workspaceRollbackState),
+          );
+          if (workspaceRollbackState.removedGoalMeta.length > 0) {
+            const meta = goalMetaStore(stateDir);
+            for (const entry of workspaceRollbackState.removedGoalMeta) {
+              await meta.upsert(binding.id, entry.goalId, {
+                origin: entry.origin,
+                status: entry.status,
+                category: entry.category,
+                completedAt: entry.completedAt,
+                lastEventAt: entry.lastEventAt,
+              });
+            }
+          }
+          if (
+            workspaceRollbackState.removedRoutineLinks.length > 0 ||
+            workspaceRollbackState.removedProposalLinks.length > 0
+          ) {
+            const linksStore = routineGoalLinksStore(stateDir);
+            const curLinks = await linksStore.read(binding);
+            const existingRoutineKeys = new Set(
+              curLinks.routines.map((r) => `${r.threadId}:${r.id}`),
+            );
+            const existingProposalKeys = new Set(
+              curLinks.proposals.map((p) => `${p.threadId}:${p.id}`),
+            );
+            await linksStore.write(binding, {
+              ...curLinks,
+              routines: [
+                ...workspaceRollbackState.removedRoutineLinks.filter(
+                  (r) => !existingRoutineKeys.has(`${r.threadId}:${r.id}`),
+                ),
+                ...curLinks.routines,
+              ],
+              proposals: [
+                ...workspaceRollbackState.removedProposalLinks.filter(
+                  (p) => !existingProposalKeys.has(`${p.threadId}:${p.id}`),
+                ),
+                ...curLinks.proposals,
+              ],
             });
           }
-        }
-        if (
-          workspaceRollbackState.removedRoutineLinks.length > 0 ||
-          workspaceRollbackState.removedProposalLinks.length > 0
-        ) {
-          const linksStore = routineGoalLinksStore(stateDir);
-          const curLinks = await linksStore.read(binding);
-          const existingRoutineKeys = new Set(
-            curLinks.routines.map((r) => `${r.threadId}:${r.id}`),
-          );
-          const existingProposalKeys = new Set(
-            curLinks.proposals.map((p) => `${p.threadId}:${p.id}`),
-          );
-          await linksStore.write(binding, {
-            ...curLinks,
-            routines: [
-              ...workspaceRollbackState.removedRoutineLinks.filter(
-                (r) => !existingRoutineKeys.has(`${r.threadId}:${r.id}`),
-              ),
-              ...curLinks.routines,
-            ],
-            proposals: [
-              ...workspaceRollbackState.removedProposalLinks.filter(
-                (p) => !existingProposalKeys.has(`${p.threadId}:${p.id}`),
-              ),
-              ...curLinks.proposals,
-            ],
-          });
         }
       } catch {
         // Best-effort workspace compensation; always propagate the original validation error.

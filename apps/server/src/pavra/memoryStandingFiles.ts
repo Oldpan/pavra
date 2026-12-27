@@ -428,7 +428,7 @@ export function formatDailyMemoryLine(input: {
     500,
   );
   const sanitizedQuote = input.quote
-    ? redactMemorySecrets(input.quote.replace(/\r?\n/gu, " ").trim()).text.slice(0, 200)
+    ? redactMemorySecrets(input.quote.replace(/\r?\n/gu, " ").trim()).text.slice(0, 240)
     : "";
   const timeTag = input.observedAt.slice(11, 19) || "00:00:00";
   const entryId =

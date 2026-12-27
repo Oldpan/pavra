@@ -184,7 +184,9 @@ export function buildFeedGuidanceBlock(input: {
     "shipping",
     "parcel",
     "package",
+    "live",
     "lives",
+    "reside",
     "resides",
     "address",
     "street",
@@ -198,9 +200,22 @@ export function buildFeedGuidanceBlock(input: {
     "apt",
     "apartment",
     "suite",
+    "terrace",
+    "court",
+    "parkway",
+    "pkwy",
+    "circle",
+    "plaza",
+    "alley",
+    "unit",
+    "building",
+    "bldg",
+    "postcode",
+    "zipcode",
   ]);
   const LEGACY_AMBIGUOUS_MEDICAL_OR_KIN_TERMS = new Set([
     "heart",
+    "murmur",
     "kidney",
     "renal",
     "liver",
@@ -219,6 +234,51 @@ export function buildFeedGuidanceBlock(input: {
     "spine",
     "marrow",
     "organ",
+    "intolerance",
+    "transplant",
+    "stone",
+    "stones",
+    "ulcer",
+    "hernia",
+    "stent",
+    "bypass",
+    "concussion",
+    "fracture",
+    "tumor",
+    "cancer",
+    "chemo",
+    "allergy",
+    "allergies",
+    "allergic",
+    "migraine",
+    "migraines",
+    "asthma",
+    "diabetes",
+    "insulin",
+    "seizure",
+    "stroke",
+    "pregnant",
+    "pregnancy",
+    "hospital",
+    "clinic",
+    "doctor",
+    "surgery",
+    "prescription",
+    "medication",
+    "medicine",
+    "pill",
+    "pills",
+    "tablet",
+    "tablets",
+    "dosage",
+    "symptom",
+    "symptoms",
+    "diagnosis",
+    "diagnosed",
+    "therapy",
+    "therapist",
+    "psychiatrist",
+    "oncologist",
     "daughter",
     "son",
     "wife",
@@ -236,7 +296,7 @@ export function buildFeedGuidanceBlock(input: {
     "kid",
   ]);
   const LEGACY_ZH_AMBIGUOUS_RE =
-    /(?:寄给|寄到|送到|快递|发货|收货|住址|住在|家住|家在|地址|号楼|单元|门牌|偏头|头痛|移植|心衰|肾衰|肝衰|住院|看病|手术|吃药|服药)/u;
+    /(?:寄给|寄到|送到|快递|发货|收货|住址|住在|家住|家在|地址|号楼|单元|门牌|偏头|头痛|移植|了肾|肾移|肺移|肝移|心移|心衰|肾衰|肝衰|住院|出院|急诊|看病|手术|吃药|服药|心梗|脑梗|中风|搭桥|支架|结石|溃疡|骨折|过敏|不耐受|癌)/u;
   for (const signal of input.briefing?.signals ?? []) {
     const joined = signal.terms.join(" ");
     const stitchedHan = reconstructOverlappingHan(signal.terms);
@@ -253,13 +313,18 @@ export function buildFeedGuidanceBlock(input: {
       termSet.has("pulmonary") ||
       termSet.has("hepatic") ||
       termSet.has("coronary");
+    // Unverified pre-v2.17 legacy signals (`sanitizedV2 !== true`) were tokenized BEFORE sensitive
+    // clause classification and capped at 8 terms, so truncated 8-term signals and ambiguous
+    // personal/address/organ tokens cannot reliably recover their original sensitive context and
+    // are conservatively excluded (while shorter untruncated benign signals remain eligible).
     const isAmbiguousLegacySignal =
       signal.sanitizedV2 !== true &&
-      (Array.from(termSet).some(
-        (t) =>
-          LEGACY_AMBIGUOUS_DELIVERY_OR_ADDR_TERMS.has(t) ||
-          (LEGACY_AMBIGUOUS_MEDICAL_OR_KIN_TERMS.has(t) && !(t === "kidney" && isCulinaryKidney)),
-      ) ||
+      (signal.terms.length >= 8 ||
+        Array.from(termSet).some(
+          (t) =>
+            LEGACY_AMBIGUOUS_DELIVERY_OR_ADDR_TERMS.has(t) ||
+            (LEGACY_AMBIGUOUS_MEDICAL_OR_KIN_TERMS.has(t) && !(t === "kidney" && isCulinaryKidney)),
+        ) ||
         (stitchedHan.length > 0 && LEGACY_ZH_AMBIGUOUS_RE.test(stitchedHan)));
     if (
       isAmbiguousLegacySignal ||

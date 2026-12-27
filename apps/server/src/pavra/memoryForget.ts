@@ -32,6 +32,7 @@ import { proactiveEditionsStore } from "./proactiveEditions.ts";
 import {
   canonicalEvidenceHandleKey,
   expandPemBlockLineIndices,
+  filterExcludedMemoryLines,
   fingerprintMemoryContent,
   fingerprintMemoryContentCandidates,
   fingerprintSourceHandle,
@@ -1327,50 +1328,52 @@ export async function executeForgetSweep(input: {
           createdAt: nowIso,
         });
       };
+      const addContentVariants = (raw: string) => {
+        const trimmed = raw.trim();
+        if (!trimmed) return;
+        for (const h of fingerprintMemoryContentCandidates(trimmed)) {
+          addContentHash(h);
+        }
+        // Also fingerprint 200- and 240-char quote truncation boundaries so long forgotten quotes
+        // match both legacy 200-char daily logs and current 240-char daily logs after claim pruning.
+        const singleLine = trimmed.replace(/\r?\n/gu, " ").trim();
+        for (const limit of [200, 240]) {
+          if (singleLine.length > limit) {
+            const prefix = singleLine.slice(0, limit).trim();
+            if (prefix) {
+              for (const h of fingerprintMemoryContentCandidates(prefix)) {
+                addContentHash(h);
+              }
+            }
+          }
+        }
+      };
       addContentHash(target.contentHash);
       for (const extraHash of target.extraContentHashes ?? []) {
         addContentHash(extraHash);
       }
       if (target.expectedLineText) {
-        for (const h of fingerprintMemoryContentCandidates(target.expectedLineText)) {
-          addContentHash(h);
-        }
+        addContentVariants(target.expectedLineText);
       }
       if (target.expectedNoteSummary) {
-        for (const h of fingerprintMemoryContentCandidates(target.expectedNoteSummary)) {
-          addContentHash(h);
-        }
+        addContentVariants(target.expectedNoteSummary);
       }
       if (target.expectedSharedSummary) {
-        for (const h of fingerprintMemoryContentCandidates(target.expectedSharedSummary)) {
-          addContentHash(h);
-        }
+        addContentVariants(target.expectedSharedSummary);
       }
       if (target.excerpt && target.excerpt !== "[REDACTED]") {
-        for (const h of fingerprintMemoryContentCandidates(target.excerpt)) {
-          addContentHash(h);
-        }
+        addContentVariants(target.excerpt);
       }
       if (target.claimId) {
         const matchedClaim = claimsStore.claims.find((c) => c.claimId === target.claimId);
         if (matchedClaim) {
-          for (const h of fingerprintMemoryContentCandidates(matchedClaim.text)) {
-            addContentHash(h);
-          }
+          addContentVariants(matchedClaim.text);
           if (matchedClaim.memoryLine) {
-            for (const h of fingerprintMemoryContentCandidates(matchedClaim.memoryLine)) {
-              addContentHash(h);
-            }
+            addContentVariants(matchedClaim.memoryLine);
           }
           if (matchedClaim.quote) {
-            for (const h of fingerprintMemoryContentCandidates(matchedClaim.quote)) {
-              addContentHash(h);
-            }
-            for (const h of fingerprintMemoryContentCandidates(
-              `${matchedClaim.text} (${matchedClaim.quote})`,
-            )) {
-              addContentHash(h);
-            }
+            addContentVariants(matchedClaim.quote);
+            addContentVariants(`${matchedClaim.text} (${matchedClaim.quote})`);
           }
         }
       }
@@ -1935,10 +1938,72 @@ export async function executeForgetSweep(input: {
         });
       }
 
-      // 1. Execute journal/shared-summary mutation via PavraJournalService BEFORE setting
-      // `memoryMutationsStarted = true`: `removeForgottenItems` validates ALL sequences atomically
-      // under the journal lock before writing, so if it fails on conflict we still compensate
-      // any workspace removals cleanly without losing goals or leaving zero exclusions!
+      const updatedExclusionsStore =
+        newExclusions.length > 0
+          ? {
+              ...exclusionsStore,
+              exclusions: [...newExclusions, ...exclusionsStore.exclusions],
+            }
+          : exclusionsStore;
+
+      // 1. If MEMORY.md lines are being removed, commit MEMORY.md + exclusionEpoch FIRST before
+      // mutating journal notes or exclusions so an external MEMORY.md edit during staging fails
+      // cleanly without deleting private notes or persisting partial exclusions!
+      const lineIndices = new Set(memoryLineTargets.map((t) => t.memoryLineIndex!));
+      const conflictIdsToRemove = new Set(conflictTargets.map((t) => t.conflictId!));
+      let removedMemoryLines = 0;
+      let removedConflicts = 0;
+      let latestManifest = manifest;
+
+      if (lineIndices.size > 0 && disk !== null) {
+        const lines = disk.content.split(/\r\n?|\n/u);
+        const expandedMemoryIndices = expandPemBlockLineIndices(lines, lineIndices);
+        const keptLines = lines.filter((_, idx) => {
+          if (expandedMemoryIndices.has(idx)) {
+            removedMemoryLines += 1;
+            return false;
+          }
+          return true;
+        });
+        const preFilteredContent = filterExcludedMemoryLines(
+          keptLines
+            .join("\n")
+            .replace(/\n{3,}/gu, "\n\n")
+            .trimEnd(),
+          buildExclusionLookup(updatedExclusionsStore),
+        ).content;
+        const committed = await store.commitMemoryWrite({
+          binding,
+          baseRevision: disk.revision,
+          content: preFilteredContent,
+          actor: "forget",
+          operator: "owner",
+          summary: `Forgot ${removedMemoryLines} memory line(s)`,
+          nowIso,
+          enforceExclusions: true,
+          manifestTransform: (currentManifest) => {
+            const keptConflicts =
+              conflictIdsToRemove.size > 0
+                ? currentManifest.pendingConflicts.filter(
+                    (c) => !conflictIdsToRemove.has(c.conflictId),
+                  )
+                : currentManifest.pendingConflicts;
+            removedConflicts = currentManifest.pendingConflicts.length - keptConflicts.length;
+            return {
+              ...currentManifest,
+              exclusionEpoch: (currentManifest.exclusionEpoch ?? 0) + 1,
+              pendingConflicts: keptConflicts,
+            };
+          },
+        });
+        if (committed.conflict) {
+          throw stalePreviewError("MEMORY.md changed concurrently during forget sweep.");
+        }
+        memoryMutationsStarted = true;
+        latestManifest = committed.manifest;
+      }
+
+      // 2. Execute journal/shared-summary mutation via PavraJournalService.
       let removedPrivateNotes = workspaceRemovedPrivate;
       let removedSharedSummaries = workspaceRemovedShared;
       if (allJournalThreads.size > 0 || sharedIds.size > 0) {
@@ -2036,69 +2101,17 @@ export async function executeForgetSweep(input: {
         }
       }
 
-      // 2. Persist opaque exclusion tombstones (never storing forgotten plaintext!).
+      // 3. Persist opaque exclusion tombstones & bump epoch when MEMORY.md was not already updated.
       memoryMutationsStarted = true;
-      const updatedExclusionsStore =
-        newExclusions.length > 0
-          ? {
-              ...exclusionsStore,
-              exclusions: [...newExclusions, ...exclusionsStore.exclusions],
-            }
-          : exclusionsStore;
       if (newExclusions.length > 0) {
         await store.writeExclusions(updatedExclusionsStore);
       }
 
-      // 3. Remove selected MEMORY.md lines & bump exclusionEpoch atomically.
-      const lineIndices = new Set(memoryLineTargets.map((t) => t.memoryLineIndex!));
-      const conflictIdsToRemove = new Set(conflictTargets.map((t) => t.conflictId!));
-      let removedMemoryLines = 0;
-      let removedConflicts = 0;
-      let latestManifest = manifest;
-
-      if (lineIndices.size > 0 && disk !== null) {
-        const lines = disk.content.split(/\r\n?|\n/u);
-        const expandedMemoryIndices = expandPemBlockLineIndices(lines, lineIndices);
-        const keptLines = lines.filter((_, idx) => {
-          if (expandedMemoryIndices.has(idx)) {
-            removedMemoryLines += 1;
-            return false;
-          }
-          return true;
-        });
-        const nextContent = keptLines
-          .join("\n")
-          .replace(/\n{3,}/gu, "\n\n")
-          .trimEnd();
-        const committed = await store.commitMemoryWrite({
-          binding,
-          baseRevision: disk.revision,
-          content: nextContent,
-          actor: "forget",
-          operator: "owner",
-          summary: `Forgot ${removedMemoryLines} memory line(s)`,
-          nowIso,
-          enforceExclusions: true,
-          manifestTransform: (currentManifest) => {
-            const keptConflicts =
-              conflictIdsToRemove.size > 0
-                ? currentManifest.pendingConflicts.filter(
-                    (c) => !conflictIdsToRemove.has(c.conflictId),
-                  )
-                : currentManifest.pendingConflicts;
-            removedConflicts = currentManifest.pendingConflicts.length - keptConflicts.length;
-            return {
-              ...currentManifest,
-              exclusionEpoch: (currentManifest.exclusionEpoch ?? 0) + 1,
-              pendingConflicts: keptConflicts,
-            };
-          },
-        });
-        if (committed.conflict) {
-          throw stalePreviewError("MEMORY.md changed concurrently during forget sweep.");
-        }
-        latestManifest = committed.manifest;
-      } else if (selected.length > 0 && storedPlan.scope === "main") {
+      if (
+        !(lineIndices.size > 0 && disk !== null) &&
+        selected.length > 0 &&
+        storedPlan.scope === "main"
+      ) {
         const keptConflicts =
           conflictIdsToRemove.size > 0
             ? manifest.pendingConflicts.filter((c) => !conflictIdsToRemove.has(c.conflictId))
@@ -2110,7 +2123,11 @@ export async function executeForgetSweep(input: {
           pendingConflicts: keptConflicts,
         };
         await store.writeManifest(latestManifest);
-      } else if (selected.length > 0 && storedPlan.scope === "side") {
+      } else if (
+        !(lineIndices.size > 0 && disk !== null) &&
+        selected.length > 0 &&
+        storedPlan.scope === "side"
+      ) {
         // Side-only Forget bumps ONLY the side chat's isolated epoch in `side-exclusions.json`
         // so unrelated main Dreaming runs are never cancelled or paused!
         await store.bumpSideExclusionEpochUnlocked(binding.id, storedPlan.threadId);

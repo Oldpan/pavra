@@ -17,7 +17,7 @@ import {
 import type { AssistantDigest } from "@t3tools/provider-core/server/textGeneration";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
-import type { Binding } from "./assistantHome.ts";
+import { isAssistantFileError, type Binding } from "./assistantHome.ts";
 import type { Exchange } from "./journalDigest.ts";
 import { conversationFile } from "./journalStore.ts";
 import {
@@ -681,19 +681,19 @@ const SIMPLE_PREF_RE =
 const DIRECTION_TAIL_BOUNDARY =
   "(?:and|but|alone|together|nonstop|directly|straight|quickly|slowly|fast|back|home|out|away|here|there|solo|barefoot|uphill|downhill|indoors|outdoors|first|then|instead|too|also|either|only|still|even|well|hard|far|long|often|always|never|sometimes|usually|early|late|just|around|about|roughly|nearly|almost|shortly|right|yesterday|today|tomorrow|tonight|now|recently|earlier|later|again|already|once|twice|daily|weekly|monthly|ago|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|night|next|this|last|on|in|at|for|with|by|during|before|after|since|until|every|(?:\\d+|one|two|three|four|five|six|seven|eight|nine|ten|a|an|several|few|many|couple)\\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?))";
 const FROM_TO_DIRECTION_RE = new RegExp(
-  `\\bfrom\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s-]{0,24}?)\\s+to\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s-]{0,24}?)(?=$|[.,;!?]|\\s+${DIRECTION_TAIL_BOUNDARY}\\b)`,
+  `\\bfrom\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s'’/-]{0,180}?)\\s+to\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s'’/-]{0,180}?)(?=$|[.,;!?]|\\s+${DIRECTION_TAIL_BOUNDARY}\\b)`,
   "giu",
 );
 const TO_FROM_DIRECTION_RE = new RegExp(
-  `\\bto\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s-]{0,24}?)\\s+from\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s-]{0,24}?)(?=$|[.,;!?]|\\s+${DIRECTION_TAIL_BOUNDARY}\\b)`,
+  `\\bto\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s'’/-]{0,180}?)\\s+from\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s'’/-]{0,180}?)(?=$|[.,;!?]|\\s+${DIRECTION_TAIL_BOUNDARY}\\b)`,
   "giu",
 );
 const SIMPLE_TO_DEST_RE = new RegExp(
-  `\\bto\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s-]{0,24}?)(?=$|[.,;!?]|\\s+(?:from|${DIRECTION_TAIL_BOUNDARY})\\b)`,
+  `\\bto\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s'’/-]{0,180}?)(?=$|[.,;!?]|\\s+(?:from|${DIRECTION_TAIL_BOUNDARY})\\b)`,
   "giu",
 );
 const SIMPLE_FROM_ORIGIN_RE = new RegExp(
-  `\\bfrom\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s-]{0,24}?)(?=$|[.,;!?]|\\s+(?:to|${DIRECTION_TAIL_BOUNDARY})\\b)`,
+  `\\bfrom\\s+([a-z0-9\\p{Script=Han}][a-z0-9\\p{Script=Han}\\s'’/-]{0,180}?)(?=$|[.,;!?]|\\s+(?:to|${DIRECTION_TAIL_BOUNDARY})\\b)`,
   "giu",
 );
 
@@ -801,6 +801,10 @@ function extractSingleDirections(text: string, regex: RegExp): readonly Set<stri
     if (words.length >= 3) {
       const head2 = tokenSet(`${words[0] ?? ""} ${words[1] ?? ""}`);
       if (head2.size > 0 && head2.size < toks.size) out.push(head2);
+    }
+    if (words.length >= 4) {
+      const head3 = tokenSet(`${words[0] ?? ""} ${words[1] ?? ""} ${words[2] ?? ""}`);
+      if (head3.size > 0 && head3.size < toks.size) out.push(head3);
     }
   }
   return out;
@@ -1674,8 +1678,7 @@ export async function commitDreamingPlan(input: {
     ).length;
 
     const outcome =
-      queuedConflicts.length > 0 &&
-      (concurrentEdit || (!memoryChanged && activeNewClaimsCount === 0))
+      dedupedQueued.length > 0 && (concurrentEdit || (!memoryChanged && activeNewClaimsCount === 0))
         ? "conflict_queued"
         : memoryChanged || activeNewClaimsCount > 0 || finalNewClaims.length > 0
           ? "committed"
@@ -1689,11 +1692,11 @@ export async function commitDreamingPlan(input: {
       processedSignals: input.snapshot.signals.length,
       claimsAdded: activeNewClaimsCount,
       claimsSuperseded: input.plan.supersededCount,
-      conflictsQueued: queuedConflicts.length,
+      conflictsQueued: dedupedQueued.length,
       summary: concurrentEdit
         ? "Queued Dreaming proposal because MEMORY.md changed concurrently."
-        : queuedConflicts.length > 0
-          ? `Added ${activeNewClaimsCount} memory item(s) and queued ${queuedConflicts.length} conflict(s).`
+        : dedupedQueued.length > 0
+          ? `Added ${activeNewClaimsCount} memory item(s) and queued ${dedupedQueued.length} conflict(s).`
           : memoryChanged || activeNewClaimsCount > 0
             ? `Consolidated ${input.snapshot.signals.length} exchange(s) into ${activeNewClaimsCount} memory item(s).`
             : "Reviewed recent exchanges; no durable memory changes needed.",
@@ -1744,33 +1747,64 @@ export async function commitDreamingPlan(input: {
 
     if (tx.conflict) {
       // Never fall through and advance the watermark on a revision conflict — queue cleanly.
-      const fallbackConflict: PavraMemoryConflict = {
-        conflictId: NodeCrypto.randomUUID(),
-        reason: "concurrent_edit",
-        createdAt: input.nowIso,
-        baseRevision: input.snapshot.baseRevision,
-        currentText: (await store.readDiskMemory(input.binding)).content,
-        candidateText: filteredMemory,
-        summary: "MEMORY.md was edited while Dreaming ran",
-        observedAt: input.snapshot.nextCursorAt,
-        evidenceHandles: input.snapshot.signals.slice(-3).map((s) => s.evidenceHandle),
-        sourceFingerprint: sha256Hex(
-          JSON.stringify(["concurrent", input.snapshot.baseRevision, filteredMemory]),
-        ),
-        candidateMemoryContent: filteredMemory,
-      };
+      // Always redact/exclude/expire current disk content and handle oversized disk files safely.
+      let liveDiskContent: string | null = null;
+      try {
+        liveDiskContent = (await store.readDiskMemory(input.binding)).content;
+      } catch (cause) {
+        if (!isAssistantFileError(cause)) throw cause;
+        liveDiskContent = null;
+      }
+      const safeCurrentText =
+        liveDiskContent !== null
+          ? filterExpiredClaimLines(
+              filterExcludedMemoryLines(redactMemorySecrets(liveDiskContent).text, liveExclusions)
+                .content,
+              currentClaimsStore.claims,
+              effectiveNowMs,
+              claimMetaEntries,
+            ).content
+          : "";
+      const fallbackFingerprint = sha256Hex(
+        JSON.stringify(["concurrent", input.snapshot.baseRevision, filteredMemory]),
+      );
+      const isNoOpFallback = liveDiskContent !== null && filteredMemory === safeCurrentText;
+      const alreadyHasFallback = mergedConflicts.some(
+        (c) => c.sourceFingerprint === fallbackFingerprint,
+      );
+      const nextFallbackConflicts =
+        isNoOpFallback || alreadyHasFallback
+          ? mergedConflicts
+          : [
+              {
+                conflictId: NodeCrypto.randomUUID(),
+                reason: "concurrent_edit" as const,
+                createdAt: input.nowIso,
+                baseRevision: input.snapshot.baseRevision,
+                currentText: safeCurrentText,
+                candidateText: filteredMemory,
+                summary: "MEMORY.md was edited while Dreaming ran",
+                observedAt: input.snapshot.nextCursorAt,
+                evidenceHandles: input.snapshot.signals.slice(-3).map((s) => s.evidenceHandle),
+                sourceFingerprint: fallbackFingerprint,
+                candidateMemoryContent: filteredMemory,
+              },
+              ...mergedConflicts,
+            ].slice(0, PAVRA_MEMORY_CONFLICTS_MAX);
+      const addedFallbackCount = isNoOpFallback || alreadyHasFallback ? 0 : 1;
+      const totalQueued = dedupedQueued.length + addedFallbackCount;
       const conflictSummary: PavraDreamRunSummary = {
         ...summary,
-        outcome: "conflict_queued",
-        conflictsQueued: queuedConflicts.length + 1,
-        summary: "Queued Dreaming proposal because MEMORY.md changed concurrently.",
+        outcome: totalQueued > 0 ? "conflict_queued" : "no_signal",
+        conflictsQueued: totalQueued,
+        summary:
+          totalQueued > 0
+            ? "Queued Dreaming proposal because MEMORY.md changed concurrently."
+            : "Skipped Dreaming update because MEMORY.md already matched after concurrent edit.",
       };
       const fallbackManifest: MemoryManifest = {
         ...tx.manifest,
-        pendingConflicts: [fallbackConflict, ...mergedConflicts].slice(
-          0,
-          PAVRA_MEMORY_CONFLICTS_MAX,
-        ),
+        pendingConflicts: nextFallbackConflicts,
         dreaming: {
           ...tx.manifest.dreaming,
           lastRunAt: input.nowIso,

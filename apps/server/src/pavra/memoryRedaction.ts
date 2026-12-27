@@ -241,7 +241,8 @@ export function fingerprintMemoryContentCandidates(text: string): readonly strin
 const legacyHashMatchCache = new WeakMap<ReadonlySet<string>, Map<string, boolean>>();
 const legacyHashByKeyCache = new Map<string, Map<string, boolean>>();
 const MAX_LEGACY_SET_CACHES = 16;
-const MAX_LEGACY_CACHE_ENTRIES = 16_384;
+const MAX_LEGACY_CACHE_ENTRIES = 65_536;
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
 function getLegacyMatchCache(legacySet: ReadonlySet<string>): Map<string, boolean> {
   const existing = legacyHashMatchCache.get(legacySet);
@@ -409,30 +410,43 @@ export function filterExcludedMemoryLines(
         : strippedBullet;
       const dailyCores = dailyBody.endsWith('"') ? extractDailyCoreCandidates(dailyBody) : [];
       const dailyQuotes = dailyBody.endsWith('"') ? extractDailyQuoteCandidates(dailyBody) : [];
-      const candidates =
+      const isStructuredDailyOrComment = trimmed !== withoutComment || strippedBullet !== dailyBody;
+      // Always check direct O(1) contentHashes on every raw/structural variant, while limiting
+      // the 202-prefix legacy v2.16.0 expansion to semantic content bodies so large daily logs
+      // never thrash the legacy cache with timestamp/comment wrapper variants.
+      const candidateSpecs: Array<{ readonly text: string; readonly allowLegacyScan: boolean }> =
         dailyCores.length > 0 || dailyQuotes.length > 0
           ? [
-              trimmed,
-              withoutComment,
-              strippedBullet,
-              reflectionBody,
-              dailyBody,
-              ...dailyCores,
-              ...dailyQuotes,
+              { text: trimmed, allowLegacyScan: !isStructuredDailyOrComment },
+              { text: withoutComment, allowLegacyScan: !isStructuredDailyOrComment },
+              { text: strippedBullet, allowLegacyScan: strippedBullet === dailyBody },
+              { text: reflectionBody, allowLegacyScan: strippedBullet === dailyBody },
+              { text: dailyBody, allowLegacyScan: true },
+              ...dailyCores.map((text) => ({ text, allowLegacyScan: true })),
+              ...dailyQuotes.map((text) => ({ text, allowLegacyScan: true })),
             ]
-          : [trimmed, withoutComment, strippedBullet, reflectionBody, dailyBody];
-      let lastRaw = "";
+          : [
+              { text: trimmed, allowLegacyScan: !isStructuredDailyOrComment },
+              { text: withoutComment, allowLegacyScan: !isStructuredDailyOrComment },
+              { text: strippedBullet, allowLegacyScan: strippedBullet === dailyBody },
+              { text: reflectionBody, allowLegacyScan: true },
+              { text: dailyBody, allowLegacyScan: true },
+            ];
       const seenKeys = new Set<string>();
-      for (const cand of candidates) {
-        if (!cand || cand === lastRaw) continue;
-        lastRaw = cand;
+      for (const spec of candidateSpecs) {
+        const cand = spec.text;
+        if (!cand) continue;
         const legacyKey = normalizeMemoryMatchText(cand);
         const coreKey = normalizeMemoryBulletKey(cand);
-        const dedupeKey = `${legacyKey}\0${coreKey}`;
+        const dedupeKey = `${legacyKey}\0${coreKey}\0${spec.allowLegacyScan ? "1" : "0"}`;
         if (seenKeys.has(dedupeKey)) continue;
         seenKeys.add(dedupeKey);
         if (
-          matchesExcludedContentHash(cand, exclusions.contentHashes, exclusions.legacyContentHashes)
+          matchesExcludedContentHash(
+            cand,
+            exclusions.contentHashes,
+            spec.allowLegacyScan ? exclusions.legacyContentHashes : EMPTY_STRING_SET,
+          )
         ) {
           excluded = true;
           break;

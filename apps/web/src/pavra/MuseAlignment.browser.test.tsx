@@ -3108,7 +3108,7 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
               kind: "version",
               version: {
                 versionId: input.versionId,
-                revision: "2".repeat(64),
+                revision: input.versionId === v2 ? "2".repeat(64) : "1".repeat(64),
                 createdAt: ISO,
                 actor: "user",
                 summary: "Newest saved version",
@@ -3149,7 +3149,7 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
               kind: "version",
               version: {
                 versionId: input.versionId,
-                revision: "2".repeat(64),
+                revision: input.versionId === v2 ? "2".repeat(64) : "1".repeat(64),
                 createdAt: ISO,
                 actor: "user",
                 summary: "Newest saved version",
@@ -3300,6 +3300,148 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       await expect.element(confirmBtn).toBeDisabled();
       await expect.element(page.getByRole("dialog").getByRole("status")).toBeVisible();
       expect(rollbackCalls).toHaveLength(0);
+    }
+
+    // Round 17 UI/UX P2-1 & New P2 & New P3: Explain drops removed predecessor & never reopens on
+    // disconnect; scrubbed version preview closes when version revision changes.
+    {
+      const activeId = "00000000-0000-4000-8000-0000000000bb";
+      const predId = "00000000-0000-4000-8000-0000000000bc";
+      const v1 = "00000000-0000-4000-8000-000000000011";
+      const v2 = "00000000-0000-4000-8000-000000000012";
+      const rev1 = "1".repeat(64);
+      const rev2 = "2".repeat(64);
+      const revScrubbed = "9".repeat(64);
+      const activeClaim = {
+        claimId: activeId,
+        kind: "preference" as const,
+        salience: "high" as const,
+        confidence: 0.9 as const,
+        speaker: "user" as const,
+        text: "Prefer matcha tea",
+        supersedesClaimId: predId,
+        evidenceHandles: [{ sourceKind: "memory" as const, observedAt: ISO }],
+        status: "active" as const,
+        createdAt: ISO,
+        updatedAt: ISO,
+      };
+      const predClaim = {
+        claimId: predId,
+        kind: "preference" as const,
+        salience: "medium" as const,
+        confidence: 0.7 as const,
+        speaker: "user" as const,
+        text: "Old forgotten predecessor claim",
+        evidenceHandles: [{ sourceKind: "memory" as const, observedAt: ISO }],
+        status: "superseded" as const,
+        createdAt: ISO,
+        updatedAt: ISO,
+      };
+      const r17Snap: PavraMemorySnapshot = {
+        bindingId: "11111111-1111-4111-8111-111111111111",
+        threadId: MAIN_THREAD,
+        scope: "main",
+        paused: false,
+        revision: rev2,
+        content: "- Prefer matcha tea",
+        activeVersionId: v2,
+        versions: [
+          {
+            versionId: v2,
+            revision: rev2,
+            createdAt: ISO,
+            actor: "user",
+            summary: "Current version",
+            lineCount: 1,
+            charCount: 19,
+          },
+          {
+            versionId: v1,
+            revision: rev1,
+            createdAt: ISO,
+            actor: "import",
+            summary: "Historical version",
+            lineCount: 1,
+            charCount: 28,
+          },
+        ],
+        claims: [activeClaim, predClaim],
+        conflicts: [],
+        dreaming: { running: false, lastRunAt: null, lastRunSummary: null },
+        retrieval: {
+          embedding: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+          rerank: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+          activeMode: "lexical",
+          degradedToLexical: false,
+        },
+        exclusionCount: 0,
+      };
+      const { registry, pushMemory } = createHarness({
+        initialMemory: r17Snap,
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "explainClaim") {
+            return {
+              kind: "claimDetail",
+              claim: activeClaim,
+              predecessorChain: [predClaim],
+              relatedConflicts: [],
+            };
+          }
+          if (input.action === "readVersion") {
+            return {
+              kind: "version",
+              version: {
+                versionId: v1,
+                revision: rev1,
+                createdAt: ISO,
+                actor: "import",
+                summary: "Historical version",
+                lineCount: 1,
+                charCount: 28,
+                content: "- Secret historical line to scrub",
+              },
+            };
+          }
+          return { kind: "state", snapshot: r17Snap };
+        },
+      });
+      await using _r17Screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantMemoryPanel
+              session={makeSession()}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              initialExpanded
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      // 1. Predecessor disappears immediately once removed from snapshot.claims
+      await page.getByRole("button", { name: "Why remembered" }).click();
+      await expect.element(page.getByText("Old forgotten predecessor claim")).toBeVisible();
+      pushMemory({ ...r17Snap, claims: [activeClaim] });
+      await expect
+        .element(page.getByText("Old forgotten predecessor claim"))
+        .not.toBeInTheDocument();
+      // Removing the explained claim closes the dialog
+      pushMemory({ ...r17Snap, claims: [] });
+      await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+
+      // 2. Scrubbed version preview closes immediately when version revision changes after Forget
+      await page.getByRole("button", { name: /Advanced/i }).click();
+      await page.getByRole("button", { name: /Version history/i }).click();
+      await page.getByRole("button", { name: "Preview" }).last().click();
+      await expect.element(page.getByText("- Secret historical line to scrub")).toBeVisible();
+      pushMemory({
+        ...r17Snap,
+        claims: [],
+        exclusionCount: 1,
+        versions: [r17Snap.versions[0]!, { ...r17Snap.versions[1]!, revision: revScrubbed }],
+      });
+      await expect
+        .element(page.getByText("- Secret historical line to scrub"))
+        .not.toBeInTheDocument();
     }
   });
 });

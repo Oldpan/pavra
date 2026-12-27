@@ -7389,7 +7389,7 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
           const nowIso = "2026-12-27T11:30:00.000Z";
-          const pastIso = "2026-12-20T00:00:00.000Z";
+          const pastIso = "1969-12-20T00:00:00.000Z";
 
           // 1. Editorial privacy (R15 #8 + UI R16 P1-2 + R15 P3-2)
           const topicId = "topic-r15";
@@ -8103,8 +8103,11 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
             expect(dailyGet.found).toBe(false);
 
             // 7d. Cross-run conflict deduplication (`- Prefer sencha` then `• Prefer sencha`) + expired active claim acceptance
+            //     WITH the expired bullet still present on disk (P2 #11) and genuine 1969 expiry under TestClock (P3-2)
             yield* Effect.promise(() =>
-              NodeFSP.writeFile(svcMemPath, "- Baseline memory\n", { mode: 0o600 }),
+              NodeFSP.writeFile(svcMemPath, "- Baseline memory\n- Prefer sencha\n", {
+                mode: 0o600,
+              }),
             );
             const expClaimId = NodeCrypto.randomUUID();
             yield* Effect.promise(() =>
@@ -8241,6 +8244,8 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
               c.candidateText.toLowerCase().includes("sencha"),
             );
             expect(senchaConflicts).toHaveLength(1);
+            // P3-1: duplicate-only run reports 0 newly queued conflicts
+            expect(r2.summary.conflictsQueued).toBe(0);
 
             // Accepting that conflict replaces the expired active claim so 1 effective active claim & visible bullet remain
             const snapAfterAccept = yield* memSvc.command({
@@ -8287,6 +8292,407 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           );
           expect(filteredWarm.removedCount).toBe(1);
           expect(filteredWarm.content).not.toContain("Legacy forgotten item 64");
+
+          // 9. Round 16 Backend + Round 17 UI/UX regressions:
+          //    (a) Editorial privacy: fresh cancers/heart-attack/murmur/lung-transplant/capitalized My daughter intolerance
+          //        + legacy 8-term truncated & Han bigram signals
+          for (const phrase of [
+            "张三有肺癌",
+            "我爸上周心梗了",
+            "王芳做了肺移植",
+            "I have a heart murmur",
+            "My daughter has severe peanut intolerance",
+          ]) {
+            expect(sanitizeSavedExcerptForEditorial(phrase)).toBeNull();
+            const conv = mkJournal("Daily digest", "General news", phrase);
+            const next = applyBriefChange(
+              conv,
+              conv,
+              { action: "briefFeedback", itemId: "a".repeat(64), kind: "irrelevant" },
+              nowIso,
+            );
+            expect(next && next !== "unchanged").toBe(true);
+            const g = buildFeedGuidanceBlock({
+              feedBriefText: undefined,
+              briefing: next && next !== "unchanged" ? next.briefing : undefined,
+              savedExcerpts: [],
+              tasteSignals: null,
+            });
+            expect(g).toBeNull();
+          }
+          expect(
+            buildFeedGuidanceBlock({
+              feedBriefText: undefined,
+              briefing: {
+                read: [],
+                feedback: [],
+                focus: "",
+                signals: [
+                  {
+                    itemId: "d".repeat(64),
+                    kind: "irrelevant",
+                    sourceKind: "news",
+                    reason: "topic",
+                    terms: ["daily", "digest", "general", "news", "王芳", "芳做", "做了", "了肾"],
+                    updatedAt: nowIso,
+                  },
+                  {
+                    itemId: "e".repeat(64),
+                    kind: "irrelevant",
+                    sourceKind: "news",
+                    reason: "topic",
+                    terms: [
+                      "daily",
+                      "digest",
+                      "general",
+                      "news",
+                      "sherlock",
+                      "holmes",
+                      "live",
+                      "221b",
+                    ],
+                    updatedAt: nowIso,
+                  },
+                ],
+              },
+              savedExcerpts: [],
+              tasteSignals: null,
+            }),
+          ).toBeNull();
+
+          // (b) P2 #10: Long route modifiers (>25 chars) still trigger directional grounding check
+          const longTailSnap = mkDirSnap(
+            "I ran from Paris to Berlin completely unassisted yesterday.",
+          );
+          const longTailPlan = consolidateDreamCandidates(
+            longTailSnap,
+            parseDreamCandidates(longTailSnap, [
+              {
+                index: 0,
+                headline: "fact|high|auto|user",
+                note: "I ran to Paris completely unassisted yesterday.",
+                reason: "I ran from Paris to Berlin completely unassisted yesterday.",
+                update: "- I ran to Paris completely unassisted yesterday.",
+                idea: "",
+              },
+            ]),
+            nowIso,
+          );
+          expect(longTailPlan.newClaims).toHaveLength(0);
+          expect(longTailPlan.conflicts.length).toBeGreaterThanOrEqual(1);
+
+          // (c) P1 #1 & P2 #13: Dreaming staging-conflict fallback redacts external password & handles oversized file
+          const fbDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-muse-r16-fb-" });
+          const fbHome = assistantHome(fbDir, "personal");
+          const fbBinding = { ...(yield* Effect.promise(fbHome.initialize)), launched: true };
+          yield* Effect.promise(() => fbHome.storeBinding(fbBinding));
+          const fbMemPath = NodePath.join(fbHome.directory(fbBinding), "MEMORY.md");
+          yield* Effect.promise(() => NodeFSP.writeFile(fbMemPath, "- Initial\n", { mode: 0o600 }));
+          const fbSnap = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir: fbDir,
+              binding: fbBinding,
+              mainThreadId: fbBinding.threadId,
+              exchanges: [
+                {
+                  request: {
+                    threadId: fbBinding.threadId,
+                    messageId: MessageId.make("m-fb-1"),
+                    text: "I prefer earl grey tea.",
+                    updatedAt: "2026-12-27T11:20:00.000Z",
+                  },
+                  answer: {
+                    threadId: fbBinding.threadId,
+                    messageId: MessageId.make("m-fb-2"),
+                    text: "Got it.",
+                    updatedAt: nowIso,
+                  },
+                },
+              ],
+              nowIso,
+            }),
+          );
+          expect(fbSnap).not.toBeNull();
+          const fbPlan = consolidateDreamCandidates(
+            fbSnap!,
+            parseDreamCandidates(fbSnap!, [
+              {
+                index: 0,
+                headline: "preference|high|auto|user",
+                note: "Prefer earl grey tea",
+                reason: "I prefer earl grey tea.",
+                update: "- Prefer earl grey tea",
+                idea: "",
+              },
+            ]),
+            nowIso,
+          );
+          const stagingSecret = "StagedP4ss_Secret_774411";
+          const fbRes = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir: fbDir,
+              binding: fbBinding,
+              snapshot: fbSnap!,
+              plan: fbPlan,
+              startedAt: nowIso,
+              nowIso,
+              nowDate: nowIso.slice(0, 10),
+              simulateCrashAfterStage: async () => {
+                await NodeFSP.writeFile(fbMemPath, `- Initial\n- password=${stagingSecret}\n`, {
+                  mode: 0o600,
+                });
+              },
+            }),
+          );
+          expect(fbRes.summary.outcome).toBe("conflict_queued");
+          const fbRawManifest = yield* Effect.promise(() =>
+            NodeFSP.readFile(memoryStatePaths(fbDir, fbBinding.id).manifestFile, "utf8"),
+          );
+          expect(fbRawManifest).not.toContain(stagingSecret);
+
+          // Oversized file written during staging must NOT throw out of commitDreamingPlan (P2 #13)
+          yield* Effect.promise(() => NodeFSP.writeFile(fbMemPath, "- Reset\n", { mode: 0o600 }));
+          const fbSnap2 = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir: fbDir,
+              binding: fbBinding,
+              mainThreadId: fbBinding.threadId,
+              exchanges: [
+                {
+                  request: {
+                    threadId: fbBinding.threadId,
+                    messageId: MessageId.make("m-fb-3"),
+                    text: "I prefer chamomile tea.",
+                    updatedAt: "2026-12-27T11:21:00.000Z",
+                  },
+                  answer: {
+                    threadId: fbBinding.threadId,
+                    messageId: MessageId.make("m-fb-4"),
+                    text: "Got it.",
+                    updatedAt: "2026-12-27T11:31:00.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-27T11:31:00.000Z",
+            }),
+          );
+          expect(fbSnap2).not.toBeNull();
+          const fbPlan2 = consolidateDreamCandidates(
+            fbSnap2!,
+            parseDreamCandidates(fbSnap2!, [
+              {
+                index: 0,
+                headline: "preference|high|auto|user",
+                note: "Prefer chamomile tea",
+                reason: "I prefer chamomile tea.",
+                update: "- Prefer chamomile tea",
+                idea: "",
+              },
+            ]),
+            "2026-12-27T11:31:00.000Z",
+          );
+          const oversizedRes = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir: fbDir,
+              binding: fbBinding,
+              snapshot: fbSnap2!,
+              plan: fbPlan2,
+              startedAt: "2026-12-27T11:31:00.000Z",
+              nowIso: "2026-12-27T11:31:00.000Z",
+              nowDate: nowIso.slice(0, 10),
+              simulateCrashAfterStage: async () => {
+                await NodeFSP.writeFile(fbMemPath, "x".repeat(17_000), { mode: 0o600 });
+              },
+            }),
+          );
+          expect(oversizedRes.summary.outcome).toBe("conflict_queued");
+
+          // (d) P1 #2, #4, #5: rollback_unless_committed preserves Forget; partial Dreaming rollback
+          //     restores superseded claim to active; pre-tx import version ID is preserved!
+          const recDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-muse-r16-rec-" });
+          const recHome = assistantHome(recDir, "personal");
+          const recBinding = { ...(yield* Effect.promise(recHome.initialize)), launched: true };
+          yield* Effect.promise(() => recHome.storeBinding(recBinding));
+          const recStore = memoryVersionStore(recDir);
+          const recMemPath = NodePath.join(recHome.directory(recBinding), "MEMORY.md");
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(recMemPath, "- Original import\n", { mode: 0o600 }),
+          );
+          const recInit = yield* Effect.promise(() => recStore.recover(recBinding, nowIso));
+          const origImportVerId = recInit.versions[0]!.versionId;
+          const claimAId = NodeCrypto.randomUUID();
+          const claimBId = NodeCrypto.randomUUID();
+          const claimA = {
+            claimId: claimAId,
+            kind: "preference" as const,
+            salience: "high" as const,
+            confidence: 0.9 as const,
+            speaker: "user" as const,
+            text: "Original claim A",
+            memoryLine: "- Original claim A",
+            evidenceHandles: [{ sourceKind: "memory" as const, observedAt: nowIso }],
+            status: "active" as const,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          yield* Effect.promise(() =>
+            recStore.writeClaims({ version: 1, bindingId: recBinding.id, claims: [claimA] }),
+          );
+          const recDisk0 = yield* Effect.promise(() => recStore.readDiskMemory(recBinding));
+          // Partial Dreaming tx supersedes A -> B, crashes after writing claims.json, then v2.16 Pause
+          const partialCrashed = yield* Effect.promise(() =>
+            recStore
+              .commitDreamingTransaction({
+                binding: recBinding,
+                expectedBaseRevision: recDisk0.revision,
+                rollForwardOnCrash: true,
+                nowIso,
+                memoryUpdate: {
+                  content: "- Original import\n- Replacement claim B",
+                  summary: "Supersede A with B",
+                  nowIso,
+                },
+                claimsStore: {
+                  version: 1,
+                  bindingId: recBinding.id,
+                  claims: [
+                    {
+                      ...claimA,
+                      claimId: claimBId,
+                      text: "Replacement claim B",
+                      memoryLine: "- Replacement claim B",
+                    },
+                    { ...claimA, status: "superseded" as const },
+                  ],
+                },
+                buildNextManifest: (m) => m,
+                simulateCrashAfterStage: async () => {
+                  await recStore.writeClaims({
+                    version: 1,
+                    bindingId: recBinding.id,
+                    claims: [
+                      {
+                        ...claimA,
+                        claimId: claimBId,
+                        text: "Replacement claim B",
+                        memoryLine: "- Replacement claim B",
+                      },
+                      { ...claimA, status: "superseded" as const },
+                    ],
+                  });
+                  throw new Error("SIMULATED_PARTIAL_PUBLISH");
+                },
+              })
+              .then(
+                () => false,
+                () => true,
+              ),
+          );
+          expect(partialCrashed).toBe(true);
+          yield* Effect.promise(() =>
+            recStore.writeManifest({
+              ...recInit,
+              memoryPaused: true,
+              pausedRanges: [{ from: nowIso, until: null }],
+            }),
+          );
+          yield* Effect.promise(() => recStore.recoverPendingOnly(recBinding));
+          const afterPartialRec = yield* Effect.promise(() => recStore.readClaims(recBinding.id));
+          expect(afterPartialRec.claims.some((c) => c.claimId === claimBId)).toBe(false);
+          expect(afterPartialRec.claims.find((c) => c.claimId === claimAId)?.status).toBe("active");
+          const recManifestNow = yield* Effect.promise(() =>
+            recStore.readManifestOrDefault(recBinding.id),
+          );
+          expect(recManifestNow.versions.some((v) => v.versionId === origImportVerId)).toBe(true);
+
+          // (e) P1 #7 & #8: Multiline concurrent_edit exclusion + 230-char forgotten quote excluded after pruning
+          const longQuote =
+            "Prefer quiet morning coffee routines at home before checking work messages and keep afternoon espresso off the schedule so sleep quality stays consistent throughout the entire travel week " +
+            "segment-tail-230";
+          expect(longQuote.length).toBeGreaterThan(200);
+          expect(longQuote.length).toBeLessThanOrEqual(240);
+          const qDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-muse-r16-quote-" });
+          const qHome = assistantHome(qDir, "personal");
+          const qBinding = { ...(yield* Effect.promise(qHome.initialize)), launched: true };
+          yield* Effect.promise(() => qHome.storeBinding(qBinding));
+          const qStore = memoryVersionStore(qDir);
+          const qClaimId = NodeCrypto.randomUUID();
+          const qAnchor = yield* Effect.promise(() =>
+            appendDailyMemoryEntry({
+              stateDir: qDir,
+              binding: qBinding,
+              threadId: qBinding.threadId,
+              observedAt: nowIso,
+              speaker: "user",
+              kind: "preference",
+              text: "Morning routine preference",
+              quote: longQuote,
+              handleKey: "note:long-quote:1",
+              claimId: qClaimId,
+            }),
+          );
+          yield* Effect.promise(() =>
+            qStore.writeClaims({
+              version: 1,
+              bindingId: qBinding.id,
+              claims: [
+                {
+                  claimId: qClaimId,
+                  kind: "preference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Morning routine preference",
+                  quote: longQuote,
+                  evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                  status: "active",
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+          const qPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir: qDir,
+              binding: qBinding,
+              threadId: qBinding.threadId,
+              query: "segment-tail-230",
+              nowIso,
+            }),
+          );
+          expect(qPlan.plan.targets.length).toBeGreaterThanOrEqual(1);
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir: qDir,
+              binding: qBinding,
+              storedPlan: qPlan,
+              targetIds: qPlan.plan.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          yield* Effect.promise(() =>
+            qStore.writeClaims({ version: 1, bindingId: qBinding.id, claims: [] }),
+          );
+          const qSearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir: qDir,
+              binding: qBinding,
+              threadId: qBinding.threadId,
+              query: "segment-tail-230",
+              kinds: ["daily_note"],
+            }),
+          );
+          expect(qSearch.results).toHaveLength(0);
+          const qGet = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir: qDir,
+              binding: qBinding,
+              threadId: qBinding.threadId,
+              ref: `daily_note:${qBinding.threadId}:${qAnchor.sourcePath.replace(/^memory\//u, "")}:${qAnchor.entryId}`,
+            }),
+          );
+          expect(qGet.found).toBe(false);
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

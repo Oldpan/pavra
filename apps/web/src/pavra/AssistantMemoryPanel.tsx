@@ -164,8 +164,12 @@ function AuthorizedMemoryPanel({
   const [explainedPredecessors, setExplainedPredecessors] = useState<readonly PavraMemoryClaim[]>(
     [],
   );
+  const [explainedExclusionCount, setExplainedExclusionCount] = useState<number | null>(null);
   const [reindexing, setReindexing] = useState(false);
   const [versionPreview, setVersionPreview] = useState<PavraMemoryVersionDetail | null>(null);
+  const [versionPreviewExclusionCount, setVersionPreviewExclusionCount] = useState<number | null>(
+    null,
+  );
   const [rollbackTarget, setRollbackTarget] = useState<{
     readonly versionId: string;
     readonly baseRevision: string;
@@ -186,6 +190,45 @@ function AuthorizedMemoryPanel({
     progress._tag === "Success" && progress.value.threadId === session.threadRef.threadId
       ? progress.value
       : null;
+
+  const liveSnapshotClaim =
+    explainedClaim !== null &&
+    snapshot !== null &&
+    (explainedExclusionCount === null || snapshot.exclusionCount === explainedExclusionCount)
+      ? (snapshot.claims.find((c) => c.claimId === explainedClaim.claimId) ?? null)
+      : null;
+  const liveExplainedClaim =
+    liveSnapshotClaim !== null && explainedClaim !== null
+      ? {
+          ...explainedClaim,
+          ...liveSnapshotClaim,
+          ...(liveSnapshotClaim.sourcePath !== undefined
+            ? { sourcePath: liveSnapshotClaim.sourcePath }
+            : explainedClaim.sourcePath !== undefined
+              ? { sourcePath: explainedClaim.sourcePath }
+              : {}),
+          ...(liveSnapshotClaim.sourceLine !== undefined
+            ? { sourceLine: liveSnapshotClaim.sourceLine }
+            : explainedClaim.sourceLine !== undefined
+              ? { sourceLine: explainedClaim.sourceLine }
+              : {}),
+        }
+      : null;
+  const visibleExplainedPredecessors =
+    liveExplainedClaim !== null && snapshot !== null
+      ? explainedPredecessors.flatMap((prev) => {
+          const live = snapshot.claims.find((c) => c.claimId === prev.claimId);
+          return live ? [live] : [];
+        })
+      : [];
+  const versionPreviewValid =
+    versionPreview !== null &&
+    snapshot !== null &&
+    (versionPreviewExclusionCount === null ||
+      snapshot.exclusionCount === versionPreviewExclusionCount) &&
+    snapshot.versions.some(
+      (v) => v.versionId === versionPreview.versionId && v.revision === versionPreview.revision,
+    );
 
   const send = async (input: PavraMemoryCommandInput) => {
     if (inFlightRef.current || busy) return null;
@@ -297,12 +340,16 @@ function AuthorizedMemoryPanel({
   };
 
   const handlePreviewVersion = async (versionId: string) => {
+    const capturedExclusionCount = snapshot?.exclusionCount ?? null;
     const res = await send({
       action: "readVersion",
       threadId: session.threadRef.threadId,
       versionId,
     });
-    if (res?.kind === "version") setVersionPreview(res.version);
+    if (res?.kind === "version") {
+      setVersionPreview(res.version);
+      setVersionPreviewExclusionCount(capturedExclusionCount);
+    }
   };
 
   const handleConfirmRollback = async () => {
@@ -417,6 +464,7 @@ function AuthorizedMemoryPanel({
     explainReqGenRef.current += 1;
     setExplainedClaim(null);
     setExplainedPredecessors([]);
+    setExplainedExclusionCount(null);
   };
 
   const handleExplainClaim = async (claim: PavraMemoryClaim) => {
@@ -424,6 +472,7 @@ function AuthorizedMemoryPanel({
     const reqThreadId = session.threadRef.threadId;
     setExplainedClaim(claim);
     setExplainedPredecessors([]);
+    setExplainedExclusionCount(snapshot?.exclusionCount ?? null);
     if (!session.museSupported) return;
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
@@ -1229,103 +1278,104 @@ function AuthorizedMemoryPanel({
       )}
 
       {/* Claim Provenance Dialog */}
-      {explainedClaim &&
-        (!snapshot || snapshot.claims.some((c) => c.claimId === explainedClaim.claimId)) && (
-          <Dialog open onOpenChange={(open) => !open && closeExplainedClaim()}>
-            <DialogPopup className="sm:max-w-lg">
-              <DialogHeader>
-                <DialogTitle>{copy.provenanceTitle}</DialogTitle>
-              </DialogHeader>
-              <DialogPanel>
-                <div className="flex flex-col gap-3 text-sm">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge size="sm" variant="secondary">
-                      {memoryClaimKindLabel(explainedClaim.kind, copy)}
+      {liveExplainedClaim && (
+        <Dialog open onOpenChange={(open) => !open && closeExplainedClaim()}>
+          <DialogPopup className="sm:max-w-lg">
+            <DialogHeader>
+              <DialogTitle>{copy.provenanceTitle}</DialogTitle>
+            </DialogHeader>
+            <DialogPanel>
+              <div className="flex flex-col gap-3 text-sm">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge size="sm" variant="secondary">
+                    {memoryClaimKindLabel(liveExplainedClaim.kind, copy)}
+                  </Badge>
+                  <Badge size="sm" variant="outline">
+                    {liveExplainedClaim.speaker === "user"
+                      ? copy.speakerUser
+                      : copy.speakerObserved}
+                  </Badge>
+                  {liveExplainedClaim.supersedesClaimId && (
+                    <Badge size="sm" variant="info">
+                      {copy.supersedes}
                     </Badge>
-                    <Badge size="sm" variant="outline">
-                      {explainedClaim.speaker === "user" ? copy.speakerUser : copy.speakerObserved}
-                    </Badge>
-                    {explainedClaim.supersedesClaimId && (
-                      <Badge size="sm" variant="info">
-                        {copy.supersedes}
-                      </Badge>
-                    )}
-                  </div>
-                  <p dir="auto" className="leading-relaxed wrap-anywhere">
-                    {explainedClaim.text}
-                  </p>
-                  {explainedClaim.quote && (
-                    <blockquote
-                      dir="auto"
-                      className="border-s-2 border-border ps-3 text-xs text-muted-foreground"
-                    >
-                      {explainedClaim.quote}
-                    </blockquote>
                   )}
-                  {explainedClaim.sourcePath && (
-                    <div className="text-xs text-muted-foreground tabular-nums">
-                      {explainedClaim.sourcePath}
-                      {explainedClaim.sourceLine !== undefined
-                        ? `:${explainedClaim.sourceLine}`
-                        : ""}
-                    </div>
-                  )}
-                  {explainedPredecessors.length > 0 && (
-                    <div className="flex flex-col gap-1.5 rounded-lg border border-border/60 bg-muted/20 p-2.5 text-xs">
-                      <div className="font-medium text-muted-foreground">{copy.supersedes}</div>
-                      {explainedPredecessors.map((prev) => (
-                        <div key={prev.claimId} className="text-muted-foreground line-through">
-                          {prev.text}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  <div className="flex flex-col gap-1.5">
-                    <div className="text-xs font-medium text-muted-foreground">
-                      {copy.evidenceCount} ({explainedClaim.evidenceHandles.length})
-                    </div>
-                    {explainedClaim.evidenceHandles.map((handle) => {
-                      const source = evidenceToPavraSource(handle);
-                      const handleKey = `${handle.sourceKind}:${handle.threadId ?? ""}:${handle.messageId ?? handle.noteId ?? handle.taskId ?? ""}:${handle.observedAt}`;
-                      return (
-                        <div
-                          key={handleKey}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 px-2.5 py-1.5 text-xs"
-                        >
-                          <span className="text-muted-foreground">
-                            {memoryEvidenceSourceLabel(handle.sourceKind, copy)} ·{" "}
-                            <TimelineRowTimestamp
-                              alwaysVisible
-                              createdAt={handle.observedAt}
-                              timestampFormat={timestampFormat}
-                            />
-                          </span>
-                          {source && (
-                            <Button
-                              size="xs"
-                              variant="outline"
-                              onClick={() => {
-                                closeExplainedClaim();
-                                session.openSource(source, explainedClaim.text);
-                              }}
-                            >
-                              {wcopy.source}
-                            </Button>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
                 </div>
-              </DialogPanel>
-              <DialogFooter>
-                <Button variant="outline" onClick={closeExplainedClaim}>
-                  {wcopy.close}
-                </Button>
-              </DialogFooter>
-            </DialogPopup>
-          </Dialog>
-        )}
+                <p dir="auto" className="leading-relaxed wrap-anywhere">
+                  {liveExplainedClaim.text}
+                </p>
+                {liveExplainedClaim.quote && (
+                  <blockquote
+                    dir="auto"
+                    className="border-s-2 border-border ps-3 text-xs text-muted-foreground"
+                  >
+                    {liveExplainedClaim.quote}
+                  </blockquote>
+                )}
+                {liveExplainedClaim.sourcePath && (
+                  <div className="text-xs text-muted-foreground tabular-nums">
+                    {liveExplainedClaim.sourcePath}
+                    {liveExplainedClaim.sourceLine !== undefined
+                      ? `:${liveExplainedClaim.sourceLine}`
+                      : ""}
+                  </div>
+                )}
+                {visibleExplainedPredecessors.length > 0 && (
+                  <div className="flex flex-col gap-1.5 rounded-lg border border-border/60 bg-muted/20 p-2.5 text-xs">
+                    <div className="font-medium text-muted-foreground">{copy.supersedes}</div>
+                    {visibleExplainedPredecessors.map((prev) => (
+                      <div key={prev.claimId} className="text-muted-foreground line-through">
+                        {prev.text}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="flex flex-col gap-1.5">
+                  <div className="text-xs font-medium text-muted-foreground">
+                    {copy.evidenceCount} ({liveExplainedClaim.evidenceHandles.length})
+                  </div>
+                  {liveExplainedClaim.evidenceHandles.map((handle) => {
+                    const source = evidenceToPavraSource(handle);
+                    const handleKey = `${handle.sourceKind}:${handle.threadId ?? ""}:${handle.messageId ?? handle.noteId ?? handle.taskId ?? ""}:${handle.observedAt}`;
+                    return (
+                      <div
+                        key={handleKey}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 px-2.5 py-1.5 text-xs"
+                      >
+                        <span className="text-muted-foreground">
+                          {memoryEvidenceSourceLabel(handle.sourceKind, copy)} ·{" "}
+                          <TimelineRowTimestamp
+                            alwaysVisible
+                            createdAt={handle.observedAt}
+                            timestampFormat={timestampFormat}
+                          />
+                        </span>
+                        {source && (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onClick={() => {
+                              closeExplainedClaim();
+                              session.openSource(source, liveExplainedClaim.text);
+                            }}
+                          >
+                            {wcopy.source}
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </DialogPanel>
+            <DialogFooter>
+              <Button variant="outline" onClick={closeExplainedClaim}>
+                {wcopy.close}
+              </Button>
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
+      )}
 
       {/* Forget Plan Preview Dialog */}
       {forgetPlan && (
@@ -1403,7 +1453,7 @@ function AuthorizedMemoryPanel({
       )}
 
       {/* Version Preview Dialog */}
-      {versionPreview && (
+      {versionPreview && versionPreviewValid && (
         <Dialog open onOpenChange={(open) => !open && setVersionPreview(null)}>
           <DialogPopup className="sm:max-w-xl">
             <DialogHeader>
@@ -1482,9 +1532,10 @@ function AuthorizedMemoryPanel({
               <Button
                 disabled={
                   busy ||
-                  snapshot?.contentTruncated === true ||
-                  snapshot?.contentReadOnly === true ||
-                  (snapshot !== null && snapshot.revision !== rollbackTarget.baseRevision)
+                  !snapshot ||
+                  snapshot.contentTruncated === true ||
+                  snapshot.contentReadOnly === true ||
+                  snapshot.revision !== rollbackTarget.baseRevision
                 }
                 onClick={() => void handleConfirmRollback()}
               >

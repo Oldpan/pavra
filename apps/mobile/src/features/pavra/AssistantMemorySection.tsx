@@ -144,11 +144,15 @@ function AuthorizedMobileMemorySection({
   const [explainedPredecessors, setExplainedPredecessors] = useState<readonly PavraMemoryClaim[]>(
     [],
   );
+  const [explainedExclusionCount, setExplainedExclusionCount] = useState<number | null>(null);
   const [explainedSourceRef, setExplainedSourceRef] = useState<{
     readonly sourcePath?: string;
     readonly sourceLine?: number;
   } | null>(null);
   const [versionPreview, setVersionPreview] = useState<PavraMemoryVersionDetail | null>(null);
+  const [versionPreviewExclusionCount, setVersionPreviewExclusionCount] = useState<number | null>(
+    null,
+  );
   const [editingIndex, setEditingIndex] = useState<{
     readonly baseRevision: string;
     readonly draft: string;
@@ -165,6 +169,44 @@ function AuthorizedMobileMemorySection({
     progress._tag === "Success" && progress.value.threadId === session.threadRef.threadId
       ? progress.value
       : null;
+  const liveSnapshotClaim =
+    explainedClaim !== null &&
+    snapshot !== null &&
+    (explainedExclusionCount === null || snapshot.exclusionCount === explainedExclusionCount)
+      ? (snapshot.claims.find((c) => c.claimId === explainedClaim.claimId) ?? null)
+      : null;
+  const liveExplainedClaim =
+    liveSnapshotClaim !== null && explainedClaim !== null
+      ? {
+          ...explainedClaim,
+          ...liveSnapshotClaim,
+          ...(liveSnapshotClaim.sourcePath !== undefined
+            ? { sourcePath: liveSnapshotClaim.sourcePath }
+            : explainedClaim.sourcePath !== undefined
+              ? { sourcePath: explainedClaim.sourcePath }
+              : {}),
+          ...(liveSnapshotClaim.sourceLine !== undefined
+            ? { sourceLine: liveSnapshotClaim.sourceLine }
+            : explainedClaim.sourceLine !== undefined
+              ? { sourceLine: explainedClaim.sourceLine }
+              : {}),
+        }
+      : null;
+  const visibleExplainedPredecessors =
+    liveExplainedClaim !== null && snapshot !== null
+      ? explainedPredecessors.flatMap((prev) => {
+          const live = snapshot.claims.find((c) => c.claimId === prev.claimId);
+          return live ? [live] : [];
+        })
+      : [];
+  const versionPreviewValid =
+    versionPreview !== null &&
+    snapshot !== null &&
+    (versionPreviewExclusionCount === null ||
+      snapshot.exclusionCount === versionPreviewExclusionCount) &&
+    snapshot.versions.some(
+      (v) => v.versionId === versionPreview.versionId && v.revision === versionPreview.revision,
+    );
   const latestSnapshotRef = useRef<PavraMemorySnapshot | null>(snapshot);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keep latest snapshot in a ref so native confirmation callbacks validate live revision and read-only state.
   useEffect(() => {
@@ -270,6 +312,7 @@ function AuthorizedMobileMemorySection({
     setExplainedClaim(null);
     setExplainedPredecessors([]);
     setExplainedSourceRef(null);
+    setExplainedExclusionCount(null);
   };
 
   const openClaimProvenance = async (claim: PavraMemoryClaim) => {
@@ -277,6 +320,7 @@ function AuthorizedMobileMemorySection({
     const reqThreadId = session.threadRef.threadId;
     setExplainedClaim(claim);
     setExplainedPredecessors([]);
+    setExplainedExclusionCount(snapshot?.exclusionCount ?? null);
     setExplainedSourceRef(
       claim.sourcePath
         ? {
@@ -781,15 +825,19 @@ function AuthorizedMobileMemorySection({
                                 size="compact"
                                 disabled={busy}
                                 label={copy.previewVersion}
-                                onPress={() =>
+                                onPress={() => {
+                                  const capturedExclusionCount = snapshot?.exclusionCount ?? null;
                                   void send({
                                     action: "readVersion",
                                     threadId: session.threadRef.threadId,
                                     versionId: ver.versionId,
                                   }).then((res) => {
-                                    if (res?.kind === "version") setVersionPreview(res.version);
-                                  })
-                                }
+                                    if (res?.kind === "version") {
+                                      setVersionPreview(res.version);
+                                      setVersionPreviewExclusionCount(capturedExclusionCount);
+                                    }
+                                  });
+                                }}
                               />
                               {ver.versionId !== snapshot.activeVersionId ? (
                                 <Button
@@ -1050,29 +1098,30 @@ function AuthorizedMobileMemorySection({
       ) : null}
 
       {/* Provenance Sheet */}
-      {explainedClaim &&
-      (!snapshot || snapshot.claims.some((c) => c.claimId === explainedClaim.claimId)) ? (
+      {liveExplainedClaim ? (
         <Sheet title={copy.provenanceTitle} onClose={closeClaimProvenance}>
           <SheetScrollView className="px-4 pb-6">
             <View className="gap-3">
               <Text className="text-xs text-foreground-muted">
-                {memoryClaimKindLabel(explainedClaim.kind, copy)} ·{" "}
-                {explainedClaim.speaker === "user" ? copy.speakerUser : copy.speakerObserved}
+                {memoryClaimKindLabel(liveExplainedClaim.kind, copy)} ·{" "}
+                {liveExplainedClaim.speaker === "user" ? copy.speakerUser : copy.speakerObserved}
               </Text>
-              <Text className="text-base leading-relaxed">{explainedClaim.text}</Text>
-              {explainedClaim.quote ? (
-                <Text className="text-xs text-foreground-secondary">{explainedClaim.quote}</Text>
+              <Text className="text-base leading-relaxed">{liveExplainedClaim.text}</Text>
+              {liveExplainedClaim.quote ? (
+                <Text className="text-xs text-foreground-secondary">
+                  {liveExplainedClaim.quote}
+                </Text>
               ) : null}
-              {explainedSourceRef?.sourcePath ? (
+              {(liveExplainedClaim.sourcePath ?? explainedSourceRef?.sourcePath) ? (
                 <Text className="text-xs text-foreground-muted tabular-nums">
-                  {`${explainedSourceRef.sourcePath}${
-                    explainedSourceRef.sourceLine !== undefined
-                      ? `:${explainedSourceRef.sourceLine}`
+                  {`${liveExplainedClaim.sourcePath ?? explainedSourceRef?.sourcePath}${
+                    (liveExplainedClaim.sourceLine ?? explainedSourceRef?.sourceLine) !== undefined
+                      ? `:${liveExplainedClaim.sourceLine ?? explainedSourceRef?.sourceLine}`
                       : ""
                   }`}
                 </Text>
               ) : null}
-              {explainedClaim.evidenceHandles.map((handle) => {
+              {liveExplainedClaim.evidenceHandles.map((handle) => {
                 const source = evidenceToPavraSource(handle);
                 const handleKey = `${handle.sourceKind}:${handle.threadId ?? ""}:${handle.messageId ?? handle.noteId ?? handle.taskId ?? ""}:${handle.observedAt}`;
                 return (
@@ -1092,14 +1141,14 @@ function AuthorizedMobileMemorySection({
                         label={wcopy.source}
                         onPress={() => {
                           closeClaimProvenance();
-                          session.openSource(source, explainedClaim.text);
+                          session.openSource(source, liveExplainedClaim.text);
                         }}
                       />
                     ) : null}
                   </View>
                 );
               })}
-              {explainedPredecessors.length > 0 ? (
+              {visibleExplainedPredecessors.length > 0 ? (
                 <View
                   className="gap-1.5 border-t pt-2.5"
                   style={{ borderTopColor: theme.controlBorder }}
@@ -1107,7 +1156,7 @@ function AuthorizedMobileMemorySection({
                   <Text className="font-t3-medium text-xs text-foreground-muted">
                     {copy.supersedes}
                   </Text>
-                  {explainedPredecessors.map((pred) => (
+                  {visibleExplainedPredecessors.map((pred) => (
                     <Text
                       key={pred.claimId}
                       className="text-xs leading-relaxed text-foreground-secondary"
@@ -1188,7 +1237,7 @@ function AuthorizedMobileMemorySection({
       ) : null}
 
       {/* Version Preview Sheet */}
-      {versionPreview ? (
+      {versionPreview && versionPreviewValid ? (
         <Sheet
           title={memoryActorLabel(versionPreview.actor, copy)}
           onClose={() => setVersionPreview(null)}

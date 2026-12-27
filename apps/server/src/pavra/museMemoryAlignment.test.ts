@@ -6400,7 +6400,7 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
                 decision: "accept_candidate",
               })
               .pipe(Effect.flip);
-            expect(String(teaErr)).toMatch(/forgotten/iu);
+            expect(String(teaErr)).toMatch(/forgotten|already been resolved/iu);
             const jasErr = yield* memSvc
               .command({
                 action: "resolveConflict",
@@ -6409,7 +6409,13 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
                 decision: "accept_candidate",
               })
               .pipe(Effect.flip);
-            expect(String(jasErr)).toMatch(/forgotten/iu);
+            expect(String(jasErr)).toMatch(/forgotten|already been resolved/iu);
+            const manifestAfterTeaJas = yield* Effect.promise(() =>
+              store.readManifestOrDefault(launched.id),
+            );
+            expect(manifestAfterTeaJas.pendingConflicts).toHaveLength(0);
+            const diskAfterTeaJas = yield* Effect.promise(() => store.readDiskMemory(launched));
+            expect(diskAfterTeaJas.content).not.toMatch(/green tea|jasmine tea/iu);
 
             // Cold/warm non-destructive conflict: external edit adds forgotten line so redacted/filtered
             // content would match old revision, yet raw revision differs -> must return conflict: true
@@ -10219,6 +10225,351 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
             );
             expect(expZero.removedCount).toBe(0);
             expect(expZero.content).toBe(mixedLineEndings);
+
+            // (8) Round 21 Backend regressions:
+            //   - P1-7 / UI R22 P1 / P3: editorial DES/mm/full-width/hyphenated house number + benign consumer stands
+            expect(sanitizeSavedExcerptForEditorial("王芳植入了2枚进口DES支架")).toBeNull();
+            expect(sanitizeSavedExcerptForEditorial("王芳植入了两枚 DES 支架")).toBeNull();
+            expect(sanitizeSavedExcerptForEditorial("王芳植入了 2.5mm 支架")).toBeNull();
+            expect(sanitizeSavedExcerptForEditorial("王芳植入了２枚进口支架")).toBeNull();
+            expect(sanitizeSavedExcerptForEditorial("王芳植入了 ２ 枚进口支架")).toBeNull();
+            expect(
+              sanitizeSavedExcerptForEditorial("Alice moved to 123-B W Maple Plaza"),
+            ).toBeNull();
+            expect(sanitizeSavedExcerptForEditorial("安放手机支架")).toBe("安放手机支架");
+            expect(sanitizeSavedExcerptForEditorial("安装了厨房置物支架")).toBe(
+              "安装了厨房置物支架",
+            );
+
+            //   - P1-1 & P1-6: Reverse-link (memoryLine forgotten after v2.16.0 stripped memoryLine
+            //     from claims.json) WITHOUT a pending marker persists claim textHash + claim:<id>
+            //     handle and removes the claim + its pending conflicts!
+            const revDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r21-revlink-" });
+            const revHomeMgr = assistantHome(revDir, "personal");
+            const revBinding = yield* Effect.promise(() => revHomeMgr.initialize());
+            const revStore = memoryVersionStore(revDir);
+            const revHome = revHomeMgr.directory(revBinding);
+            const revMemDir = memoryStatePaths(revDir, revBinding.id).dir;
+            const revClaimId = NodeCrypto.randomUUID();
+            const revBullet = "- Stays at pinewood mountain lodge";
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(NodePath.join(revHome, "MEMORY.md"), `${revBullet}\n- Keep tea\n`, {
+                mode: 0o600,
+              }),
+            );
+            const revM0 = yield* Effect.promise(() =>
+              revStore.reconcileWithDisk(revBinding, r20Now),
+            );
+            // Write claim WITH memoryLine first (which creates claim-meta.json), then rewrite
+            // claims.json WITHOUT memoryLine (simulating v2.16.0 Dreaming)!
+            const revClaimBase: PavraMemoryClaim = {
+              claimId: revClaimId,
+              kind: "preference",
+              salience: "high",
+              confidence: 0.9 as const,
+              speaker: "user",
+              text: "Loves secluded pinewood retreats",
+              quote: "I always book pinewood retreats",
+              memoryLine: revBullet,
+              evidenceHandles: [
+                {
+                  sourceKind: "message",
+                  threadId: revBinding.threadId,
+                  messageId: MessageId.make("m-rev-1"),
+                  observedAt: r20Now,
+                },
+              ],
+              status: "active",
+              createdAt: r20Now,
+              updatedAt: r20Now,
+            };
+            yield* Effect.promise(() =>
+              revStore.writeClaims({
+                version: 1,
+                bindingId: revBinding.id,
+                claims: [revClaimBase],
+              }),
+            );
+            const { memoryLine: _droppedMemLine, ...v216ClaimNoMemLine } = revClaimBase;
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(revMemDir, "claims.json"),
+                JSON.stringify({
+                  version: 1,
+                  bindingId: revBinding.id,
+                  claims: [v216ClaimNoMemLine],
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            // Also seed a retained concurrent_edit conflict containing the forgotten bullet!
+            const revConflictId = NodeCrypto.randomUUID();
+            yield* Effect.promise(() =>
+              NodeFSP.mkdir(NodePath.join(revMemDir, "conflicts"), {
+                recursive: true,
+                mode: 0o700,
+              }),
+            );
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(revMemDir, "conflicts", `${revConflictId}.json`),
+                JSON.stringify({
+                  version: 1,
+                  conflictId: revConflictId,
+                  currentText: revBullet,
+                  candidateText: `${revBullet}\n- Keep tea`,
+                  candidateMemoryContent: `${revBullet}\n- Keep tea`,
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(revMemDir, "manifest.json"),
+                JSON.stringify({
+                  ...revM0,
+                  pendingConflicts: [
+                    {
+                      conflictId: revConflictId,
+                      reason: "concurrent_edit",
+                      createdAt: r20Now,
+                      baseRevision: revM0.currentRevision,
+                      currentText: "",
+                      candidateText: "",
+                      summary: "Concurrent edit",
+                      observedAt: r20Now,
+                      evidenceHandles: [],
+                      sourceFingerprint: sha256Hex("rev-cfp"),
+                      payloadExternal: true,
+                    },
+                  ],
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            // Legacy Forget only excluded the bullet line (no pending marker!)
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(revMemDir, "exclusions.json"),
+                JSON.stringify({
+                  version: 1,
+                  bindingId: revBinding.id,
+                  exclusions: [
+                    {
+                      id: NodeCrypto.randomUUID(),
+                      scopeKey: `binding:${revBinding.id}`,
+                      contentHash: fingerprintMemoryContent(revBullet),
+                      createdAt: r20Now,
+                    },
+                  ],
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            yield* Effect.promise(() => revStore.recover(revBinding, r20Now));
+            const revClaimsAfter = yield* Effect.promise(() => revStore.readClaims(revBinding.id));
+            expect(revClaimsAfter.claims).toHaveLength(0);
+            const revExclAfter = yield* Effect.promise(() =>
+              revStore.readExclusions(revBinding.id),
+            );
+            expect(
+              revExclAfter.exclusions.some(
+                (e) =>
+                  e.contentHash === fingerprintMemoryContent("Loves secluded pinewood retreats"),
+              ),
+            ).toBe(true);
+            const revManifestAfter = yield* Effect.promise(() =>
+              revStore.readManifestOrDefault(revBinding.id),
+            );
+            expect(revManifestAfter.pendingConflicts).toHaveLength(0);
+            const revConflictExists = yield* Effect.promise(() =>
+              NodeFSP.lstat(NodePath.join(revMemDir, "conflicts", `${revConflictId}.json`))
+                .then(() => true)
+                .catch(() => false),
+            );
+            expect(revConflictExists).toBe(false);
+
+            //   - P2-1: Equal-timestamp independent supersession keeps tea superseded on rollback!
+            const eqDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r21-eqts-" });
+            const eqHomeMgr = assistantHome(eqDir, "personal");
+            const eqBinding = yield* Effect.promise(() => eqHomeMgr.initialize());
+            const eqStore = memoryVersionStore(eqDir);
+            const eqHome = eqHomeMgr.directory(eqBinding);
+            const eqMemDir = memoryStatePaths(eqDir, eqBinding.id).dir;
+            const eqTxId = NodeCrypto.randomUUID();
+            const eqTeaId = NodeCrypto.randomUUID();
+            const eqCoffeeId = NodeCrypto.randomUUID();
+            const eqTxAddId = NodeCrypto.randomUUID();
+            const eqTea: PavraMemoryClaim = {
+              claimId: eqTeaId,
+              kind: "preference",
+              salience: "high",
+              confidence: 0.9 as const,
+              speaker: "user",
+              text: "Prefers oolong tea",
+              evidenceHandles: [
+                {
+                  sourceKind: "message",
+                  threadId: eqBinding.threadId,
+                  messageId: MessageId.make("m-eq-tea"),
+                  observedAt: t1,
+                },
+              ],
+              status: "active",
+              createdAt: t1,
+              updatedAt: t1,
+            };
+            const eqCoffee: PavraMemoryClaim = {
+              claimId: eqCoffeeId,
+              kind: "preference",
+              salience: "high",
+              confidence: 0.9 as const,
+              speaker: "user",
+              text: "Prefers black coffee",
+              evidenceHandles: [
+                {
+                  sourceKind: "message",
+                  threadId: eqBinding.threadId,
+                  messageId: MessageId.make("m-eq-coffee"),
+                  observedAt: t2,
+                },
+              ],
+              status: "active",
+              supersedesClaimId: eqTeaId,
+              createdAt: t2,
+              updatedAt: t2,
+            };
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(NodePath.join(eqHome, "MEMORY.md"), "- Prefers black coffee\n", {
+                mode: 0o600,
+              }),
+            );
+            const eqM0 = yield* Effect.promise(() => eqStore.reconcileWithDisk(eqBinding, t2));
+            yield* Effect.promise(() =>
+              eqStore.writeClaims({
+                version: 1,
+                bindingId: eqBinding.id,
+                claims: [eqCoffee, { ...eqTea, status: "superseded", updatedAt: t2 }],
+              }),
+            );
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(eqMemDir, `rollback-${eqTxId}.claims.bak`),
+                JSON.stringify({ version: 1, bindingId: eqBinding.id, claims: [eqTea] }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(eqMemDir, "pending-tx-v2.json"),
+                JSON.stringify({
+                  version: 2,
+                  txId: eqTxId,
+                  bindingId: eqBinding.id,
+                  expectedBaseRevision: "c".repeat(64),
+                  policy: "rollback_unless_committed",
+                  nowIso: t2,
+                  claimsStore: {
+                    version: 1,
+                    bindingId: eqBinding.id,
+                    claims: [
+                      { ...eqCoffee, claimId: eqTxAddId, text: "Prefers chai", updatedAt: t2 },
+                      { ...eqTea, status: "superseded", updatedAt: t2 },
+                    ],
+                  },
+                  rollback: { claims: { state: "file", backupPart: "claims" } },
+                  manifest: eqM0,
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            yield* Effect.promise(() => eqStore.recoverPendingOnly(eqBinding));
+            const eqClaimsAfter = yield* Effect.promise(() => eqStore.readClaims(eqBinding.id));
+            expect(eqClaimsAfter.claims.find((c) => c.claimId === eqTeaId)?.status).toBe(
+              "superseded",
+            );
+            expect(eqClaimsAfter.claims.find((c) => c.claimId === eqCoffeeId)?.status).toBe(
+              "active",
+            );
+
+            //   - P1-5 & P2-3: Interrupted scrub detail with redacted summary + active revision drift
+            //     never un-redacts summary and updates currentRevision without duplicate import!
+            const sumDriftDir = yield* fs.makeTempDirectoryScoped({
+              prefix: "pavra-r21-sumdrift-",
+            });
+            const sumDriftHomeMgr = assistantHome(sumDriftDir, "personal");
+            const sumDriftBinding = yield* Effect.promise(() => sumDriftHomeMgr.initialize());
+            const sumDriftStore = memoryVersionStore(sumDriftDir);
+            const sumDriftHome = sumDriftHomeMgr.directory(sumDriftBinding);
+            const sumDriftMemDir = memoryStatePaths(sumDriftDir, sumDriftBinding.id).dir;
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(sumDriftHome, "MEMORY.md"),
+                "- Keep\n- Secret fern\n",
+                {
+                  mode: 0o600,
+                },
+              ),
+            );
+            const sdM0 = yield* Effect.promise(() =>
+              sumDriftStore.reconcileWithDisk(sumDriftBinding, r20Now),
+            );
+            const sdV0 = sdM0.versions[0]!;
+            const sdV0Path = NodePath.join(sumDriftMemDir, "versions", `${sdV0.versionId}.json`);
+            const sdClean = "- Keep\n";
+            // Simulate detail + live MEMORY.md already scrubbed, while manifest still has old
+            // summary "Saved Secret fern route for weekends" and old currentRevision!
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(NodePath.join(sumDriftHome, "MEMORY.md"), sdClean, { mode: 0o600 }),
+            );
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                sdV0Path,
+                JSON.stringify({
+                  ...sdV0,
+                  revision: sha256Hex(sdClean),
+                  summary: "Memory snapshot (redacted after forget)",
+                  content: sdClean,
+                  lineCount: 1,
+                  charCount: sdClean.length,
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(sumDriftMemDir, "manifest.json"),
+                JSON.stringify({
+                  ...sdM0,
+                  versions: [{ ...sdV0, summary: "Saved Secret fern route for weekends" }],
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(
+                NodePath.join(sumDriftMemDir, "exclusions.json"),
+                JSON.stringify({
+                  version: 1,
+                  bindingId: sumDriftBinding.id,
+                  exclusions: [
+                    {
+                      id: NodeCrypto.randomUUID(),
+                      scopeKey: `binding:${sumDriftBinding.id}`,
+                      contentHash: fingerprintMemoryContent("- Secret fern"),
+                      createdAt: r20Now,
+                    },
+                  ],
+                }) + "\n",
+                { mode: 0o600 },
+              ),
+            );
+            const sdHealed = yield* Effect.promise(() =>
+              sumDriftStore.recover(sumDriftBinding, r20Now),
+            );
+            expect(sdHealed.versions).toHaveLength(1);
+            expect(sdHealed.currentRevision).toBe(sha256Hex(sdClean));
+            expect(sdHealed.versions[0]!.summary).toBe("Memory snapshot (redacted after forget)");
           }
         }),
       ).pipe(Effect.provide(NodeServices.layer)),

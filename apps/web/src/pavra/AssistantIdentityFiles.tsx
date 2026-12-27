@@ -1,4 +1,4 @@
-import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
 import {
   PAVRA_IDENTITY_FILE_MAX_CHARS,
@@ -53,6 +53,7 @@ interface IdentityEditorState {
   readonly bindingId: string | null;
   readonly exclusionCount: number | null;
   readonly conflict: boolean;
+  readonly needsServerReload?: boolean;
 }
 
 export function AssistantIdentityView({
@@ -93,7 +94,9 @@ export function AssistantIdentityView({
   const transportDisconnected =
     transportProgress._tag === "Failure" ||
     (transportProgress._tag === "Success" && Option.isNone(transportProgress.value));
-  const memoryProgress = useAtomValue(projectEnvironment.pavraMemoryAtom(session.threadRef));
+  const memoryAtom = projectEnvironment.pavraMemoryAtom(session.threadRef);
+  const memoryProgress = useAtomValue(memoryAtom);
+  const retryMemory = useAtomRefresh(memoryAtom);
   const liveMemorySnapshot =
     memoryProgress._tag === "Success" &&
     memoryProgress.value !== null &&
@@ -136,13 +139,23 @@ export function AssistantIdentityView({
   }
   if (editing !== null && liveMemorySnapshot !== null) {
     if (editing.bindingId === null) {
-      if (
+      const becameTruncated =
+        liveMemorySnapshot.contentTruncated === true && editing.file.truncated !== true;
+      const becameReadOnly =
+        liveMemorySnapshot.contentReadOnly === true &&
+        editing.file.readOnly !== true &&
+        editing.file.truncated !== true;
+      const sameRevDiverged =
+        liveMemorySnapshot.revision === editing.file.revision &&
+        (liveMemorySnapshot.content !== editing.initialContent ||
+          becameTruncated ||
+          becameReadOnly);
+      const memoryDiverged =
         editing.file.fileName === MEMORY_FILENAME &&
-        (liveMemorySnapshot.revision !== editing.file.revision ||
-          liveMemorySnapshot.content !== editing.initialContent ||
-          liveMemorySnapshot.contentTruncated === true ||
-          liveMemorySnapshot.contentReadOnly === true)
-      ) {
+        (sameRevDiverged ||
+          (liveMemorySnapshot.revision !== editing.file.revision &&
+            liveMemorySnapshot.exclusionCount > 0));
+      if (memoryDiverged) {
         if (editing.draft === editing.initialContent) {
           setEditing(null);
         } else {
@@ -172,13 +185,12 @@ export function AssistantIdentityView({
     } else if (liveMemorySnapshot.bindingId !== editing.bindingId) {
       setEditing(null);
     } else if (
-      editing.file.fileName === MEMORY_FILENAME &&
       editing.exclusionCount !== null &&
       liveMemorySnapshot.exclusionCount !== editing.exclusionCount
     ) {
       if (editing.draft === editing.initialContent) {
         setEditing(null);
-      } else {
+      } else if (editing.file.fileName === MEMORY_FILENAME) {
         setEditing({
           ...editing,
           exclusionCount: liveMemorySnapshot.exclusionCount,
@@ -193,6 +205,13 @@ export function AssistantIdentityView({
               : {}),
           },
         });
+      } else {
+        setEditing({
+          ...editing,
+          exclusionCount: liveMemorySnapshot.exclusionCount,
+          conflict: true,
+          needsServerReload: true,
+        });
       }
     }
   }
@@ -203,6 +222,9 @@ export function AssistantIdentityView({
   const liveInspectScopeRef = useRef<string | null>(inspectScopeKey);
   const liveMemorySnapshotRef = useRef(liveMemorySnapshot);
   const lastLiveBindingIdRef = useRef<string | null>(liveMemorySnapshot?.bindingId ?? null);
+  const lastLiveExclusionCountRef = useRef<number | null>(
+    liveMemorySnapshot?.exclusionCount ?? null,
+  );
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronously mirror live capability/connection state before late RPC microtasks settle.
   useLayoutEffect(() => {
     liveInspectScopeRef.current = inspectScopeKey;
@@ -212,19 +234,26 @@ export function AssistantIdentityView({
       capabilityGenRef.current += 1;
     };
   }, [inspectScopeKey]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keep latest memory snapshot readable across async Identity reads and invalidate on binding replacement.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keep latest memory snapshot readable across async Identity reads and invalidate in-flight reads on binding replacement or Forget.
   useLayoutEffect(() => {
     liveMemorySnapshotRef.current = liveMemorySnapshot;
     const nextBindingId = liveMemorySnapshot?.bindingId ?? null;
+    const nextExclusionCount = liveMemorySnapshot?.exclusionCount ?? null;
     if (
-      lastLiveBindingIdRef.current !== null &&
-      nextBindingId !== null &&
-      lastLiveBindingIdRef.current !== nextBindingId
+      (lastLiveBindingIdRef.current !== null &&
+        nextBindingId !== null &&
+        lastLiveBindingIdRef.current !== nextBindingId) ||
+      (lastLiveExclusionCountRef.current !== null &&
+        nextExclusionCount !== null &&
+        lastLiveExclusionCountRef.current !== nextExclusionCount)
     ) {
       capabilityGenRef.current += 1;
     }
     if (nextBindingId !== null) {
       lastLiveBindingIdRef.current = nextBindingId;
+    }
+    if (nextExclusionCount !== null) {
+      lastLiveExclusionCountRef.current = nextExclusionCount;
     }
   }, [liveMemorySnapshot]);
 
@@ -297,6 +326,7 @@ export function AssistantIdentityView({
     if (!canInspectIdentityFiles || !isIdentityInspectLive() || busy) return;
     const gen = capabilityGenRef.current;
     const openBindingId = liveMemorySnapshotRef.current?.bindingId ?? null;
+    const openExclusionCount = liveMemorySnapshotRef.current?.exclusionCount ?? null;
     setBusy(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
@@ -311,17 +341,36 @@ export function AssistantIdentityView({
     if (
       gen !== capabilityGenRef.current ||
       !isIdentityInspectLive() ||
-      (openBindingId !== null && currentSnap !== null && currentSnap.bindingId !== openBindingId)
+      (openBindingId !== null && currentSnap !== null && currentSnap.bindingId !== openBindingId) ||
+      (openExclusionCount !== null &&
+        currentSnap !== null &&
+        currentSnap.exclusionCount !== openExclusionCount)
     ) {
       return;
     }
     if (outcome._tag === "Success" && outcome.value.kind === "identityFile") {
-      if (
-        fileName === MEMORY_FILENAME &&
-        currentSnap !== null &&
-        currentSnap.revision !== outcome.value.file.revision
-      ) {
-        return;
+      if (fileName === MEMORY_FILENAME && currentSnap !== null) {
+        const isStaleMemoryRead =
+          currentSnap.revision === outcome.value.file.revision
+            ? (currentSnap.contentReadOnly === true &&
+                outcome.value.file.readOnly !== true &&
+                outcome.value.file.truncated !== true) ||
+              (currentSnap.contentTruncated === true && outcome.value.file.truncated !== true) ||
+              (currentSnap.contentReadOnly === true &&
+                currentSnap.content !== outcome.value.file.content) ||
+              (openExclusionCount === null &&
+                currentSnap.exclusionCount > 0 &&
+                currentSnap.content !== outcome.value.file.content)
+            : openExclusionCount === null && currentSnap.exclusionCount > 0;
+        if (isStaleMemoryRead) {
+          return;
+        }
+        if (
+          currentSnap.revision !== outcome.value.file.revision ||
+          (outcome.value.file.readOnly === true && currentSnap.contentReadOnly !== true)
+        ) {
+          retryMemory();
+        }
       }
       setEditing({
         file: outcome.value.file,
@@ -597,7 +646,11 @@ export function AssistantIdentityView({
                       size="xs"
                       variant="outline"
                       disabled={busy}
-                      onClick={() =>
+                      onClick={() => {
+                        if (editing.needsServerReload) {
+                          void openIdentityFile(editing.file.fileName);
+                          return;
+                        }
                         setEditing({
                           file: editing.file,
                           draft: editing.file.content,
@@ -606,8 +659,8 @@ export function AssistantIdentityView({
                           exclusionCount:
                             liveMemorySnapshot?.exclusionCount ?? editing.exclusionCount,
                           conflict: false,
-                        })
-                      }
+                        });
+                      }}
                     >
                       {copy.reload}
                     </Button>
@@ -624,7 +677,11 @@ export function AssistantIdentityView({
                     size="xs"
                     variant="outline"
                     disabled={busy}
-                    onClick={() =>
+                    onClick={() => {
+                      if (editing.needsServerReload) {
+                        void openIdentityFile(editing.file.fileName);
+                        return;
+                      }
                       setEditing({
                         file: editing.file,
                         draft: editing.file.content,
@@ -633,8 +690,8 @@ export function AssistantIdentityView({
                         exclusionCount:
                           liveMemorySnapshot?.exclusionCount ?? editing.exclusionCount,
                         conflict: false,
-                      })
-                    }
+                      });
+                    }}
                   >
                     {copy.reload}
                   </Button>

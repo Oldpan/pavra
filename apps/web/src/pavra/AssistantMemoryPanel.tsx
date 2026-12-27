@@ -194,6 +194,7 @@ function AuthorizedMemoryPanel({
     readonly exclusionCount: number;
     readonly targetExclusionCount?: number;
     readonly conflict?: boolean;
+    readonly conflictSnapshotRev?: string | null;
     readonly latestRevision?: string;
     readonly latestContent?: string;
     readonly latestExclusionCount?: number;
@@ -350,6 +351,7 @@ function AuthorizedMemoryPanel({
           ...editingIndex,
           exclusionCount: snapshot.exclusionCount,
           conflict: true,
+          conflictSnapshotRev: snapshot.revision,
           latestRevision: snapshot.revision,
           latestContent: snapshot.content,
           latestExclusionCount: snapshot.exclusionCount,
@@ -609,11 +611,13 @@ function AuthorizedMemoryPanel({
     });
     if (res?.kind === "save") {
       if (res.conflict) {
+        const seenSnapRev = latestSnapshotRef.current?.revision ?? null;
         setEditingIndex((current) =>
           current
             ? {
                 ...current,
                 conflict: true,
+                conflictSnapshotRev: seenSnapRev,
                 latestRevision: res.snapshot.revision,
                 latestContent: res.snapshot.content,
                 latestExclusionCount: res.snapshot.exclusionCount,
@@ -647,22 +651,34 @@ function AuthorizedMemoryPanel({
 
   const handleReloadIndexConflict = () => {
     if (!editingIndex) return;
-    const latestRev =
-      snapshot && snapshot.revision !== editingIndex.baseRevision
-        ? snapshot.revision
-        : (editingIndex.latestRevision ?? editingIndex.baseRevision);
-    const latestText =
-      snapshot && snapshot.revision !== editingIndex.baseRevision
-        ? snapshot.content
-        : (editingIndex.latestContent ?? editingIndex.draft);
+    // Prefer the fresher saveMemory conflict snapshot (e.g. C) over an older intermediate
+    // subscription snapshot (e.g. B) unless the subscription genuinely advanced AFTER the conflict!
+    const snapshotAdvancedAfterConflict =
+      snapshot !== null &&
+      (editingIndex.latestRevision === undefined ||
+        (editingIndex.conflictSnapshotRev !== undefined &&
+          snapshot.revision !== editingIndex.conflictSnapshotRev &&
+          snapshot.revision !== editingIndex.baseRevision));
+    const latestRev = snapshotAdvancedAfterConflict
+      ? snapshot.revision
+      : (editingIndex.latestRevision ?? snapshot?.revision ?? editingIndex.baseRevision);
+    const latestText = snapshotAdvancedAfterConflict
+      ? snapshot.content
+      : (editingIndex.latestContent ?? snapshot?.content ?? editingIndex.draft);
     const currentSnapExcl = snapshot?.exclusionCount ?? editingIndex.exclusionCount;
-    const targetExcl =
-      snapshot && snapshot.revision !== editingIndex.baseRevision
-        ? snapshot.exclusionCount
-        : (editingIndex.latestExclusionCount ?? currentSnapExcl);
-    const latestTruncated = snapshot?.contentTruncated === true || editingIndex.truncated === true;
+    const targetExcl = snapshotAdvancedAfterConflict
+      ? snapshot.exclusionCount
+      : (editingIndex.latestExclusionCount ?? currentSnapExcl);
+    const latestTruncated = snapshotAdvancedAfterConflict
+      ? snapshot.contentTruncated === true
+      : editingIndex.truncated === true ||
+        (snapshot?.revision === latestRev && snapshot.contentTruncated === true);
     const latestReadOnly =
-      latestTruncated || snapshot?.contentReadOnly === true || editingIndex.readOnly === true;
+      latestTruncated ||
+      (snapshotAdvancedAfterConflict
+        ? snapshot.contentReadOnly === true
+        : editingIndex.readOnly === true ||
+          (snapshot?.revision === latestRev && snapshot.contentReadOnly === true));
     setEditingIndex({
       baseRevision: latestRev,
       draft: latestText,

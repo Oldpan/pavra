@@ -4044,4 +4044,412 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       }
     }
   });
+
+  it("closes Round 22 UI review findings (Identity/Library Forget invalidation, newer external MEMORY reads, read-only first snapshot, and three-revision Reload latest)", async () => {
+    const revCur = "a".repeat(64);
+    const lateSnap: PavraMemorySnapshot = {
+      bindingId: "11111111-1111-4111-8111-111111111111",
+      threadId: MAIN_THREAD,
+      scope: "main",
+      paused: false,
+      revision: revCur,
+      content: "- Private raw line",
+      activeVersionId: "v-cur",
+      versions: [
+        {
+          versionId: "v-cur",
+          revision: revCur,
+          createdAt: ISO,
+          actor: "user",
+          summary: "Current",
+          lineCount: 1,
+          charCount: 18,
+        },
+      ],
+      claims: [],
+      conflicts: [],
+      dreaming: { running: false, lastRunAt: null, lastRunSummary: null },
+      retrieval: {
+        embedding: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+        rerank: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+        activeMode: "lexical",
+        degradedToLexical: false,
+      },
+      exclusionCount: 0,
+    };
+
+    // 1. Delayed Identity MEMORY read after Forget, SOUL.md Forget close, and newer external MEMORY read
+    {
+      let resolveDelayedRead!: (value: PavraMemoryCommandResult) => void;
+      let readMode: "delayed-mem" | "soul" | "newer-c" = "delayed-mem";
+      const revB = "b".repeat(64);
+      const revC = "c".repeat(64);
+      const { registry: r22IdReg, pushMemory: pushR22Id } = createHarness({
+        initialMemory: {
+          ...lateSnap,
+          revision: revB,
+          content: "- Shared line",
+          exclusionCount: 0,
+        },
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "listIdentityFiles") {
+            return {
+              kind: "identityFiles",
+              files: [
+                {
+                  fileName: "SOUL.md",
+                  exists: true,
+                  lineCount: 1,
+                  charCount: 13,
+                  updatedAt: ISO,
+                },
+                {
+                  fileName: "MEMORY.md",
+                  exists: true,
+                  lineCount: 1,
+                  charCount: 13,
+                  updatedAt: ISO,
+                },
+              ],
+            };
+          }
+          if (input.action === "readIdentityFile") {
+            if (readMode === "delayed-mem") {
+              return new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolveDelayedRead = resolve;
+              });
+            }
+            if (readMode === "soul") {
+              return {
+                kind: "identityFile",
+                file: {
+                  fileName: "SOUL.md",
+                  exists: true,
+                  content: "- Shared soul secret",
+                  revision: revB,
+                  lineCount: 1,
+                  charCount: 20,
+                  updatedAt: ISO,
+                },
+              };
+            }
+            return {
+              kind: "identityFile",
+              file: {
+                fileName: "MEMORY.md",
+                exists: true,
+                content: "- Externally edited rev C",
+                revision: revC,
+                lineCount: 1,
+                charCount: 25,
+                updatedAt: ISO,
+              },
+            };
+          }
+          return { kind: "state", snapshot: lateSnap };
+        },
+      });
+      await using _r22IdScreen = await render(
+        <RegistryContext value={r22IdReg}>
+          <ToastProvider>
+            <AssistantIdentityView
+              session={makeSession({ museSupported: true, memorySupported: true })}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              displayName="Pavra"
+              sideChatTitle={null}
+              identityLabel="Identity"
+              onEditIdentity={() => {}}
+              onCloseDialog={() => {}}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      // (a) Delayed MEMORY read after same-revision Forget (excl 0 -> 2) MUST be discarded!
+      await page.getByRole("button", { name: /MEMORY/ }).click();
+      pushR22Id({
+        ...lateSnap,
+        revision: revB,
+        content: "",
+        contentReadOnly: true,
+        exclusionCount: 2,
+      });
+      resolveDelayedRead({
+        kind: "identityFile",
+        file: {
+          fileName: "MEMORY.md",
+          exists: true,
+          content: "- Shared line",
+          revision: revB,
+          lineCount: 1,
+          charCount: 13,
+          updatedAt: ISO,
+        },
+      });
+      await expect
+        .element(page.getByRole("textbox", { name: "MEMORY.md" }))
+        .not.toBeInTheDocument();
+
+      // (b) Untouched SOUL.md editor closes immediately when exclusionCount increments!
+      readMode = "soul";
+      await page.getByRole("button", { name: /SOUL/ }).click();
+      await expect.element(page.getByRole("textbox", { name: "SOUL.md" })).toBeVisible();
+      pushR22Id({ ...lateSnap, revision: revB, content: "", exclusionCount: 3 });
+      await expect.element(page.getByRole("textbox", { name: "SOUL.md" })).not.toBeInTheDocument();
+
+      // (c) Valid newer external MEMORY read (rev C while subscription holds rev B, excl unchanged)
+      //     opens cleanly!
+      readMode = "newer-c";
+      await page.getByRole("button", { name: /MEMORY/ }).click();
+      await expect
+        .element(page.getByRole("textbox", { name: "MEMORY.md" }))
+        .toHaveValue("- Externally edited rev C");
+      await page.getByRole("button", { name: "Cancel" }).click();
+    }
+
+    // 10. Round 22 UI P3: Already-read-only Identity preview stays open when matching first
+    //     memory snapshot arrives!
+    {
+      const revRo = "d".repeat(64);
+      const { registry: roReg, pushMemory: pushRo } = createHarness({
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "listIdentityFiles") {
+            return {
+              kind: "identityFiles",
+              files: [
+                {
+                  fileName: "MEMORY.md",
+                  exists: true,
+                  lineCount: 1,
+                  charCount: 16,
+                  updatedAt: ISO,
+                },
+              ],
+            };
+          }
+          if (input.action === "readIdentityFile") {
+            return {
+              kind: "identityFile",
+              file: {
+                fileName: "MEMORY.md",
+                exists: true,
+                content: "- Visible filter",
+                revision: revRo,
+                lineCount: 1,
+                charCount: 16,
+                updatedAt: ISO,
+                readOnly: true,
+              },
+            };
+          }
+          return { kind: "state", snapshot: lateSnap };
+        },
+      });
+      await using _roScreen = await render(
+        <RegistryContext value={roReg}>
+          <ToastProvider>
+            <AssistantIdentityView
+              session={makeSession({ museSupported: true, memorySupported: true })}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              displayName="Pavra"
+              sideChatTitle={null}
+              identityLabel="Identity"
+              onEditIdentity={() => {}}
+              onCloseDialog={() => {}}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: /MEMORY/ }).click();
+      await expect.element(page.getByRole("textbox", { name: "MEMORY.md" })).toBeVisible();
+      pushRo({
+        ...lateSnap,
+        revision: revRo,
+        content: "- Visible filter",
+        contentReadOnly: true,
+        exclusionCount: 1,
+      });
+      await expect
+        .element(page.getByRole("textbox", { name: "MEMORY.md" }))
+        .toHaveValue("- Visible filter");
+    }
+
+    // 11. Round 22 UI P2-2: Library MEMORY.md preview closes on Forget and discards delayed pre-Forget reads!
+    {
+      let resolveDelayedLib!: (value: PavraMemoryCommandResult) => void;
+      let libDelay = false;
+      const revLib = "a".repeat(64);
+      const { registry: libReg, pushMemory: pushLib } = createHarness({
+        initialMemory: {
+          ...lateSnap,
+          revision: revLib,
+          content: "- Lib secret",
+          exclusionCount: 0,
+        },
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "listLibraryFiles") {
+            return {
+              kind: "libraryFiles",
+              dir: "",
+              total: 1,
+              truncated: false,
+              entries: [
+                {
+                  name: "MEMORY.md",
+                  path: "MEMORY.md",
+                  kind: "file",
+                  sizeBytes: 12,
+                  updatedAt: ISO,
+                  readOnly: true,
+                },
+              ],
+            };
+          }
+          if (input.action === "readLibraryFile") {
+            if (libDelay) {
+              return new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolveDelayedLib = resolve;
+              });
+            }
+            return {
+              kind: "libraryFileContent",
+              path: "MEMORY.md",
+              content: "- Lib secret",
+              revision: revLib,
+              sizeBytes: 12,
+              updatedAt: ISO,
+              truncated: false,
+              readOnly: true,
+            };
+          }
+          return { kind: "state", snapshot: lateSnap };
+        },
+      });
+      await using _libScreen = await render(
+        <RegistryContext value={libReg}>
+          <ToastProvider>
+            <AssistantLibraryBrowser
+              session={makeSession({ museSupported: true, memorySupported: true })}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: /MEMORY\.md/ }).click();
+      await expect.element(page.getByText("- Lib secret")).toBeVisible();
+      pushLib({
+        ...lateSnap,
+        revision: revLib,
+        content: "",
+        contentReadOnly: true,
+        exclusionCount: 1,
+      });
+      await expect.element(page.getByText("- Lib secret")).not.toBeInTheDocument();
+
+      // Delayed pre-Forget Library read MUST NOT reopen forgotten text!
+      libDelay = true;
+      await page.getByRole("button", { name: /MEMORY\.md/ }).click();
+      pushLib({
+        ...lateSnap,
+        revision: revLib,
+        content: "",
+        contentReadOnly: true,
+        exclusionCount: 2,
+      });
+      resolveDelayedLib({
+        kind: "libraryFileContent",
+        path: "MEMORY.md",
+        content: "- Lib secret",
+        revision: revLib,
+        sizeBytes: 12,
+        updatedAt: ISO,
+        truncated: false,
+        readOnly: true,
+      });
+      await expect.element(page.getByText("- Lib secret")).not.toBeInTheDocument();
+    }
+
+    // 12. Round 22 UI P2-4: Three-revision conflict (A -> B -> C) Reload latest picks C (not B)
+    //     and survives C's bumped exclusionCount on retry!
+    {
+      const revA = "1".repeat(64);
+      const revB = "2".repeat(64);
+      const revC = "3".repeat(64);
+      const snapA: PavraMemorySnapshot = {
+        ...lateSnap,
+        revision: revA,
+        content: "- Rev A",
+        exclusionCount: 0,
+      };
+      const snapB: PavraMemorySnapshot = {
+        ...lateSnap,
+        revision: revB,
+        content: "- Rev B",
+        exclusionCount: 0,
+      };
+      const snapC: PavraMemorySnapshot = {
+        ...lateSnap,
+        revision: revC,
+        content: "- Rev C",
+        exclusionCount: 1,
+      };
+      const submittedRevs: string[] = [];
+      const { registry: r3Reg, pushMemory: pushR3 } = createHarness({
+        initialMemory: snapA,
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "saveMemory") {
+            submittedRevs.push(input.baseRevision);
+            if (input.baseRevision === revA) {
+              return {
+                kind: "save",
+                conflict: true,
+                snapshot: snapC,
+                redactedCount: 0,
+                excludedLinesRemoved: 0,
+              };
+            }
+            return {
+              kind: "save",
+              conflict: false,
+              snapshot: { ...snapC, content: input.content, revision: "4".repeat(64) },
+              redactedCount: 0,
+              excludedLinesRemoved: 0,
+            };
+          }
+          return { kind: "state", snapshot: snapC };
+        },
+      });
+      await using _r3Screen = await render(
+        <RegistryContext value={r3Reg}>
+          <ToastProvider>
+            <AssistantMemoryPanel
+              session={makeSession()}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              initialExpanded
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: /Advanced/i }).click();
+      await page.getByRole("button", { name: "Edit memory notes" }).click();
+      // Receive intermediate revision B over subscription while editing A!
+      pushR3(snapB);
+      await page.getByRole("textbox").fill("- Local draft on A");
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect.element(page.getByRole("button", { name: "Reload latest" })).toBeVisible();
+      await page.getByRole("button", { name: "Reload latest" }).click();
+      // retry delivers C (with bumped exclusionCount=1): editor stays open showing Rev C!
+      pushR3(snapC);
+      await expect.element(page.getByRole("dialog")).toBeVisible();
+      await expect.element(page.getByRole("textbox")).toHaveValue("- Rev C");
+      await page.getByRole("textbox").fill("- Final edit on C");
+      await page.getByRole("button", { name: "Save" }).click();
+      await vi.waitFor(() => {
+        expect(submittedRevs).toEqual([revA, revC]);
+      });
+    }
+  });
 });

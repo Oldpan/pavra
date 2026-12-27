@@ -357,7 +357,11 @@ export const make = Effect.gen(function* () {
       return yield* failed("Assistant memory is only available on the coordinator.");
     }
     const conversation = yield* assistant.resolvePersonalConversation(threadId);
-    if (!recoveredBindings.has(conversation.binding.id)) {
+    // Keep side-chat availability isolated from main memory recovery / corrupted main history!
+    if (
+      !isSideConversation(conversation.binding, threadId) &&
+      !recoveredBindings.has(conversation.binding.id)
+    ) {
       yield* files(() => store.recoverPendingOnly(conversation.binding));
       recoveredBindings.add(conversation.binding.id);
     }

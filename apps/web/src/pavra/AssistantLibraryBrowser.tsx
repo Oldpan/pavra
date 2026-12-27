@@ -4,6 +4,7 @@ import type { PavraLibraryFileEntry } from "@t3tools/contracts/pavraMemory";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
+import * as Option from "effect/Option";
 import { useGT, useMessages } from "gt-react";
 import {
   ArrowLeftIcon,
@@ -16,7 +17,7 @@ import {
   RefreshCwIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -33,6 +34,7 @@ import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { toastManager } from "~/components/ui/toast";
 import { projectEnvironment } from "~/state/projects";
+import { environmentSession } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
 
 function formatFileSize(bytes: number): string {
@@ -77,6 +79,8 @@ interface OpenedLibraryFile {
   readonly truncated: boolean;
   readonly editing: boolean;
   readonly conflict: boolean;
+  readonly bindingId: string | null;
+  readonly exclusionCount: number | null;
 }
 
 export interface LibraryRevealTarget {
@@ -132,6 +136,28 @@ function AuthorizedLibraryBrowser({
   const runCommand = useAtomCommand(projectEnvironment.pavraMemoryCommand, {
     reportFailure: false,
   });
+  const transportProgress = useAtomValue(
+    environmentSession.transportSessionAtom(session.threadRef.environmentId),
+  );
+  const transportDisconnected =
+    transportProgress._tag === "Failure" ||
+    (transportProgress._tag === "Success" && Option.isNone(transportProgress.value));
+  const memoryProgress = useAtomValue(projectEnvironment.pavraMemoryAtom(session.threadRef));
+  const liveMemorySnapshot =
+    memoryProgress._tag === "Success" &&
+    memoryProgress.value !== null &&
+    memoryProgress.value.threadId === session.threadRef.threadId
+      ? memoryProgress.value
+      : null;
+  const [seenLiveMemorySnapshot, setSeenLiveMemorySnapshot] = useState(liveMemorySnapshot !== null);
+  if (liveMemorySnapshot !== null && !seenLiveMemorySnapshot) {
+    setSeenLiveMemorySnapshot(true);
+  }
+  const memoryLostAfterConnect =
+    seenLiveMemorySnapshot &&
+    (memoryProgress._tag === "Failure" ||
+      (memoryProgress._tag === "Success" && memoryProgress.value === null));
+  const previewLive = !transportDisconnected && !memoryLostAfterConnect;
 
   const [dir, setDir] = useState(() => {
     const clean = revealTarget?.path.trim().replace(/^\/+|\/+$/gu, "") ?? "";
@@ -150,6 +176,60 @@ function AuthorizedLibraryBrowser({
   }>({ key: "", entries: [], total: 0, truncated: false, failed: false });
 
   const [openedFile, setOpenedFile] = useState<OpenedLibraryFile | null>(null);
+  if (openedFile !== null) {
+    if (!previewLive) {
+      setOpenedFile(null);
+    } else if (liveMemorySnapshot !== null) {
+      if (openedFile.bindingId === null) {
+        const isMemoryFile =
+          openedFile.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
+        const sameRevDiverged =
+          isMemoryFile &&
+          liveMemorySnapshot.revision === openedFile.revision &&
+          (liveMemorySnapshot.content !== openedFile.content ||
+            (liveMemorySnapshot.contentReadOnly === true && !openedFile.readOnly) ||
+            (liveMemorySnapshot.contentTruncated === true && !openedFile.truncated));
+        const memoryDiverged =
+          isMemoryFile &&
+          (sameRevDiverged ||
+            (liveMemorySnapshot.revision !== openedFile.revision &&
+              liveMemorySnapshot.exclusionCount > 0));
+        if (memoryDiverged) {
+          if (!openedFile.editing || openedFile.draft === openedFile.content) {
+            setOpenedFile(null);
+          } else {
+            setOpenedFile({
+              ...openedFile,
+              bindingId: liveMemorySnapshot.bindingId,
+              exclusionCount: liveMemorySnapshot.exclusionCount,
+              conflict: true,
+            });
+          }
+        } else {
+          setOpenedFile({
+            ...openedFile,
+            bindingId: liveMemorySnapshot.bindingId,
+            exclusionCount: liveMemorySnapshot.exclusionCount,
+          });
+        }
+      } else if (liveMemorySnapshot.bindingId !== openedFile.bindingId) {
+        setOpenedFile(null);
+      } else if (
+        openedFile.exclusionCount !== null &&
+        liveMemorySnapshot.exclusionCount !== openedFile.exclusionCount
+      ) {
+        if (!openedFile.editing || openedFile.draft === openedFile.content) {
+          setOpenedFile(null);
+        } else {
+          setOpenedFile({
+            ...openedFile,
+            exclusionCount: liveMemorySnapshot.exclusionCount,
+            conflict: true,
+          });
+        }
+      }
+    }
+  }
   const [creatingKind, setCreatingKind] = useState<"file" | "folder" | null>(null);
   const [createName, setCreateName] = useState("");
   const [createConflict, setCreateConflict] = useState<string | null>(null);
@@ -159,6 +239,46 @@ function AuthorizedLibraryBrowser({
 
   const requestSeqRef = useRef(0);
   const openFileSeqRef = useRef(0);
+  const privacyGenRef = useRef(0);
+  const previewLiveRef = useRef(previewLive);
+  const liveMemorySnapshotRef = useRef(liveMemorySnapshot);
+  const lastLiveBindingIdRef = useRef<string | null>(liveMemorySnapshot?.bindingId ?? null);
+  const lastLiveExclusionCountRef = useRef<number | null>(
+    liveMemorySnapshot?.exclusionCount ?? null,
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Invalidate delayed private library reads on disconnect, binding replacement, Forget, or unmount.
+  useLayoutEffect(() => {
+    previewLiveRef.current = previewLive;
+    if (!previewLive) {
+      privacyGenRef.current += 1;
+    }
+    return () => {
+      previewLiveRef.current = false;
+      privacyGenRef.current += 1;
+    };
+  }, [previewLive]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keep latest memory snapshot readable across async Library reads and invalidate on binding replacement or Forget.
+  useLayoutEffect(() => {
+    liveMemorySnapshotRef.current = liveMemorySnapshot;
+    const nextBindingId = liveMemorySnapshot?.bindingId ?? null;
+    const nextExclusionCount = liveMemorySnapshot?.exclusionCount ?? null;
+    if (
+      (lastLiveBindingIdRef.current !== null &&
+        nextBindingId !== null &&
+        lastLiveBindingIdRef.current !== nextBindingId) ||
+      (lastLiveExclusionCountRef.current !== null &&
+        nextExclusionCount !== null &&
+        lastLiveExclusionCountRef.current !== nextExclusionCount)
+    ) {
+      privacyGenRef.current += 1;
+    }
+    if (nextBindingId !== null) {
+      lastLiveBindingIdRef.current = nextBindingId;
+    }
+    if (nextExclusionCount !== null) {
+      lastLiveExclusionCountRef.current = nextExclusionCount;
+    }
+  }, [liveMemorySnapshot]);
   const handledRevealTokenRef = useRef(0);
   const trimmedSearch = searchQuery.trim().slice(0, 160);
   const fetchKey = `${session.threadRef.environmentId}:${session.threadRef.threadId}:${dir}:${trimmedSearch}:${reloadTick}`;
@@ -220,6 +340,9 @@ function AuthorizedLibraryBrowser({
     }
     setDir(parentLibraryDir(clean));
     const seq = ++openFileSeqRef.current;
+    const privGen = privacyGenRef.current;
+    const openBindingId = liveMemorySnapshotRef.current?.bindingId ?? null;
+    const openExclusionCount = liveMemorySnapshotRef.current?.exclusionCount ?? null;
     void runCommand({
       environmentId: session.threadRef.environmentId,
       input: {
@@ -228,8 +351,40 @@ function AuthorizedLibraryBrowser({
         path: clean,
       },
     }).then((outcome) => {
-      if (openFileSeqRef.current !== seq) return;
+      const currentSnap = liveMemorySnapshotRef.current;
+      if (
+        openFileSeqRef.current !== seq ||
+        privacyGenRef.current !== privGen ||
+        !previewLiveRef.current ||
+        (openBindingId !== null &&
+          currentSnap !== null &&
+          currentSnap.bindingId !== openBindingId) ||
+        (openExclusionCount !== null &&
+          currentSnap !== null &&
+          currentSnap.exclusionCount !== openExclusionCount)
+      ) {
+        return;
+      }
       if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
+        const isMemoryFile =
+          outcome.value.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
+        if (isMemoryFile && currentSnap !== null) {
+          const isStaleMemoryRead =
+            currentSnap.revision === outcome.value.revision
+              ? (currentSnap.contentReadOnly === true &&
+                  outcome.value.readOnly !== true &&
+                  !outcome.value.truncated) ||
+                (currentSnap.contentTruncated === true && !outcome.value.truncated) ||
+                (currentSnap.contentReadOnly === true &&
+                  currentSnap.content !== outcome.value.content) ||
+                (openExclusionCount === null &&
+                  currentSnap.exclusionCount > 0 &&
+                  currentSnap.content !== outcome.value.content)
+              : openExclusionCount === null && currentSnap.exclusionCount > 0;
+          if (isStaleMemoryRead) {
+            return;
+          }
+        }
         setOpenedFile({
           path: outcome.value.path,
           content: outcome.value.content,
@@ -245,6 +400,8 @@ function AuthorizedLibraryBrowser({
           truncated: outcome.value.truncated,
           editing: false,
           conflict: false,
+          bindingId: currentSnap?.bindingId ?? null,
+          exclusionCount: currentSnap?.exclusionCount ?? null,
         });
       } else if (target.kind === undefined) {
         setDir(clean);
@@ -265,11 +422,15 @@ function AuthorizedLibraryBrowser({
   const refresh = () => setReloadTick((n) => n + 1);
 
   const openEntry = async (entry: PavraLibraryFileEntry) => {
-    if (busy) return;
+    if (busy || !previewLiveRef.current) return;
     if (entry.kind === "directory") {
       setDir(entry.path);
       return;
     }
+    const seq = ++openFileSeqRef.current;
+    const privGen = privacyGenRef.current;
+    const openBindingId = liveMemorySnapshotRef.current?.bindingId ?? null;
+    const openExclusionCount = liveMemorySnapshotRef.current?.exclusionCount ?? null;
     setBusy(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
@@ -280,7 +441,38 @@ function AuthorizedLibraryBrowser({
       },
     });
     setBusy(false);
+    const currentSnap = liveMemorySnapshotRef.current;
+    if (
+      openFileSeqRef.current !== seq ||
+      privacyGenRef.current !== privGen ||
+      !previewLiveRef.current ||
+      (openBindingId !== null && currentSnap !== null && currentSnap.bindingId !== openBindingId) ||
+      (openExclusionCount !== null &&
+        currentSnap !== null &&
+        currentSnap.exclusionCount !== openExclusionCount)
+    ) {
+      return;
+    }
     if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
+      const isMemoryFile =
+        outcome.value.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
+      if (isMemoryFile && currentSnap !== null) {
+        const isStaleMemoryRead =
+          currentSnap.revision === outcome.value.revision
+            ? (currentSnap.contentReadOnly === true &&
+                outcome.value.readOnly !== true &&
+                !outcome.value.truncated) ||
+              (currentSnap.contentTruncated === true && !outcome.value.truncated) ||
+              (currentSnap.contentReadOnly === true &&
+                currentSnap.content !== outcome.value.content) ||
+              (openExclusionCount === null &&
+                currentSnap.exclusionCount > 0 &&
+                currentSnap.content !== outcome.value.content)
+            : openExclusionCount === null && currentSnap.exclusionCount > 0;
+        if (isStaleMemoryRead) {
+          return;
+        }
+      }
       setOpenedFile({
         path: outcome.value.path,
         content: outcome.value.content,
@@ -293,6 +485,8 @@ function AuthorizedLibraryBrowser({
         truncated: outcome.value.truncated,
         editing: false,
         conflict: false,
+        bindingId: currentSnap?.bindingId ?? null,
+        exclusionCount: currentSnap?.exclusionCount ?? null,
       });
     } else {
       toastManager.add({ type: "error", title: copy.loadError });
@@ -300,7 +494,8 @@ function AuthorizedLibraryBrowser({
   };
 
   const handleSaveOpenedFile = async () => {
-    if (!openedFile || busy || openedFile.readOnly) return;
+    if (!openedFile || busy || openedFile.readOnly || !previewLiveRef.current) return;
+    const privGen = privacyGenRef.current;
     setBusy(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
@@ -313,6 +508,10 @@ function AuthorizedLibraryBrowser({
       },
     });
     setBusy(false);
+    if (privacyGenRef.current !== privGen || !previewLiveRef.current) {
+      setOpenedFile(null);
+      return;
+    }
     if (outcome._tag === "Success" && outcome.value.kind === "libraryFileSaved") {
       if (outcome.value.conflict) {
         setOpenedFile({ ...openedFile, conflict: true });
@@ -333,7 +532,11 @@ function AuthorizedLibraryBrowser({
   };
 
   const handleReloadOpenedFile = async () => {
-    if (!openedFile || busy) return;
+    if (!openedFile || busy || !previewLiveRef.current) return;
+    const seq = ++openFileSeqRef.current;
+    const privGen = privacyGenRef.current;
+    const openBindingId = liveMemorySnapshotRef.current?.bindingId ?? null;
+    const openExclusionCount = liveMemorySnapshotRef.current?.exclusionCount ?? null;
     setBusy(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
@@ -344,7 +547,38 @@ function AuthorizedLibraryBrowser({
       },
     });
     setBusy(false);
+    const currentSnap = liveMemorySnapshotRef.current;
+    if (
+      openFileSeqRef.current !== seq ||
+      privacyGenRef.current !== privGen ||
+      !previewLiveRef.current ||
+      (openBindingId !== null && currentSnap !== null && currentSnap.bindingId !== openBindingId) ||
+      (openExclusionCount !== null &&
+        currentSnap !== null &&
+        currentSnap.exclusionCount !== openExclusionCount)
+    ) {
+      return;
+    }
     if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
+      const isMemoryFile =
+        outcome.value.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
+      if (isMemoryFile && currentSnap !== null) {
+        const isStaleMemoryRead =
+          currentSnap.revision === outcome.value.revision
+            ? (currentSnap.contentReadOnly === true &&
+                outcome.value.readOnly !== true &&
+                !outcome.value.truncated) ||
+              (currentSnap.contentTruncated === true && !outcome.value.truncated) ||
+              (currentSnap.contentReadOnly === true &&
+                currentSnap.content !== outcome.value.content) ||
+              (openExclusionCount === null &&
+                currentSnap.exclusionCount > 0 &&
+                currentSnap.content !== outcome.value.content)
+            : openExclusionCount === null && currentSnap.exclusionCount > 0;
+        if (isStaleMemoryRead) {
+          return;
+        }
+      }
       const nextReadOnly =
         openedFile.readOnly || outcome.value.readOnly === true || outcome.value.truncated;
       setOpenedFile({
@@ -358,6 +592,8 @@ function AuthorizedLibraryBrowser({
         readOnly: nextReadOnly,
         editing: nextReadOnly ? false : openedFile.editing,
         conflict: false,
+        bindingId: currentSnap?.bindingId ?? openedFile.bindingId,
+        exclusionCount: currentSnap?.exclusionCount ?? openedFile.exclusionCount,
       });
     } else {
       toastManager.add({ type: "error", title: copy.loadError });

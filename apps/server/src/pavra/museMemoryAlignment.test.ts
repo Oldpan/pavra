@@ -12315,4 +12315,354 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "Round 27 regressions: punctuation-adjacent summaries, parenthesized stent & reproductive implants, 支架内置 benign, bare claim Forget, Library-only meta compaction, and CJK recovery perf",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const nowIso = "2026-12-27T12:00:00.000Z";
+
+          // 1. Punctuation-adjacent & reference-link version summaries scrubbed against v2.16.0 hashes.
+          const sumDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r27-sum-" });
+          const sumMgr = assistantHome(sumDir, "personal");
+          const sumBind = {
+            ...(yield* Effect.promise(() => sumMgr.initialize())),
+            launched: true,
+          };
+          yield* Effect.promise(() => sumMgr.storeBinding(sumBind));
+          const sumStore = memoryVersionStore(sumDir);
+          const sumHome = sumMgr.directory(sumBind);
+          const sumPaths = memoryStatePaths(sumDir, sumBind.id);
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(sumHome, "MEMORY.md"), "- Base\n", { mode: 0o600 }),
+          );
+          let curRev = (yield* Effect.promise(() => sumStore.reconcileWithDisk(sumBind, nowIso)))
+            .currentRevision;
+          const summaries = [
+            "Saved **Sertraline**—daily",
+            "Saved **Sertraline**:50mg daily",
+            "Saved [Sertraline][1] for later",
+            "Saved Lake apartment code—keep safe",
+          ];
+          const versionIds: string[] = [];
+          for (let i = 0; i < summaries.length; i += 1) {
+            const committed = yield* Effect.promise(() =>
+              sumStore.commitMemoryWrite({
+                binding: sumBind,
+                baseRevision: curRev,
+                content: `- Base\n- Line ${i}\n`,
+                actor: "user",
+                summary: summaries[i]!,
+                nowIso,
+              }),
+            );
+            curRev = committed.manifest.currentRevision;
+            versionIds.push(committed.versionId!);
+          }
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              sumPaths.exclusionsFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: sumBind.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${sumBind.id}`,
+                    contentHash: sha256Hex("pavra-memory-content:sertraline"),
+                    createdAt: nowIso,
+                  },
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${sumBind.id}`,
+                    contentHash: sha256Hex("pavra-memory-content:• lake apartment code"),
+                    createdAt: nowIso,
+                  },
+                ],
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          for (const vid of versionIds) {
+            const detail = yield* Effect.promise(() => sumStore.readVersion(sumBind.id, vid));
+            expect(detail?.summary).toBe("Memory snapshot (redacted after forget)");
+          }
+
+          // 2. Parenthesized clinical stent types, reproductive/medical implants, and benign 支架内置/内侧.
+          const blockedR27 = [
+            "王芳的支架（DES）",
+            "王芳支架【DES】",
+            "王芳的支架（药物洗脱）",
+            "王芳植入了人工晶状体",
+            "王芳植入了避孕环",
+            "王芳植入了两枚胚胎",
+            "王芳昨天置入了宫内节育器",
+            "王芳昨天植入了避孕棒",
+            "王芳昨天做了皮下避孕植入",
+          ];
+          for (const sample of blockedR27) {
+            expect(sanitizeSavedExcerptForEditorial(sample)).toBeNull();
+          }
+          const eligibleR27 = [
+            "手机支架内置无线充电",
+            "厨房置物支架内侧怎么清洁",
+            "Android 设置入口在哪里",
+            "视频里植入了广告",
+            "脚本植入",
+            "车载手机支架防脱落",
+            "厨房置物支架松动脱落",
+          ];
+          for (const sample of eligibleR27) {
+            expect(sanitizeSavedExcerptForEditorial(sample)).not.toBeNull();
+          }
+
+          // 3. Bare `claim:<uuid>` Library note stays hidden & read-only after Forget by claimId.
+          const bareDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r27-bare-" });
+          const bareMgr = assistantHome(bareDir, "personal");
+          const bareBind = {
+            ...(yield* Effect.promise(() => bareMgr.initialize())),
+            launched: true,
+          };
+          yield* Effect.promise(() => bareMgr.storeBinding(bareBind));
+          const bareStore = memoryVersionStore(bareDir);
+          const bareHome = bareMgr.directory(bareBind);
+          const bareClaimId = NodeCrypto.randomUUID();
+          const pastIso = "2026-12-26T12:00:00.000Z";
+          yield* Effect.promise(() =>
+            bareStore.writeClaims({
+              version: 1,
+              bindingId: bareBind.id,
+              claims: [
+                {
+                  claimId: bareClaimId,
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Lake apartment code",
+                  evidenceHandles: [{ sourceKind: "memory", observedAt: pastIso }],
+                  status: "active",
+                  validUntil: pastIso,
+                  createdAt: pastIso,
+                  updatedAt: pastIso,
+                },
+              ],
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(bareHome, "custom-bare.md"),
+              `- Keep line\n- Lake apartment code claim:${bareClaimId}\n`,
+              { mode: 0o600 },
+            ),
+          );
+          const barePlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir: bareDir,
+              binding: bareBind,
+              threadId: bareBind.threadId,
+              claimId: bareClaimId,
+              nowIso,
+            }),
+          );
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir: bareDir,
+              binding: bareBind,
+              storedPlan: barePlan,
+              targetIds: barePlan.plan.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          yield* Effect.promise(() => bareStore.recoverPendingOnly(bareBind));
+          const bareExcl = buildExclusionLookup(
+            yield* Effect.promise(() => bareStore.readExclusions(bareBind.id)),
+            bareBind.threadId,
+          );
+          const bareRead = yield* Effect.promise(() =>
+            readAssistantLibraryFile({
+              stateDir: bareDir,
+              binding: bareBind,
+              path: "custom-bare.md",
+              exclusions: bareExcl,
+              nowMs: Date.parse(nowIso),
+            }),
+          );
+          expect(bareRead.content).not.toContain("Lake apartment code");
+          expect(bareRead.readOnly).toBe(true);
+
+          // 4. Claim-meta compaction at 16,384 cap preserves Library-only expired claim metadata.
+          const compDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r27-comp-" });
+          const compMgr = assistantHome(compDir, "personal");
+          const compBind = {
+            ...(yield* Effect.promise(() => compMgr.initialize())),
+            launched: true,
+          };
+          yield* Effect.promise(() => compMgr.storeBinding(compBind));
+          const compStore = memoryVersionStore(compDir);
+          const compHome = compMgr.directory(compBind);
+          const compPaths = memoryStatePaths(compDir, compBind.id);
+          yield* Effect.promise(() =>
+            compStore.writeClaims({
+              version: 1,
+              bindingId: compBind.id,
+              claims: [],
+            }),
+          );
+          const oldestClaimId = NodeCrypto.randomUUID();
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(NodePath.join(compHome, "notes"), { recursive: true, mode: 0o700 }),
+          );
+          const packingContent = `- Tent\n- Secret gate <!-- claim:${oldestClaimId} -->\n`;
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(compHome, "notes", "packing.md"), packingContent, {
+              mode: 0o600,
+            }),
+          );
+          const metaEntries16k = [
+            {
+              claimId: oldestClaimId,
+              validUntil: pastIso,
+              expired: true,
+              textHash: sha256Hex("pavra-memory-content:secret gate"),
+            },
+            ...Array.from({ length: 16_383 }, () => ({
+              claimId: NodeCrypto.randomUUID(),
+              validUntil: pastIso,
+              expired: true,
+            })),
+          ];
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              compPaths.claimMetaFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: compBind.id,
+                entries: metaEntries16k,
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          // Add one new timed claim to trigger compaction past 16,384 entries.
+          yield* Effect.promise(() =>
+            compStore.writeClaims({
+              version: 1,
+              bindingId: compBind.id,
+              claims: [
+                {
+                  claimId: NodeCrypto.randomUUID(),
+                  kind: "fact",
+                  salience: "medium",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Trigger compaction timed claim",
+                  evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                  status: "active",
+                  validUntil: "2027-01-01T00:00:00.000Z",
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+          const compExcl = buildExclusionLookup(
+            { version: 1, bindingId: compBind.id, exclusions: [] },
+            compBind.threadId,
+          );
+          const packingRead = yield* Effect.promise(() =>
+            readAssistantLibraryFile({
+              stateDir: compDir,
+              binding: compBind,
+              path: "notes/packing.md",
+              exclusions: compExcl,
+              nowMs: Date.parse(nowIso),
+            }),
+          );
+          expect(packingRead.content).not.toContain("Secret gate");
+          expect(packingRead.readOnly).toBe(true);
+          const compWriteErr = yield* Effect.promise(() =>
+            writeAssistantLibraryFile({
+              stateDir: compDir,
+              binding: compBind,
+              path: "notes/packing.md",
+              baseRevision: sha256Hex(packingContent),
+              content: "- Overwritten\n",
+              exclusions: compExcl,
+              nowMs: Date.parse(nowIso),
+            }).then(
+              () => null,
+              (err) => err as Error,
+            ),
+          );
+          expect(compWriteErr).not.toBeNull();
+
+          // 5. Six distinct 170-char Han summaries + 1 unrelated v2.16.0 exclusion recover quickly
+          //    without repeated synchronous stalls.
+          const perfDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r27-perf-" });
+          const perfMgr = assistantHome(perfDir, "personal");
+          const perfBind = {
+            ...(yield* Effect.promise(() => perfMgr.initialize())),
+            launched: true,
+          };
+          yield* Effect.promise(() => perfMgr.storeBinding(perfBind));
+          const perfStore = memoryVersionStore(perfDir);
+          const perfHome = perfMgr.directory(perfBind);
+          const perfPaths = memoryStatePaths(perfDir, perfBind.id);
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(perfHome, "MEMORY.md"), "- Base\n", { mode: 0o600 }),
+          );
+          let perfRev = (yield* Effect.promise(() => perfStore.reconcileWithDisk(perfBind, nowIso)))
+            .currentRevision;
+          const hanBlocks = [
+            "春季杭州西湖徒步路线规划包含清晨苏堤漫步午后龙井问茶以及傍晚雷峰塔观景安排",
+            "夏季青岛海滨骑行攻略涵盖八大关建筑摄影栈桥日落记录与海鲜市场采购时间表说明",
+            "秋季京都岚山红叶观赏行程整理含渡月桥早起打卡竹林小径散步与怀石料理预约备忘",
+            "冬季札幌雪祭旅行清单记录大通公园冰雕展览时间小樽运河夜景路线以及温泉旅馆信息",
+            "周末居家手冲咖啡实验笔记对比埃塞俄比亚耶加雪菲与哥伦比亚瑰夏的水温研磨参数表",
+            "日常木工工作室工具维护手册说明刨刀磨砺角度木蜡油涂装间隔以及干燥通风保存要求",
+          ];
+          for (let i = 0; i < hanBlocks.length; i += 1) {
+            const summary170 = hanBlocks[i]!.repeat(5).slice(0, 170);
+            const c = yield* Effect.promise(() =>
+              perfStore.commitMemoryWrite({
+                binding: perfBind,
+                baseRevision: perfRev,
+                content: `- Base\n- Han ${i}\n`,
+                actor: "user",
+                summary: summary170,
+                nowIso,
+              }),
+            );
+            perfRev = c.manifest.currentRevision;
+          }
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              perfPaths.exclusionsFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: perfBind.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${perfBind.id}`,
+                    contentHash: sha256Hex("pavra-memory-content:unrelated legacy phrase"),
+                    createdAt: nowIso,
+                  },
+                ],
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() => perfStore.recoverPendingOnly(perfBind));
+          yield* Effect.promise(() => perfStore.recoverPendingOnly(perfBind));
+          const perfMan = yield* Effect.promise(() => perfStore.readManifestRaw(perfBind.id));
+          expect(perfMan?.versions.length).toBeGreaterThanOrEqual(6);
+          expect(
+            perfMan?.versions.every((v) => v.summary !== "Memory snapshot (redacted after forget)"),
+          ).toBe(true);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

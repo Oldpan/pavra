@@ -77,6 +77,7 @@ interface IdentityEditorState {
   readonly initialContent: string;
   readonly bindingId: string | null;
   readonly exclusionCount: number | null;
+  readonly baselineSnapRevision: string | null;
   readonly baselineSnapContent: string | null;
   readonly baselineSnapReadOnly: boolean;
   readonly baselineSnapTruncated: boolean;
@@ -202,6 +203,7 @@ export function AssistantIdentityFilesPanel({
             ...editing,
             bindingId: liveMemorySnapshot.bindingId,
             exclusionCount: liveMemorySnapshot.exclusionCount,
+            baselineSnapRevision: liveMemorySnapshot.revision,
             baselineSnapContent: liveMemorySnapshot.content,
             baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
             baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
@@ -227,6 +229,7 @@ export function AssistantIdentityFilesPanel({
             ...editing,
             bindingId: liveMemorySnapshot.bindingId,
             exclusionCount: liveMemorySnapshot.exclusionCount,
+            baselineSnapRevision: liveMemorySnapshot.revision,
             baselineSnapContent: liveMemorySnapshot.content,
             baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
             baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
@@ -241,6 +244,7 @@ export function AssistantIdentityFilesPanel({
           ...editing,
           bindingId: liveMemorySnapshot.bindingId,
           exclusionCount: liveMemorySnapshot.exclusionCount,
+          baselineSnapRevision: liveMemorySnapshot.revision,
           baselineSnapContent: liveMemorySnapshot.content,
           baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
           baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
@@ -261,6 +265,7 @@ export function AssistantIdentityFilesPanel({
         setEditing({
           ...editing,
           exclusionCount: liveMemorySnapshot.exclusionCount,
+          baselineSnapRevision: liveMemorySnapshot.revision,
           baselineSnapContent: liveMemorySnapshot.content,
           baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
           baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
@@ -281,6 +286,7 @@ export function AssistantIdentityFilesPanel({
         setEditing({
           ...editing,
           exclusionCount: liveMemorySnapshot.exclusionCount,
+          baselineSnapRevision: liveMemorySnapshot.revision,
           baselineSnapContent: liveMemorySnapshot.content,
           baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
           baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
@@ -297,6 +303,9 @@ export function AssistantIdentityFilesPanel({
         editing.baselineExpiredClaimIds,
         liveMemorySnapshot,
       ) ||
+        (editing.conflict &&
+          editing.baselineSnapRevision !== null &&
+          liveMemorySnapshot.revision !== editing.baselineSnapRevision) ||
         (liveMemorySnapshot.revision === editing.file.revision &&
           (liveMemorySnapshot.content !== editing.baselineSnapContent ||
             (liveMemorySnapshot.contentReadOnly === true) !== editing.baselineSnapReadOnly ||
@@ -307,8 +316,13 @@ export function AssistantIdentityFilesPanel({
         editing.baselineExpiredClaimIds,
         liveMemorySnapshot,
       );
+      const conflictAdvancedRevision =
+        editing.conflict &&
+        editing.baselineSnapRevision !== null &&
+        liveMemorySnapshot.revision !== editing.baselineSnapRevision;
       const snapMatchesCurrentFile =
         !claimExpired &&
+        !conflictAdvancedRevision &&
         liveMemorySnapshot.revision === editing.file.revision &&
         liveMemorySnapshot.content === editing.file.content &&
         (!liveMemorySnapshot.contentReadOnly ||
@@ -318,6 +332,7 @@ export function AssistantIdentityFilesPanel({
       if (snapMatchesCurrentFile) {
         setEditing({
           ...editing,
+          baselineSnapRevision: liveMemorySnapshot.revision,
           baselineSnapContent: liveMemorySnapshot.content,
           baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
           baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
@@ -325,20 +340,26 @@ export function AssistantIdentityFilesPanel({
           baselineExpiredClaimIds: snapClaimIds.expiredIds,
         });
       } else if (
+        conflictAdvancedRevision ||
         claimExpired ||
         (liveMemorySnapshot.contentReadOnly === true &&
           editing.file.readOnly !== true &&
           editing.file.truncated !== true) ||
         (liveMemorySnapshot.contentTruncated === true && editing.file.truncated !== true) ||
         (liveMemorySnapshot.contentReadOnly === true &&
-          liveMemorySnapshot.content !== editing.file.content)
+          liveMemorySnapshot.content !== editing.file.content) ||
+        (editing.conflict &&
+          liveMemorySnapshot.revision === editing.file.revision &&
+          ((liveMemorySnapshot.contentReadOnly === true) !== (editing.file.readOnly === true) ||
+            (liveMemorySnapshot.contentTruncated === true) !== (editing.file.truncated === true)))
       ) {
-        if (editing.draft === editing.initialContent) {
+        if (editing.draft === editing.initialContent && !conflictAdvancedRevision) {
           setEditing(null);
         } else {
           const { readOnly: _prevRo, truncated: _prevTr, ...baseFile } = editing.file;
           setEditing({
             ...editing,
+            baselineSnapRevision: liveMemorySnapshot.revision,
             baselineSnapContent: liveMemorySnapshot.content,
             baselineSnapReadOnly: liveMemorySnapshot.contentReadOnly === true,
             baselineSnapTruncated: liveMemorySnapshot.contentTruncated === true,
@@ -576,6 +597,7 @@ export function AssistantIdentityFilesPanel({
         initialContent: outcome.value.file.content,
         bindingId: currentSnap?.bindingId ?? null,
         exclusionCount: currentSnap?.exclusionCount ?? null,
+        baselineSnapRevision: currentSnap?.revision ?? null,
         baselineSnapContent: currentSnap?.content ?? null,
         baselineSnapReadOnly: currentSnap?.contentReadOnly === true,
         baselineSnapTruncated: currentSnap?.contentTruncated === true,
@@ -917,6 +939,8 @@ export function AssistantIdentityFilesPanel({
                         bindingId: liveMemorySnapshot?.bindingId ?? editing.bindingId,
                         exclusionCount:
                           liveMemorySnapshot?.exclusionCount ?? editing.exclusionCount,
+                        baselineSnapRevision:
+                          liveMemorySnapshot?.revision ?? editing.baselineSnapRevision,
                         baselineSnapContent: liveMemorySnapshot?.content ?? null,
                         baselineSnapReadOnly: liveMemorySnapshot?.contentReadOnly === true,
                         baselineSnapTruncated: liveMemorySnapshot?.contentTruncated === true,
@@ -958,6 +982,8 @@ export function AssistantIdentityFilesPanel({
                       initialContent: editing.file.content,
                       bindingId: liveMemorySnapshot?.bindingId ?? editing.bindingId,
                       exclusionCount: liveMemorySnapshot?.exclusionCount ?? editing.exclusionCount,
+                      baselineSnapRevision:
+                        liveMemorySnapshot?.revision ?? editing.baselineSnapRevision,
                       baselineSnapContent: liveMemorySnapshot?.content ?? null,
                       baselineSnapReadOnly: liveMemorySnapshot?.contentReadOnly === true,
                       baselineSnapTruncated: liveMemorySnapshot?.contentTruncated === true,

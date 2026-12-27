@@ -6337,4 +6337,415 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       expect(readCount).toBe(4);
     }
   });
+
+  it("closes Round 28 UI review findings (Memory conflict with new active claim, Identity same-excl B->C reload, truncated 64KiB expiry, ordinary Library save re-read, and reveal superseding pending save/reread)", async () => {
+    const revA = "1".repeat(64);
+    const revB = "2".repeat(64);
+    const revC = "3".repeat(64);
+    const revD = "4".repeat(64);
+    const claimUuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const newClaim = {
+      claimId: claimUuid,
+      kind: "fact" as const,
+      salience: "medium" as const,
+      confidence: 0.9 as const,
+      speaker: "user" as const,
+      text: "Newly added claim in conflict C",
+      evidenceHandles: [{ sourceKind: "memory" as const, observedAt: ISO }],
+      status: "active" as const,
+      createdAt: ISO,
+      updatedAt: ISO,
+    };
+    const snapA: PavraMemorySnapshot = {
+      bindingId: "11111111-1111-4111-8111-111111111111",
+      threadId: MAIN_THREAD,
+      scope: "main",
+      paused: false,
+      revision: revA,
+      content: "- Rev A baseline",
+      activeVersionId: "v-a",
+      versions: [
+        {
+          versionId: "v-a",
+          revision: revA,
+          createdAt: ISO,
+          actor: "user",
+          summary: "Rev A",
+          lineCount: 1,
+          charCount: 16,
+        },
+      ],
+      claims: [],
+      conflicts: [],
+      dreaming: { running: false, lastRunAt: null, lastRunSummary: null },
+      retrieval: {
+        embedding: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+        rerank: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+        activeMode: "lexical",
+        degradedToLexical: false,
+      },
+      exclusionCount: 0,
+    };
+
+    // 1. UI-R28 #2: Memory conflict C with a NEW active claim at same exclusionCount while
+    //    subscription still holds A (0 claims) -> Reload latest restores C, NOT A!
+    {
+      const snapCWithClaim: PavraMemorySnapshot = {
+        ...snapA,
+        revision: revC,
+        content: "- Conflict C with new active claim",
+        claims: [newClaim],
+        exclusionCount: 0,
+      };
+      const { registry } = createHarness({
+        initialMemory: snapA,
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "saveMemory") {
+            return { kind: "save", conflict: true, snapshot: snapCWithClaim };
+          }
+          return { kind: "state", snapshot: snapA };
+        },
+      });
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantMemoryPanel
+              session={makeSession({ museSupported: true, memorySupported: true })}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              initialExpanded
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: /Advanced/i }).click();
+      await page.getByRole("button", { name: "Edit memory notes" }).click();
+      await page.getByRole("textbox").fill("- User draft on A");
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect.element(page.getByRole("button", { name: "Reload latest" })).toBeVisible();
+      await page.getByRole("button", { name: "Reload latest" }).click();
+      await expect
+        .element(page.getByRole("textbox"))
+        .toHaveValue("- Conflict C with new active claim");
+      await expect.element(page.getByRole("button", { name: "Save" })).toBeEnabled();
+    }
+
+    // 2. UI-R28 #3: Identity editor A(0) -> Save in flight -> sub filtered B(1, readOnly) ->
+    //    sub clean writable C(1, SAME exclusionCount!) -> older Save conflict B -> Reload shows C writable!
+    {
+      let resolveIdSave!: (res: PavraMemoryCommandResult) => void;
+      const snapB1: PavraMemorySnapshot = {
+        ...snapA,
+        revision: revB,
+        content: "- Filtered B1",
+        exclusionCount: 1,
+        contentReadOnly: true,
+      };
+      const snapC1: PavraMemorySnapshot = {
+        ...snapA,
+        revision: revC,
+        content: "- Clean writable C1",
+        exclusionCount: 1,
+      };
+      const { registry, pushMemory } = createHarness({
+        initialMemory: snapA,
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "listIdentityFiles") {
+            return {
+              kind: "identityFiles",
+              files: [
+                {
+                  fileName: "MEMORY.md" as const,
+                  exists: true,
+                  charCount: 16,
+                  lineCount: 1,
+                  updatedAt: ISO,
+                },
+              ],
+            };
+          }
+          if (input.action === "readIdentityFile" && input.fileName === "MEMORY.md") {
+            return {
+              kind: "identityFile",
+              file: {
+                fileName: "MEMORY.md",
+                content: "- Rev A baseline",
+                revision: revA,
+                exists: true,
+                lineCount: 1,
+                charCount: 16,
+                updatedAt: ISO,
+              },
+            };
+          }
+          if (input.action === "saveIdentityFile") {
+            return new Promise<PavraMemoryCommandResult>((resolve) => {
+              resolveIdSave = resolve;
+            });
+          }
+          return { kind: "state", snapshot: snapA };
+        },
+      });
+      function IdRevProbe28() {
+        const progress = useAtomValue(projectEnvironment.pavraMemoryAtom(makeSession().threadRef));
+        const rev = progress._tag === "Success" && progress.value ? progress.value.revision : "";
+        return <output data-testid="r28-id-rev">{rev}</output>;
+      }
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <IdRevProbe28 />
+            <AssistantIdentityView
+              session={makeSession({ museSupported: true, memorySupported: true })}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              displayName="Pavra"
+              sideChatTitle={null}
+              identityLabel="Identity"
+              onEditIdentity={() => {}}
+              onCloseDialog={() => {}}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: /MEMORY/ }).click();
+      await page.getByRole("textbox", { name: "MEMORY.md" }).fill("- Identity draft A");
+      await page.getByRole("button", { name: "Save" }).click();
+      pushMemory(snapB1);
+      await expect.element(page.getByTestId("r28-id-rev")).toHaveTextContent(revB);
+      pushMemory(snapC1);
+      await expect.element(page.getByTestId("r28-id-rev")).toHaveTextContent(revC);
+      resolveIdSave({
+        kind: "identityFileSaved",
+        conflict: true,
+        file: {
+          fileName: "MEMORY.md",
+          content: "- Filtered B1",
+          revision: revB,
+          exists: true,
+          lineCount: 1,
+          charCount: 13,
+          updatedAt: ISO,
+          readOnly: true,
+        },
+      });
+      await page.getByRole("button", { name: "Reload" }).click();
+      await expect
+        .element(page.getByRole("textbox", { name: "MEMORY.md" }))
+        .toHaveValue("- Clean writable C1");
+      await expect.element(page.getByRole("button", { name: "Save" })).toBeEnabled();
+    }
+
+    // 3. Truncated 64KiB preview expiry, ordinary Library save re-read, and reveal superseding save/reread.
+    {
+      let plainSaved = false;
+      let resolvePendingWrite!: (res: PavraMemoryCommandResult) => void;
+      let resolvePendingReread!: (res: PavraMemoryCommandResult) => void;
+      let fileAReads = 0;
+      const { registry, pushMemory } = createHarness({
+        initialMemory: { ...snapA, exclusionCount: 1 },
+        liveMemory: true,
+        memoryHandler: (input) => {
+          if (input.action === "listLibraryFiles") {
+            return {
+              kind: "libraryFiles",
+              dir: input.subpath ?? "",
+              total: 3,
+              truncated: false,
+              entries: [
+                {
+                  name: "clipped.md",
+                  path: "clipped.md",
+                  kind: "file",
+                  sizeBytes: 65_574,
+                  updatedAt: ISO,
+                },
+                {
+                  name: "plain.md",
+                  path: "plain.md",
+                  kind: "file",
+                  sizeBytes: 32,
+                  updatedAt: ISO,
+                },
+                {
+                  name: "fileA.md",
+                  path: "fileA.md",
+                  kind: "file",
+                  sizeBytes: 32,
+                  updatedAt: ISO,
+                },
+              ],
+            };
+          }
+          if (input.action === "readLibraryFile" && input.path === "clipped.md") {
+            return {
+              kind: "libraryFileContent",
+              path: "clipped.md",
+              content: "- Clipped boundary line <!-- claim:111",
+              revision: revA,
+              sizeBytes: 65_574,
+              updatedAt: ISO,
+              truncated: true,
+              readOnly: true,
+            };
+          }
+          if (input.action === "readLibraryFile" && input.path === "plain.md") {
+            return {
+              kind: "libraryFileContent",
+              path: "plain.md",
+              content: plainSaved ? "- Kept public line" : "- Initial line",
+              revision: plainSaved ? revB : revA,
+              sizeBytes: 32,
+              updatedAt: ISO,
+              truncated: false,
+            };
+          }
+          if (input.action === "writeLibraryFile" && input.path === "plain.md") {
+            plainSaved = true;
+            return {
+              kind: "libraryFileSaved",
+              path: "plain.md",
+              revision: revB,
+              conflict: false,
+            };
+          }
+          if (input.action === "readLibraryFile" && input.path === "fileA.md") {
+            fileAReads += 1;
+            if (fileAReads === 1) {
+              return {
+                kind: "libraryFileContent",
+                path: "fileA.md",
+                content: "- File A original",
+                revision: revA,
+                sizeBytes: 17,
+                updatedAt: ISO,
+                truncated: false,
+              };
+            }
+            if (fileAReads === 2) {
+              return new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolvePendingReread = resolve;
+              });
+            }
+            return {
+              kind: "libraryFileContent",
+              path: "fileA.md",
+              content: "- File A second open",
+              revision: revC,
+              sizeBytes: 20,
+              updatedAt: ISO,
+              truncated: false,
+            };
+          }
+          if (input.action === "writeLibraryFile" && input.path === "fileA.md") {
+            if (fileAReads === 1) {
+              return {
+                kind: "libraryFileSaved",
+                path: "fileA.md",
+                revision: revB,
+                conflict: false,
+              };
+            }
+            return new Promise<PavraMemoryCommandResult>((resolve) => {
+              resolvePendingWrite = resolve;
+            });
+          }
+          if (input.action === "readLibraryFile" && input.path === "notes/fileB.md") {
+            return {
+              kind: "libraryFileContent",
+              path: "notes/fileB.md",
+              content: "- File B target content",
+              revision: revD,
+              sizeBytes: 23,
+              updatedAt: ISO,
+              truncated: false,
+            };
+          }
+          return { kind: "state", snapshot: snapA };
+        },
+      });
+      const session = makeSession({ museSupported: true, memorySupported: true });
+      const screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantLibraryBrowser
+              session={session}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              revealTarget={null}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      try {
+        // (a) Truncated preview ending in clipped `<!-- claim:111` closes on expiredMetaCount!
+        await page.getByRole("button", { name: /^clipped\.md/ }).click();
+        await expect.element(page.getByText(/Clipped boundary line/)).toBeVisible();
+        pushMemory({ ...snapA, exclusionCount: 1, expiredMetaCount: 1 });
+        await expect.element(page.getByText(/Clipped boundary line/)).not.toBeInTheDocument();
+
+        // (b) Ordinary file save re-reads server-stripped content instead of showing forgotten draft!
+        await page.getByRole("button", { name: /^plain\.md/ }).click();
+        await page.getByRole("button", { name: "Edit" }).click();
+        await page.getByRole("textbox").fill("- Kept public line\n- Previously forgotten secret");
+        await page.getByRole("button", { name: "Save" }).click();
+        await expect.element(page.getByText(/Kept public line/)).toBeVisible();
+        await expect.element(page.getByText(/Previously forgotten secret/)).not.toBeInTheDocument();
+        await page.getByRole("button", { name: "Close" }).first().click();
+
+        // (c1) Directory reveal while post-save reread is pending prevents File A from reopening!
+        await page.getByRole("button", { name: /^fileA\.md/ }).click();
+        await page.getByRole("button", { name: "Edit" }).click();
+        await page.getByRole("textbox").fill("- File A edited 1");
+        await page.getByRole("button", { name: "Save" }).click();
+        await screen.rerender(
+          <RegistryContext value={registry}>
+            <ToastProvider>
+              <AssistantLibraryBrowser
+                session={session}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                revealTarget={{ path: "notes", kind: "directory", token: 1 }}
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        resolvePendingReread({
+          kind: "libraryFileContent",
+          path: "fileA.md",
+          content: "- File A edited 1",
+          revision: revB,
+          sizeBytes: 17,
+          updatedAt: ISO,
+          truncated: false,
+        });
+        await expect.element(page.getByText(/File A edited 1/)).not.toBeInTheDocument();
+
+        // (c2) File B reveal while File A writeLibraryFile is pending prevents File A from replacing File B!
+        await page.getByRole("button", { name: /^fileA\.md/ }).click();
+        await page.getByRole("button", { name: "Edit" }).click();
+        await page.getByRole("textbox").fill("- File A edited 2");
+        await page.getByRole("button", { name: "Save" }).click();
+        await screen.rerender(
+          <RegistryContext value={registry}>
+            <ToastProvider>
+              <AssistantLibraryBrowser
+                session={session}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                revealTarget={{ path: "notes/fileB.md", kind: "file", token: 2 }}
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        resolvePendingWrite({
+          kind: "libraryFileSaved",
+          path: "fileA.md",
+          revision: revC,
+          conflict: false,
+        });
+        await expect.element(page.getByText(/File B target content/)).toBeVisible();
+        await expect.element(page.getByText(/File A edited 2/)).not.toBeInTheDocument();
+      } finally {
+        await screen.unmount();
+      }
+    }
+  });
 });

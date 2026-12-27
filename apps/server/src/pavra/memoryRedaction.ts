@@ -592,6 +592,15 @@ export function filterExcludedMemoryLines(
           }
         }
       }
+      if (!excluded) {
+        for (const claimMatch of trimmed.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu)) {
+          const claimHandle = `claim:${claimMatch[1]!.toLowerCase()}`;
+          if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(claimHandle))) {
+            excluded = true;
+            break;
+          }
+        }
+      }
     }
     if (excluded) {
       directExcluded.add(i);

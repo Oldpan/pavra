@@ -434,7 +434,18 @@ function AuthorizedMemoryPanel({
         editingIndex.draft === editingIndex.initialContent)
     ) {
       const snapClaimIds = snapshotClaimStateIds(snapshot);
-      if (editingIndex.draft === editingIndex.initialContent) {
+      if (
+        snapshot.revision === editingIndex.baseRevision &&
+        snapshot.content === editingIndex.initialContent &&
+        (editingIndex.readOnly === true) === (snapshot.contentReadOnly === true) &&
+        (editingIndex.truncated === true) === (snapshot.contentTruncated === true)
+      ) {
+        setEditingIndex({
+          ...editingIndex,
+          baselineActiveClaimIds: snapClaimIds.activeIds,
+          baselineExpiredClaimIds: snapClaimIds.expiredIds,
+        });
+      } else if (editingIndex.draft === editingIndex.initialContent) {
         setEditingIndex(null);
         dismissedPrivateOverlay = true;
       } else if (
@@ -736,7 +747,11 @@ function AuthorizedMemoryPanel({
       }
       if (res.conflict) {
         const seenSnapRev = liveSnap.revision;
-        const conflictClaimIds = snapshotClaimStateIds(res.snapshot);
+        const baselineClaimIds =
+          res.snapshot.revision !== liveSnap.revision ||
+          res.snapshot.exclusionCount > liveSnap.exclusionCount
+            ? snapshotClaimStateIds(liveSnap)
+            : snapshotClaimStateIds(res.snapshot);
         setEditingIndex((current) => {
           if (!current || current.bindingId !== saveBindingId) return current;
           if (
@@ -748,8 +763,8 @@ function AuthorizedMemoryPanel({
           const { truncated: _prevTr, readOnly: _prevRo, ...baseCurrent } = current;
           return {
             ...baseCurrent,
-            baselineActiveClaimIds: conflictClaimIds.activeIds,
-            baselineExpiredClaimIds: conflictClaimIds.expiredIds,
+            baselineActiveClaimIds: baselineClaimIds.activeIds,
+            baselineExpiredClaimIds: baselineClaimIds.expiredIds,
             conflict: true,
             conflictSnapshotRev: seenSnapRev,
             latestRevision: res.snapshot.revision,
@@ -826,12 +841,7 @@ function AuthorizedMemoryPanel({
           (!snapshotExclBehind &&
             snapshot?.revision === latestRev &&
             snapshot.contentReadOnly === true));
-    const reloadClaimIds = snapshotExclBehind
-      ? {
-          activeIds: editingIndex.baselineActiveClaimIds,
-          expiredIds: editingIndex.baselineExpiredClaimIds,
-        }
-      : snapshotClaimStateIds(snapshot);
+    const reloadClaimIds = snapshotClaimStateIds(snapshot);
     setEditingIndex({
       baseRevision: latestRev,
       draft: latestText,

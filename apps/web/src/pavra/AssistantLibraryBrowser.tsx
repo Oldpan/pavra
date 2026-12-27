@@ -242,6 +242,7 @@ function AuthorizedLibraryBrowser({
         openedFile.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
       const isClaimFiltered =
         isClaimFilteredLibraryFile(openedFile.path, openedFile.content) ||
+        openedFile.truncated === true ||
         (openedFile.editing && EXPLICIT_CLAIM_REF_RE.test(openedFile.draft));
       const snapClaimIds = snapshotClaimStateIds(liveMemorySnapshot);
       if (openedFile.bindingId === null) {
@@ -460,6 +461,7 @@ function AuthorizedLibraryBrowser({
     if (!clean) return;
     setSearchQuery("");
     if (target.kind === "directory") {
+      openFileSeqRef.current += 1;
       setOpenedFile(null);
       setDir(clean);
       return;
@@ -498,10 +500,9 @@ function AuthorizedLibraryBrowser({
         if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
           const isMemoryFile =
             outcome.value.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
-          const isClaimFiltered = isClaimFilteredLibraryFile(
-            outcome.value.path,
-            outcome.value.content,
-          );
+          const isClaimFiltered =
+            isClaimFilteredLibraryFile(outcome.value.path, outcome.value.content) ||
+            outcome.value.truncated === true;
           const openClaimIds = snapshotClaimStateIds(openSnap);
           const claimExpiredInFlight =
             currentSnap !== null &&
@@ -596,6 +597,7 @@ function AuthorizedLibraryBrowser({
   const openEntry = async (entry: PavraLibraryFileEntry, revalidated = false) => {
     if ((!revalidated && busy) || !previewLiveRef.current) return;
     if (entry.kind === "directory") {
+      openFileSeqRef.current += 1;
       setDir(entry.path);
       return;
     }
@@ -631,7 +633,9 @@ function AuthorizedLibraryBrowser({
     if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
       const isMemoryFile =
         outcome.value.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
-      const isClaimFiltered = isClaimFilteredLibraryFile(outcome.value.path, outcome.value.content);
+      const isClaimFiltered =
+        isClaimFilteredLibraryFile(outcome.value.path, outcome.value.content) ||
+        outcome.value.truncated === true;
       const openClaimIds = snapshotClaimStateIds(openSnap);
       const claimExpiredInFlight =
         currentSnap !== null &&
@@ -715,6 +719,7 @@ function AuthorizedLibraryBrowser({
 
   const handleSaveOpenedFile = async () => {
     if (!openedFile || busy || openedFile.readOnly || !previewLiveRef.current) return;
+    const saveSeq = openFileSeqRef.current;
     const privGen = privacyGenRef.current;
     const saveBindingId = openedFile.bindingId ?? liveMemorySnapshotRef.current?.bindingId ?? null;
     const saveExclusionCount =
@@ -731,6 +736,10 @@ function AuthorizedLibraryBrowser({
       },
     });
     setBusy(false);
+    if (openFileSeqRef.current !== saveSeq) {
+      refresh();
+      return;
+    }
     const liveSnap = liveMemorySnapshotRef.current;
     const bindingReplaced =
       saveBindingId !== null && liveSnap !== null && liveSnap.bindingId !== saveBindingId;
@@ -755,111 +764,98 @@ function AuthorizedLibraryBrowser({
       if (hydratedWithExclusions || exclusionsChanged) {
         return;
       }
-      if (isClaimFilteredLibraryFile(openedFile.path, openedFile.draft)) {
-        // Re-read saved files containing explicit claim references from the server using the same
-        // in-flight expiry/exclusion revalidation checks as open/reload so delayed rereads never
-        // restore expired or excluded content!
-        const runPostSaveReread = async (revalidated: boolean): Promise<void> => {
-          const rereadSeq = ++openFileSeqRef.current;
-          const rereadOpenSnap = liveMemorySnapshotRef.current;
-          const rereadOpenExcl = rereadOpenSnap?.exclusionCount ?? null;
-          const rereadOpenClaimIds = snapshotClaimStateIds(rereadOpenSnap);
-          if (!revalidated) setBusy(true);
-          const reread = await runCommand({
-            environmentId: session.threadRef.environmentId,
-            input: {
-              action: "readLibraryFile",
-              threadId: session.threadRef.threadId,
-              path: openedFile.path,
-            },
-          });
-          const afterSnap = liveMemorySnapshotRef.current;
-          if (openFileSeqRef.current !== rereadSeq) {
-            if (!revalidated) setBusy(false);
-            return;
-          }
-          if (
-            !previewLiveRef.current ||
-            privacyGenRef.current !== privGen ||
-            (saveBindingId !== null &&
-              afterSnap !== null &&
-              afterSnap.bindingId !== saveBindingId) ||
-            (rereadOpenExcl !== null &&
-              afterSnap !== null &&
-              afterSnap.exclusionCount !== rereadOpenExcl)
-          ) {
-            if (!revalidated) setBusy(false);
-            setOpenedFile(null);
-            return;
-          }
-          if (reread._tag === "Success" && reread.value.kind === "libraryFileContent") {
-            const claimExpiredDuringReread =
-              afterSnap !== null &&
-              hasClaimExpiryDelta(
-                rereadOpenClaimIds.activeIds,
-                rereadOpenClaimIds.expiredIds,
-                afterSnap,
-              );
-            const hydratedFilteredDuringReread =
-              afterSnap !== null &&
-              ((rereadOpenExcl === null && afterSnap.exclusionCount > 0) ||
-                claimExpiredDuringReread ||
-                (rereadOpenSnap === null &&
-                  (afterSnap.claims.some((c) => c.status === "expired") ||
-                    (afterSnap.expiredMetaCount ?? 0) > 0 ||
-                    afterSnap.contentReadOnly === true)));
-            if (hydratedFilteredDuringReread) {
-              if (!revalidated) {
-                await runPostSaveReread(true);
-                setBusy(false);
-                return;
-              }
-              setOpenedFile(null);
+      // Always re-read saved Library files from the server using the same in-flight expiry and
+      // exclusion revalidation checks as open/reload so server-stripped excluded lines, secrets,
+      // or expired claim lines never appear as saved in the viewer!
+      const runPostSaveReread = async (revalidated: boolean): Promise<void> => {
+        const rereadSeq = ++openFileSeqRef.current;
+        const rereadOpenSnap = liveMemorySnapshotRef.current;
+        const rereadOpenExcl = rereadOpenSnap?.exclusionCount ?? null;
+        const rereadOpenClaimIds = snapshotClaimStateIds(rereadOpenSnap);
+        if (!revalidated) setBusy(true);
+        const reread = await runCommand({
+          environmentId: session.threadRef.environmentId,
+          input: {
+            action: "readLibraryFile",
+            threadId: session.threadRef.threadId,
+            path: openedFile.path,
+          },
+        });
+        const afterSnap = liveMemorySnapshotRef.current;
+        if (openFileSeqRef.current !== rereadSeq) {
+          if (!revalidated) setBusy(false);
+          return;
+        }
+        if (
+          !previewLiveRef.current ||
+          privacyGenRef.current !== privGen ||
+          (saveBindingId !== null && afterSnap !== null && afterSnap.bindingId !== saveBindingId) ||
+          (rereadOpenExcl !== null &&
+            afterSnap !== null &&
+            afterSnap.exclusionCount !== rereadOpenExcl)
+        ) {
+          if (!revalidated) setBusy(false);
+          setOpenedFile(null);
+          return;
+        }
+        if (reread._tag === "Success" && reread.value.kind === "libraryFileContent") {
+          const claimExpiredDuringReread =
+            afterSnap !== null &&
+            hasClaimExpiryDelta(
+              rereadOpenClaimIds.activeIds,
+              rereadOpenClaimIds.expiredIds,
+              afterSnap,
+            );
+          const hydratedFilteredDuringReread =
+            afterSnap !== null &&
+            ((rereadOpenExcl === null && afterSnap.exclusionCount > 0) ||
+              claimExpiredDuringReread ||
+              (rereadOpenSnap === null &&
+                (afterSnap.claims.some((c) => c.status === "expired") ||
+                  (afterSnap.expiredMetaCount ?? 0) > 0 ||
+                  afterSnap.contentReadOnly === true)));
+          if (hydratedFilteredDuringReread) {
+            if (!revalidated) {
+              await runPostSaveReread(true);
+              setBusy(false);
               return;
             }
-            if (!revalidated) setBusy(false);
-            const curClaimIds = snapshotClaimStateIds(afterSnap);
-            const nextReadOnly =
-              reread.value.readOnly === true ||
-              isReservedStandingLibraryPath(reread.value.path) ||
-              reread.value.truncated;
-            setOpenedFile({
-              ...openedFile,
-              content: reread.value.content,
-              draft: reread.value.content,
-              revision: reread.value.revision,
-              sizeBytes: reread.value.sizeBytes,
-              ...(reread.value.binary !== undefined ? { binary: reread.value.binary } : {}),
-              truncated: reread.value.truncated,
-              readOnly: nextReadOnly,
-              editing: false,
-              conflict: false,
-              bindingId: afterSnap?.bindingId ?? openedFile.bindingId,
-              exclusionCount: afterSnap?.exclusionCount ?? openedFile.exclusionCount,
-              baselineSnapContent: afterSnap?.content ?? null,
-              baselineSnapReadOnly: afterSnap?.contentReadOnly === true,
-              baselineActiveClaimIds: curClaimIds.activeIds,
-              baselineExpiredClaimIds: curClaimIds.expiredIds,
-            });
-          } else {
-            if (!revalidated) setBusy(false);
             setOpenedFile(null);
+            return;
           }
-        };
-        await runPostSaveReread(false);
-        toastManager.add({ type: "success", title: gt`Saved file` });
-        refresh();
-        return;
-      }
-      setOpenedFile({
-        ...openedFile,
-        content: openedFile.draft,
-        revision: outcome.value.revision,
-        editing: false,
-        conflict: false,
-      });
+          if (!revalidated) setBusy(false);
+          const curClaimIds = snapshotClaimStateIds(afterSnap);
+          const nextReadOnly =
+            reread.value.readOnly === true ||
+            isReservedStandingLibraryPath(reread.value.path) ||
+            reread.value.truncated;
+          setOpenedFile({
+            ...openedFile,
+            content: reread.value.content,
+            draft: reread.value.content,
+            revision: reread.value.revision,
+            sizeBytes: reread.value.sizeBytes,
+            ...(reread.value.binary !== undefined ? { binary: reread.value.binary } : {}),
+            truncated: reread.value.truncated,
+            readOnly: nextReadOnly,
+            editing: false,
+            conflict: false,
+            bindingId: afterSnap?.bindingId ?? openedFile.bindingId,
+            exclusionCount: afterSnap?.exclusionCount ?? openedFile.exclusionCount,
+            baselineSnapContent: afterSnap?.content ?? null,
+            baselineSnapReadOnly: afterSnap?.contentReadOnly === true,
+            baselineActiveClaimIds: curClaimIds.activeIds,
+            baselineExpiredClaimIds: curClaimIds.expiredIds,
+          });
+        } else {
+          if (!revalidated) setBusy(false);
+          setOpenedFile(null);
+        }
+      };
+      await runPostSaveReread(false);
       toastManager.add({ type: "success", title: gt`Saved file` });
       refresh();
+      return;
     } else {
       if (hydratedWithExclusions || exclusionsChanged) {
         return;
@@ -902,7 +898,9 @@ function AuthorizedLibraryBrowser({
     if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
       const isMemoryFile =
         outcome.value.path.trim().replace(/^\/+/u, "").toLowerCase() === "memory.md";
-      const isClaimFiltered = isClaimFilteredLibraryFile(outcome.value.path, outcome.value.content);
+      const isClaimFiltered =
+        isClaimFilteredLibraryFile(outcome.value.path, outcome.value.content) ||
+        outcome.value.truncated === true;
       const openClaimIds = snapshotClaimStateIds(openSnap);
       const claimExpiredInFlight =
         currentSnap !== null &&
@@ -1098,7 +1096,10 @@ function AuthorizedLibraryBrowser({
               size="icon-xs"
               variant="ghost-muted"
               aria-label={gt`Up one folder`}
-              onClick={() => setDir(parentLibraryDir(dir))}
+              onClick={() => {
+                openFileSeqRef.current += 1;
+                setDir(parentLibraryDir(dir));
+              }}
             >
               <ArrowLeftIcon aria-hidden />
             </Button>
@@ -1106,7 +1107,10 @@ function AuthorizedLibraryBrowser({
           <button
             type="button"
             className="cursor-pointer rounded px-1.5 py-0.5 font-medium text-foreground hover:bg-accent"
-            onClick={() => setDir("")}
+            onClick={() => {
+              openFileSeqRef.current += 1;
+              setDir("");
+            }}
           >
             {pcopy.libraryAllFiles}
           </button>
@@ -1118,7 +1122,10 @@ function AuthorizedLibraryBrowser({
                 <button
                   type="button"
                   className="cursor-pointer rounded px-1.5 py-0.5 hover:bg-accent hover:text-foreground"
-                  onClick={() => setDir(pathUpTo)}
+                  onClick={() => {
+                    openFileSeqRef.current += 1;
+                    setDir(pathUpTo);
+                  }}
                 >
                   {segment}
                 </button>

@@ -1289,17 +1289,63 @@ export function memoryVersionStore(stateDir: string) {
     }
   }
 
+  const MAX_SUMMARY_MATCH_CACHE = 4_096;
+  const summaryMatchCache = new Map<string, boolean>();
+
+  function exclusionLookupDigest(exclusions: ExclusionLookup): string {
+    const h = NodeCrypto.createHash("sha256");
+    h.update(`c:${exclusions.contentHashes.size}:`);
+    for (const v of exclusions.contentHashes) {
+      h.update(v);
+    }
+    const leg = exclusions.legacyContentHashes;
+    h.update(`:l:${leg?.size ?? 0}:`);
+    if (leg) {
+      for (const v of leg) {
+        h.update(v);
+      }
+    }
+    return h.digest("hex");
+  }
+
   function summaryMatchesExclusionHashes(raw: string, exclusions: ExclusionLookup): boolean {
+    const hasContentExcl =
+      exclusions.contentHashes.size > 0 || (exclusions.legacyContentHashes?.size ?? 0) > 0;
+    if (!hasContentExcl) return false;
+    const cacheKey = `${exclusionLookupDigest(exclusions)}\0${raw}`;
+    const cached = summaryMatchCache.get(cacheKey);
+    if (cached !== undefined) {
+      summaryMatchCache.delete(cacheKey);
+      summaryMatchCache.set(cacheKey, cached);
+      return cached;
+    }
     const baseText = redactMemorySecrets(raw).text;
-    const linkUnwrapped = baseText.replace(/\[([^\]]+)\]\([^)]*\)/gu, "$1");
+    const linkUnwrapped = baseText.replace(/\[([^\]]+)\](?:\([^)]*\)|\[[^\]]*\])/gu, "$1");
     const outerEmphStripped = linkUnwrapped
       .replace(/(?:\*\*|__|~~|\*|`)/gu, "")
       .replace(/(?:^|(?<=[\s(["'“‘]))_|_(?=$|[\s)\]"'”’.,;:!?])/gu, "");
     const plainText = linkUnwrapped.replace(/(?:\*\*|__|~~|\*|_|`)/gu, "");
     const variants = Array.from(new Set([baseText, linkUnwrapped, outerEmphStripped, plainText]));
-    const hasContentExcl =
-      exclusions.contentHashes.size > 0 || (exclusions.legacyContentHashes?.size ?? 0) > 0;
-    const matchesDirectHash = (candidate: string): boolean => {
+    const legSet = exclusions.legacyContentHashes;
+    const hasLegacy = legSet !== undefined && legSet.size > 0;
+    const matchesFastHash = (candidate: string): boolean => {
+      if (!candidate) return false;
+      if (CJK_RE.test(candidate) ? candidate.length < 2 : candidate.length < 3) return false;
+      const legacyNorm = candidate.trim().toLowerCase().replace(/\s+/gu, " ");
+      if (!legacyNorm) return false;
+      if (exclusions.contentHashes.has(sha256Hex("pavra-memory-content:" + legacyNorm))) {
+        return true;
+      }
+      if (
+        hasLegacy &&
+        (legSet.has(sha256Hex("pavra-memory-content:• " + legacyNorm)) ||
+          legSet.has(sha256Hex(legacyNorm)))
+      ) {
+        return true;
+      }
+      return false;
+    };
+    const matchesFullHash = (candidate: string): boolean => {
       if (!candidate) return false;
       if (CJK_RE.test(candidate) ? candidate.length < 2 : candidate.length < 3) return false;
       return (
@@ -1308,64 +1354,101 @@ export function memoryVersionStore(stateDir: string) {
           exclusions.contentHashes,
           exclusions.legacyContentHashes,
         ) ||
-        (exclusions.legacyContentHashes !== undefined &&
-          exclusions.legacyContentHashes.has(sha256Hex(candidate.toLowerCase())))
+        (hasLegacy && legSet.has(sha256Hex(candidate.toLowerCase())))
       );
     };
     const wrapperTrimRe = /^[\s"'`“”‘’()[\],;:，；：*_~]+|[\s"'`“”‘’()[\],;:，；：*_~]+$/gu;
     const edgeTrimRe =
       /^[\s"'`“”‘’()[\].,;:!?，。；：！？*_~]+|[\s"'`“”‘’()[\].,;:!?，。；：！？*_~]+$/gu;
 
-    for (const text of variants) {
-      if (
-        matchesExcludedContentHash(text, exclusions.contentHashes, exclusions.legacyContentHashes)
-      ) {
-        return true;
-      }
-      const segments = new Set<string>();
-      const colonIdx = text.search(/[:：]/u);
-      if (colonIdx >= 0 && colonIdx + 1 < text.length) {
-        const afterColon = text.slice(colonIdx + 1).trim();
-        if (afterColon) segments.add(afterColon);
-      }
-      for (const part of text.split(/[:：;；|—–\n]+|\s+-\s+/u)) {
-        const trimmed = part.trim();
-        if (trimmed) segments.add(trimmed);
-      }
-      for (const seg of segments) {
+    const computeMatch = (): boolean => {
+      const seenWordSpans = new Set<string>();
+      for (const text of variants) {
         if (
-          matchesExcludedContentHash(seg, exclusions.contentHashes, exclusions.legacyContentHashes)
+          matchesExcludedContentHash(text, exclusions.contentHashes, exclusions.legacyContentHashes)
         ) {
           return true;
         }
-      }
-      if (!hasContentExcl) continue;
-      const words = text.trim().split(/\s+/u).filter(Boolean);
-      if (words.length >= 1 && words.length <= 80) {
-        for (let start = 0; start < words.length; start += 1) {
-          for (let end = start + 1; end <= words.length; end += 1) {
-            const rawSpan = words.slice(start, end).join(" ").trim();
-            if (matchesDirectHash(rawSpan)) return true;
-            const wrapped = rawSpan.replace(wrapperTrimRe, "").trim();
-            if (wrapped !== rawSpan && matchesDirectHash(wrapped)) return true;
-            const trimmed = wrapped.replace(edgeTrimRe, "").trim();
-            if (trimmed !== wrapped && matchesDirectHash(trimmed)) return true;
+        const segments = new Set<string>();
+        const colonIdx = text.search(/[:：]/u);
+        if (colonIdx >= 0 && colonIdx + 1 < text.length) {
+          const afterColon = text.slice(colonIdx + 1).trim();
+          if (afterColon) segments.add(afterColon);
+        }
+        for (const part of text.split(/[:：;；|—–―\n]+|\s+-\s+/u)) {
+          const trimmed = part.trim();
+          if (trimmed) segments.add(trimmed);
+        }
+        for (const seg of segments) {
+          if (
+            matchesExcludedContentHash(
+              seg,
+              exclusions.contentHashes,
+              exclusions.legacyContentHashes,
+            )
+          ) {
+            return true;
+          }
+        }
+        const tokenLists = [
+          text.trim().split(/\s+/u).filter(Boolean),
+          text
+            .trim()
+            .split(/[\s—–―|;:：；,，()[\]{}“”‘’"']+/u)
+            .filter(Boolean),
+        ];
+        for (const words of tokenLists) {
+          if (words.length < 1 || words.length > 80) continue;
+          for (let start = 0; start < words.length; start += 1) {
+            for (let end = start + 1; end <= words.length; end += 1) {
+              const rawSpan = words.slice(start, end).join(" ").trim();
+              if (!seenWordSpans.has(rawSpan)) {
+                seenWordSpans.add(rawSpan);
+                if (matchesFullHash(rawSpan)) return true;
+              }
+              const wrapped = rawSpan.replace(wrapperTrimRe, "").trim();
+              if (wrapped !== rawSpan && !seenWordSpans.has(wrapped)) {
+                seenWordSpans.add(wrapped);
+                if (matchesFullHash(wrapped)) return true;
+              }
+              const trimmed = wrapped.replace(edgeTrimRe, "").trim();
+              if (trimmed !== wrapped && !seenWordSpans.has(trimmed)) {
+                seenWordSpans.add(trimmed);
+                if (matchesFullHash(trimmed)) return true;
+              }
+            }
           }
         }
       }
-      if (CJK_RE.test(text) && text.length <= 240) {
+      // Scan CJK character spans once across base/plain variants using direct + `• ` fast hashes
+      // (avoiding O(N^2 * 202) legacy numbered-prefix brute force on long Han paragraphs).
+      const cjkVariants = plainText !== baseText ? [baseText, plainText] : [baseText];
+      const seenCjk = new Set<string>();
+      for (const text of cjkVariants) {
+        if (!CJK_RE.test(text) || text.length > 240) continue;
         const trimmedCjk = text.trim();
         const len = trimmedCjk.length;
         for (let start = 0; start < len - 1; start += 1) {
           if (/\s/u.test(trimmedCjk[start]!)) continue;
           for (let end = start + 2; end <= len; end += 1) {
             if (/\s/u.test(trimmedCjk[end - 1]!)) continue;
-            if (matchesDirectHash(trimmedCjk.slice(start, end))) return true;
+            const sub = trimmedCjk.slice(start, end);
+            if (seenCjk.has(sub)) continue;
+            seenCjk.add(sub);
+            if (matchesFastHash(sub)) return true;
           }
         }
       }
+      return false;
+    };
+
+    const matched = computeMatch();
+    if (summaryMatchCache.size >= MAX_SUMMARY_MATCH_CACHE) {
+      const oldest = summaryMatchCache.keys().next().value;
+      if (oldest !== undefined) summaryMatchCache.delete(oldest);
     }
-    return false;
+    summaryMatchCache.set(cacheKey, matched);
+    return matched;
   }
 
   /**
@@ -3428,6 +3511,48 @@ export function memoryVersionStore(stateDir: string) {
           // Ignore missing or oversized file safely.
         }
       }
+      // Also protect explicit `claim:<uuid>` references inside custom Library notes under
+      // assistantDir so compaction at the 16,384 cap never drops Library-only expiry metadata.
+      const scanLibraryClaimIds = async (dirPath: string, depth: number): Promise<void> => {
+        if (depth > 6) return;
+        const entries = await NodeFSP.readdir(dirPath, {
+          withFileTypes: true,
+          encoding: "utf8",
+        }).catch(() => null);
+        if (!entries) return;
+        for (const ent of entries) {
+          if (ent.name.startsWith(".") || ent.isSymbolicLink()) continue;
+          const lower = ent.name.toLowerCase();
+          if (depth === 0 && (lower === "memory" || lower === "dreams" || lower === "memory.md")) {
+            continue;
+          }
+          const full = NodePath.join(dirPath, ent.name);
+          if (ent.isDirectory()) {
+            await scanLibraryClaimIds(full, depth + 1);
+          } else if (ent.isFile()) {
+            try {
+              const st = await NodeFSP.lstat(full);
+              if (
+                !st.isFile() ||
+                st.isSymbolicLink() ||
+                st.size <= 0 ||
+                st.size > 2 * 1024 * 1024
+              ) {
+                continue;
+              }
+              const buf = await NodeFSP.readFile(full);
+              if (buf.includes(0)) continue;
+              const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf);
+              for (const match of text.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu)) {
+                standingDiskClaimIds.add(match[1]!.toLowerCase());
+              }
+            } catch {
+              // Skip binary or unreadable files safely during compaction scan.
+            }
+          }
+        }
+      };
+      await scanLibraryClaimIds(assistantDir, 0);
       if (options?.projectedMemoryContent !== undefined) {
         scanDiskText(options.projectedMemoryContent, standingDiskHashes, standingDiskClaimIds);
       }

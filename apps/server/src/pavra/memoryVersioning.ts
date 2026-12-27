@@ -710,7 +710,15 @@ export function isClaimExcluded(claim: PavraMemoryClaim, lookup: ExclusionLookup
   ) {
     return true;
   }
-  if (lookup.sourceHandleHashes.has(fingerprintSourceHandle(`claim:${claim.claimId}`))) return true;
+  if (
+    lookup.sourceHandleHashes.has(fingerprintSourceHandle(`claim:${claim.claimId}`)) ||
+    lookup.sourceHandleHashes.has(
+      fingerprintSourceHandle(`claim:${claim.claimId.toLowerCase()}`),
+    ) ||
+    lookup.sourceHandleHashes.has(fingerprintSourceHandle(`claim:${claim.claimId.toUpperCase()}`))
+  ) {
+    return true;
+  }
   for (const handle of claim.evidenceHandles) {
     if (
       lookup.sourceHandleHashes.has(fingerprintSourceHandle(canonicalEvidenceHandleKey(handle)))
@@ -1328,20 +1336,26 @@ export function memoryVersionStore(stateDir: string) {
     const variants = Array.from(new Set([baseText, linkUnwrapped, outerEmphStripped, plainText]));
     const legSet = exclusions.legacyContentHashes;
     const hasLegacy = legSet !== undefined && legSet.size > 0;
-    const matchesFastHash = (candidate: string): boolean => {
-      if (!candidate) return false;
-      if (CJK_RE.test(candidate) ? candidate.length < 2 : candidate.length < 3) return false;
-      const legacyNorm = candidate.trim().toLowerCase().replace(/\s+/gu, " ");
+    const matchesFastCjkHash = (normalizedLowerSub: string): boolean => {
+      if (normalizedLowerSub.length < 2) return false;
+      const legacyNorm = /\s/u.test(normalizedLowerSub)
+        ? normalizedLowerSub.replace(/\s+/gu, " ").trim()
+        : normalizedLowerSub;
       if (!legacyNorm) return false;
       if (exclusions.contentHashes.has(sha256Hex("pavra-memory-content:" + legacyNorm))) {
         return true;
       }
+      if (!hasLegacy) return false;
       if (
-        hasLegacy &&
-        (legSet.has(sha256Hex("pavra-memory-content:• " + legacyNorm)) ||
-          legSet.has(sha256Hex(legacyNorm)))
+        legSet.has(sha256Hex("pavra-memory-content:• " + legacyNorm)) ||
+        legSet.has(sha256Hex(legacyNorm))
       ) {
         return true;
+      }
+      for (let n = 1; n <= 9; n += 1) {
+        if (legSet.has(sha256Hex(`pavra-memory-content:${n}) ${legacyNorm}`))) {
+          return true;
+        }
       }
       return false;
     };
@@ -1394,6 +1408,10 @@ export function memoryVersionStore(stateDir: string) {
           text.trim().split(/\s+/u).filter(Boolean),
           text
             .trim()
+            .split(/[\s—–―|;:：；()[\]{}“”"]+/u)
+            .filter(Boolean),
+          text
+            .trim()
             .split(/[\s—–―|;:：；,，()[\]{}“”‘’"']+/u)
             .filter(Boolean),
         ];
@@ -1420,14 +1438,16 @@ export function memoryVersionStore(stateDir: string) {
           }
         }
       }
-      // Scan CJK character spans once across base/plain variants using direct + `• ` fast hashes
-      // (avoiding O(N^2 * 202) legacy numbered-prefix brute force on long Han paragraphs).
+      // Scan NFKC-normalized CJK character spans once across base/plain variants: full legacy
+      // 0)..200) matching for summaries <= 48 chars, and fast direct + `• ` + `1)..9)` matching
+      // for longer Han paragraphs so repeated recovery stays sub-second without privacy regressions.
       const cjkVariants = plainText !== baseText ? [baseText, plainText] : [baseText];
       const seenCjk = new Set<string>();
       for (const text of cjkVariants) {
         if (!CJK_RE.test(text) || text.length > 240) continue;
-        const trimmedCjk = text.trim();
+        const trimmedCjk = text.trim().normalize("NFKC").toLowerCase();
         const len = trimmedCjk.length;
+        const useFullLegacy = len <= 48;
         for (let start = 0; start < len - 1; start += 1) {
           if (/\s/u.test(trimmedCjk[start]!)) continue;
           for (let end = start + 2; end <= len; end += 1) {
@@ -1435,7 +1455,7 @@ export function memoryVersionStore(stateDir: string) {
             const sub = trimmedCjk.slice(start, end);
             if (seenCjk.has(sub)) continue;
             seenCjk.add(sub);
-            if (matchesFastHash(sub)) return true;
+            if (useFullLegacy ? matchesFullHash(sub) : matchesFastCjkHash(sub)) return true;
           }
         }
       }
@@ -3523,7 +3543,7 @@ export function memoryVersionStore(stateDir: string) {
         for (const ent of entries) {
           if (ent.name.startsWith(".") || ent.isSymbolicLink()) continue;
           const lower = ent.name.toLowerCase();
-          if (depth === 0 && (lower === "memory" || lower === "dreams" || lower === "memory.md")) {
+          if (depth === 0 && lower === "memory.md") {
             continue;
           }
           const full = NodePath.join(dirPath, ent.name);

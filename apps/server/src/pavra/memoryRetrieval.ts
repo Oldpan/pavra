@@ -1061,6 +1061,27 @@ async function loadScopedMemoryDocuments(input: {
 
       // Include standing identity files & alignment synthesis when non-empty (always redacted
       // before outbound retrieval even if edited externally on disk!).
+      const filterExplicitExpiredLines = (content: string): string => {
+        if (
+          !/\bclaim:[0-9a-f-]{36}\b/iu.test(content) ||
+          (claimsForStatus.claims.length === 0 && claimMetaEntries.length === 0)
+        ) {
+          return content;
+        }
+        const keptLines: string[] = [];
+        for (const line of content.split(/\r\n?|\n/u)) {
+          if (/\bclaim:[0-9a-f-]{36}\b/iu.test(line)) {
+            if (
+              filterExpiredClaimLines(line, claimsForStatus.claims, nowMs, claimMetaEntries)
+                .removedCount > 0
+            ) {
+              continue;
+            }
+          }
+          keptLines.push(line);
+        }
+        return keptLines.join("\n");
+      };
       for (const fileName of STANDING_IDENTITY_FILES) {
         try {
           const standing = await readStandingIdentityFile({
@@ -1070,7 +1091,9 @@ async function loadScopedMemoryDocuments(input: {
             exclusions,
           });
           if (!standing.exists || !standing.content.trim()) continue;
-          const safeText = redactSafe(standing.content).slice(0, 6_000).trim();
+          const safeText = redactSafe(filterExplicitExpiredLines(standing.content))
+            .slice(0, 6_000)
+            .trim();
           if (!safeText) continue;
           docs.push({
             ref: `standing:${fileName}`,
@@ -1169,7 +1192,26 @@ async function loadScopedMemoryDocuments(input: {
             }
             try {
               const rawText = await readPrivateFile(filePath, { maxBytes: MAX_HOME_NOTE_BYTES });
-              const filtered = filterExcludedMemoryLines(rawText, exclusions).content;
+              const exclFiltered = filterExcludedMemoryLines(rawText, exclusions).content;
+              let filtered = exclFiltered;
+              if (
+                /\bclaim:[0-9a-f-]{36}\b/iu.test(exclFiltered) &&
+                (claimsForStatus.claims.length > 0 || claimMetaEntries.length > 0)
+              ) {
+                const keptLines: string[] = [];
+                for (const line of exclFiltered.split(/\r\n?|\n/u)) {
+                  if (/\bclaim:[0-9a-f-]{36}\b/iu.test(line)) {
+                    if (
+                      filterExpiredClaimLines(line, claimsForStatus.claims, nowMs, claimMetaEntries)
+                        .removedCount > 0
+                    ) {
+                      continue;
+                    }
+                  }
+                  keptLines.push(line);
+                }
+                filtered = keptLines.join("\n");
+              }
               const safeText = redactSafe(filtered).slice(0, 6_000).trim();
               if (!safeText) continue;
               const stat = await NodeFSP.lstat(filePath);
@@ -2700,9 +2742,35 @@ export async function getScopedMemoryRef(input: {
         parts.length > 1 ? await ensureSubdirChain(notesDir, parts.slice(0, -1), false) : notesDir;
       const filePath = NodePath.join(parentDir, parts[parts.length - 1]!);
       const rawContent = await readPrivateFile(filePath, { maxBytes: MAX_HOME_NOTE_BYTES });
-      const content = redactMemorySecrets(
-        filterExcludedMemoryLines(rawContent, exclusions).content,
-      ).text;
+      const filterHomeNoteContent = async (
+        liveExcl: ReturnType<typeof buildExclusionLookup>,
+      ): Promise<string> => {
+        const exclFiltered = filterExcludedMemoryLines(rawContent, liveExcl).content;
+        if (!/\bclaim:[0-9a-f-]{36}\b/iu.test(exclFiltered)) {
+          return redactMemorySecrets(exclFiltered).text;
+        }
+        const [claimsStore, claimMetaEntries] = await Promise.all([
+          store.readClaims(input.binding.id),
+          store.readClaimMetaEntries(input.binding.id),
+        ]);
+        if (claimsStore.claims.length === 0 && claimMetaEntries.length === 0) {
+          return redactMemorySecrets(exclFiltered).text;
+        }
+        const keptLines: string[] = [];
+        for (const line of exclFiltered.split(/\r\n?|\n/u)) {
+          if (/\bclaim:[0-9a-f-]{36}\b/iu.test(line)) {
+            if (
+              filterExpiredClaimLines(line, claimsStore.claims, nowMs, claimMetaEntries)
+                .removedCount > 0
+            ) {
+              continue;
+            }
+          }
+          keptLines.push(line);
+        }
+        return redactMemorySecrets(keptLines.join("\n")).text;
+      };
+      const content = await filterHomeNoteContent(exclusions);
       if (!content.trim()) {
         return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
       }
@@ -2716,7 +2784,7 @@ export async function getScopedMemoryRef(input: {
         },
         async (liveExclusions) =>
           !liveExclusions.sourceHandleHashes.has(fingerprintSourceHandle(`home_note:${relPath}`)) &&
-          filterExcludedMemoryLines(rawContent, liveExclusions).content.trim().length > 0,
+          (await filterHomeNoteContent(liveExclusions)).trim().length > 0,
         input.binding.threadId,
       );
     } catch {

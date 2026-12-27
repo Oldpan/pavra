@@ -647,6 +647,9 @@ export function AssistantIdentityView({
     const saveBindingId = editing.bindingId ?? liveMemorySnapshotRef.current?.bindingId ?? null;
     const saveExclusionCount =
       editing.exclusionCount ?? liveMemorySnapshotRef.current?.exclusionCount ?? null;
+    const saveStartSnapRev = liveMemorySnapshotRef.current?.revision ?? null;
+    const submittedRevision = editing.file.revision;
+    const isMemorySave = editing.file.fileName === MEMORY_FILENAME;
     setBusy(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
@@ -678,9 +681,29 @@ export function AssistantIdentityView({
     if (outcome._tag === "Success" && outcome.value.kind === "identityFileSaved") {
       if (outcome.value.conflict) {
         const conflictFile = outcome.value.file;
-        // Always surface a real Save conflict (preserving any stricter read-only/truncated
-        // conflict state already established by hydration or Forget) so Identity MEMORY never
-        // leaves Save enabled with no conflict warning!
+        const liveSnapClaimIds = snapshotClaimStateIds(liveSnap);
+        const conflictBehindLive =
+          isMemorySave &&
+          liveSnap !== null &&
+          saveStartSnapRev !== null &&
+          liveSnap.revision !== saveStartSnapRev &&
+          (conflictFile.revision === saveStartSnapRev ||
+            conflictFile.revision === submittedRevision);
+        const { readOnly: _cRo, truncated: _cTr, ...baseConflictFile } = conflictFile;
+        const effectiveConflictFile =
+          conflictBehindLive && liveSnap !== null
+            ? {
+                ...baseConflictFile,
+                content: liveSnap.content,
+                revision: liveSnap.revision,
+                ...(liveSnap.contentTruncated ? { truncated: true } : {}),
+                ...(liveSnap.contentReadOnly || liveSnap.contentTruncated
+                  ? { readOnly: true }
+                  : {}),
+              }
+            : conflictFile;
+        // Surface a real Save conflict (preserving any stricter read-only/truncated conflict state)
+        // and record the visible liveSnap revision so earlier subscriptions never overwrite newer C.
         setEditing((prev) => {
           if (!prev) return null;
           const keepPrevFile =
@@ -691,8 +714,18 @@ export function AssistantIdentityView({
               prev.file.truncated === true);
           return {
             ...prev,
-            file: keepPrevFile ? prev.file : conflictFile,
+            file: keepPrevFile ? prev.file : effectiveConflictFile,
             draft: prev.draft,
+            ...(liveSnap
+              ? {
+                  baselineSnapRevision: liveSnap.revision,
+                  baselineSnapContent: liveSnap.content,
+                  baselineSnapReadOnly: liveSnap.contentReadOnly === true,
+                  baselineSnapTruncated: liveSnap.contentTruncated === true,
+                  baselineActiveClaimIds: liveSnapClaimIds.activeIds,
+                  baselineExpiredClaimIds: liveSnapClaimIds.expiredIds,
+                }
+              : {}),
             conflict: true,
           };
         });

@@ -1798,6 +1798,7 @@ function AuthorizedMobileMemorySection({
                     const saveEpoch = overlayEpochRef.current;
                     const saveBindingId = editingIndex.bindingId;
                     const saveExclusionCount = editingIndex.exclusionCount;
+                    const saveStartSnapRev = latestSnapshotRef.current?.revision ?? null;
                     void send({
                       action: "saveMemory",
                       threadId: session.threadRef.threadId,
@@ -1825,18 +1826,25 @@ function AuthorizedMobileMemorySection({
                       setEditingIndex((current) => {
                         if (!current || current.bindingId !== saveBindingId) return current;
                         if (res.conflict) {
+                          const seenSnapRev = liveSnap.revision;
+                          const conflictBehindLive =
+                            saveStartSnapRev !== null &&
+                            liveSnap.revision !== saveStartSnapRev &&
+                            res.snapshot.exclusionCount === liveSnap.exclusionCount &&
+                            (res.snapshot.revision === saveStartSnapRev ||
+                              res.snapshot.revision === submittedBaseRevision);
+                          const winningSnap = conflictBehindLive ? liveSnap : res.snapshot;
                           if (
                             current.latestExclusionCount !== undefined &&
-                            res.snapshot.exclusionCount < current.latestExclusionCount
+                            winningSnap.exclusionCount < current.latestExclusionCount
                           ) {
                             return current;
                           }
-                          const seenSnapRev = liveSnap.revision;
                           const baselineClaimIds =
-                            res.snapshot.revision !== liveSnap.revision ||
-                            res.snapshot.exclusionCount > liveSnap.exclusionCount
+                            winningSnap.revision !== liveSnap.revision ||
+                            winningSnap.exclusionCount > liveSnap.exclusionCount
                               ? snapshotClaimStateIds(liveSnap)
-                              : snapshotClaimStateIds(res.snapshot);
+                              : snapshotClaimStateIds(winningSnap);
                           const { truncated: _prevTr, readOnly: _prevRo, ...baseCurrent } = current;
                           return {
                             ...baseCurrent,
@@ -1844,11 +1852,11 @@ function AuthorizedMobileMemorySection({
                             baselineExpiredClaimIds: baselineClaimIds.expiredIds,
                             conflict: true,
                             conflictSnapshotRev: seenSnapRev,
-                            latestRevision: res.snapshot.revision,
-                            latestContent: res.snapshot.content,
-                            latestExclusionCount: res.snapshot.exclusionCount,
-                            ...(res.snapshot.contentTruncated ? { truncated: true } : {}),
-                            ...(res.snapshot.contentReadOnly || res.snapshot.contentTruncated
+                            latestRevision: winningSnap.revision,
+                            latestContent: winningSnap.content,
+                            latestExclusionCount: winningSnap.exclusionCount,
+                            ...(winningSnap.contentTruncated ? { truncated: true } : {}),
+                            ...(winningSnap.contentReadOnly || winningSnap.contentTruncated
                               ? { readOnly: true }
                               : {}),
                           };

@@ -681,19 +681,27 @@ export async function buildForgetPlan(input: {
     }
 
     // 2. Scan claims.json
+    const matchedClaimIdsLower = new Set<string>(
+      input.claimId ? [input.claimId.toLowerCase()] : [],
+    );
     for (const claim of claimsStore.claims) {
       if (claim.status === "forgotten") continue;
       const handleKeys = [
         `claim:${claim.claimId}`,
+        ...(claim.claimId !== claim.claimId.toLowerCase()
+          ? [`claim:${claim.claimId.toLowerCase()}`]
+          : []),
         ...claim.evidenceHandles.map(canonicalEvidenceHandleKey),
       ];
       const hit =
-        claim.claimId === input.claimId ||
+        (input.claimId !== undefined &&
+          claim.claimId.toLowerCase() === input.claimId.toLowerCase()) ||
         (effectiveQuery &&
           (matchesQuery(claim.text, effectiveQuery) ||
             (claim.quote ? matchesQuery(claim.quote, effectiveQuery) : false))) ||
         handleKeys.some((h) => effectiveHandles.has(h));
       if (hit) {
+        matchedClaimIdsLower.add(claim.claimId.toLowerCase());
         const extraHandles = [...handleKeys];
         // Also exclude the quoted variant string AND raw quote so forgotten quotes never reappear!
         const quotedText = claim.quote ? `${claim.text} (${claim.quote})` : undefined;
@@ -757,10 +765,14 @@ export async function buildForgetPlan(input: {
           const handleA = `standing:${standingName}:L${i + 1}`;
           const handleB = `standing:${standingName}`;
           const handleRel = `relationship:${standingName}`;
+          const lineClaimIds = Array.from(line.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu), (m) =>
+            m[1]!.toLowerCase(),
+          );
           const hit =
             effectiveHandles.has(handleA) ||
             effectiveHandles.has(handleB) ||
             effectiveHandles.has(handleRel) ||
+            lineClaimIds.some((id) => matchedClaimIdsLower.has(id)) ||
             (effectiveQuery && matchesQuery(line, effectiveQuery));
           if (hit) {
             homeNoteRevisions[revKey] = fileHash;
@@ -776,6 +788,9 @@ export async function buildForgetPlan(input: {
               homeNoteRelPath: standingName,
               homeNoteLineIndex: i,
               expectedLineText: rawLine,
+              ...(lineClaimIds.length > 0
+                ? { extraSourceHandles: lineClaimIds.map((id) => `claim:${id}`) }
+                : {}),
             });
           }
         }
@@ -816,19 +831,29 @@ export async function buildForgetPlan(input: {
                   ? `daily_note:${binding.threadId}:${relPath}:${entryId}`
                   : `dream:${relPath}:L${i + 1}`;
             const handleB = subdir === "notes" ? `home_note:${relPath}` : `${subdir}/${relPath}`;
+            const lineClaimIds = Array.from(line.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu), (m) =>
+              m[1]!.toLowerCase(),
+            );
             const hit =
               effectiveHandles.has(handleA) ||
               effectiveHandles.has(handleB) ||
-              (meta.claimId !== undefined && meta.claimId === input.claimId) ||
+              (meta.claimId !== undefined &&
+                matchedClaimIdsLower.has(meta.claimId.toLowerCase())) ||
+              lineClaimIds.some((id) => matchedClaimIdsLower.has(id)) ||
               (meta.handleKey !== undefined && effectiveHandles.has(meta.handleKey)) ||
               (effectiveQuery &&
                 (matchesQuery(line, effectiveQuery) || matchesQuery(cleaned, effectiveQuery)));
             if (hit) {
               homeNoteRevisions[revKey] = fileHash;
-              const extraHandles = [
-                ...(meta.handleKey ? [meta.handleKey] : []),
-                ...(meta.claimId ? [`claim:${meta.claimId}`] : []),
-              ];
+              const extraHandles = Array.from(
+                new Set([
+                  ...(meta.handleKey ? [meta.handleKey] : []),
+                  ...(meta.claimId
+                    ? [`claim:${meta.claimId}`, `claim:${meta.claimId.toLowerCase()}`]
+                    : []),
+                  ...lineClaimIds.map((id) => `claim:${id}`),
+                ]),
+              );
               push({
                 targetId: `home_note:${subdir}:${relPath}:${i + 1}`,
                 locationKind: "home_note",
@@ -1424,7 +1449,13 @@ export async function executeForgetSweep(input: {
       }
       if (target.claimId) {
         addHandleHash(fingerprintSourceHandle(`claim:${target.claimId}`));
-        const matchedClaim = claimsStore.claims.find((c) => c.claimId === target.claimId);
+        const lowerClaimId = target.claimId.toLowerCase();
+        if (lowerClaimId !== target.claimId) {
+          addHandleHash(fingerprintSourceHandle(`claim:${lowerClaimId}`));
+        }
+        const matchedClaim = claimsStore.claims.find(
+          (c) => c.claimId.toLowerCase() === lowerClaimId,
+        );
         if (matchedClaim) {
           addContentVariants(matchedClaim.text);
           if (matchedClaim.memoryLine) {

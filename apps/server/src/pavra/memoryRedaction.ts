@@ -572,12 +572,29 @@ export function filterExcludedMemoryLines(
       }
     }
     if (!excluded && exclusions.sourceHandleHashes.size > 0) {
+      const hasClaimHandleExclusion = (rawUuid: string): boolean => {
+        const lower = rawUuid.toLowerCase();
+        const upper = rawUuid.toUpperCase();
+        return (
+          exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`claim:${rawUuid}`)) ||
+          (lower !== rawUuid &&
+            exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`claim:${lower}`))) ||
+          (upper !== rawUuid &&
+            upper !== lower &&
+            exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`claim:${upper}`)))
+        );
+      };
       const commentMatch = /<!--\s*([^>]+?)\s*-->\s*$/u.exec(trimmed);
       if (commentMatch) {
         for (const rawPart of commentMatch[1]!.split("|")) {
           const part = rawPart.trim();
           if (!part) continue;
           if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(part))) {
+            excluded = true;
+            break;
+          }
+          const claimPart = /^claim:([0-9a-f-]{36})$/iu.exec(part);
+          if (claimPart && hasClaimHandleExclusion(claimPart[1]!)) {
             excluded = true;
             break;
           }
@@ -594,8 +611,7 @@ export function filterExcludedMemoryLines(
       }
       if (!excluded) {
         for (const claimMatch of trimmed.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu)) {
-          const claimHandle = `claim:${claimMatch[1]!.toLowerCase()}`;
-          if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(claimHandle))) {
+          if (hasClaimHandleExclusion(claimMatch[1]!)) {
             excluded = true;
             break;
           }

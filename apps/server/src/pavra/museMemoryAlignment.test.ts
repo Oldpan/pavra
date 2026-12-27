@@ -12665,4 +12665,447 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "Round 28 regressions: numbered CJK/NFKC/internal-punct summaries, expired Library retrieval & GET, claim Forget of notes/ uppercase UUID, clinical stent/reproductive/filter editorial rules, and nested compaction protection",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const nowIso = "2026-12-27T12:00:00.000Z";
+          const pastIso = "2026-12-26T12:00:00.000Z";
+
+          // 1. Numbered CJK (`1) 舍曲林`, `1) 湖边公寓门禁码`), NFKC (`体检Ａ区`), and internal
+          //    punctuation (`Seattle, WA`, `O'Brien address`) summaries are all scrubbed.
+          const sumDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r28-sum-" });
+          const sumMgr = assistantHome(sumDir, "personal");
+          const sumBind = {
+            ...(yield* Effect.promise(() => sumMgr.initialize())),
+            launched: true,
+          };
+          yield* Effect.promise(() => sumMgr.storeBinding(sumBind));
+          const sumStore = memoryVersionStore(sumDir);
+          const sumHome = sumMgr.directory(sumBind);
+          const sumPaths = memoryStatePaths(sumDir, sumBind.id);
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(sumHome, "MEMORY.md"), "- Base\n", { mode: 0o600 }),
+          );
+          let curRev = (yield* Effect.promise(() => sumStore.reconcileWithDisk(sumBind, nowIso)))
+            .currentRevision;
+          const summaries = [
+            "已记录舍曲林用量",
+            "今天提到湖边公寓门禁码需要保密",
+            "提醒去体检Ａ区复查",
+            "Moved to Seattle, WA—updated",
+            "Saved [O'Brien address][1]—keep safe",
+          ];
+          const vids: string[] = [];
+          for (let i = 0; i < summaries.length; i += 1) {
+            const c = yield* Effect.promise(() =>
+              sumStore.commitMemoryWrite({
+                binding: sumBind,
+                baseRevision: curRev,
+                content: `- Base\n- V${i}\n`,
+                actor: "user",
+                summary: summaries[i]!,
+                nowIso,
+              }),
+            );
+            curRev = c.manifest.currentRevision;
+            vids.push(c.versionId!);
+          }
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              sumPaths.exclusionsFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: sumBind.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${sumBind.id}`,
+                    contentHash: sha256Hex("pavra-memory-content:1) 舍曲林"),
+                    createdAt: nowIso,
+                  },
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${sumBind.id}`,
+                    contentHash: sha256Hex("pavra-memory-content:1) 湖边公寓门禁码"),
+                    createdAt: nowIso,
+                  },
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${sumBind.id}`,
+                    contentHash: sha256Hex("pavra-memory-content:体检a区"),
+                    createdAt: nowIso,
+                  },
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${sumBind.id}`,
+                    contentHash: sha256Hex("pavra-memory-content:seattle, wa"),
+                    createdAt: nowIso,
+                  },
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${sumBind.id}`,
+                    contentHash: sha256Hex("pavra-memory-content:o'brien address"),
+                    createdAt: nowIso,
+                  },
+                ],
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          for (const vid of vids) {
+            const detail = yield* Effect.promise(() => sumStore.readVersion(sumBind.id, vid));
+            expect(detail?.summary).toBe("Memory snapshot (redacted after forget)");
+          }
+
+          // 2. Expired Library claim rolled out of claims.json (retained only in claim-meta.json)
+          //    is excluded from direct GET, lexical search, and embedding reindex payloads!
+          const retDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r28-ret-" });
+          const retMgr = assistantHome(retDir, "personal");
+          const retBind = {
+            ...(yield* Effect.promise(() => retMgr.initialize())),
+            launched: true,
+          };
+          yield* Effect.promise(() => retMgr.storeBinding(retBind));
+          const retStore = memoryVersionStore(retDir);
+          const retHome = retMgr.directory(retBind);
+          const rolledClaimId = NodeCrypto.randomUUID();
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(NodePath.join(retHome, "notes"), { recursive: true, mode: 0o700 }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(retHome, "notes", "packing.md"),
+              `- Sleeping bag\n- Secret gate 9182 <!-- claim:${rolledClaimId} -->\n`,
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() =>
+            retStore.writeClaims({
+              version: 1,
+              bindingId: retBind.id,
+              claims: [
+                ...Array.from({ length: 200 }, (_, i) => ({
+                  claimId: NodeCrypto.randomUUID(),
+                  kind: "fact" as const,
+                  salience: "low" as const,
+                  confidence: 0.9 as const,
+                  speaker: "user" as const,
+                  text: `Active filler ${i}`,
+                  evidenceHandles: [{ sourceKind: "memory" as const, observedAt: nowIso }],
+                  status: "active" as const,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                })),
+                {
+                  claimId: rolledClaimId,
+                  kind: "fact" as const,
+                  salience: "high" as const,
+                  confidence: 0.9 as const,
+                  speaker: "user" as const,
+                  text: "Secret gate 9182",
+                  evidenceHandles: [{ sourceKind: "memory" as const, observedAt: pastIso }],
+                  status: "active" as const,
+                  validUntil: pastIso,
+                  createdAt: pastIso,
+                  updatedAt: pastIso,
+                },
+              ],
+            }),
+          );
+          const gotNote = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir: retDir,
+              binding: retBind,
+              threadId: retBind.threadId,
+              ref: "home_note:packing.md",
+              nowMs: Date.parse(nowIso),
+            }),
+          );
+          expect(gotNote.found).toBe(true);
+          expect(gotNote.content).toContain("Sleeping bag");
+          expect(gotNote.content).not.toContain("Secret gate 9182");
+          const lexRes = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir: retDir,
+              binding: retBind,
+              threadId: retBind.threadId,
+              query: "Secret gate 9182",
+              nowMs: Date.parse(nowIso),
+            }),
+          );
+          expect(lexRes.results.some((h) => h.excerpt.includes("Secret gate 9182"))).toBe(false);
+          yield* Effect.promise(() =>
+            retStore.writeRetrievalConfig({
+              version: 1,
+              bindingId: retBind.id,
+              embedding: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:8081/v1",
+                model: "bge-m3",
+              },
+              rerank: { enabled: false, baseUrl: "", model: "" },
+              degradedToLexical: false,
+            }),
+          );
+          const embeddedPayloads: string[] = [];
+          const mockEmbedFetch: RetrievalFetch = async (_url, init) => {
+            const bodyStr = typeof init?.body === "string" ? init.body : "";
+            embeddedPayloads.push(bodyStr);
+            const parsed = JSON.parse(bodyStr || "{}") as { input?: string[] };
+            const count = parsed.input?.length ?? 1;
+            return new Response(
+              JSON.stringify({
+                data: Array.from({ length: count }, (_, idx) => ({
+                  index: idx,
+                  embedding: [0.1, 0.2, 0.3, 0.4],
+                })),
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          };
+          yield* Effect.promise(() =>
+            reindexScopedMemory({
+              stateDir: retDir,
+              binding: retBind,
+              threadId: retBind.threadId,
+              nowMs: Date.parse(nowIso),
+              fetchImpl: mockEmbedFetch,
+            }),
+          );
+          expect(embeddedPayloads.join("\n")).toContain("Sleeping bag");
+          expect(embeddedPayloads.join("\n")).not.toContain("Secret gate 9182");
+
+          // 3. Forget by uppercase claim UUID removes claim-linked line in notes/packing.md on disk
+          //    AND excludes bare uppercase UUID reference in custom-bare.md!
+          const fgDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r28-fg-" });
+          const fgMgr = assistantHome(fgDir, "personal");
+          const fgBind = {
+            ...(yield* Effect.promise(() => fgMgr.initialize())),
+            launched: true,
+          };
+          yield* Effect.promise(() => fgMgr.storeBinding(fgBind));
+          const fgStore = memoryVersionStore(fgDir);
+          const fgHome = fgMgr.directory(fgBind);
+          const upperUuid = "ABCDEF01-1234-4567-89AB-123456789ABC";
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(NodePath.join(fgHome, "notes"), { recursive: true, mode: 0o700 }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(fgHome, "notes", "packing.md"),
+              `- Tent\n- Lake apartment entry code 7421 claim:${upperUuid}\n`,
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(fgHome, "custom-bare.md"),
+              `- Keep line\n- Secret entry claim:${upperUuid}\n`,
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() =>
+            fgStore.writeClaims({
+              version: 1,
+              bindingId: fgBind.id,
+              claims: [
+                {
+                  claimId: upperUuid,
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Lake apartment code",
+                  evidenceHandles: [{ sourceKind: "memory", observedAt: pastIso }],
+                  status: "active",
+                  validUntil: pastIso,
+                  createdAt: pastIso,
+                  updatedAt: pastIso,
+                },
+              ],
+            }),
+          );
+          const fgPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir: fgDir,
+              binding: fgBind,
+              threadId: fgBind.threadId,
+              claimId: upperUuid,
+              nowIso,
+            }),
+          );
+          expect(fgPlan.plan.targets.some((t) => t.label.includes("notes/packing.md"))).toBe(true);
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir: fgDir,
+              binding: fgBind,
+              storedPlan: fgPlan,
+              targetIds: fgPlan.plan.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          const packingDiskAfter = yield* Effect.promise(() =>
+            NodeFSP.readFile(NodePath.join(fgHome, "notes", "packing.md"), "utf8"),
+          );
+          expect(packingDiskAfter).not.toContain("7421");
+          expect(packingDiskAfter).toContain("Tent");
+          const fgExcl = buildExclusionLookup(
+            yield* Effect.promise(() => fgStore.readExclusions(fgBind.id)),
+            fgBind.threadId,
+          );
+          const bareUpperRead = yield* Effect.promise(() =>
+            readAssistantLibraryFile({
+              stateDir: fgDir,
+              binding: fgBind,
+              path: "custom-bare.md",
+              exclusions: fgExcl,
+              nowMs: Date.parse(nowIso),
+            }),
+          );
+          expect(bareUpperRead.content).not.toContain("Secret entry");
+          expect(bareUpperRead.readOnly).toBe(true);
+
+          // 4. Bracketed/labeled stents, stent intimal/embolism, reproductive disclosures,
+          //    and benign 过滤器 / 支架内置 / 走上环路.
+          const blockedR28 = [
+            "王芳的支架[DES]",
+            "王芳的支架是（DES）",
+            "王芳的支架型号（药物洗脱）",
+            "王芳的支架类型（药物洗脱）",
+            "王芳的支架内膜增厚",
+            "王芳的支架内发生了栓塞",
+            "王芳昨天取环了",
+            "王芳昨天在医院上了环",
+            "Alice's IUD was removed",
+            "Alice's embryo was implanted yesterday",
+          ];
+          for (const sample of blockedR28) {
+            expect(sanitizeSavedExcerptForEditorial(sample)).toBeNull();
+          }
+          const eligibleR28 = [
+            "空气净化器过滤器如何清洗",
+            "调整 Android 通知过滤器",
+            "手机支架内置无线充电",
+            "厨房置物支架内侧怎么清洁",
+            "早高峰走上环路容易堵车",
+          ];
+          for (const sample of eligibleR28) {
+            expect(sanitizeSavedExcerptForEditorial(sample)).not.toBeNull();
+          }
+
+          // 5. Compaction at 16,384 cap with protected claims placed LAST protects nested
+          //    memory/readme.txt, memory/travel/packing.md, and dreams/custom.txt!
+          const nestDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r28-nest-" });
+          const nestMgr = assistantHome(nestDir, "personal");
+          const nestBind = {
+            ...(yield* Effect.promise(() => nestMgr.initialize())),
+            launched: true,
+          };
+          yield* Effect.promise(() => nestMgr.storeBinding(nestBind));
+          const nestStore = memoryVersionStore(nestDir);
+          const nestHome = nestMgr.directory(nestBind);
+          const nestPaths = memoryStatePaths(nestDir, nestBind.id);
+          yield* Effect.promise(() =>
+            nestStore.writeClaims({ version: 1, bindingId: nestBind.id, claims: [] }),
+          );
+          const idMemTxt = NodeCrypto.randomUUID();
+          const idMemNested = NodeCrypto.randomUUID();
+          const idDreamsTxt = NodeCrypto.randomUUID();
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(NodePath.join(nestHome, "memory", "travel"), {
+              recursive: true,
+              mode: 0o700,
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(NodePath.join(nestHome, "dreams"), { recursive: true, mode: 0o700 }),
+          );
+          const memTxtBody = `- Keep\n- Secret mem txt <!-- claim:${idMemTxt} -->\n`;
+          const memNestedBody = `- Keep\n- Secret nested <!-- claim:${idMemNested} -->\n`;
+          const dreamsTxtBody = `- Keep\n- Secret dream txt <!-- claim:${idDreamsTxt} -->\n`;
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(nestHome, "memory", "readme.txt"), memTxtBody, {
+              mode: 0o600,
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(nestHome, "memory", "travel", "packing.md"),
+              memNestedBody,
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(nestHome, "dreams", "custom.txt"), dreamsTxtBody, {
+              mode: 0o600,
+            }),
+          );
+          // Place all 3 referenced claims LAST among 16,384 metadata entries so unbacked eviction
+          // would drop them if the recursive Library scan missed them!
+          const meta16kLast = [
+            ...Array.from({ length: 16_381 }, () => ({
+              claimId: NodeCrypto.randomUUID(),
+              validUntil: pastIso,
+              expired: true,
+            })),
+            { claimId: idMemTxt, validUntil: pastIso, expired: true },
+            { claimId: idMemNested, validUntil: pastIso, expired: true },
+            { claimId: idDreamsTxt, validUntil: pastIso, expired: true },
+          ];
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              nestPaths.claimMetaFile,
+              JSON.stringify({ version: 1, bindingId: nestBind.id, entries: meta16kLast }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() =>
+            nestStore.writeClaims({
+              version: 1,
+              bindingId: nestBind.id,
+              claims: [
+                {
+                  claimId: NodeCrypto.randomUUID(),
+                  kind: "fact",
+                  salience: "medium",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Trigger compaction claim",
+                  evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                  status: "active",
+                  validUntil: "2027-01-01T00:00:00.000Z",
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+          const nestExcl = buildExclusionLookup(
+            { version: 1, bindingId: nestBind.id, exclusions: [] },
+            nestBind.threadId,
+          );
+          for (const [rel, secret] of [
+            ["memory/readme.txt", "Secret mem txt"],
+            ["memory/travel/packing.md", "Secret nested"],
+            ["dreams/custom.txt", "Secret dream txt"],
+          ] as const) {
+            const readRes = yield* Effect.promise(() =>
+              readAssistantLibraryFile({
+                stateDir: nestDir,
+                binding: nestBind,
+                path: rel,
+                exclusions: nestExcl,
+                nowMs: Date.parse(nowIso),
+              }),
+            );
+            expect(readRes.content).not.toContain(secret);
+            expect(readRes.readOnly).toBe(true);
+          }
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

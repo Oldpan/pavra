@@ -6747,5 +6747,161 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
         await screen.unmount();
       }
     }
+
+    // 4. Round 29 UI regressions: Identity Reload preserves newer conflict C when B arrived before
+    //    saving, and Advanced Memory Reload keeps live C over delayed obsolete conflict B!
+    {
+      const snapB0: PavraMemorySnapshot = {
+        ...snapA,
+        revision: revB,
+        content: "- Writable sub B0",
+        exclusionCount: 0,
+      };
+      const snapC0: PavraMemorySnapshot = {
+        ...snapA,
+        revision: revC,
+        content: "- Newer conflict C0",
+        claims: [newClaim],
+        exclusionCount: 0,
+      };
+      // (a) Identity: open A -> edit -> sub B(0) arrives before Save -> Save returns conflict C(0)
+      //     -> Reload displays C (NOT stale B)!
+      {
+        const { registry: idReg, pushMemory: pushIdMem } = createHarness({
+          initialMemory: snapA,
+          liveMemory: true,
+          memoryHandler: (input) => {
+            if (input.action === "listIdentityFiles") {
+              return {
+                kind: "identityFiles",
+                files: [
+                  {
+                    fileName: "MEMORY.md" as const,
+                    exists: true,
+                    charCount: 16,
+                    lineCount: 1,
+                    updatedAt: ISO,
+                  },
+                ],
+              };
+            }
+            if (input.action === "readIdentityFile" && input.fileName === "MEMORY.md") {
+              return {
+                kind: "identityFile",
+                file: {
+                  fileName: "MEMORY.md",
+                  content: "- Rev A baseline",
+                  revision: revA,
+                  exists: true,
+                  lineCount: 1,
+                  charCount: 16,
+                  updatedAt: ISO,
+                },
+              };
+            }
+            if (input.action === "saveIdentityFile") {
+              return {
+                kind: "identityFileSaved",
+                conflict: true,
+                file: {
+                  fileName: "MEMORY.md",
+                  content: "- Newer conflict C0",
+                  revision: revC,
+                  exists: true,
+                  lineCount: 1,
+                  charCount: 19,
+                  updatedAt: ISO,
+                },
+              };
+            }
+            return { kind: "state", snapshot: snapB0 };
+          },
+        });
+        function IdRevProbe29() {
+          const progress = useAtomValue(
+            projectEnvironment.pavraMemoryAtom(makeSession().threadRef),
+          );
+          const rev = progress._tag === "Success" && progress.value ? progress.value.revision : "";
+          return <output data-testid="r29-id-rev">{rev}</output>;
+        }
+        await using _idScreen = await render(
+          <RegistryContext value={idReg}>
+            <ToastProvider>
+              <IdRevProbe29 />
+              <AssistantIdentityView
+                session={makeSession({ museSupported: true, memorySupported: true })}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                displayName="Pavra"
+                sideChatTitle={null}
+                identityLabel="Identity"
+                onEditIdentity={() => {}}
+                onCloseDialog={() => {}}
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await page.getByRole("button", { name: /MEMORY/ }).click();
+        await page.getByRole("textbox", { name: "MEMORY.md" }).fill("- Identity edited draft");
+        pushIdMem(snapB0);
+        await expect.element(page.getByTestId("r29-id-rev")).toHaveTextContent(revB);
+        await page.getByRole("button", { name: "Save" }).click();
+        await expect.element(page.getByRole("button", { name: "Reload" })).toBeVisible();
+        await page.getByRole("button", { name: "Reload" }).click();
+        await expect
+          .element(page.getByRole("textbox", { name: "MEMORY.md" }))
+          .toHaveValue("- Newer conflict C0");
+        await expect.element(page.getByRole("button", { name: "Save" })).toBeEnabled();
+      }
+
+      // (b) Advanced Memory: open A -> edit -> sub B(0) -> start Save -> sub C(0, +claim) arrives
+      //     -> delayed Save returns conflict B(0) -> Reload latest displays live C (NOT obsolete B)!
+      {
+        let resolveDelayedMemSave!: (res: PavraMemoryCommandResult) => void;
+        const { registry: memReg, pushMemory: pushMem29 } = createHarness({
+          initialMemory: snapA,
+          liveMemory: true,
+          memoryHandler: (input) => {
+            if (input.action === "saveMemory") {
+              return new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolveDelayedMemSave = resolve;
+              });
+            }
+            return { kind: "state", snapshot: snapC0 };
+          },
+        });
+        function MemRevProbe29() {
+          const progress = useAtomValue(
+            projectEnvironment.pavraMemoryAtom(makeSession().threadRef),
+          );
+          const rev = progress._tag === "Success" && progress.value ? progress.value.revision : "";
+          return <output data-testid="r29-mem-rev">{rev}</output>;
+        }
+        await using _memScreen = await render(
+          <RegistryContext value={memReg}>
+            <ToastProvider>
+              <MemRevProbe29 />
+              <AssistantMemoryPanel
+                session={makeSession({ museSupported: true, memorySupported: true })}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                initialExpanded
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await page.getByRole("button", { name: /Advanced/i }).click();
+        await page.getByRole("button", { name: "Edit memory notes" }).click();
+        await page.getByRole("textbox").fill("- Advanced edited draft");
+        pushMem29(snapB0);
+        await expect.element(page.getByTestId("r29-mem-rev")).toHaveTextContent(revB);
+        await page.getByRole("button", { name: "Save" }).click();
+        pushMem29(snapC0);
+        await expect.element(page.getByTestId("r29-mem-rev")).toHaveTextContent(revC);
+        resolveDelayedMemSave({ kind: "save", conflict: true, snapshot: snapB0 });
+        await expect.element(page.getByRole("button", { name: "Reload latest" })).toBeVisible();
+        await page.getByRole("button", { name: "Reload latest" }).click();
+        await expect.element(page.getByRole("textbox")).toHaveValue("- Newer conflict C0");
+        await expect.element(page.getByRole("button", { name: "Save" })).toBeEnabled();
+      }
+    }
   });
 });

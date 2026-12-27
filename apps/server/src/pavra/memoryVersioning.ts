@@ -172,6 +172,7 @@ export const SideMemoryExclusionsStoreSchema = Schema.Struct({
   sideEpochs: Schema.optionalKey(
     Schema.Array(SideExclusionEpochSchema).check(Schema.isMaxLength(1024)),
   ),
+  totalSideEpochBumps: Schema.optionalKey(NonNegativeInt),
   exclusions: Schema.Array(MemoryExclusionEntrySchema).check(Schema.isMaxLength(MAX_EXCLUSIONS)),
 });
 export type SideMemoryExclusionsStore = typeof SideMemoryExclusionsStoreSchema.Type;
@@ -1009,6 +1010,27 @@ export async function readSideExclusionEpochsMap(
     return null;
   }
 }
+export async function readSideSearchInvalidationEpoch(
+  stateDir: string,
+  bindingId: string,
+): Promise<number> {
+  if (!isUuid(bindingId)) return 0;
+  try {
+    const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
+    const raw = await readPrivateFile(paths.sideExclusionsFile, {
+      maxBytes: MAX_EXCLUSIONS_BYTES,
+      privateMode: true,
+    });
+    const parsed = decodeSideExclusions(raw);
+    if (parsed.bindingId !== bindingId) return 0;
+    const sum = (parsed.sideEpochs ?? []).reduce((acc, entry) => acc + entry.epoch, 0);
+    return Math.max(parsed.totalSideEpochBumps ?? 0, sum);
+  } catch (cause) {
+    if (isMissingFileError(cause)) return 0;
+    return 0;
+  }
+}
+
 async function cleanupTmpInDir(dir: string): Promise<void> {
   try {
     await ensureLocalDirectory(dir, false, { privateMode: true });
@@ -1498,24 +1520,28 @@ export function memoryVersionStore(stateDir: string) {
               const rawSpan = words.slice(start, end).join(" ").trim();
               if (!seenWordSpans.has(rawSpan)) {
                 seenWordSpans.add(rawSpan);
+                hashOpsSinceYield += hasLegacy ? 205 : 4;
                 if (matchesFullHash(rawSpan)) return true;
               }
               const wrapped = rawSpan.replace(wrapperTrimRe, "").trim();
               if (wrapped !== rawSpan && !seenWordSpans.has(wrapped)) {
                 seenWordSpans.add(wrapped);
+                hashOpsSinceYield += hasLegacy ? 205 : 4;
                 if (matchesFullHash(wrapped)) return true;
               }
               const trimmed = wrapped.replace(edgeTrimRe, "").trim();
               if (trimmed !== wrapped && !seenWordSpans.has(trimmed)) {
                 seenWordSpans.add(trimmed);
+                hashOpsSinceYield += hasLegacy ? 205 : 4;
                 if (matchesFullHash(trimmed)) return true;
               }
+              await maybeYield();
             }
           }
         }
       }
-      // Scan NFKC-normalized CJK character spans completely (no length cutoff!) while yielding
-      // periodically via setImmediate so cold legacy scans never block the server event loop.
+      // Scan NFKC-normalized CJK character spans completely (including single Han characters for
+      // legacy exclusions and unlimited lengths) while yielding periodically via setImmediate.
       const cjkVariants = plainText !== baseText ? [baseText, plainText] : [baseText];
       const uniqueCjkSubs: string[] = [];
       const seenCjk = new Set<string>();
@@ -1523,13 +1549,15 @@ export function memoryVersionStore(stateDir: string) {
         if (!CJK_RE.test(text) || text.length > 240) continue;
         const trimmedCjk = text.trim().normalize("NFKC").toLowerCase();
         const len = trimmedCjk.length;
-        for (let start = 0; start < len - 1; start += 1) {
+        for (let start = 0; start < len; start += 1) {
           if (/\s/u.test(trimmedCjk[start]!)) continue;
-          for (let end = start + 2; end <= len; end += 1) {
+          const minEnd = /\p{Script=Han}/u.test(trimmedCjk[start]!) ? start + 1 : start + 2;
+          for (let end = minEnd; end <= len; end += 1) {
             if (/\s/u.test(trimmedCjk[end - 1]!)) continue;
             const rawSub = trimmedCjk.slice(start, end);
             const legacyNorm = /\s/u.test(rawSub) ? rawSub.replace(/\s+/gu, " ").trim() : rawSub;
-            if (legacyNorm.length < 2 || seenCjk.has(legacyNorm)) continue;
+            if (legacyNorm.length === 0 || seenCjk.has(legacyNorm)) continue;
+            if (legacyNorm.length === 1 && !/\p{Script=Han}/u.test(legacyNorm)) continue;
             seenCjk.add(legacyNorm);
             if (matchesFastCjkDirect(legacyNorm)) return true;
             if (hasLegacy) uniqueCjkSubs.push(legacyNorm);
@@ -3931,6 +3959,17 @@ export function memoryVersionStore(stateDir: string) {
     return deduped;
   }
 
+  function computeNextTotalSideEpochBumps(
+    current: SideMemoryExclusionsStore,
+    bumpThreadIds: readonly string[] | undefined,
+  ): number {
+    const existingSum = (current.sideEpochs ?? []).reduce((acc, entry) => acc + entry.epoch, 0);
+    const baseline = Math.max(current.totalSideEpochBumps ?? 0, existingSum);
+    if (!bumpThreadIds || bumpThreadIds.length === 0) return baseline;
+    const uniqueCount = new Set(bumpThreadIds.filter((id) => id.length > 0)).size;
+    return baseline + uniqueCount;
+  }
+
   function applySideEpochBumps(
     existingEpochs: SideMemoryExclusionsStore["sideEpochs"],
     bumpThreadIds: readonly string[] | undefined,
@@ -4096,6 +4135,10 @@ export function memoryVersionStore(stateDir: string) {
       existingSide.sideEpochs,
       options?.bumpSideEpochThreadIds,
     );
+    const nextTotalSideBumps = computeNextTotalSideEpochBumps(
+      existingSide,
+      options?.bumpSideEpochThreadIds,
+    );
     const mainPayload: MemoryExclusionsStore = {
       version: 1,
       bindingId: store.bindingId,
@@ -4129,6 +4172,7 @@ export function memoryVersionStore(stateDir: string) {
       version: 1,
       bindingId: store.bindingId,
       ...(nextSideEpochs && nextSideEpochs.length > 0 ? { sideEpochs: nextSideEpochs } : {}),
+      ...(nextTotalSideBumps > 0 ? { totalSideEpochBumps: nextTotalSideBumps } : {}),
       exclusions: finalSide,
     };
     const sideEncoded = encodeSideExclusions(sidePayload) + "\n";
@@ -4138,7 +4182,9 @@ export function memoryVersionStore(stateDir: string) {
       });
     }
     const hasSideData =
-      finalSide.length > 0 || (nextSideEpochs !== undefined && nextSideEpochs.length > 0);
+      finalSide.length > 0 ||
+      nextTotalSideBumps > 0 ||
+      (nextSideEpochs !== undefined && nextSideEpochs.length > 0);
     return { mainPayload, mainEncoded, overflowEncoded, sidePayload, sideEncoded, hasSideData };
   }
 
@@ -4204,9 +4250,11 @@ export function memoryVersionStore(stateDir: string) {
     const current = await readSideExclusionsRaw(bindingId);
     const nextEpochs = applySideEpochBumps(current.sideEpochs, [sideThreadId]) ?? [];
     const nextEpoch = nextEpochs.find((entry) => entry.threadId === sideThreadId)?.epoch ?? 1;
+    const nextTotalSideBumps = computeNextTotalSideEpochBumps(current, [sideThreadId]);
     const nextStore: SideMemoryExclusionsStore = {
       ...current,
       sideEpochs: nextEpochs,
+      totalSideEpochBumps: nextTotalSideBumps,
     };
     const encoded = encodeSideExclusions(nextStore) + "\n";
     if (Buffer.byteLength(encoded, "utf8") > MAX_EXCLUSIONS_BYTES) {
@@ -4230,10 +4278,12 @@ export function memoryVersionStore(stateDir: string) {
       // side chat had 0 prior exclusions) so any in-flight semantic reindex/search immediately
       // detects the deletion inside `writeIfFenced` and never restores deleted-side vectors!
       const nextEpochs = applySideEpochBumps(side.sideEpochs, [sideThreadId]) ?? [];
+      const nextTotalSideBumps = computeNextTotalSideEpochBumps(side, [sideThreadId]);
       const nextSide: SideMemoryExclusionsStore = {
         version: 1,
         bindingId,
         sideEpochs: nextEpochs,
+        totalSideEpochBumps: nextTotalSideBumps,
         exclusions: keptSide,
       };
       const encodedSide = encodeSideExclusions(nextSide) + "\n";

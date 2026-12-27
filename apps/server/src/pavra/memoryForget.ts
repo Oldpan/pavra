@@ -684,11 +684,13 @@ export async function buildForgetPlan(input: {
     );
     const previewedMemoryLineIndices = new Set<number>();
     const memLineHashSets: Array<readonly string[]> = [];
+    const memLineClaimIdsLower: Array<ReadonlySet<string>> = [];
     for (let i = 0; i < memLines.length; i += 1) {
       const rawLine = memLines[i]!;
       const line = rawLine.trim();
       if (!line) {
         memLineHashSets.push([]);
+        memLineClaimIdsLower.push(new Set());
         continue;
       }
       const cleanedLine = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
@@ -709,6 +711,7 @@ export async function buildForgetPlan(input: {
         line.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu),
         (m) => m[1]!,
       );
+      memLineClaimIdsLower.push(new Set(rawMemClaimIds.map((id) => id.toLowerCase())));
       const matchedMemClaimIds = rawMemClaimIds.filter((id) =>
         matchedClaimIdsLower.has(id.toLowerCase()),
       );
@@ -885,22 +888,27 @@ export async function buildForgetPlan(input: {
     }
 
     // When a note/daily line is hit directly with NO explicit claim target (not Forget A),
-    // allow expanding its rolled-off claim-meta tag AND also preview any linked MEMORY.md line
-    // so Forget never deletes an unpreviewed MEMORY.md line or unrelated slot-201 claim.
+    // preview any linked MEMORY.md line (by hash OR explicit `claim:<id>` marker) and attach the
+    // rolled-off claim handle ONLY to that MEMORY.md target so deselecting it preserves MEMORY.md!
     const expandRolledOffNoteClaim = (idLower: string): boolean => {
       if (input.claimId !== undefined || matchedClaimIdsLower.size > 0) return false;
       if (liveClaimIdsLower.has(idLower)) return false;
       const meta = claimMetaByIdLower.get(idLower);
       if (!meta) return false;
+      let hasLinkedMemoryLine = false;
       for (let idx = 0; idx < memLineHashSets.length; idx += 1) {
-        if (previewedMemoryLineIndices.has(idx)) continue;
         const mHashes = memLineHashSets[idx]!;
-        if (mHashes.length === 0 || !matchesClaimMetaHashes(mHashes, meta)) continue;
+        const matchesLine =
+          memLineClaimIdsLower[idx]?.has(idLower) === true ||
+          (mHashes.length > 0 && matchesClaimMetaHashes(mHashes, meta));
+        if (!matchesLine) continue;
+        hasLinkedMemoryLine = true;
+        if (previewedMemoryLineIndices.has(idx)) continue;
         previewedMemoryLineIndices.add(idx);
         const rawLine = memLines[idx]!;
         const safeExcerpt = (redactedMemLines[idx] ?? "").trim() || "[REDACTED]";
         const lineHandle = `memory:L${idx + 1}`;
-        const lineHash = mHashes[0]!;
+        const lineHash = mHashes[0] ?? fingerprintMemoryContent(rawLine.trim());
         const extraHashes = mHashes.slice(1);
         push({
           targetId: `memory_line:${idx + 1}`,
@@ -915,7 +923,7 @@ export async function buildForgetPlan(input: {
           expectedLineText: rawLine,
         });
       }
-      return true;
+      return !hasLinkedMemoryLine;
     };
 
     // 3. Scan standing identity files (SOUL.md, USER.md, IDENTITY.md, AGENTS.md,
@@ -1164,7 +1172,9 @@ export async function buildForgetPlan(input: {
           privateNoteId: note.id,
           privateNoteThreadId: conv.threadId,
           expectedNoteSummary: note.summary,
-          extraSourceHandles: [noteHandle, msgHandle],
+          extraSourceHandles: unpreviewedLiveEvidenceHandles.has(msgHandle)
+            ? [noteHandle]
+            : [noteHandle, msgHandle],
         });
       }
     }
@@ -1208,7 +1218,11 @@ export async function buildForgetPlan(input: {
           ...(feedHashes.length > 1 ? { extraContentHashes: feedHashes.slice(1) } : {}),
           journalFeedItemId: item.id,
           privateNoteThreadId: conv.threadId,
-          extraSourceHandles: [feedHandle, srcHandle, ...provHandles],
+          extraSourceHandles: [
+            feedHandle,
+            ...(unpreviewedLiveEvidenceHandles.has(srcHandle) ? [] : [srcHandle]),
+            ...provHandles.filter((h) => !unpreviewedLiveEvidenceHandles.has(h)),
+          ],
         });
       }
     }
@@ -1245,7 +1259,11 @@ export async function buildForgetPlan(input: {
           ...(ideaHashes.length > 1 ? { extraContentHashes: ideaHashes.slice(1) } : {}),
           journalIdeaItemId: item.id,
           privateNoteThreadId: conv.threadId,
-          extraSourceHandles: [ideaHandle, srcHandle, ...provHandles],
+          extraSourceHandles: [
+            ideaHandle,
+            ...(unpreviewedLiveEvidenceHandles.has(srcHandle) ? [] : [srcHandle]),
+            ...provHandles.filter((h) => !unpreviewedLiveEvidenceHandles.has(h)),
+          ],
         });
       }
     }
@@ -1295,7 +1313,9 @@ export async function buildForgetPlan(input: {
           contentHash: savedHashes[0]!,
           ...(savedHashes.length > 1 ? { extraContentHashes: savedHashes.slice(1) } : {}),
           workspaceSavedRef: savedRef,
-          extraSourceHandles: [savedRef, srcHandle],
+          extraSourceHandles: unpreviewedLiveEvidenceHandles.has(srcHandle)
+            ? [savedRef]
+            : [savedRef, srcHandle],
         });
       }
     }

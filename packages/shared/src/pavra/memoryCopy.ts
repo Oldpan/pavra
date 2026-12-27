@@ -167,5 +167,6 @@ export function pavraMemoryCopy(resolve: M = mSource) {
     memoryConflictChangedError: resolve(
       msg("MEMORY.md has newer edits. Keep current memory or dismiss this outdated proposal."),
     ),
+    redactedSnapshotSummary: resolve(msg("Memory snapshot (redacted after forget)")),
   };
 }

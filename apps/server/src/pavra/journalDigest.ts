@@ -475,13 +475,16 @@ const ZH_IUD_COMPOUND_AFTER_RE = /^[境节绕形保路环卫球比度声线岛�
 const ZH_IUD_CLINICAL_CONTEXT_RE =
   /(?:医院|妇科|产科|诊所|医生|大夫|手术|出血|避孕|节育|宫内|子宫|月经|经期|痛经|复查|彩超|b超|炎症|感染|腹痛|腰酸|取出|摘除|曼月乐|不适|疼痛|流血|发炎|术后|放环|取环|摘环)/iu;
 const ZH_SHEUNG_WAN_PLACE_CONTEXT_RE =
-  /(?:香港|中环|西环|湾仔|铜锣湾|金钟|尖沙咀|九龙|港岛|港澳|维港|地铁|港铁|站|附近|周边|酒店|民宿|餐厅|饭店|美食|好吃|小吃|攻略|一日游|旅游|游玩|步行|逛街|打卡|茶餐厅|咖啡|早茶|点心|夜市|街|区|码头|渡轮|叮叮车|巴士|景点|住宿|行程|买手店|酒吧|路线|交通|怎么去|坐车|乘车)/iu;
+  /(?:香港|中环|西环|湾仔|铜锣湾|金钟|尖沙咀|九龙|港岛|港澳|维港|地铁|港铁|站|附近|周边|酒店|民宿|餐厅|饭店|美食|好吃|小吃|吃饭|喝茶|饮茶|攻略|一日游|旅游|游玩|步行|逛街|打卡|茶餐厅|咖啡|早茶|点心|夜市|街|区|码头|渡轮|叮叮车|巴士|景点|住宿|行程|买手店|酒吧|路线|交通|怎么去|坐车|乘车|购物)/iu;
 
 const ZH_STENT_POST_CLINICAL_ACTION_RE =
   /^(?:(?:\([^()]{0,36}\)|\[[^[\]]{0,36}\])|[\p{Script=Han}A-Za-z0-9._%×x/*+\-:,，：、\s]){0,24}(?:取出|拔除|移除|摘除|更换|置换|复查|随访|造影|移位|脱落|狭窄|堵塞|堵了)/iu;
 
 const ZH_STENT_PRE_MEDICAL_RE =
-  /(?:心脏|血管|冠脉|冠状动脉|动脉|静脉|食管|胆管|输尿管|气管|体内|药物|涂药|涂层|裸金属|生物可降解|可降解|可吸收|覆膜|球囊(?:扩张)?|冠心病|植入|置入|\bdes\b|\bbms\b|\bbvs\b|\bpci\b|\bptca\b)(?:了|过|着)?(?:(?:\([^()]{0,28}\)|\[[^[\]]{0,28}\])|[\p{Script=Han}A-Za-z0-9._×x/*+\-\s]){0,24}$/iu;
+  /(?:心脏|血管|冠脉|冠状动脉|动脉|静脉|食管|胆管|输尿管|气管|体内|药物|涂药|涂层|裸金属|生物可降解|覆膜|球囊(?:扩张)?|冠心病|植入|置入|\bdes\b|\bbms\b|\bbvs\b|\bpci\b|\bptca\b)(?:了|过|着)?(?:(?:\([^()]{0,28}\)|\[[^[\]]{0,28}\])|[\p{Script=Han}A-Za-z0-9._×x/*+\-\s]){0,24}$/iu;
+
+const ZH_STENT_PRE_AMBIGUOUS_RE =
+  /(?:可降解|可吸收)(?:了|过|着)?(?:(?:\([^()]{0,28}\)|\[[^[\]]{0,28}\])|[\p{Script=Han}A-Za-z0-9._×x/*+\-\s]){0,24}$/iu;
 
 const ZH_STENT_PRE_MM_RE = /\d+(?:\.\d+)?\s*(?:mm|毫米)\s*$/iu;
 
@@ -560,6 +563,21 @@ function sliceFirstSentenceOutsideParens(raw: string): string {
   return raw;
 }
 
+function sliceFirstClauseOutsideParens(raw: string): string {
+  let depth = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (ch === "(" || ch === "[") {
+      depth += 1;
+    } else if ((ch === ")" || ch === "]") && depth > 0) {
+      depth -= 1;
+    } else if (depth === 0 && CLAUSE_BREAK_CHARS.has(ch)) {
+      return raw.slice(0, i);
+    }
+  }
+  return raw;
+}
+
 /**
  * Evaluates every `支架` occurrence within its local clause/sentence window (ignoring punctuation
  * inside parentheses) so pre- and post-stent medical phrasing is filtered while consumer stands stay eligible.
@@ -591,7 +609,10 @@ export function containsSensitiveChineseStent(text: string): boolean {
     ) {
       return true;
     }
-    if (ZH_STENT_PRE_MEDICAL_RE.test(localBefore)) {
+    if (
+      ZH_STENT_PRE_MEDICAL_RE.test(localBefore) ||
+      (!isConsumerBefore && ZH_STENT_PRE_AMBIGUOUS_RE.test(localBefore))
+    ) {
       return true;
     }
     const actionMatch = ZH_STENT_PRE_ACTION_RE.exec(localBefore);
@@ -646,18 +667,22 @@ const THIRD_PARTY_PERSONAL_CLAUSE_RE =
 function containsSensitiveChineseIud(text: string): boolean {
   const normalized = text.normalize("NFKC");
   for (const match of normalized.matchAll(/上(?:了)?环/gu)) {
+    // `上了环` is unambiguously the IUD insertion phrase and never refers to Hong Kong's Sheung Wan.
+    if (match[0] === "上了环") {
+      return true;
+    }
     const idx = match.index ?? 0;
     const end = idx + match[0].length;
     const before = normalized.slice(Math.max(0, idx - 12), idx);
     const after = normalized.slice(end, end + 12);
-    if (ZH_IUD_COMPOUND_BEFORE_RE.test(before) || ZH_IUD_COMPOUND_AFTER_RE.test(after)) {
-      continue;
-    }
     const clauseBefore = sliceLastClauseOutsideParens(normalized.slice(Math.max(0, idx - 48), idx));
-    const clauseAfter = sliceFirstSentenceOutsideParens(normalized.slice(end, end + 48));
+    const clauseAfter = sliceFirstClauseOutsideParens(normalized.slice(end, end + 48));
     const localClause = `${clauseBefore}${match[0]}${clauseAfter}`;
     if (ZH_IUD_CLINICAL_CONTEXT_RE.test(localClause)) {
       return true;
+    }
+    if (ZH_IUD_COMPOUND_BEFORE_RE.test(before) || ZH_IUD_COMPOUND_AFTER_RE.test(after)) {
+      continue;
     }
     if (ZH_SHEUNG_WAN_PLACE_CONTEXT_RE.test(localClause)) {
       continue;

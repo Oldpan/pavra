@@ -7403,6 +7403,98 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
         await page.getByRole("button", { name: "Reload latest" }).click();
         await expect.element(page.getByRole("textbox")).toHaveValue("- Latest batched C0");
       }
+
+      // (d) Genuine server rollback conflict B' (new activeVersionId) after batched B -> C
+      //     reloads B' instead of misclassifying it as obsolete behind C!
+      {
+        const verB = "00000000-0000-4000-8000-0000000000b1";
+        const verC = "00000000-0000-4000-8000-0000000000c1";
+        const verRollbackBPrime = "00000000-0000-4000-8000-0000000000d1";
+        const snapCWithHistory: PavraMemorySnapshot = {
+          ...snapBatchedC,
+          activeVersionId: verC,
+          versions: [
+            {
+              versionId: verC,
+              revision: revC,
+              createdAt: ISO,
+              actor: "user",
+              summary: "Edit C",
+              lineCount: 1,
+              charCount: 19,
+            },
+            {
+              versionId: verB,
+              revision: revB,
+              createdAt: ISO,
+              actor: "user",
+              summary: "Edit B",
+              lineCount: 1,
+              charCount: 25,
+            },
+          ],
+        };
+        const snapRollbackBPrime: PavraMemorySnapshot = {
+          ...snapBatchedB,
+          content: "- Genuine rollback B prime",
+          activeVersionId: verRollbackBPrime,
+          versions: [
+            {
+              versionId: verRollbackBPrime,
+              revision: revB,
+              createdAt: "2026-12-27T12:05:00.000Z",
+              actor: "rollback",
+              summary: "Rollback to B",
+              lineCount: 1,
+              charCount: 26,
+            },
+            ...snapCWithHistory.versions,
+          ],
+        };
+        let resolveRollbackSave!: (res: PavraMemoryCommandResult) => void;
+        const { registry: rbReg, pushMemory: pushRb } = createHarness({
+          initialMemory: snapA,
+          liveMemory: true,
+          memoryHandler: (input) => {
+            if (input.action === "saveMemory") {
+              return new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolveRollbackSave = resolve;
+              });
+            }
+            return { kind: "state", snapshot: snapRollbackBPrime };
+          },
+        });
+        function RbRevProbe() {
+          const progress = useAtomValue(
+            projectEnvironment.pavraMemoryAtom(makeSession().threadRef),
+          );
+          const rev = progress._tag === "Success" && progress.value ? progress.value.revision : "";
+          return <output data-testid="r32-rb-rev">{rev}</output>;
+        }
+        await using _rbScreen = await render(
+          <RegistryContext value={rbReg}>
+            <ToastProvider>
+              <RbRevProbe />
+              <AssistantMemoryPanel
+                session={makeSession({ museSupported: true, memorySupported: true })}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                initialExpanded
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await page.getByRole("button", { name: /Advanced/i }).click();
+        await page.getByRole("button", { name: "Edit memory notes" }).click();
+        await page.getByRole("textbox").fill("- Draft before rollback");
+        await page.getByRole("button", { name: "Save" }).click();
+        pushRb({ ...snapBatchedB, activeVersionId: verB });
+        pushRb(snapCWithHistory);
+        await expect.element(page.getByTestId("r32-rb-rev")).toHaveTextContent(revC);
+        resolveRollbackSave({ kind: "save", conflict: true, snapshot: snapRollbackBPrime });
+        await expect.element(page.getByRole("button", { name: "Reload latest" })).toBeVisible();
+        await page.getByRole("button", { name: "Reload latest" }).click();
+        await expect.element(page.getByRole("textbox")).toHaveValue("- Genuine rollback B prime");
+      }
     }
   });
 });

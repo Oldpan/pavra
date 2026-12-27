@@ -94,7 +94,7 @@ import {
   memoryVersionStore,
   readExclusionEpoch,
   readMemoryPaused,
-  readSideExclusionEpochsMap,
+  readSideSearchInvalidationEpoch,
   retrievalConfigFingerprint,
   toPublicRetrievalConfig,
   type PausedRange,
@@ -427,7 +427,7 @@ export const make = Effect.gen(function* () {
       retrievalHealth,
       indexStats,
       mainExclusionEpoch,
-      sideExclusionEpochs,
+      sideSearchEpoch,
     ] = yield* files(() =>
       Promise.all([
         store.readClaims(binding.id),
@@ -437,16 +437,10 @@ export const make = Effect.gen(function* () {
         store.readRetrievalHealth(binding.id),
         memoryEmbeddingIndexStore(stateDir).readStats(binding.id),
         readExclusionEpoch(stateDir, binding.id),
-        readSideExclusionEpochsMap(stateDir, binding.id),
+        readSideSearchInvalidationEpoch(stateDir, binding.id),
       ]),
     );
-    let sideEpochSum = 0;
-    if (sideExclusionEpochs) {
-      for (const epochVal of sideExclusionEpochs.values()) {
-        sideEpochSum += epochVal;
-      }
-    }
-    const searchInvalidationEpoch = mainExclusionEpoch + sideEpochSum;
+    const searchInvalidationEpoch = mainExclusionEpoch + sideSearchEpoch;
     const exclusions = buildExclusionLookup(exclusionsStore);
     // Read MEMORY.md with bounded fallback for externally overgrown files (>200 lines or >16,000
     // chars) AND detect lossy previews (redacted secrets / excluded / expired lines) so both Web
@@ -2239,9 +2233,15 @@ export const make = Effect.gen(function* () {
                 }),
               );
               if (input.baseRevision !== currentDetail.revision) {
+                const currentManifest = yield* files(() => store.readManifestRaw(binding.id));
                 return {
                   kind: "identityFileSaved" as const,
-                  file: currentDetail,
+                  file: {
+                    ...currentDetail,
+                    ...(currentManifest?.activeVersionId
+                      ? { versionId: currentManifest.activeVersionId }
+                      : {}),
+                  },
                   conflict: true,
                 };
               }
@@ -2289,20 +2289,28 @@ export const make = Effect.gen(function* () {
                 }
               });
               if (!outcome.conflict) yield* notify;
-              const detail = yield* files(() =>
-                readStandingIdentityFile({
-                  stateDir,
-                  binding,
-                  fileName: "MEMORY.md",
-                  exclusions,
-                  claims: claimsStore.claims,
-                  claimMetaEntries,
-                  nowMs,
-                }),
+              const [detail, savedManifest] = yield* files(() =>
+                Promise.all([
+                  readStandingIdentityFile({
+                    stateDir,
+                    binding,
+                    fileName: "MEMORY.md",
+                    exclusions,
+                    claims: claimsStore.claims,
+                    claimMetaEntries,
+                    nowMs,
+                  }),
+                  store.readManifestRaw(binding.id),
+                ]),
               );
               return {
                 kind: "identityFileSaved" as const,
-                file: detail,
+                file: {
+                  ...detail,
+                  ...(savedManifest?.activeVersionId
+                    ? { versionId: savedManifest.activeVersionId }
+                    : {}),
+                },
                 conflict: outcome.conflict,
               };
             }

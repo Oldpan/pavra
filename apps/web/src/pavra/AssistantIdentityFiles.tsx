@@ -734,9 +734,18 @@ export function AssistantIdentityView({
                 !liveSnap.versions[0]?.createdAt ||
                 Date.parse(conflictFile.updatedAt) <= Date.parse(liveSnap.versions[0].createdAt)),
           );
+        const conflictIsNewerRollback =
+          liveSnap !== null &&
+          ((conflictFile.versionId !== undefined &&
+            conflictFile.versionId !== liveSnap.activeVersionId &&
+            !liveSnap.versions.some((v) => v.versionId === conflictFile.versionId)) ||
+            (Boolean(conflictFile.updatedAt) &&
+              Boolean(liveSnap.versions[0]?.createdAt) &&
+              Date.parse(conflictFile.updatedAt!) > Date.parse(liveSnap.versions[0]!.createdAt)));
         const conflictBehindLive =
           isMemorySave &&
           liveSnap !== null &&
+          !conflictIsNewerRollback &&
           conflictFile.revision !== liveSnap.revision &&
           (isObservedMemoryRevisionBehind(
             session.threadRef.threadId,

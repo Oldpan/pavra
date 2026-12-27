@@ -1139,6 +1139,7 @@ async function loadScopedMemoryDocuments(input: {
 
       // Include standing identity files & alignment synthesis when non-empty (always redacted
       // before outbound retrieval even if edited externally on disk!).
+      const homeDirForStanding = home.directory(binding);
       for (const fileName of STANDING_IDENTITY_FILES) {
         try {
           const standing = await readStandingIdentityFile({
@@ -1149,7 +1150,23 @@ async function loadScopedMemoryDocuments(input: {
             expiredIndex: expiredFullIndex,
           });
           if (!standing.exists || !standing.content.trim()) continue;
-          const fullSafeText = redactSafe(standing.content).trim();
+          let fullRawForRevalidation = standing.content;
+          if (standing.truncated === true) {
+            try {
+              const rawFull = await readPrivateFile(NodePath.join(homeDirForStanding, fileName), {
+                maxBytes: MAX_HOME_NOTE_BYTES,
+              });
+              const exclFiltered = filterExcludedMemoryLines(rawFull, exclusions).content;
+              fullRawForRevalidation = filterExpiredClaimLinesWithIndex(
+                exclFiltered,
+                expiredFullIndex,
+                { explicitClaimIdOnly: true },
+              ).content;
+            } catch {
+              // Fall back to bounded standing content when file exceeds MAX_HOME_NOTE_BYTES.
+            }
+          }
+          const fullSafeText = redactSafe(fullRawForRevalidation).trim();
           const safeText = fullSafeText.slice(0, 6_000).trim();
           if (!safeText) continue;
           docs.push({
@@ -1162,7 +1179,7 @@ async function loadScopedMemoryDocuments(input: {
             speaker: "user",
             salience: "high",
             canonicalHandles: [`standing:${fileName}`],
-            excludedTextVariants: [standing.content],
+            excludedTextVariants: [fullRawForRevalidation],
           });
         } catch {
           // Ignore unreadable standing file safely.

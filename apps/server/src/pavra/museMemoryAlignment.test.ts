@@ -99,6 +99,7 @@ import {
   confidenceForSalience,
   filterExpiredClaimLines,
   readSideExclusionEpochsMap,
+  readSideSearchInvalidationEpoch,
   memoryStatePaths,
   memoryVersionStore,
   readExclusionEpoch,
@@ -14164,6 +14165,10 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
             "王芳明天上环",
             "王芳上午上环后持续出血",
             "王芳下午上环后一直出血",
+            "王芳在社区卫生站上环后一直出血",
+            "王芳刚上了环，坐地铁回家",
+            "王芳今天上午上了环，下午去逛街",
+            "王芳在香港上了环",
             "王芳的支架血流不畅",
             "Alice's embryo didn't implant",
             "Alice's embryo failed to implant",
@@ -14179,8 +14184,11 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
             "上环一日游攻略",
             "坐地铁去上环",
             "香港的上环一日游",
+            "去上环吃饭",
+            "去上环喝茶",
             "手机支架采用可降解材料",
             "手机支架内部走线不畅",
+            "可降解材料制成的手机支架",
           ];
           for (const sample of optionAKeep) {
             expect(sanitizeSavedExcerptForEditorial(sample)).not.toBeNull();
@@ -14246,10 +14254,183 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
             readSideExclusionEpochsMap(dir4, bind4.id),
           );
           expect(sideEpochsAfter?.get(sideTid)).toBe(1);
+          expect(yield* Effect.promise(() => readSideSearchInvalidationEpoch(dir4, bind4.id))).toBe(
+            1,
+          );
           const mainExclAfter = yield* Effect.promise(() => store4.readExclusions(bind4.id));
           expect(
             mainExclAfter.exclusions.filter((e) => e.scopeKey === `binding:${bind4.id}`),
           ).toHaveLength(1); // Only the 1 seeded legacy main exclusion; zero side leakage into main!
+
+          // 9. Round 31/32 follow-ups: 1,024-entry sideEpochs rollover monotonic bump, single-char
+          //    legacy CJK summary (`200) 癌`), oversized >16k SOUL.md expiry, private-note B handle
+          //    isolation, and deselecting previewed rolled-off MEMORY.md line preserves MEMORY.md!
+          const paths4Side = memoryStatePaths(dir4, bind4.id);
+          const seed1024Epochs = Array.from({ length: 1024 }, (_, idx) => ({
+            threadId: `side:legacy-${idx}`,
+            epoch: 1,
+          }));
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              paths4Side.sideExclusionsFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: bind4.id,
+                sideEpochs: seed1024Epochs,
+                exclusions: [],
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          expect(yield* Effect.promise(() => readSideSearchInvalidationEpoch(dir4, bind4.id))).toBe(
+            1024,
+          );
+          yield* Effect.promise(() =>
+            store4.bumpSideExclusionEpochUnlocked(
+              bind4.id,
+              sideChatThreadId(NodeCrypto.randomUUID()),
+            ),
+          );
+          expect(yield* Effect.promise(() => readSideSearchInvalidationEpoch(dir4, bind4.id))).toBe(
+            1025,
+          );
+
+          // Single-char legacy CJK (`200) 癌`)
+          const curMem4b = yield* Effect.promise(() => store4.readDiskMemory(bind4));
+          const committedCancer = yield* Effect.promise(() =>
+            store4.commitMemoryWrite({
+              binding: bind4,
+              baseRevision: curMem4b.revision,
+              content: "- Safe baseline 2\n",
+              actor: "user",
+              summary: "王芳得了癌需要后续随访",
+              nowIso,
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              paths4Side.exclusionsFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: bind4.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${bind4.id}`,
+                    contentHash: sha256Hex("pavra-memory-content:200) 癌"),
+                    createdAt: nowIso,
+                  },
+                ],
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() => memoryVersionStore(dir4).recoverPendingOnly(bind4));
+          const cancerDetail = yield* Effect.promise(() =>
+            memoryVersionStore(dir4).readVersion(bind4.id, committedCancer.versionId!),
+          );
+          expect(cancerDetail?.summary).toBe("Memory snapshot (redacted after forget)");
+
+          // Oversized 17,100-char SOUL.md line ending with expiring claim marker
+          const bigSoulPrefix = "oversized-soul-pad ".repeat(900); // > 17,000 chars
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(home3, "SOUL.md"),
+              `- ${bigSoulPrefix}end-marker <!-- claim:${tickExpiringId} -->\n`,
+              { mode: 0o600 },
+            ),
+          );
+          virtualClockMs = Date.parse("2026-12-27T12:00:04.000Z");
+          const bigSoulGet = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir: dir3,
+              binding: bind3,
+              threadId: bind3.threadId,
+              ref: "standing:SOUL.md",
+              getNowMs: getVirtualClock,
+              isBindingLive: advancePastExpiry,
+            }),
+          );
+          expect(bigSoulGet.found).toBe(false);
+          virtualClockMs = Date.parse("2026-12-27T12:00:04.000Z");
+          const bigSoulSearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir: dir3,
+              binding: bind3,
+              threadId: bind3.threadId,
+              query: "oversized-soul-pad",
+              kinds: ["memory"],
+              getNowMs: getVirtualClock,
+              nowIso,
+              isBindingLive: advancePastExpiry,
+            }),
+          );
+          expect(bigSoulSearch.results).toHaveLength(0);
+
+          // Deselecting previewed rolled-off MEMORY.md line preserves MEMORY.md!
+          const dir5 = yield* fs.makeTempDirectoryScoped();
+          const bind5 = yield* Effect.promise(() => launchHome(dir5));
+          const store5 = memoryVersionStore(dir5);
+          const home5 = assistantHome(dir5, "personal").directory(bind5);
+          const paths5 = memoryStatePaths(dir5, bind5.id);
+          const rolledOnlyValidId = NodeCrypto.randomUUID();
+          const curMem5 = yield* Effect.promise(() => store5.readDiskMemory(bind5));
+          yield* Effect.promise(() =>
+            store5.commitMemoryWrite({
+              binding: bind5,
+              baseRevision: curMem5.revision,
+              content: `- Edited beta <!-- claim:${rolledOnlyValidId} -->\n`,
+              actor: "user",
+              summary: "seed marker-only",
+              nowIso,
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              paths5.claimMetaFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: bind5.id,
+                entries: [{ claimId: rolledOnlyValidId, validUntil: futureIso }],
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(NodePath.join(home5, "notes"), { recursive: true, mode: 0o700 }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(home5, "notes", "needle.md"),
+              `- Needle sun <!-- claim:${rolledOnlyValidId} -->\n`,
+              { mode: 0o600 },
+            ),
+          );
+          const needlePlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir: dir5,
+              binding: bind5,
+              threadId: bind5.threadId,
+              query: "Needle sun",
+              nowIso,
+            }),
+          );
+          const memTarget = needlePlan.targets.find((t) => t.locationKind === "memory_line");
+          const noteTarget = needlePlan.targets.find((t) => t.locationKind === "home_note");
+          expect(memTarget).toBeDefined();
+          expect(noteTarget).toBeDefined();
+          // Deselect memory_line target: only forget noteTarget -> MEMORY.md stays intact!
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir: dir5,
+              binding: bind5,
+              storedPlan: needlePlan,
+              targetIds: [noteTarget!.targetId],
+              nowIso,
+            }),
+          );
+          const memAfterDeselect = yield* Effect.promise(() => store5.readDiskMemory(bind5));
+          expect(memAfterDeselect.content).toContain("Edited beta");
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

@@ -152,6 +152,15 @@ export function memoryForgetTargetExcerpt(excerpt: string, copy: MemoryCopy): st
   return excerpt;
 }
 
+const REDACTED_SNAPSHOT_SUMMARY_MARKER = "Memory snapshot (redacted after forget)";
+
+export function memoryVersionSummaryLabel(
+  summary: string,
+  copy: ReturnType<typeof pavraMemoryCopy>,
+): string {
+  return summary === REDACTED_SNAPSHOT_SUMMARY_MARKER ? copy.redactedSnapshotSummary : summary;
+}
+
 export function evidenceToPavraSource(handle: PavraMemoryEvidenceHandle): PavraSource | null {
   if (handle.sourceKind === "message" && handle.threadId && handle.messageId) {
     return { kind: "message", threadId: handle.threadId, messageId: handle.messageId };

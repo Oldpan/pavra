@@ -14,6 +14,7 @@ import {
   memoryForgetTargetExcerpt,
   memoryForgetTargetLabel,
   memoryVersionStatsLabel,
+  memoryVersionSummaryLabel,
   toggleForgetTargetId,
   toRetrievalConfigInput,
   type RetrievalConfigDraft,
@@ -1258,7 +1259,9 @@ function AuthorizedMobileMemorySection({
                               {memoryActorLabel(ver.actor, copy)} · {format(ver.createdAt)} ·{" "}
                               {memoryVersionStatsLabel(ver.lineCount, ver.charCount, copy)}
                             </Text>
-                            <Text className="text-xs">{ver.summary}</Text>
+                            <Text className="text-xs">
+                              {memoryVersionSummaryLabel(ver.summary, copy)}
+                            </Text>
                             <View className="flex-row flex-wrap gap-1.5">
                               <Button
                                 tone="text"
@@ -1684,7 +1687,9 @@ function AuthorizedMobileMemorySection({
                   </Text>
                 </View>
               ) : null}
-              <Text className="text-xs text-foreground-muted">{versionPreview.summary}</Text>
+              <Text className="text-xs text-foreground-muted">
+                {memoryVersionSummaryLabel(versionPreview.summary, copy)}
+              </Text>
               <Text className="text-sm leading-relaxed">
                 {versionPreview.content || gt`Empty memory`}
               </Text>
@@ -1883,8 +1888,15 @@ function AuthorizedMobileMemorySection({
                                     v.revision === res.snapshot.revision &&
                                     v.versionId !== liveSnap.activeVersionId,
                                 );
+                          const conflictIsNewerVersion =
+                            res.snapshot.activeVersionId !== null &&
+                            res.snapshot.activeVersionId !== liveSnap.activeVersionId &&
+                            !liveSnap.versions.some(
+                              (v) => v.versionId === res.snapshot.activeVersionId,
+                            );
                           const conflictBehindLive =
                             res.snapshot.exclusionCount === liveSnap.exclusionCount &&
+                            !conflictIsNewerVersion &&
                             res.snapshot.revision !== liveSnap.revision &&
                             (isObservedMemoryRevisionBehind(
                               session.threadRef.threadId,

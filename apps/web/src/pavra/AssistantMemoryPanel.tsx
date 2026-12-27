@@ -15,6 +15,7 @@ import {
   memoryForgetTargetExcerpt,
   memoryForgetTargetLabel,
   memoryVersionStatsLabel,
+  memoryVersionSummaryLabel,
   toggleForgetTargetId,
   toRetrievalConfigInput,
   type RetrievalConfigDraft,
@@ -801,8 +802,13 @@ function AuthorizedMemoryPanel({
                 (v) =>
                   v.revision === res.snapshot.revision && v.versionId !== liveSnap.activeVersionId,
               );
+        const conflictIsNewerVersion =
+          res.snapshot.activeVersionId !== null &&
+          res.snapshot.activeVersionId !== liveSnap.activeVersionId &&
+          !liveSnap.versions.some((v) => v.versionId === res.snapshot.activeVersionId);
         const conflictBehindLive =
           res.snapshot.exclusionCount === liveSnap.exclusionCount &&
+          !conflictIsNewerVersion &&
           res.snapshot.revision !== liveSnap.revision &&
           (isObservedMemoryRevisionBehind(
             session.threadRef.threadId,
@@ -1466,7 +1472,9 @@ function AuthorizedMemoryPanel({
                                   {memoryVersionStatsLabel(ver.lineCount, ver.charCount, copy)}
                                 </span>
                               </div>
-                              <p className="mt-1 text-foreground/90 wrap-anywhere">{ver.summary}</p>
+                              <p className="mt-1 text-foreground/90 wrap-anywhere">
+                                {memoryVersionSummaryLabel(ver.summary, copy)}
+                              </p>
                               <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                                 <Button
                                   size="xs"
@@ -1966,7 +1974,8 @@ function AuthorizedMemoryPanel({
           <DialogPopup className="sm:max-w-xl">
             <DialogHeader>
               <DialogTitle>
-                {memoryActorLabel(versionPreview.actor, copy)} · {versionPreview.summary}
+                {memoryActorLabel(versionPreview.actor, copy)} ·{" "}
+                {memoryVersionSummaryLabel(versionPreview.summary, copy)}
               </DialogTitle>
             </DialogHeader>
             <DialogPanel>

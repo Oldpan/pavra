@@ -281,6 +281,7 @@ export const PavraIdentityFileDetail = Schema.Struct({
   updatedAt: Schema.NullOr(IsoDateTime),
   lineCount: NonNegativeInt,
   charCount: NonNegativeInt,
+  versionId: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(120))),
   truncated: Schema.optionalKey(Schema.Boolean),
   readOnly: Schema.optionalKey(Schema.Boolean),
 });

@@ -1,4 +1,4 @@
-import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { isPavraMemorySupported } from "@t3tools/client-runtime/pavra/capabilities";
@@ -6,6 +6,7 @@ import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime"
 import {
   buildRetrievalDraft,
   evidenceToPavraSource,
+  isObservedMemoryRevisionBehind,
   memoryActorLabel,
   memoryClaimKindLabel,
   memoryDreamOutcomeLabel,
@@ -51,7 +52,7 @@ import {
   Settings2Icon,
   Trash2Icon,
 } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { armFreshSession, useFreshSessionArmed } from "~/components/chat/freshSessionArms";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Badge } from "~/components/ui/badge";
@@ -163,6 +164,7 @@ function AuthorizedMemoryPanel({
   const pcopy = pavraProactiveCopy(m);
   const wcopy = pavraWorkspaceCopy(m);
   const idPrefix = useId();
+  const registry = useContext(RegistryContext);
   const threadKey = scopedThreadKey(session.threadRef);
   const freshSessionArmed = useFreshSessionArmed(threadKey);
 
@@ -490,28 +492,44 @@ function AuthorizedMemoryPanel({
   const seenRevOrderRef = useRef<Map<string, number>>(new Map());
   const seenRevSeqRef = useRef(0);
   const lastSeenRevRef = useRef<string | null>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronously mirror snapshot and overlay invalidation epoch into refs before pending RPC microtasks settle.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronously mirror overlay invalidation epoch into ref before pending RPC microtasks settle.
   useLayoutEffect(() => {
     overlayEpochRef.current = overlayEpoch;
-    latestSnapshotRef.current = snapshot;
-    if (snapshot) {
-      if (seenRevBindingRef.current !== snapshot.bindingId) {
-        seenRevBindingRef.current = snapshot.bindingId;
-        seenRevOrderRef.current = new Map();
-        seenRevSeqRef.current = 0;
-        lastSeenRevRef.current = null;
-      }
-      if (lastSeenRevRef.current !== snapshot.revision) {
-        lastSeenRevRef.current = snapshot.revision;
-        seenRevSeqRef.current += 1;
-        seenRevOrderRef.current.set(snapshot.revision, seenRevSeqRef.current);
-        if (seenRevOrderRef.current.size > 128) {
-          const oldest = seenRevOrderRef.current.keys().next().value;
-          if (oldest !== undefined) seenRevOrderRef.current.delete(oldest);
+  }, [overlayEpoch]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Observe every memory atom emission synchronously so React-batched revisions (A -> B -> C) preserve exact order.
+  useLayoutEffect(() => {
+    return registry.subscribe(
+      memoryAtom,
+      (nextProgress) => {
+        const nextSnap =
+          nextProgress._tag === "Success" &&
+          nextProgress.value !== null &&
+          nextProgress.value.threadId === session.threadRef.threadId
+            ? nextProgress.value
+            : null;
+        latestSnapshotRef.current = nextSnap;
+        if (nextSnap) {
+          if (seenRevBindingRef.current !== nextSnap.bindingId) {
+            seenRevBindingRef.current = nextSnap.bindingId;
+            seenRevOrderRef.current = new Map();
+            seenRevSeqRef.current = 0;
+            lastSeenRevRef.current = null;
+          }
+          if (lastSeenRevRef.current !== nextSnap.revision) {
+            lastSeenRevRef.current = nextSnap.revision;
+            seenRevSeqRef.current += 1;
+            seenRevOrderRef.current.set(nextSnap.revision, seenRevSeqRef.current);
+            if (seenRevOrderRef.current.size > 128) {
+              const oldest = seenRevOrderRef.current.keys().next().value;
+              if (oldest !== undefined) seenRevOrderRef.current.delete(oldest);
+            }
+          }
         }
-      }
-    }
-  }, [overlayEpoch, snapshot]);
+      },
+      { immediate: true },
+    );
+  }, [memoryAtom, registry, session.threadRef.threadId]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Invalidate in-flight overlay requests on unmount so stale responses never settle later.
   useEffect(() => {
@@ -773,12 +791,29 @@ function AuthorizedMemoryPanel({
         // flight (e.g. A -> B -> C with delayed conflict B), prefer live C instead of rewinding!
         const conflictRevOrder = seenRevOrderRef.current.get(res.snapshot.revision);
         const liveRevOrder = seenRevOrderRef.current.get(liveSnap.revision);
+        const conflictIsAncestorVersion =
+          res.snapshot.activeVersionId !== null
+            ? res.snapshot.activeVersionId !== liveSnap.activeVersionId &&
+              liveSnap.versions.some((v) => v.versionId === res.snapshot.activeVersionId)
+            : saveStartSnapRev !== null &&
+              liveSnap.revision !== saveStartSnapRev &&
+              liveSnap.versions.some(
+                (v) =>
+                  v.revision === res.snapshot.revision && v.versionId !== liveSnap.activeVersionId,
+              );
         const conflictBehindLive =
           res.snapshot.exclusionCount === liveSnap.exclusionCount &&
           res.snapshot.revision !== liveSnap.revision &&
-          ((conflictRevOrder !== undefined &&
-            liveRevOrder !== undefined &&
-            conflictRevOrder < liveRevOrder) ||
+          (isObservedMemoryRevisionBehind(
+            session.threadRef.threadId,
+            liveSnap.bindingId,
+            res.snapshot.revision,
+            liveSnap.revision,
+          ) ||
+            (conflictRevOrder !== undefined &&
+              liveRevOrder !== undefined &&
+              conflictRevOrder < liveRevOrder) ||
+            conflictIsAncestorVersion ||
             (saveStartSnapRev !== null &&
               liveSnap.revision !== saveStartSnapRev &&
               (res.snapshot.revision === saveStartSnapRev ||

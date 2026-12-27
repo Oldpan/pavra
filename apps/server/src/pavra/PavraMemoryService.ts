@@ -92,7 +92,9 @@ import {
   isConflictExcluded,
   isTimestampInPausedRange,
   memoryVersionStore,
+  readExclusionEpoch,
   readMemoryPaused,
+  readSideExclusionEpochsMap,
   retrievalConfigFingerprint,
   toPublicRetrievalConfig,
   type PausedRange,
@@ -424,6 +426,8 @@ export const make = Effect.gen(function* () {
       retrievalLoaded,
       retrievalHealth,
       indexStats,
+      mainExclusionEpoch,
+      sideExclusionEpochs,
     ] = yield* files(() =>
       Promise.all([
         store.readClaims(binding.id),
@@ -432,8 +436,17 @@ export const make = Effect.gen(function* () {
         store.readRetrievalConfigSafe(binding.id),
         store.readRetrievalHealth(binding.id),
         memoryEmbeddingIndexStore(stateDir).readStats(binding.id),
+        readExclusionEpoch(stateDir, binding.id),
+        readSideExclusionEpochsMap(stateDir, binding.id),
       ]),
     );
+    let sideEpochSum = 0;
+    if (sideExclusionEpochs) {
+      for (const epochVal of sideExclusionEpochs.values()) {
+        sideEpochSum += epochVal;
+      }
+    }
+    const searchInvalidationEpoch = mainExclusionEpoch + sideEpochSum;
     const exclusions = buildExclusionLookup(exclusionsStore);
     // Read MEMORY.md with bounded fallback for externally overgrown files (>200 lines or >16,000
     // chars) AND detect lossy previews (redacted secrets / excluded / expired lines) so both Web
@@ -537,6 +550,7 @@ export const make = Effect.gen(function* () {
         (entry) => entry.scopeKey === `binding:${binding.id}`,
       ).length,
       ...(expiredMetaCount > 0 ? { expiredMetaCount } : {}),
+      ...(searchInvalidationEpoch > 0 ? { searchInvalidationEpoch } : {}),
     };
     return snapshot;
   });
@@ -1103,7 +1117,7 @@ export const make = Effect.gen(function* () {
             stateDir,
             binding,
             threadId: binding.threadId,
-            nowMs: DateTime.toEpochMillis(now),
+            getNowMs: () => runWithServices(DateTime.now.pipe(Effect.map(DateTime.toEpochMillis))),
             nowIso: DateTime.formatIso(now),
             chatHistory,
             ...(authorizedSideThreadIds.length > 0 ? { authorizedSideThreadIds } : {}),
@@ -2528,7 +2542,7 @@ export const make = Effect.gen(function* () {
             binding,
             threadId: callerThreadId,
             query,
-            nowMs: DateTime.toEpochMillis(now),
+            getNowMs: () => runWithServices(DateTime.now.pipe(Effect.map(DateTime.toEpochMillis))),
             nowIso: DateTime.formatIso(now),
             ...(input.limit !== undefined ? { limit: input.limit } : {}),
             ...(input.kinds !== undefined ? { kinds: input.kinds } : {}),
@@ -2561,7 +2575,6 @@ export const make = Effect.gen(function* () {
           message: "Provide a `ref` from `search` to read.",
         });
       }
-      const now = yield* DateTime.now;
       const manifest = yield* files(() => store.readManifestRaw(binding.id)).pipe(
         Effect.tapError((cause) =>
           Effect.logWarning("PavraMemoryService.search manifest read failed", { cause }),
@@ -2665,7 +2678,7 @@ export const make = Effect.gen(function* () {
             binding,
             threadId: callerThreadId,
             ref,
-            nowMs: DateTime.toEpochMillis(now),
+            getNowMs: () => runWithServices(DateTime.now.pipe(Effect.map(DateTime.toEpochMillis))),
             ...(input.startLine !== undefined ? { startLine: input.startLine } : {}),
             ...(input.endLine !== undefined ? { endLine: input.endLine } : {}),
             ...(chatHistory.length > 0 ? { chatHistory } : {}),

@@ -42,6 +42,7 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { createFileMetadataAtoms } from "./fileMetadata.ts";
 import { normalizeProjectPathForComparison, resolveWorkspaceFilePath } from "@t3tools/shared/path";
 import { applyWorkspaceFrame } from "@t3tools/shared/pavra/workspaceFrames";
+import { recordObservedMemoryRevision, resetObservedMemoryRevisions } from "../pavra/memory.ts";
 
 export type {
   CreateProjectInput,
@@ -212,6 +213,23 @@ export function createProjectEnvironmentAtoms<R, E>(
       Stream.unwrap(
         Effect.gen(function* () {
           const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+          const trackMemoryStream = <E, R>(source: Stream.Stream<PavraMemorySnapshot, E, R>) =>
+            Stream.suspend(() => {
+              let activeScope: string | null = null;
+              return Stream.map(source, (snapshot): PavraMemorySnapshot | null => {
+                const scopeKey = `${snapshot.threadId}\0${snapshot.bindingId}`;
+                if (activeScope !== scopeKey) {
+                  activeScope = scopeKey;
+                  resetObservedMemoryRevisions(snapshot.threadId, snapshot.bindingId);
+                }
+                recordObservedMemoryRevision(
+                  snapshot.threadId,
+                  snapshot.bindingId,
+                  snapshot.revision,
+                );
+                return snapshot;
+              });
+            });
           return SubscriptionRef.changes(supervisor.session).pipe(
             Stream.changesWith(
               (previous, next) => Option.getOrNull(previous) === Option.getOrNull(next),
@@ -222,10 +240,10 @@ export function createProjectEnvironmentAtoms<R, E>(
                 onNone: () => Stream.make(null as PavraMemorySnapshot | null),
                 onSome: () =>
                   index === 0
-                    ? Stream.map(stream, (snapshot): PavraMemorySnapshot | null => snapshot)
+                    ? trackMemoryStream(stream)
                     : Stream.concat(
                         Stream.make(null as PavraMemorySnapshot | null),
-                        Stream.map(stream, (snapshot): PavraMemorySnapshot | null => snapshot),
+                        trackMemoryStream(stream),
                       ),
               }),
             ),

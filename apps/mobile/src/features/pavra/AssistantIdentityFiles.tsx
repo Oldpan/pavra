@@ -1,4 +1,5 @@
 import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { isObservedMemoryRevisionBehind } from "@t3tools/client-runtime/pavra/memory";
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
 import {
   PAVRA_IDENTITY_FILE_MAX_CHARS,
@@ -403,45 +404,60 @@ export function AssistantIdentityFilesPanel({
       capabilityGenRef.current += 1;
     };
   }, [inspectScopeKey]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keep latest memory snapshot readable across async Identity reads and invalidate in-flight reads on binding replacement or Forget.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Observe every memory atom emission synchronously so React-batched revisions (A -> B -> C) preserve exact order and invalidate in-flight reads on binding replacement or Forget.
   useLayoutEffect(() => {
-    liveMemorySnapshotRef.current = liveMemorySnapshot;
-    const nextBindingId = liveMemorySnapshot?.bindingId ?? null;
-    const nextExclusionCount = liveMemorySnapshot?.exclusionCount ?? null;
-    if (liveMemorySnapshot) {
-      if (seenRevBindingRef.current !== liveMemorySnapshot.bindingId) {
-        seenRevBindingRef.current = liveMemorySnapshot.bindingId;
-        seenRevOrderRef.current = new Map();
-        seenRevSeqRef.current = 0;
-        lastSeenRevRef.current = null;
-      }
-      if (lastSeenRevRef.current !== liveMemorySnapshot.revision) {
-        lastSeenRevRef.current = liveMemorySnapshot.revision;
-        seenRevSeqRef.current += 1;
-        seenRevOrderRef.current.set(liveMemorySnapshot.revision, seenRevSeqRef.current);
-        if (seenRevOrderRef.current.size > 128) {
-          const oldest = seenRevOrderRef.current.keys().next().value;
-          if (oldest !== undefined) seenRevOrderRef.current.delete(oldest);
+    const syncObservedSnapshot = (nextSnap: PavraMemorySnapshot | null) => {
+      liveMemorySnapshotRef.current = nextSnap;
+      const nextBindingId = nextSnap?.bindingId ?? null;
+      const nextExclusionCount = nextSnap?.exclusionCount ?? null;
+      if (nextSnap) {
+        if (seenRevBindingRef.current !== nextSnap.bindingId) {
+          seenRevBindingRef.current = nextSnap.bindingId;
+          seenRevOrderRef.current = new Map();
+          seenRevSeqRef.current = 0;
+          lastSeenRevRef.current = null;
+        }
+        if (lastSeenRevRef.current !== nextSnap.revision) {
+          lastSeenRevRef.current = nextSnap.revision;
+          seenRevSeqRef.current += 1;
+          seenRevOrderRef.current.set(nextSnap.revision, seenRevSeqRef.current);
+          if (seenRevOrderRef.current.size > 128) {
+            const oldest = seenRevOrderRef.current.keys().next().value;
+            if (oldest !== undefined) seenRevOrderRef.current.delete(oldest);
+          }
         }
       }
-    }
-    if (
-      (lastLiveBindingIdRef.current !== null &&
-        nextBindingId !== null &&
-        lastLiveBindingIdRef.current !== nextBindingId) ||
-      (lastLiveExclusionCountRef.current !== null &&
-        nextExclusionCount !== null &&
-        lastLiveExclusionCountRef.current !== nextExclusionCount)
-    ) {
-      capabilityGenRef.current += 1;
-    }
-    if (nextBindingId !== null) {
-      lastLiveBindingIdRef.current = nextBindingId;
-    }
-    if (nextExclusionCount !== null) {
-      lastLiveExclusionCountRef.current = nextExclusionCount;
-    }
-  }, [liveMemorySnapshot]);
+      if (
+        (lastLiveBindingIdRef.current !== null &&
+          nextBindingId !== null &&
+          lastLiveBindingIdRef.current !== nextBindingId) ||
+        (lastLiveExclusionCountRef.current !== null &&
+          nextExclusionCount !== null &&
+          lastLiveExclusionCountRef.current !== nextExclusionCount)
+      ) {
+        capabilityGenRef.current += 1;
+      }
+      if (nextBindingId !== null) {
+        lastLiveBindingIdRef.current = nextBindingId;
+      }
+      if (nextExclusionCount !== null) {
+        lastLiveExclusionCountRef.current = nextExclusionCount;
+      }
+    };
+    return registry.subscribe(
+      memoryAtom,
+      (nextProgress) => {
+        const nextSnap =
+          nextProgress._tag === "Success" &&
+          nextProgress.value !== null &&
+          nextProgress.value.threadId === session.threadRef.threadId
+            ? nextProgress.value
+            : null;
+        syncObservedSnapshot(nextSnap);
+      },
+      { immediate: true },
+    );
+  }, [memoryAtom, registry, session.threadRef.threadId]);
 
   const isIdentityInspectLive = () => {
     if (liveInspectScopeRef.current === null) return false;
@@ -685,13 +701,32 @@ export function AssistantIdentityFilesPanel({
         const conflictRevOrder = seenRevOrderRef.current.get(conflictFile.revision);
         const liveRevOrder =
           liveSnap !== null ? seenRevOrderRef.current.get(liveSnap.revision) : undefined;
+        const conflictInOlderVersions =
+          liveSnap !== null &&
+          saveStartSnapRev !== null &&
+          liveSnap.revision !== saveStartSnapRev &&
+          liveSnap.versions.some(
+            (v) =>
+              v.revision === conflictFile.revision &&
+              v.versionId !== liveSnap.activeVersionId &&
+              (!conflictFile.updatedAt ||
+                !liveSnap.versions[0]?.createdAt ||
+                Date.parse(conflictFile.updatedAt) <= Date.parse(liveSnap.versions[0].createdAt)),
+          );
         const conflictBehindLive =
           isMemorySave &&
           liveSnap !== null &&
           conflictFile.revision !== liveSnap.revision &&
-          ((conflictRevOrder !== undefined &&
-            liveRevOrder !== undefined &&
-            conflictRevOrder < liveRevOrder) ||
+          (isObservedMemoryRevisionBehind(
+            session.threadRef.threadId,
+            liveSnap.bindingId,
+            conflictFile.revision,
+            liveSnap.revision,
+          ) ||
+            (conflictRevOrder !== undefined &&
+              liveRevOrder !== undefined &&
+              conflictRevOrder < liveRevOrder) ||
+            conflictInOlderVersions ||
             (saveStartSnapRev !== null &&
               liveSnap.revision !== saveStartSnapRev &&
               (conflictFile.revision === saveStartSnapRev ||

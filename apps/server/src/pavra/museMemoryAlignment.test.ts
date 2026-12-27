@@ -98,6 +98,7 @@ import {
   buildExclusionLookup,
   confidenceForSalience,
   filterExpiredClaimLines,
+  readSideExclusionEpochsMap,
   memoryStatePaths,
   memoryVersionStore,
   readExclusionEpoch,
@@ -13720,6 +13721,535 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           expect(bigGet.found).toBe(true);
           expect(bigGet.content).toContain("Active ref row 798");
           expect(bigGet.content).not.toContain("Expired ref row 800");
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "Option A root-cause closure: scoped Forget precision, rolled-off hash Forget, live clock expiry, multi-claim daily, >6000-char cutoff, unlimited CJK legacy summary, editorial IUD/stent/embryo, and side searchInvalidationEpoch",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const nowIso = "2026-12-27T12:00:00.000Z";
+          const futureIso = "2026-12-28T12:00:00.000Z";
+
+          const launchHome = async (dir: string) => {
+            const h = assistantHome(dir, "personal");
+            const b = await h.initialize();
+            return h.storeBinding({ ...b, launched: true });
+          };
+
+          // 1a. Forget A with daily entry containing bare claim:A + B's evidence handle leaves B untouched.
+          const dir1 = yield* fs.makeTempDirectoryScoped();
+          const bind1 = yield* Effect.promise(() => launchHome(dir1));
+          const store1 = memoryVersionStore(dir1);
+          const home1 = assistantHome(dir1, "personal").directory(bind1);
+          const claimAId = NodeCrypto.randomUUID();
+          const claimBId = NodeCrypto.randomUUID();
+          const handleB = `message:${bind1.threadId}:msg-b-only`;
+          yield* Effect.promise(() =>
+            store1.writeClaims({
+              version: 1,
+              bindingId: bind1.id,
+              claims: [
+                {
+                  claimId: claimAId,
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Alpha temporary note",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: bind1.threadId,
+                      messageId: "msg-a-only",
+                      observedAt: nowIso,
+                    },
+                  ],
+                  status: "active",
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+                {
+                  claimId: claimBId,
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Beta unrelated keep claim",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: bind1.threadId,
+                      messageId: "msg-b-only",
+                      observedAt: nowIso,
+                    },
+                  ],
+                  status: "active",
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(NodePath.join(home1, "memory"), { recursive: true, mode: 0o700 }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(home1, "memory", "2026-12-27.md"),
+              `# 2026-12-27\n- [10:00:00] (user/fact) Mentions claim:${claimAId} <!-- entry:e1 | ${handleB} -->\n`,
+              { mode: 0o600 },
+            ),
+          );
+          // 1b. Shared note containing A's text + rolled-off slot-201 B must NOT remove B's metadata or MEMORY.md line!
+          const slot201BId = NodeCrypto.randomUUID();
+          const paths1 = memoryStatePaths(dir1, bind1.id);
+          const curMem1 = yield* Effect.promise(() => store1.readDiskMemory(bind1));
+          yield* Effect.promise(() =>
+            store1.commitMemoryWrite({
+              binding: bind1,
+              baseRevision: curMem1.revision,
+              content: "- Beta slot 201 unrelated secret\n",
+              actor: "user",
+              summary: "seed slot 201",
+              nowIso,
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              paths1.claimMetaFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: bind1.id,
+                entries: [
+                  {
+                    claimId: slot201BId,
+                    validUntil: futureIso,
+                    textHash: fingerprintMemoryContent("Beta slot 201 unrelated secret"),
+                    bulletTextHash: fingerprintMemoryContent("- Beta slot 201 unrelated secret"),
+                    memoryLine: "- Beta slot 201 unrelated secret",
+                  },
+                ],
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(NodePath.join(home1, "notes"), { recursive: true, mode: 0o700 }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(home1, "notes", "shared.md"),
+              `- Alpha temporary note <!-- claim:${slot201BId} -->\n`,
+              { mode: 0o600 },
+            ),
+          );
+          const planA = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir: dir1,
+              binding: bind1,
+              threadId: bind1.threadId,
+              claimId: claimAId,
+              nowIso,
+            }),
+          );
+          expect(planA.targets.some((t) => t.claimId === claimBId)).toBe(false);
+          expect(planA.targets.some((t) => t.excerpt.includes("Beta slot 201"))).toBe(false);
+          const sweepA = yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir: dir1,
+              binding: bind1,
+              storedPlan: planA,
+              targetIds: planA.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          expect(sweepA.removedClaims).toBe(1);
+          const claimsAfterA = yield* Effect.promise(() => store1.readClaims(bind1.id));
+          expect(claimsAfterA.claims.some((c) => c.claimId === claimBId)).toBe(true);
+          const memAfterA = yield* Effect.promise(() => store1.readDiskMemory(bind1));
+          expect(memAfterA.content).toContain("Beta slot 201 unrelated secret");
+          const metaAfterA = yield* Effect.promise(() => store1.readClaimMetaEntries(bind1.id));
+          expect(metaAfterA.some((m) => m.claimId === slot201BId)).toBe(true);
+
+          // 2. Rolled-off hash-only (no memoryLine) & explicit-comment uppercase claim-meta Forget via lowercase claimId.
+          const dir2 = yield* fs.makeTempDirectoryScoped();
+          const bind2 = yield* Effect.promise(() => launchHome(dir2));
+          const store2 = memoryVersionStore(dir2);
+          const paths2 = memoryStatePaths(dir2, bind2.id);
+          const hashOnlyUpperId = NodeCrypto.randomUUID().toUpperCase();
+          const commentUpperId = NodeCrypto.randomUUID().toUpperCase();
+          const curMem2 = yield* Effect.promise(() => store2.readDiskMemory(bind2));
+          yield* Effect.promise(() =>
+            store2.commitMemoryWrite({
+              binding: bind2,
+              baseRevision: curMem2.revision,
+              content: [
+                "- Rolled off hash-only secret line",
+                `- Rolled off comment line <!-- claim:${commentUpperId} -->`,
+                "- Keep unrelated line",
+              ].join("\n"),
+              actor: "user",
+              summary: "seed rolled-off",
+              nowIso,
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              paths2.claimMetaFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: bind2.id,
+                entries: [
+                  {
+                    claimId: hashOnlyUpperId,
+                    validUntil: futureIso,
+                    textHash: fingerprintMemoryContent("Rolled off hash-only secret line"),
+                    bulletTextHash: fingerprintMemoryContent("- Rolled off hash-only secret line"),
+                  },
+                  {
+                    claimId: commentUpperId,
+                    validUntil: futureIso,
+                  },
+                ],
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          const planHashOnly = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir: dir2,
+              binding: bind2,
+              threadId: bind2.threadId,
+              claimId: hashOnlyUpperId.toLowerCase(),
+              nowIso,
+            }),
+          );
+          expect(planHashOnly.targets.some((t) => t.locationKind === "memory_line")).toBe(true);
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir: dir2,
+              binding: bind2,
+              storedPlan: planHashOnly,
+              targetIds: planHashOnly.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          const planCommentOnly = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir: dir2,
+              binding: bind2,
+              threadId: bind2.threadId,
+              claimId: commentUpperId.toLowerCase(),
+              nowIso,
+            }),
+          );
+          expect(planCommentOnly.targets.some((t) => t.locationKind === "memory_line")).toBe(true);
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir: dir2,
+              binding: bind2,
+              storedPlan: planCommentOnly,
+              targetIds: planCommentOnly.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          const memAfter2 = yield* Effect.promise(() => store2.readDiskMemory(bind2));
+          expect(memAfter2.content).not.toContain("Rolled off hash-only secret line");
+          expect(memAfter2.content).not.toContain("Rolled off comment line");
+          expect(memAfter2.content).toContain("Keep unrelated line");
+
+          // 3, 4 & 5. Live wall-clock expiry during isBindingLive (no disk rewrite), multi-claim
+          // daily log (`claim:A | claim:B`), and >6,000-char line with trailing `<!-- claim: -->`.
+          const dir3 = yield* fs.makeTempDirectoryScoped();
+          const bind3 = yield* Effect.promise(() => launchHome(dir3));
+          const store3 = memoryVersionStore(dir3);
+          const home3 = assistantHome(dir3, "personal").directory(bind3);
+          const stayActiveId = NodeCrypto.randomUUID();
+          const tickExpiringId = NodeCrypto.randomUUID();
+          const validUntilIso = "2026-12-27T12:00:05.000Z";
+          let virtualClockMs = Date.parse("2026-12-27T12:00:04.000Z");
+          const getVirtualClock = () => virtualClockMs;
+          const advancePastExpiry = async () => {
+            virtualClockMs = Date.parse("2026-12-27T12:00:06.000Z");
+            return true;
+          };
+          yield* Effect.promise(() =>
+            store3.writeClaims({
+              version: 1,
+              bindingId: bind3.id,
+              claims: [
+                {
+                  claimId: stayActiveId,
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Always active anchor claim",
+                  validUntil: futureIso,
+                  evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                  status: "active",
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+                {
+                  claimId: tickExpiringId,
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Natural clock ticking secret",
+                  validUntil: validUntilIso,
+                  evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                  status: "active",
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(NodePath.join(home3, "memory"), { recursive: true, mode: 0o700 }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(home3, "memory", "2026-12-27.md"),
+              `# 2026-12-27\n- [11:00:00] (user/fact) Dual-claim daily secret <!-- entry:e3 | claim:${stayActiveId} | claim:${tickExpiringId} -->\n`,
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(NodePath.join(home3, "notes"), { recursive: true, mode: 0o700 }),
+          );
+          const longPrefix = "alpha-long-padding ".repeat(360); // > 6,500 chars
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(home3, "notes", "longline.md"),
+              `- ${longPrefix}trailing-secret <!-- claim:${tickExpiringId} -->\n`,
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(home3, "SOUL.md"),
+              `- ${longPrefix}soul-trailing-secret <!-- claim:${tickExpiringId} -->\n`,
+              { mode: 0o600 },
+            ),
+          );
+
+          // Probe 1: GET claim naturally expiring during isBindingLive (disk untouched!)
+          virtualClockMs = Date.parse("2026-12-27T12:00:04.000Z");
+          const clockClaimGet = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir: dir3,
+              binding: bind3,
+              threadId: bind3.threadId,
+              ref: `claim:${tickExpiringId}`,
+              getNowMs: getVirtualClock,
+              isBindingLive: advancePastExpiry,
+            }),
+          );
+          expect(clockClaimGet.found).toBe(false);
+
+          // Probe 2: Multi-claim daily log (`claim:A | claim:B`) suppressed on both search & get when B expires!
+          virtualClockMs = Date.parse("2026-12-27T12:00:04.000Z");
+          const dualDailySearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir: dir3,
+              binding: bind3,
+              threadId: bind3.threadId,
+              query: "Dual-claim daily secret",
+              kinds: ["daily_note"],
+              getNowMs: getVirtualClock,
+              nowIso,
+              isBindingLive: advancePastExpiry,
+            }),
+          );
+          expect(dualDailySearch.results).toHaveLength(0);
+          virtualClockMs = Date.parse("2026-12-27T12:00:04.000Z");
+          const dualDailyGet = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir: dir3,
+              binding: bind3,
+              threadId: bind3.threadId,
+              ref: "daily_note:2026-12-27.md:e3",
+              getNowMs: getVirtualClock,
+              isBindingLive: advancePastExpiry,
+            }),
+          );
+          expect(dualDailyGet.found).toBe(false);
+
+          // Probe 3: >6,000-char line ending with `<!-- claim:tickExpiringId -->` in notes & SOUL.md
+          virtualClockMs = Date.parse("2026-12-27T12:00:04.000Z");
+          const longNoteSearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir: dir3,
+              binding: bind3,
+              threadId: bind3.threadId,
+              query: "alpha-long-padding",
+              kinds: ["home_note", "memory"],
+              getNowMs: getVirtualClock,
+              nowIso,
+              isBindingLive: advancePastExpiry,
+            }),
+          );
+          expect(longNoteSearch.results).toHaveLength(0);
+          virtualClockMs = Date.parse("2026-12-27T12:00:04.000Z");
+          const longSoulGet = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir: dir3,
+              binding: bind3,
+              threadId: bind3.threadId,
+              ref: "standing:SOUL.md",
+              getNowMs: getVirtualClock,
+              isBindingLive: advancePastExpiry,
+            }),
+          );
+          expect(longSoulGet.found).toBe(false);
+
+          // 6. Unlimited CJK legacy numbered summaries (26-30 char fact in 81-97 char summary) + cross-instance cache.
+          const dir4 = yield* fs.makeTempDirectoryScoped();
+          const bind4 = yield* Effect.promise(() => launchHome(dir4));
+          const store4 = memoryVersionStore(dir4);
+          const paths4 = memoryStatePaths(dir4, bind4.id);
+          const longMedicalFact30 = "患者王芳上周三在华山医院心内科复诊后调整阿托伐他汀剂量并记录";
+          const longSummary97 = `本次系统同步整理个人健康与日常随访笔记摘要记录如下：${longMedicalFact30}，请妥善保存切勿外泄并且按计划在下周三上午复查血脂与肝功能指标确保后续跟进准确无误。`;
+          expect(longMedicalFact30.length).toBeGreaterThanOrEqual(28);
+          expect(longSummary97.length).toBeGreaterThanOrEqual(81);
+          const curMem4 = yield* Effect.promise(() => store4.readDiskMemory(bind4));
+          const committed4 = yield* Effect.promise(() =>
+            store4.commitMemoryWrite({
+              binding: bind4,
+              baseRevision: curMem4.revision,
+              content: "- Safe baseline\n",
+              actor: "user",
+              summary: longSummary97,
+              nowIso,
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              paths4.exclusionsFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: bind4.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `binding:${bind4.id}`,
+                    contentHash: sha256Hex(`pavra-memory-content:10) ${longMedicalFact30}`),
+                    createdAt: nowIso,
+                  },
+                ],
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          // Re-instantiate a fresh store instance (simulating fresh assistantTurnContext per turn)
+          const freshStore4 = memoryVersionStore(dir4);
+          yield* Effect.promise(() => freshStore4.recoverPendingOnly(bind4));
+          const detail4 = yield* Effect.promise(() =>
+            freshStore4.readVersion(bind4.id, committed4.versionId!),
+          );
+          expect(detail4?.summary).toBe("Memory snapshot (redacted after forget)");
+
+          // 7. Editorial Chinese IUD / Sheung Wan / stent / English embryo precision.
+          const optionABlock = [
+            "王芳今天上午上了环",
+            "王芳今天下午上环了",
+            "王芳今天上了环",
+            "王芳明天上环",
+            "王芳上午上环后持续出血",
+            "王芳下午上环后一直出血",
+            "王芳的支架血流不畅",
+            "Alice's embryo didn't implant",
+            "Alice's embryo failed to implant",
+          ];
+          for (const sample of optionABlock) {
+            expect(sanitizeSavedExcerptForEditorial(sample)).toBeNull();
+            expect(buildFeedGuidanceBlock({ savedExcerpts: [sample] })).toBeNull();
+          }
+          const optionAKeep = [
+            "香港的上环有什么好吃的",
+            "上环地铁站附近酒店",
+            "上环附近餐厅推荐",
+            "上环一日游攻略",
+            "坐地铁去上环",
+            "香港的上环一日游",
+            "手机支架采用可降解材料",
+            "手机支架内部走线不畅",
+          ];
+          for (const sample of optionAKeep) {
+            expect(sanitizeSavedExcerptForEditorial(sample)).not.toBeNull();
+            expect(buildFeedGuidanceBlock({ savedExcerpts: [sample] })).toContain(sample);
+          }
+
+          // 8. Side-chat Forget advances sideExclusionEpochs while keeping main exclusionCount === 0.
+          const sideTid = sideChatThreadId(NodeCrypto.randomUUID());
+          const wsStore4 = assistantWorkspaceStore(dir4);
+          const ws4 = yield* Effect.promise(() => wsStore4.read(bind4));
+          yield* Effect.promise(() =>
+            wsStore4.write(bind4, {
+              ...ws4,
+              revision: ws4.revision + 1,
+              chats: [
+                {
+                  threadId: sideTid,
+                  title: "Side chat",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+          const baseSideConv = yield* Effect.promise(() =>
+            conversationFile(dir4, bind4, sideTid).read(),
+          );
+          yield* Effect.promise(() =>
+            conversationFile(dir4, bind4, sideTid).write({
+              ...baseSideConv,
+              sequence: baseSideConv.sequence + 1,
+              notes: [
+                {
+                  id: "a".repeat(64),
+                  summary: "SideOnlySecretAlpha",
+                  source: { kind: "message", threadId: sideTid, messageId: "m-side-1" },
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+          const sidePlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir: dir4,
+              binding: bind4,
+              threadId: sideTid,
+              query: "SideOnlySecretAlpha",
+              nowIso,
+            }),
+          );
+          expect(sidePlan.targets.length).toBe(1);
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir: dir4,
+              binding: bind4,
+              storedPlan: sidePlan,
+              targetIds: sidePlan.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          const sideEpochsAfter = yield* Effect.promise(() =>
+            readSideExclusionEpochsMap(dir4, bind4.id),
+          );
+          expect(sideEpochsAfter?.get(sideTid)).toBe(1);
+          const mainExclAfter = yield* Effect.promise(() => store4.readExclusions(bind4.id));
+          expect(
+            mainExclAfter.exclusions.filter((e) => e.scopeKey === `binding:${bind4.id}`),
+          ).toHaveLength(1); // Only the 1 seeded legacy main exclusion; zero side leakage into main!
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

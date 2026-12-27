@@ -610,6 +610,10 @@ const LEGACY_NUMBERED_CONTENT_PREFIXES: readonly string[] = Array.from(
   (_, n) => `pavra-memory-content:${n}) `,
 );
 
+const MAX_SUMMARY_MATCH_CACHE = 16_384;
+const globalSummaryMatchCache = new Map<string, boolean>();
+const SUMMARY_YIELD_HASH_BUDGET = 40_000;
+
 export function buildExpiredClaimIndex(
   claims: readonly PavraMemoryClaim[],
   nowMs: number,
@@ -1360,9 +1364,6 @@ export function memoryVersionStore(stateDir: string) {
     }
   }
 
-  const MAX_SUMMARY_MATCH_CACHE = 4_096;
-  const summaryMatchCache = new Map<string, boolean>();
-
   function exclusionLookupDigest(exclusions: ExclusionLookup): string {
     const h = NodeCrypto.createHash("sha256");
     h.update(`c:${exclusions.contentHashes.size}:`);
@@ -1379,15 +1380,18 @@ export function memoryVersionStore(stateDir: string) {
     return h.digest("hex");
   }
 
-  function summaryMatchesExclusionHashes(raw: string, exclusions: ExclusionLookup): boolean {
+  async function summaryMatchesExclusionHashesAsync(
+    raw: string,
+    exclusions: ExclusionLookup,
+  ): Promise<boolean> {
     const hasContentExcl =
       exclusions.contentHashes.size > 0 || (exclusions.legacyContentHashes?.size ?? 0) > 0;
     if (!hasContentExcl) return false;
     const cacheKey = `${exclusionLookupDigest(exclusions)}\0${raw}`;
-    const cached = summaryMatchCache.get(cacheKey);
+    const cached = globalSummaryMatchCache.get(cacheKey);
     if (cached !== undefined) {
-      summaryMatchCache.delete(cacheKey);
-      summaryMatchCache.set(cacheKey, cached);
+      globalSummaryMatchCache.delete(cacheKey);
+      globalSummaryMatchCache.set(cacheKey, cached);
       return cached;
     }
     const baseText = redactMemorySecrets(raw).text;
@@ -1399,27 +1403,33 @@ export function memoryVersionStore(stateDir: string) {
     const variants = Array.from(new Set([baseText, linkUnwrapped, outerEmphStripped, plainText]));
     const legSet = exclusions.legacyContentHashes;
     const hasLegacy = legSet !== undefined && legSet.size > 0;
-    const matchesFastCjkHash = (normalizedLowerSub: string, checkAllNumbered: boolean): boolean => {
-      if (normalizedLowerSub.length < 2) return false;
-      const legacyNorm = /\s/u.test(normalizedLowerSub)
-        ? normalizedLowerSub.replace(/\s+/gu, " ").trim()
-        : normalizedLowerSub;
-      if (!legacyNorm) return false;
+    let hashOpsSinceYield = 0;
+    const maybeYield = async () => {
+      if (hashOpsSinceYield >= SUMMARY_YIELD_HASH_BUDGET) {
+        hashOpsSinceYield = 0;
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
+      }
+    };
+    const matchesFastCjkDirect = (legacyNorm: string): boolean => {
+      hashOpsSinceYield += 1;
       if (exclusions.contentHashes.has(sha256Hex("pavra-memory-content:" + legacyNorm))) {
         return true;
       }
       if (!hasLegacy) return false;
-      if (
+      hashOpsSinceYield += 2;
+      return (
         legSet.has(sha256Hex("pavra-memory-content:• " + legacyNorm)) ||
         legSet.has(sha256Hex(legacyNorm))
-      ) {
-        return true;
-      }
-      if (checkAllNumbered) {
-        for (let n = 0; n <= 200; n += 1) {
-          if (legSet.has(sha256Hex(LEGACY_NUMBERED_CONTENT_PREFIXES[n]! + legacyNorm))) {
-            return true;
-          }
+      );
+    };
+    const matchesLegacyNumbered = (legacyNorm: string): boolean => {
+      if (!hasLegacy) return false;
+      for (let n = 0; n <= 200; n += 1) {
+        hashOpsSinceYield += 1;
+        if (legSet.has(sha256Hex(LEGACY_NUMBERED_CONTENT_PREFIXES[n]! + legacyNorm))) {
+          return true;
         }
       }
       return false;
@@ -1441,7 +1451,7 @@ export function memoryVersionStore(stateDir: string) {
     const edgeTrimRe =
       /^[\s"'`“”‘’「」『』【】《》()[\].,;:!?，。；：！？、*_~…/\\·]+|[\s"'`“”‘’「」『』【】《》()[\].,;:!?，。；：！？、*_~…/\\·]+$/gu;
 
-    const computeMatch = (): boolean => {
+    const computeMatch = async (): Promise<boolean> => {
       const seenWordSpans = new Set<string>();
       for (const text of variants) {
         if (
@@ -1504,49 +1514,44 @@ export function memoryVersionStore(stateDir: string) {
           }
         }
       }
-      // Scan NFKC-normalized CJK character spans once across base/plain variants:
-      // full 0)..200) legacy matching across all substrings for summaries <= 80 chars, and for
-      // longer summaries across all clauses plus all 2..24-char substrings (with direct + bullet
-      // matching across every substring up to full length).
+      // Scan NFKC-normalized CJK character spans completely (no length cutoff!) while yielding
+      // periodically via setImmediate so cold legacy scans never block the server event loop.
       const cjkVariants = plainText !== baseText ? [baseText, plainText] : [baseText];
+      const uniqueCjkSubs: string[] = [];
       const seenCjk = new Set<string>();
       for (const text of cjkVariants) {
         if (!CJK_RE.test(text) || text.length > 240) continue;
         const trimmedCjk = text.trim().normalize("NFKC").toLowerCase();
         const len = trimmedCjk.length;
-        const fullAllSpans = len <= 80;
-        if (!fullAllSpans && hasLegacy) {
-          for (const clause of trimmedCjk.split(
-            /[，。！？；：、,.!?;:\s()[\]{}“”‘’"'「」『』【】《》—–―…/|]+/u,
-          )) {
-            const cleanClause = clause.trim();
-            if (cleanClause.length >= 2 && !seenCjk.has(cleanClause)) {
-              seenCjk.add(cleanClause);
-              if (matchesFastCjkHash(cleanClause, true)) return true;
-            }
-          }
-        }
         for (let start = 0; start < len - 1; start += 1) {
           if (/\s/u.test(trimmedCjk[start]!)) continue;
           for (let end = start + 2; end <= len; end += 1) {
             if (/\s/u.test(trimmedCjk[end - 1]!)) continue;
-            const sub = trimmedCjk.slice(start, end);
-            if (seenCjk.has(sub)) continue;
-            seenCjk.add(sub);
-            const checkNumbered = fullAllSpans || end - start <= 24;
-            if (matchesFastCjkHash(sub, checkNumbered)) return true;
+            const rawSub = trimmedCjk.slice(start, end);
+            const legacyNorm = /\s/u.test(rawSub) ? rawSub.replace(/\s+/gu, " ").trim() : rawSub;
+            if (legacyNorm.length < 2 || seenCjk.has(legacyNorm)) continue;
+            seenCjk.add(legacyNorm);
+            if (matchesFastCjkDirect(legacyNorm)) return true;
+            if (hasLegacy) uniqueCjkSubs.push(legacyNorm);
           }
+          await maybeYield();
+        }
+      }
+      if (hasLegacy) {
+        for (const legacyNorm of uniqueCjkSubs) {
+          if (matchesLegacyNumbered(legacyNorm)) return true;
+          await maybeYield();
         }
       }
       return false;
     };
 
-    const matched = computeMatch();
-    if (summaryMatchCache.size >= MAX_SUMMARY_MATCH_CACHE) {
-      const oldest = summaryMatchCache.keys().next().value;
-      if (oldest !== undefined) summaryMatchCache.delete(oldest);
+    const matched = await computeMatch();
+    if (globalSummaryMatchCache.size >= MAX_SUMMARY_MATCH_CACHE) {
+      const oldest = globalSummaryMatchCache.keys().next().value;
+      if (oldest !== undefined) globalSummaryMatchCache.delete(oldest);
     }
-    summaryMatchCache.set(cacheKey, matched);
+    globalSummaryMatchCache.set(cacheKey, matched);
     return matched;
   }
 
@@ -1575,7 +1580,7 @@ export function memoryVersionStore(stateDir: string) {
         : redactMemorySecrets(detail.summary).text.trim().slice(0, 240) || "Updated MEMORY.md";
     const redactedSummary =
       baseSummary === REDACTED_SNAPSHOT_SUMMARY ||
-      summaryMatchesExclusionHashes(baseSummary, exclusionLookup)
+      (await summaryMatchesExclusionHashesAsync(baseSummary, exclusionLookup))
         ? REDACTED_SNAPSHOT_SUMMARY
         : baseSummary;
     const filtered = filterExcludedMemoryLines(redactedContent, exclusionLookup);
@@ -4404,14 +4409,21 @@ export function memoryVersionStore(stateDir: string) {
     const lowerTerms = Array.from(allTerms)
       .map((t) => t.trim().toLowerCase())
       .filter((t) => (CJK_RE.test(t) ? t.length >= 2 : t.length >= 3));
-    const summaryMatchesExcluded = (text: string): boolean => {
+    const summaryMatchesExcluded = async (text: string): Promise<boolean> => {
       if (lowerTerms.some((term) => text.toLowerCase().includes(term))) {
         return true;
       }
-      return summaryMatchesExclusionHashes(text, input.exclusions);
+      return summaryMatchesExclusionHashesAsync(text, input.exclusions);
     };
 
-    const plannedItems = preparedDetails.map((item) => {
+    const plannedItems: Array<{
+      readonly summary: (typeof preparedDetails)[number]["summary"];
+      readonly detail: (typeof preparedDetails)[number]["detail"];
+      readonly redactedDetailContent: string;
+      readonly filtered: (typeof preparedDetails)[number]["filtered"];
+      readonly nextSummaryText: string;
+    }> = [];
+    for (const item of preparedDetails) {
       const { summary, detail, redactedDetailContent, filtered } = item;
       const redactedSummary =
         redactMemorySecrets(summary.summary).text.trim().slice(0, 240) || "Updated MEMORY.md";
@@ -4422,17 +4434,17 @@ export function memoryVersionStore(stateDir: string) {
           : redactedSummary;
       if (
         nextSummaryText !== REDACTED_SNAPSHOT_SUMMARY &&
-        summaryMatchesExcluded(nextSummaryText)
+        (await summaryMatchesExcluded(nextSummaryText))
       ) {
         nextSummaryText = REDACTED_SNAPSHOT_SUMMARY;
       }
-      return { summary, detail, redactedDetailContent, filtered, nextSummaryText };
-    });
+      plannedItems.push({ summary, detail, redactedDetailContent, filtered, nextSummaryText });
+    }
 
     let nextDreaming = input.manifest.dreaming;
     if (
       input.manifest.dreaming.lastRunSummary &&
-      summaryMatchesExcluded(input.manifest.dreaming.lastRunSummary.summary)
+      (await summaryMatchesExcluded(input.manifest.dreaming.lastRunSummary.summary))
     ) {
       nextDreaming = {
         ...input.manifest.dreaming,

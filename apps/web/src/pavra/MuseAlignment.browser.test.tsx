@@ -7156,5 +7156,253 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
         await expect.element(page.getByRole("textbox")).toHaveValue("- Latest sub C0");
       }
     }
+
+    // 6. Option A / Round 31 UI: side-chat Forget invalidates main Quick Search via
+    //    `searchInvalidationEpoch` (main `exclusionCount: 0`), and batched B->C reloads C.
+    {
+      const snapSideForgot: PavraMemorySnapshot = {
+        ...snapA,
+        exclusionCount: 0,
+        searchInvalidationEpoch: 1,
+      };
+      const snapBatchedB: PavraMemorySnapshot = {
+        ...snapA,
+        revision: revB,
+        content: "- Batched intermediate B0",
+        exclusionCount: 0,
+      };
+      const snapBatchedC: PavraMemorySnapshot = {
+        ...snapA,
+        revision: revC,
+        content: "- Latest batched C0",
+        claims: [newClaim],
+        exclusionCount: 0,
+      };
+
+      // (a) Quick Search side-chat Forget invalidation with main exclusionCount === 0
+      {
+        let releaseFiles31!: (res: PavraMemoryCommandResult) => void;
+        let searchCallCount31 = 0;
+        const { registry: qsReg31, pushMemory: pushQsMem31 } = createHarness({
+          initialMemory: snapA,
+          liveMemory: true,
+          memoryHandler: (input) => {
+            if (input.action === "searchChats") {
+              searchCallCount31 += 1;
+              if (searchCallCount31 === 1) {
+                return {
+                  kind: "chatSearch",
+                  query: input.query,
+                  hits: [
+                    {
+                      threadId: MAIN_THREAD,
+                      threadTitle: "Side chat",
+                      isMain: false,
+                      archived: false,
+                      messageId: "m-side-forgotten",
+                      role: "assistant" as const,
+                      excerpt: "Side chat forgotten excerpt",
+                      updatedAt: ISO,
+                    },
+                  ],
+                  hasMore: false,
+                  nextCursor: null,
+                };
+              }
+              return {
+                kind: "chatSearch",
+                query: input.query,
+                hits: [],
+                hasMore: false,
+                nextCursor: null,
+              };
+            }
+            if (input.action === "listLibraryFiles") {
+              if (searchCallCount31 === 1) {
+                return new Promise<PavraMemoryCommandResult>((resolve) => {
+                  releaseFiles31 = resolve;
+                });
+              }
+              return { kind: "libraryFiles", dir: "", entries: [], total: 0, truncated: false };
+            }
+            return { kind: "state", snapshot: snapA };
+          },
+        });
+        function QsEpochProbe31() {
+          const progress = useAtomValue(
+            projectEnvironment.pavraMemoryAtom(makeSession().threadRef),
+          );
+          const epoch =
+            progress._tag === "Success" && progress.value
+              ? (progress.value.searchInvalidationEpoch ?? 0)
+              : -1;
+          return <output data-testid="r31-qs-epoch">{epoch}</output>;
+        }
+        await using _qsScreen31 = await render(
+          <RegistryContext value={qsReg31}>
+            <ToastProvider>
+              <QsEpochProbe31 />
+              <AssistantQuickSearchDialog
+                session={makeSession({ museSupported: true, memorySupported: true })}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                onClose={() => {}}
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await page.getByRole("searchbox").fill("side");
+        await vi.waitFor(() => {
+          expect(releaseFiles31).toBeTypeOf("function");
+        });
+        pushQsMem31(snapSideForgot);
+        await expect.element(page.getByTestId("r31-qs-epoch")).toHaveTextContent("1");
+        releaseFiles31({ kind: "libraryFiles", dir: "", entries: [], total: 0, truncated: false });
+        await vi.waitFor(() => {
+          expect(searchCallCount31).toBeGreaterThanOrEqual(2);
+        });
+        await expect.element(page.getByText(/Side chat forgotten excerpt/)).not.toBeInTheDocument();
+      }
+
+      // (b) Identity: back-to-back synchronous pushId31(B); pushId31(C); without awaiting B render
+      {
+        let resolveIdSave31!: (res: PavraMemoryCommandResult) => void;
+        const { registry: idReg31, pushMemory: pushId31 } = createHarness({
+          initialMemory: snapA,
+          liveMemory: true,
+          memoryHandler: (input) => {
+            if (input.action === "listIdentityFiles") {
+              return {
+                kind: "identityFiles",
+                files: [
+                  {
+                    fileName: "MEMORY.md" as const,
+                    exists: true,
+                    charCount: 16,
+                    lineCount: 1,
+                    updatedAt: ISO,
+                  },
+                ],
+              };
+            }
+            if (input.action === "readIdentityFile" && input.fileName === "MEMORY.md") {
+              return {
+                kind: "identityFile",
+                file: {
+                  fileName: "MEMORY.md",
+                  content: "- Rev A baseline",
+                  revision: revA,
+                  exists: true,
+                  lineCount: 1,
+                  charCount: 16,
+                  updatedAt: ISO,
+                },
+              };
+            }
+            if (input.action === "saveIdentityFile") {
+              return new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolveIdSave31 = resolve;
+              });
+            }
+            return { kind: "state", snapshot: snapBatchedC };
+          },
+        });
+        function IdRevProbe31() {
+          const progress = useAtomValue(
+            projectEnvironment.pavraMemoryAtom(makeSession().threadRef),
+          );
+          const rev = progress._tag === "Success" && progress.value ? progress.value.revision : "";
+          return <output data-testid="r31-id-rev">{rev}</output>;
+        }
+        await using _idScreen31 = await render(
+          <RegistryContext value={idReg31}>
+            <ToastProvider>
+              <IdRevProbe31 />
+              <AssistantIdentityView
+                session={makeSession({ museSupported: true, memorySupported: true })}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                displayName="Pavra"
+                sideChatTitle={null}
+                identityLabel="Identity"
+                onEditIdentity={() => {}}
+                onCloseDialog={() => {}}
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await page.getByRole("button", { name: /MEMORY/ }).click();
+        await page.getByRole("textbox", { name: "MEMORY.md" }).fill("- Identity batched draft 31");
+        await page.getByRole("button", { name: "Save" }).click();
+        // Synchronous back-to-back B then C in one React batch!
+        pushId31(snapBatchedB);
+        pushId31(snapBatchedC);
+        await expect.element(page.getByTestId("r31-id-rev")).toHaveTextContent(revC);
+        resolveIdSave31({
+          kind: "identityFileSaved",
+          conflict: true,
+          file: {
+            fileName: "MEMORY.md",
+            content: "- Batched intermediate B0",
+            revision: revB,
+            exists: true,
+            lineCount: 1,
+            charCount: 25,
+            updatedAt: ISO,
+          },
+        });
+        await expect.element(page.getByRole("button", { name: "Reload" })).toBeVisible();
+        await page.getByRole("button", { name: "Reload" }).click();
+        await expect
+          .element(page.getByRole("textbox", { name: "MEMORY.md" }))
+          .toHaveValue("- Latest batched C0");
+      }
+
+      // (c) Advanced Memory: back-to-back synchronous pushMem31(B); pushMem31(C); without awaiting B render
+      {
+        let resolveMemSave31!: (res: PavraMemoryCommandResult) => void;
+        const { registry: memReg31, pushMemory: pushMem31 } = createHarness({
+          initialMemory: snapA,
+          liveMemory: true,
+          memoryHandler: (input) => {
+            if (input.action === "saveMemory") {
+              return new Promise<PavraMemoryCommandResult>((resolve) => {
+                resolveMemSave31 = resolve;
+              });
+            }
+            return { kind: "state", snapshot: snapBatchedC };
+          },
+        });
+        function MemRevProbe31() {
+          const progress = useAtomValue(
+            projectEnvironment.pavraMemoryAtom(makeSession().threadRef),
+          );
+          const rev = progress._tag === "Success" && progress.value ? progress.value.revision : "";
+          return <output data-testid="r31-mem-rev">{rev}</output>;
+        }
+        await using _memScreen31 = await render(
+          <RegistryContext value={memReg31}>
+            <ToastProvider>
+              <MemRevProbe31 />
+              <AssistantMemoryPanel
+                session={makeSession({ museSupported: true, memorySupported: true })}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                initialExpanded
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await page.getByRole("button", { name: /Advanced/i }).click();
+        await page.getByRole("button", { name: "Edit memory notes" }).click();
+        await page.getByRole("textbox").fill("- Advanced batched draft 31");
+        await page.getByRole("button", { name: "Save" }).click();
+        // Synchronous back-to-back B then C in one React batch!
+        pushMem31(snapBatchedB);
+        pushMem31(snapBatchedC);
+        await expect.element(page.getByTestId("r31-mem-rev")).toHaveTextContent(revC);
+        resolveMemSave31({ kind: "save", conflict: true, snapshot: snapBatchedB });
+        await expect.element(page.getByRole("button", { name: "Reload latest" })).toBeVisible();
+        await page.getByRole("button", { name: "Reload latest" }).click();
+        await expect.element(page.getByRole("textbox")).toHaveValue("- Latest batched C0");
+      }
+    }
   });
 });

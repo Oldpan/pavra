@@ -54,7 +54,7 @@ export function AssistantQuickSearchDialog({
       ? memoryProgress.value
       : null;
   const memoryInvalidationKey = liveMemorySnapshot
-    ? `${liveMemorySnapshot.bindingId}:${liveMemorySnapshot.exclusionCount}:${liveMemorySnapshot.paused ? 1 : 0}`
+    ? `${liveMemorySnapshot.bindingId}:${liveMemorySnapshot.exclusionCount}:${liveMemorySnapshot.searchInvalidationEpoch ?? 0}:${liveMemorySnapshot.paused ? 1 : 0}`
     : "none";
   // Gate Muse-only searchChats/listLibraryFiles RPCs strictly on session.museSupported === true
   // so 2.16.0 servers safely use local search fallback without RPC errors.

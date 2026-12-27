@@ -493,9 +493,10 @@ export async function buildForgetPlan(input: {
             c.claimId.toLowerCase() === input.claimId!.toLowerCase() && c.status !== "forgotten",
         )
       : undefined;
+  const allClaimMetaEntries = scope === "main" ? await store.readClaimMetaEntries(binding.id) : [];
   const targetRolledOffMeta =
     scope === "main" && input.claimId && !targetClaim
-      ? (await store.readClaimMetaEntries(binding.id)).find(
+      ? allClaimMetaEntries.find(
           (entry) => entry.claimId.toLowerCase() === input.claimId!.toLowerCase(),
         )
       : undefined;
@@ -587,8 +588,29 @@ export async function buildForgetPlan(input: {
   };
 
   const homeNoteRevisions: Record<string, string> = {};
+  const unpreviewedLiveEvidenceHandles = new Set<string>();
 
   if (scope === "main" && manifest && claimsStore && workspace) {
+    const claimHandleVariants = (rawId: string): readonly string[] =>
+      Array.from(
+        new Set([`claim:${rawId}`, `claim:${rawId.toLowerCase()}`, `claim:${rawId.toUpperCase()}`]),
+      );
+    const claimMetaByIdLower = new Map(
+      allClaimMetaEntries.map((entry) => [entry.claimId.toLowerCase(), entry] as const),
+    );
+    const matchesClaimMetaHashes = (
+      hashes: readonly string[],
+      meta: (typeof allClaimMetaEntries)[number],
+    ): boolean => {
+      if (meta.textHash && hashes.includes(meta.textHash)) return true;
+      if (meta.bulletTextHash && hashes.includes(meta.bulletTextHash)) return true;
+      if (meta.memoryLine) {
+        const metaHashes = fingerprintMemoryContentCandidates(meta.memoryLine);
+        if (hashes.some((h) => metaHashes.includes(h))) return true;
+      }
+      return false;
+    };
+
     const targetClaimHashes = new Set<string>();
     if (targetClaim) {
       for (const h of fingerprintMemoryContentCandidates(targetClaim.text)) {
@@ -600,35 +622,119 @@ export async function buildForgetPlan(input: {
         }
       }
     }
-    if (targetRolledOffMeta?.memoryLine) {
-      for (const h of fingerprintMemoryContentCandidates(targetRolledOffMeta.memoryLine)) {
-        targetClaimHashes.add(h);
+    if (targetRolledOffMeta) {
+      if (targetRolledOffMeta.textHash) targetClaimHashes.add(targetRolledOffMeta.textHash);
+      if (targetRolledOffMeta.bulletTextHash) {
+        targetClaimHashes.add(targetRolledOffMeta.bulletTextHash);
+      }
+      if (targetRolledOffMeta.memoryLine) {
+        for (const h of fingerprintMemoryContentCandidates(targetRolledOffMeta.memoryLine)) {
+          targetClaimHashes.add(h);
+        }
       }
     }
+
+    // Pre-identify matched live claims and unpreviewed live evidence handles BEFORE scanning
+    // MEMORY.md and notes so Forget NEVER silently expands or deletes unpreviewed claims.
+    const matchedClaimIdsLower = new Set<string>(
+      input.claimId ? [input.claimId.toLowerCase()] : [],
+    );
+    const matchedLiveEvidenceHandles = new Set<string>();
+    const liveClaimIdsLower = new Set<string>();
+    const liveClaimEvidenceList: Array<{
+      readonly idLower: string;
+      readonly evidenceKeys: readonly string[];
+    }> = [];
+    for (const claim of claimsStore.claims) {
+      if (claim.status === "forgotten") continue;
+      const idLower = claim.claimId.toLowerCase();
+      liveClaimIdsLower.add(idLower);
+      const evidenceKeys = claim.evidenceHandles.map(canonicalEvidenceHandleKey);
+      liveClaimEvidenceList.push({ idLower, evidenceKeys });
+      const handleKeys = [...claimHandleVariants(claim.claimId), ...evidenceKeys];
+      const hit =
+        (input.claimId !== undefined && idLower === input.claimId.toLowerCase()) ||
+        (effectiveQuery &&
+          (matchesQuery(claim.text, effectiveQuery) ||
+            (claim.quote ? matchesQuery(claim.quote, effectiveQuery) : false))) ||
+        handleKeys.some((h) => effectiveHandles.has(h));
+      if (hit) {
+        matchedClaimIdsLower.add(idLower);
+        for (const ek of evidenceKeys) matchedLiveEvidenceHandles.add(ek);
+      }
+    }
+    for (const { idLower, evidenceKeys } of liveClaimEvidenceList) {
+      if (matchedClaimIdsLower.has(idLower)) continue;
+      for (const ek of evidenceKeys) {
+        if (!matchedLiveEvidenceHandles.has(ek)) {
+          unpreviewedLiveEvidenceHandles.add(ek);
+        }
+      }
+    }
+
     const extraBulletHashes = (text: string): readonly string[] => {
       const all = fingerprintMemoryContentCandidates(text);
       return all.length > 1 ? all.slice(1) : [];
     };
-    // 1. Scan MEMORY.md lines (supports query, targetClaim text + linked memoryLine, AND direct `memory:L<n>` handle!)
+    // 1. Scan MEMORY.md lines (supports query, targetClaim/rolled-off meta text+hashes, explicit claim tags, AND direct `memory:L<n>` handle!)
     // Always extract public excerpts from whole-document redacted lines so secrets/PEM bodies never appear in previews!
     const memLines = diskMemory.content.split(/\r\n?|\n/u);
     const redactedMemLines = redactMemorySecretsPreservingLines(diskMemory.content).text.split(
       /\r\n?|\n/u,
     );
+    const previewedMemoryLineIndices = new Set<number>();
+    const memLineHashSets: Array<readonly string[]> = [];
     for (let i = 0; i < memLines.length; i += 1) {
       const rawLine = memLines[i]!;
       const line = rawLine.trim();
-      if (!line) continue;
+      if (!line) {
+        memLineHashSets.push([]);
+        continue;
+      }
+      const cleanedLine = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
       const safeExcerpt = (redactedMemLines[i] ?? "").trim() || "[REDACTED]";
       const lineHandle = `memory:L${i + 1}`;
-      const lineHashes = fingerprintMemoryContentCandidates(line);
+      const lineHashes = Array.from(
+        new Set([
+          ...fingerprintMemoryContentCandidates(line),
+          ...(cleanedLine && cleanedLine !== line
+            ? fingerprintMemoryContentCandidates(cleanedLine)
+            : []),
+        ]),
+      );
+      memLineHashSets.push(lineHashes);
       const lineHash = lineHashes[0]!;
       const extraHashes = lineHashes.slice(1);
-      const hit =
+      const rawMemClaimIds = Array.from(
+        line.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu),
+        (m) => m[1]!,
+      );
+      const matchedMemClaimIds = rawMemClaimIds.filter((id) =>
+        matchedClaimIdsLower.has(id.toLowerCase()),
+      );
+      const targetHashHit =
+        targetClaimHashes.size > 0 && lineHashes.some((h) => targetClaimHashes.has(h));
+      const directMemHit =
         effectiveHandles.has(lineHandle) ||
-        (effectiveQuery && matchesQuery(line, effectiveQuery)) ||
-        (targetClaimHashes.size > 0 && lineHashes.some((h) => targetClaimHashes.has(h)));
+        Boolean(effectiveQuery && matchesQuery(line, effectiveQuery));
+      const hit = directMemHit || targetHashHit || matchedMemClaimIds.length > 0;
       if (hit) {
+        previewedMemoryLineIndices.add(i);
+        const memExtraHandles = new Set<string>(matchedMemClaimIds.flatMap(claimHandleVariants));
+        if (targetRolledOffMeta && (targetHashHit || matchedMemClaimIds.length > 0)) {
+          for (const h of claimHandleVariants(targetRolledOffMeta.claimId)) {
+            memExtraHandles.add(h);
+          }
+        }
+        if (directMemHit && input.claimId === undefined) {
+          for (const entry of allClaimMetaEntries) {
+            if (matchesClaimMetaHashes(lineHashes, entry)) {
+              matchedClaimIdsLower.add(entry.claimId.toLowerCase());
+              for (const h of claimHandleVariants(entry.claimId)) memExtraHandles.add(h);
+            }
+          }
+        }
+        const extraHandlesList = Array.from(memExtraHandles);
         push({
           targetId: `memory_line:${i + 1}`,
           locationKind: "memory_line",
@@ -637,6 +743,7 @@ export async function buildForgetPlan(input: {
           sourceHandle: lineHandle,
           contentHash: lineHash,
           ...(extraHashes.length > 0 ? { extraContentHashes: extraHashes } : {}),
+          ...(extraHandlesList.length > 0 ? { extraSourceHandles: extraHandlesList } : {}),
           memoryLineIndex: i,
           expectedLineText: rawLine,
         });
@@ -657,16 +764,39 @@ export async function buildForgetPlan(input: {
       for (let i = 0; i < vLines.length; i += 1) {
         const line = vLines[i]!.trim();
         if (!line) continue;
+        const cleanedLine = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
         const safeExcerpt = (redactedVLines[i] ?? "").trim() || "[REDACTED]";
-        const vHashes = fingerprintMemoryContentCandidates(line);
+        const vHashes = Array.from(
+          new Set([
+            ...fingerprintMemoryContentCandidates(line),
+            ...(cleanedLine && cleanedLine !== line
+              ? fingerprintMemoryContentCandidates(cleanedLine)
+              : []),
+          ]),
+        );
         const hash = vHashes[0]!;
         const extraHashes = vHashes.slice(1);
         if (seenVersionHashes.has(hash)) continue;
+        const matchedVClaimIds = Array.from(
+          line.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu),
+          (m) => m[1]!,
+        ).filter((id) => matchedClaimIdsLower.has(id.toLowerCase()));
+        const targetVHashHit =
+          targetClaimHashes.size > 0 && vHashes.some((h) => targetClaimHashes.has(h));
         const hit =
           (effectiveQuery && matchesQuery(line, effectiveQuery)) ||
-          (targetClaimHashes.size > 0 && vHashes.some((h) => targetClaimHashes.has(h)));
+          targetVHashHit ||
+          matchedVClaimIds.length > 0;
         if (hit) {
           seenVersionHashes.add(hash);
+          const vExtraHandles = Array.from(
+            new Set([
+              ...matchedVClaimIds.flatMap(claimHandleVariants),
+              ...(targetRolledOffMeta && (targetVHashHit || matchedVClaimIds.length > 0)
+                ? claimHandleVariants(targetRolledOffMeta.claimId)
+                : []),
+            ]),
+          );
           push({
             targetId: `memory_version:${ver.versionId}:${i + 1}`,
             locationKind: "memory_line",
@@ -675,6 +805,7 @@ export async function buildForgetPlan(input: {
             sourceHandle: `version:${ver.versionId}:L${i + 1}`,
             contentHash: hash,
             ...(extraHashes.length > 0 ? { extraContentHashes: extraHashes } : {}),
+            ...(vExtraHandles.length > 0 ? { extraSourceHandles: vExtraHandles } : {}),
             historicalVersionId: ver.versionId,
           });
         }
@@ -701,16 +832,10 @@ export async function buildForgetPlan(input: {
     }
 
     // 2. Scan claims.json
-    const matchedClaimIdsLower = new Set<string>(
-      input.claimId ? [input.claimId.toLowerCase()] : [],
-    );
     for (const claim of claimsStore.claims) {
       if (claim.status === "forgotten") continue;
       const handleKeys = [
-        `claim:${claim.claimId}`,
-        ...(claim.claimId !== claim.claimId.toLowerCase()
-          ? [`claim:${claim.claimId.toLowerCase()}`]
-          : []),
+        ...claimHandleVariants(claim.claimId),
         ...claim.evidenceHandles.map(canonicalEvidenceHandleKey),
       ];
       const hit =
@@ -721,7 +846,6 @@ export async function buildForgetPlan(input: {
             (claim.quote ? matchesQuery(claim.quote, effectiveQuery) : false))) ||
         handleKeys.some((h) => effectiveHandles.has(h));
       if (hit) {
-        matchedClaimIdsLower.add(claim.claimId.toLowerCase());
         const extraHandles = [...handleKeys];
         // Also exclude the quoted variant string AND raw quote so forgotten quotes never reappear!
         const quotedText = claim.quote ? `${claim.text} (${claim.quote})` : undefined;
@@ -760,19 +884,44 @@ export async function buildForgetPlan(input: {
       }
     }
 
+    // When a note/daily line is hit directly with NO explicit claim target (not Forget A),
+    // allow expanding its rolled-off claim-meta tag AND also preview any linked MEMORY.md line
+    // so Forget never deletes an unpreviewed MEMORY.md line or unrelated slot-201 claim.
+    const expandRolledOffNoteClaim = (idLower: string): boolean => {
+      if (input.claimId !== undefined || matchedClaimIdsLower.size > 0) return false;
+      if (liveClaimIdsLower.has(idLower)) return false;
+      const meta = claimMetaByIdLower.get(idLower);
+      if (!meta) return false;
+      for (let idx = 0; idx < memLineHashSets.length; idx += 1) {
+        if (previewedMemoryLineIndices.has(idx)) continue;
+        const mHashes = memLineHashSets[idx]!;
+        if (mHashes.length === 0 || !matchesClaimMetaHashes(mHashes, meta)) continue;
+        previewedMemoryLineIndices.add(idx);
+        const rawLine = memLines[idx]!;
+        const safeExcerpt = (redactedMemLines[idx] ?? "").trim() || "[REDACTED]";
+        const lineHandle = `memory:L${idx + 1}`;
+        const lineHash = mHashes[0]!;
+        const extraHashes = mHashes.slice(1);
+        push({
+          targetId: `memory_line:${idx + 1}`,
+          locationKind: "memory_line",
+          label: `MEMORY.md:${idx + 1}`,
+          excerpt: safeExcerpt.slice(0, 400),
+          sourceHandle: lineHandle,
+          contentHash: lineHash,
+          ...(extraHashes.length > 0 ? { extraContentHashes: extraHashes } : {}),
+          extraSourceHandles: claimHandleVariants(meta.claimId),
+          memoryLineIndex: idx,
+          expectedLineText: rawLine,
+        });
+      }
+      return true;
+    };
+
     // 3. Scan standing identity files (SOUL.md, USER.md, IDENTITY.md, AGENTS.md,
     // PROACTIVE_PREFERENCES.md, HEARTBEAT.md), root relationship files (people.md,
     // relationships.md), and recursive notes/, memory/, dreams/ (including memory/people/INDEX.md,
     // memory/groups/INDEX.md, and dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md).
-    const liveClaimIdsLower = new Set<string>(
-      claimsStore.claims
-        .filter((c) => c.status !== "forgotten")
-        .map((c) => c.claimId.toLowerCase()),
-    );
-    const claimHandleVariants = (rawId: string): readonly string[] =>
-      Array.from(
-        new Set([`claim:${rawId}`, `claim:${rawId.toLowerCase()}`, `claim:${rawId.toUpperCase()}`]),
-      );
     const homeDir = assistantHome(stateDir, "personal").directory(binding);
     const rootFilesToScan: readonly string[] = [
       ...STANDING_IDENTITY_FILES,
@@ -814,7 +963,7 @@ export async function buildForgetPlan(input: {
                 ...matchedLineClaimIds.flatMap(claimHandleVariants),
                 ...(directHit
                   ? rawLineClaimIds
-                      .filter((id) => !liveClaimIdsLower.has(id.toLowerCase()))
+                      .filter((id) => expandRolledOffNoteClaim(id.toLowerCase()))
                       .flatMap(claimHandleVariants)
                   : []),
               ]),
@@ -873,14 +1022,14 @@ export async function buildForgetPlan(input: {
                   : `dream:${relPath}:L${i + 1}`;
             const handleB = subdir === "notes" ? `home_note:${relPath}` : `${subdir}/${relPath}`;
             const rawLineClaimIds = Array.from(
-              line.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu),
-              (m) => m[1]!,
+              new Set([
+                ...(meta.claimIds ?? (meta.claimId ? [meta.claimId] : [])),
+                ...Array.from(line.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu), (m) => m[1]!),
+              ]),
             );
             const matchedLineClaimIds = rawLineClaimIds.filter((id) =>
               matchedClaimIdsLower.has(id.toLowerCase()),
             );
-            const metaClaimMatched =
-              meta.claimId !== undefined && matchedClaimIdsLower.has(meta.claimId.toLowerCase());
             const directHit =
               effectiveHandles.has(handleA) ||
               effectiveHandles.has(handleB) ||
@@ -889,21 +1038,20 @@ export async function buildForgetPlan(input: {
                 effectiveQuery &&
                 (matchesQuery(line, effectiveQuery) || matchesQuery(cleaned, effectiveQuery)),
               );
-            const hit = directHit || metaClaimMatched || matchedLineClaimIds.length > 0;
+            const hit = directHit || matchedLineClaimIds.length > 0;
             if (hit) {
               homeNoteRevisions[revKey] = fileHash;
+              const allowMetaHandleKey =
+                meta.handleKey !== undefined &&
+                !unpreviewedLiveEvidenceHandles.has(meta.handleKey) &&
+                (directHit || matchedLiveEvidenceHandles.has(meta.handleKey));
               const extraHandles = Array.from(
                 new Set([
-                  ...(meta.handleKey ? [meta.handleKey] : []),
-                  ...(meta.claimId &&
-                  (metaClaimMatched ||
-                    (directHit && !liveClaimIdsLower.has(meta.claimId.toLowerCase())))
-                    ? claimHandleVariants(meta.claimId)
-                    : []),
+                  ...(allowMetaHandleKey ? [meta.handleKey!] : []),
                   ...matchedLineClaimIds.flatMap(claimHandleVariants),
                   ...(directHit
                     ? rawLineClaimIds
-                        .filter((id) => !liveClaimIdsLower.has(id.toLowerCase()))
+                        .filter((id) => expandRolledOffNoteClaim(id.toLowerCase()))
                         .flatMap(claimHandleVariants)
                     : []),
                 ]),
@@ -977,7 +1125,9 @@ export async function buildForgetPlan(input: {
               homeNoteThreadId: sideTid,
               homeNoteLineIndex: i,
               expectedLineText: rawLine,
-              ...(meta.handleKey ? { extraSourceHandles: [meta.handleKey] } : {}),
+              ...(meta.handleKey && !unpreviewedLiveEvidenceHandles.has(meta.handleKey)
+                ? { extraSourceHandles: [meta.handleKey] }
+                : {}),
             });
           }
         }

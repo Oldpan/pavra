@@ -44,7 +44,7 @@ export function AssistantQuickSearchSheet({
       ? memoryProgress.value
       : null;
   const memoryInvalidationKey = liveMemorySnapshot
-    ? `${liveMemorySnapshot.bindingId}:${liveMemorySnapshot.exclusionCount}:${liveMemorySnapshot.paused ? 1 : 0}`
+    ? `${liveMemorySnapshot.bindingId}:${liveMemorySnapshot.exclusionCount}:${liveMemorySnapshot.searchInvalidationEpoch ?? 0}:${liveMemorySnapshot.paused ? 1 : 0}`
     : "none";
   // Gate Muse-only searchChats/listLibraryFiles RPCs strictly on session.museSupported === true.
   const canSearchChats =

@@ -569,6 +569,7 @@ export interface DailyMemoryChunk {
   readonly lineNumber: number;
   readonly entryId: string;
   readonly claimId?: string;
+  readonly claimIds?: readonly string[];
   readonly sourceHandleKey?: string;
   readonly text: string;
   readonly observedAt: string;
@@ -577,22 +578,29 @@ export interface DailyMemoryChunk {
 export function parseDailyEntryMeta(rawLine: string): {
   readonly entryId?: string;
   readonly claimId?: string;
+  readonly claimIds?: readonly string[];
   readonly handleKey?: string;
 } {
   const match = /<!--\s*([^>]+?)\s*-->\s*$/u.exec(rawLine);
   if (!match) return {};
   const parts = match[1]!.split("|").map((p) => p.trim());
   let entryId: string | undefined;
-  let claimId: string | undefined;
+  const claimIds: string[] = [];
+  const seenClaimIdsLower = new Set<string>();
   let handleKey: string | undefined;
   for (const part of parts) {
     if (part.startsWith("entry:")) entryId = part.slice("entry:".length).trim();
-    else if (/^claim:/iu.test(part)) claimId = part.slice("claim:".length).trim();
-    else if (part.length > 0 && !handleKey) handleKey = part;
+    else if (/^claim:/iu.test(part)) {
+      const cid = part.slice("claim:".length).trim();
+      if (cid && !seenClaimIdsLower.has(cid.toLowerCase())) {
+        seenClaimIdsLower.add(cid.toLowerCase());
+        claimIds.push(cid);
+      }
+    } else if (part.length > 0 && !handleKey) handleKey = part;
   }
   return {
     ...(entryId ? { entryId } : {}),
-    ...(claimId ? { claimId } : {}),
+    ...(claimIds.length > 0 ? { claimId: claimIds[0]!, claimIds } : {}),
     ...(handleKey ? { handleKey } : {}),
   };
 }
@@ -652,18 +660,28 @@ export async function readDailyMemoryChunks(input: {
         const line = (redactedLines[i] ?? "").trim();
         if (!rawLine || !line || line.startsWith("# ")) continue;
         const meta = parseDailyEntryMeta(rawLine);
-        if (inactiveClaimIdsLower) {
-          if (meta.claimId && inactiveClaimIdsLower.has(meta.claimId.toLowerCase())) continue;
-          if (/claim:[0-9a-f-]{36}/iu.test(rawLine)) {
-            let lineHasInactiveClaim = false;
-            for (const match of rawLine.matchAll(/claim:([0-9a-f-]{36})/giu)) {
-              if (inactiveClaimIdsLower.has(match[1]!.toLowerCase())) {
-                lineHasInactiveClaim = true;
-                break;
-              }
-            }
-            if (lineHasInactiveClaim) continue;
+        const lineClaimIds: string[] = [];
+        const seenLineClaimIdsLower = new Set<string>();
+        const pushLineClaimId = (cid: string) => {
+          const lower = cid.toLowerCase();
+          if (cid && !seenLineClaimIdsLower.has(lower)) {
+            seenLineClaimIdsLower.add(lower);
+            lineClaimIds.push(cid);
           }
+        };
+        for (const cid of meta.claimIds ?? (meta.claimId ? [meta.claimId] : [])) {
+          pushLineClaimId(cid);
+        }
+        if (/claim:[0-9a-f-]{36}/iu.test(rawLine)) {
+          for (const match of rawLine.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu)) {
+            pushLineClaimId(match[1]!);
+          }
+        }
+        if (
+          inactiveClaimIdsLower &&
+          lineClaimIds.some((cid) => inactiveClaimIdsLower.has(cid.toLowerCase()))
+        ) {
+          continue;
         }
         const rawCleaned = rawLine.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
         const cleaned = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
@@ -687,7 +705,7 @@ export async function readDailyMemoryChunks(input: {
           relativePath: `memory/${fileName}`,
           lineNumber: i + 1,
           entryId,
-          ...(meta.claimId ? { claimId: meta.claimId } : {}),
+          ...(lineClaimIds.length > 0 ? { claimId: lineClaimIds[0]!, claimIds: lineClaimIds } : {}),
           ...(meta.handleKey ? { sourceHandleKey: meta.handleKey } : {}),
           text: cleaned,
           observedAt,

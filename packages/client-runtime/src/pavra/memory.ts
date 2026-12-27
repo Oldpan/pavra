@@ -222,3 +222,60 @@ export function toRetrievalConfigInput(draft: RetrievalConfigDraft): PavraRetrie
     rerank: mapEndpoint(draft.rerank),
   };
 }
+
+interface ObservedRevisionTrack {
+  seq: number;
+  lastRevision: string | null;
+  readonly order: Map<string, number>;
+}
+
+const observedMemoryRevisions = new Map<string, ObservedRevisionTrack>();
+const MAX_OBSERVED_REVISION_SCOPES = 64;
+const MAX_OBSERVED_REVISIONS_PER_SCOPE = 128;
+
+function observedRevisionScopeKey(threadId: string, bindingId: string): string {
+  return `${threadId}\0${bindingId}`;
+}
+
+export function resetObservedMemoryRevisions(threadId: string, bindingId: string): void {
+  observedMemoryRevisions.delete(observedRevisionScopeKey(threadId, bindingId));
+}
+
+export function recordObservedMemoryRevision(
+  threadId: string,
+  bindingId: string,
+  revision: string,
+): void {
+  const key = observedRevisionScopeKey(threadId, bindingId);
+  let track = observedMemoryRevisions.get(key);
+  if (!track) {
+    track = { seq: 0, lastRevision: null, order: new Map() };
+    observedMemoryRevisions.set(key, track);
+    if (observedMemoryRevisions.size > MAX_OBSERVED_REVISION_SCOPES) {
+      const oldestKey = observedMemoryRevisions.keys().next().value;
+      if (oldestKey !== undefined) observedMemoryRevisions.delete(oldestKey);
+    }
+  }
+  if (track.lastRevision === revision) return;
+  track.lastRevision = revision;
+  track.seq += 1;
+  track.order.set(revision, track.seq);
+  if (track.order.size > MAX_OBSERVED_REVISIONS_PER_SCOPE) {
+    const oldestRev = track.order.keys().next().value;
+    if (oldestRev !== undefined) track.order.delete(oldestRev);
+  }
+}
+
+export function isObservedMemoryRevisionBehind(
+  threadId: string,
+  bindingId: string,
+  candidateRevision: string,
+  liveRevision: string,
+): boolean {
+  if (candidateRevision === liveRevision) return false;
+  const track = observedMemoryRevisions.get(observedRevisionScopeKey(threadId, bindingId));
+  if (!track) return false;
+  const candidateOrder = track.order.get(candidateRevision);
+  const liveOrder = track.order.get(liveRevision);
+  return candidateOrder !== undefined && liveOrder !== undefined && candidateOrder < liveOrder;
+}

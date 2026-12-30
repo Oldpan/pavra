@@ -56,8 +56,8 @@ it.each([
     expect(config.scheme).toBe(expectedScheme);
     expect(config.ios?.bundleIdentifier).toBe(expectedId);
     expect(config.android?.package).toBe(expectedId);
-    expect(config.version).toBe("2.18.0");
-    expect(config.android?.versionCode).toBe(17);
+    expect(config.version).toBe("2.18.1");
+    expect(config.android?.versionCode).toBe(18);
     expect(
       config.android?.permissions?.includes("android.permission.REQUEST_INSTALL_PACKAGES") ?? false,
     ).toBe(expectedId === PAVRA.mobileId);
@@ -83,10 +83,7 @@ it.each([
       tracesDataset: null,
       tracesToken: null,
     });
-    expect(config.extra?.pavraUpdates).toEqual({
-      mirrorOrigin: null,
-      accelerators: null,
-    });
+    expect(config.extra?.pavraUpdates).toEqual({});
   },
 );
 
@@ -111,12 +108,29 @@ it("ignores external T3CODE_* environment variables when building Pavra config",
   expect(config.android?.package).toBe(`${PAVRA.mobileId}.dev`);
   expect(config.ios?.bundleIdentifier).toBe(`${PAVRA.mobileId}.dev`);
   expect(config.android?.googleServicesFile).toBeUndefined();
-  expect(config.version).toBe("2.18.0");
+  expect(config.version).toBe("2.18.1");
   expect(config.updates?.enabled).toBe(false);
   expect(config.extra?.relay?.url).toBeNull();
   expect(config.extra?.clerk?.publishableKey).toBeNull();
   expect(config.extra?.clerk?.jwtTemplate).toBeNull();
   expect(config.extra?.observability?.tracesUrl).toBeNull();
-  expect(config.extra?.pavraUpdates).toEqual({ mirrorOrigin: null, accelerators: null });
+  expect(config.extra?.pavraUpdates).toEqual({});
   expect(config.extra?.eas?.observe?.endpointUrl).toBe("https://observe.invalid");
+});
+
+it("forwards explicit PAVRA_UPDATE_MIRROR and PAVRA_UPDATE_MIRRORS strings without null placeholders", async () => {
+  vi.stubEnv("PAVRA_UPDATE_MIRROR", " https://dl.example.com ");
+  vi.stubEnv("PAVRA_UPDATE_MIRRORS", "");
+  loadRepoEnvMock.mockImplementationOnce(({ baseEnv = process.env } = {}) => ({
+    ...baseEnv,
+    APP_VARIANT: process.env.APP_VARIANT,
+    PAVRA_UPDATE_MIRROR: process.env.PAVRA_UPDATE_MIRROR,
+    PAVRA_UPDATE_MIRRORS: process.env.PAVRA_UPDATE_MIRRORS,
+  }));
+
+  const config = await loadConfig("production");
+  expect(config.extra?.pavraUpdates).toEqual({
+    mirrorOrigin: "https://dl.example.com",
+    accelerators: "",
+  });
 });

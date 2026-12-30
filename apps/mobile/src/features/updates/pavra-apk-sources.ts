@@ -68,8 +68,9 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export function normalizeMirrorOrigin(raw: string | null | undefined): string | null {
-  const trimmed = raw?.trim();
+export function normalizeMirrorOrigin(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
   if (!trimmed) return null;
   let parsed: URL;
   try {
@@ -91,8 +92,9 @@ export function normalizeMirrorOrigin(raw: string | null | undefined): string | 
   return parsed.origin;
 }
 
-export function normalizeAcceleratorPrefix(raw: string | null | undefined): string | null {
-  const trimmed = raw?.trim();
+export function normalizeAcceleratorPrefix(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
   if (!trimmed) return null;
   let parsed: URL;
   try {
@@ -115,8 +117,8 @@ export function normalizeAcceleratorPrefix(raw: string | null | undefined): stri
 }
 
 export function buildPavraUpdateMirrors(options?: {
-  readonly mirrorOrigin?: string | null;
-  readonly accelerators?: string | null;
+  readonly mirrorOrigin?: unknown;
+  readonly accelerators?: unknown;
 }): ReadonlyArray<PavraUpdateMirror> {
   const mirrors: Array<PavraUpdateMirror> = [];
   const seen = new Set<string>();
@@ -131,7 +133,7 @@ export function buildPavraUpdateMirrors(options?: {
     seen.add(`origin:${selfOrigin}`);
   }
 
-  if (options?.accelerators !== undefined && options.accelerators !== null) {
+  if (typeof options?.accelerators === "string") {
     let customIndex = 0;
     for (const part of options.accelerators.split(",")) {
       const prefix = normalizeAcceleratorPrefix(part);

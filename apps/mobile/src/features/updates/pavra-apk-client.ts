@@ -32,8 +32,8 @@ interface Installer {
 }
 
 interface ExtraPavraUpdatesConfig {
-  readonly mirrorOrigin?: string | null;
-  readonly accelerators?: string | null;
+  readonly mirrorOrigin?: unknown;
+  readonly accelerators?: unknown;
 }
 
 const installer =
@@ -44,8 +44,8 @@ const PREFERRED_MIRROR_FILENAME = "pavra-update-mirror.txt";
 function configuredMirrors(): ReadonlyArray<PavraUpdateMirror> {
   const extra = Constants.expoConfig?.extra?.pavraUpdates as ExtraPavraUpdatesConfig | undefined;
   return buildPavraUpdateMirrors({
-    mirrorOrigin: extra?.mirrorOrigin ?? null,
-    accelerators: extra?.accelerators ?? null,
+    mirrorOrigin: typeof extra?.mirrorOrigin === "string" ? extra.mirrorOrigin : null,
+    accelerators: typeof extra?.accelerators === "string" ? extra.accelerators : null,
   });
 }
 

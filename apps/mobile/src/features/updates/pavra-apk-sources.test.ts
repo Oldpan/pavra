@@ -42,6 +42,22 @@ describe("pavra-apk-sources", () => {
     ]);
   });
 
+  it("ignores non-string manifest placeholders serialized from null on Android", () => {
+    expect(normalizeMirrorOrigin({})).toBeNull();
+    expect(normalizeMirrorOrigin(123)).toBeNull();
+    expect(normalizeAcceleratorPrefix({})).toBeNull();
+    expect(normalizeAcceleratorPrefix(false)).toBeNull();
+
+    const mirrors = buildPavraUpdateMirrors({
+      mirrorOrigin: {},
+      accelerators: {},
+    });
+    expect(mirrors.map((m) => m.id)).toEqual([
+      ...PAVRA_PUBLIC_MIRRORS.map((m) => m.id),
+      PAVRA_GITHUB_MIRROR.id,
+    ]);
+  });
+
   it("prepends a configured self-hosted mirror and allows overriding or disabling public accelerators", () => {
     const withSelfHosted = buildPavraUpdateMirrors({
       mirrorOrigin: "https://dl.example.com/",

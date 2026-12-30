@@ -246,7 +246,7 @@ const config: ExpoConfig = {
   slug: PAVRA.slug,
   platforms: ["ios", "android"],
   scheme: variant.scheme,
-  version: repoEnv.PAVRA_MOBILE_VERSION ?? "2.18.0",
+  version: repoEnv.PAVRA_MOBILE_VERSION ?? "2.18.1",
   runtimeVersion: {
     // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
     policy: runtimeVersionPolicy,
@@ -300,7 +300,7 @@ const config: ExpoConfig = {
   android: {
     icon: variant.assets.appIcon,
     package: variant.androidPackage,
-    versionCode: 17,
+    versionCode: 18,
     ...(APP_VARIANT === "production"
       ? { permissions: ["android.permission.REQUEST_INSTALL_PACKAGES"] }
       : {}),
@@ -495,10 +495,14 @@ const config: ExpoConfig = {
       tracesDataset: repoEnv.PAVRA_OTLP_TRACES_DATASET?.trim() || null,
       tracesToken: repoEnv.PAVRA_OTLP_TRACES_TOKEN?.trim() || null,
     },
+    // Omit unset values: Android's Expo manifest serializer turns JSON null into truthy {}.
     pavraUpdates: {
-      mirrorOrigin: repoEnv.PAVRA_UPDATE_MIRROR?.trim() || null,
-      accelerators:
-        repoEnv.PAVRA_UPDATE_MIRRORS !== undefined ? repoEnv.PAVRA_UPDATE_MIRRORS.trim() : null,
+      ...(repoEnv.PAVRA_UPDATE_MIRROR?.trim()
+        ? { mirrorOrigin: repoEnv.PAVRA_UPDATE_MIRROR.trim() }
+        : {}),
+      ...(repoEnv.PAVRA_UPDATE_MIRRORS !== undefined
+        ? { accelerators: repoEnv.PAVRA_UPDATE_MIRRORS.trim() }
+        : {}),
     },
     eas: {
       observe: { endpointUrl: observeEndpointUrl },

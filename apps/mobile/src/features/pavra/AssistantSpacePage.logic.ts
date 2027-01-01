@@ -65,3 +65,30 @@ export function canConfirmSpacePageRestore(
     allowed: !conflict && exists && !isCurrent,
   };
 }
+
+export function canExportSpaceHtml(input: {
+  readonly canExportHtml: boolean;
+  readonly hasMarkdownVersion: boolean;
+  readonly hasInteractiveApp: boolean;
+  readonly exportingHtml: boolean;
+}): boolean {
+  return (
+    input.canExportHtml &&
+    (input.hasMarkdownVersion || input.hasInteractiveApp) &&
+    !input.exportingHtml
+  );
+}
+
+export function shouldShowSpaceDrawerPreview(input: {
+  readonly hasMarkdownVersion: boolean;
+  readonly hasInteractiveApp: boolean;
+  readonly hasMarkdownProposal: boolean;
+  readonly hasAppProposal: boolean;
+}): boolean {
+  return (
+    input.hasMarkdownVersion ||
+    input.hasInteractiveApp ||
+    input.hasMarkdownProposal ||
+    input.hasAppProposal
+  );
+}

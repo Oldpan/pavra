@@ -58,7 +58,9 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
 import {
   canConfirmSpacePageRestore,
+  canExportSpaceHtml,
   evaluateSpacePageDraft,
+  shouldShowSpaceDrawerPreview,
   toggleSpacePageChecklist,
   type RestoreVersionConfirmation,
   type SpacePageDraft,
@@ -544,8 +546,28 @@ function SpacePageDrawerCard({
             <Button
               size="compact"
               tone="contrast"
-              icon={current ? "doc.text" : "pencil"}
-              label={current ? jCopy.preview : jCopy.edit}
+              icon={
+                currentApp
+                  ? "square.grid.2x2"
+                  : shouldShowSpaceDrawerPreview({
+                        hasMarkdownVersion: current !== null,
+                        hasInteractiveApp: false,
+                        hasMarkdownProposal: page.proposal !== null,
+                        hasAppProposal,
+                      })
+                    ? "doc.text"
+                    : "pencil"
+              }
+              label={
+                shouldShowSpaceDrawerPreview({
+                  hasMarkdownVersion: current !== null,
+                  hasInteractiveApp: currentApp !== null,
+                  hasMarkdownProposal: page.proposal !== null,
+                  hasAppProposal,
+                })
+                  ? jCopy.preview
+                  : jCopy.edit
+              }
               disabled={mutation.busy}
               onPress={() => {
                 Keyboard.dismiss();
@@ -735,7 +757,16 @@ function SpacePageSheetInner({
   };
 
   const exportHtml = async () => {
-    if (!canExportHtml || !current || exportingHtml) return;
+    if (
+      !canExportSpaceHtml({
+        canExportHtml,
+        hasMarkdownVersion: current !== null,
+        hasInteractiveApp: currentApp !== null,
+        exportingHtml,
+      })
+    ) {
+      return;
+    }
     setExportingHtml(true);
     const ok = await exportSpaceHtmlDocument({
       runMemoryCommand,

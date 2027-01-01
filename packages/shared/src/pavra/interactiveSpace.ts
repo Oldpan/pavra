@@ -147,15 +147,16 @@ export function decodeHtmlEntities(input: string): string {
     .replaceAll("\u0000", "");
 }
 
-interface ParsedHtmlAttribute {
+export interface ParsedHtmlAttribute {
   readonly name: string;
   readonly value: string;
   readonly hasValue: boolean;
 }
 
-interface ParsedHtmlTag {
+export interface ParsedHtmlTag {
   readonly tagName: string;
   readonly isClosing: boolean;
+  readonly selfClosing: boolean;
   readonly attrs: readonly ParsedHtmlAttribute[];
   readonly endPos: number;
 }
@@ -169,11 +170,44 @@ function isAsciiLetter(code: number): boolean {
 }
 
 /**
- * Quote-aware HTML tag & attribute parser. Correctly keeps `>` inside single- or double-quoted
- * attribute values inside the tag, handles `/` attribute separators (e.g. `<meta/http-equiv=...>`),
- * and decodes HTML entities in attribute names and values.
+ * Finds the exclusive end index of an HTML5 comment starting at `lt` (`<!--`) per
+ * WHATWG HTML5 13.2.5.45/46/50: handles abrupt closures `<!-->` and `<!--->`, normal `-->`,
+ * and bang-closed `--!>`, whichever closes earliest.
  */
-function parseHtmlTagAt(html: string, start: number): ParsedHtmlTag | null {
+export function findHtmlCommentEnd(html: string, lt: number): number {
+  const len = html.length;
+  const bodyStart = lt + 4;
+  if (bodyStart >= len) return len;
+  // 13.2.5.45 Comment start state: `<!-->`
+  if (html.charCodeAt(bodyStart) === 62 /* > */) {
+    return bodyStart + 1;
+  }
+  // 13.2.5.46 Comment start dash state: `<!--->`
+  if (
+    html.charCodeAt(bodyStart) === 45 /* - */ &&
+    bodyStart + 1 < len &&
+    html.charCodeAt(bodyStart + 1) === 62 /* > */
+  ) {
+    return bodyStart + 2;
+  }
+  const endNormal = html.indexOf("-->", bodyStart);
+  const endBang = html.indexOf("--!>", bodyStart);
+  if (endNormal >= 0 && (endBang < 0 || endNormal < endBang)) {
+    return endNormal + 3;
+  }
+  if (endBang >= 0) {
+    return endBang + 4;
+  }
+  return len;
+}
+
+/**
+ * WHATWG-aligned quote- and entity-aware HTML tag & attribute parser. Correctly keeps `>` inside
+ * single- or double-quoted attribute values inside the tag, handles `/` attribute separators and
+ * self-closing flags, treats a leading `=` as the first character of the attribute name per
+ * WHATWG HTML5 13.2.5.32, and decodes HTML entities in attribute names and values.
+ */
+export function parseHtmlTagAt(html: string, start: number): ParsedHtmlTag | null {
   const len = html.length;
   if (start >= len || html.charCodeAt(start) !== 60 /* < */) return null;
   let pos = start + 1;
@@ -193,19 +227,36 @@ function parseHtmlTagAt(html: string, start: number): ParsedHtmlTag | null {
   }
   const tagName = html.slice(nameStart, pos).toLowerCase();
   const attrs: ParsedHtmlAttribute[] = [];
+  let selfClosing = false;
 
   while (pos < len) {
+    let sawSlash = false;
     while (pos < len) {
       const ch = html.charCodeAt(pos);
-      if (!isAsciiWhitespace(ch) && ch !== 47 /* / */) break;
-      pos += 1;
+      if (isAsciiWhitespace(ch)) {
+        sawSlash = false;
+        pos += 1;
+        continue;
+      }
+      if (ch === 47 /* / */) {
+        sawSlash = true;
+        pos += 1;
+        continue;
+      }
+      break;
     }
     if (pos >= len) break;
     if (html.charCodeAt(pos) === 62 /* > */) {
+      selfClosing = sawSlash;
       pos += 1;
       break;
     }
     const attrNameStart = pos;
+    // WHATWG HTML5 13.2.5.32: a leading `=` is consumed as the first character of the attribute
+    // name rather than acting as an empty-name value delimiter.
+    if (html.charCodeAt(pos) === 61 /* = */) {
+      pos += 1;
+    }
     while (pos < len) {
       const ch = html.charCodeAt(pos);
       if (isAsciiWhitespace(ch) || ch === 61 /* = */ || ch === 62 /* > */ || ch === 47 /* / */) {
@@ -249,27 +300,57 @@ function parseHtmlTagAt(html: string, start: number): ParsedHtmlTag | null {
     }
   }
 
-  return { tagName, isClosing, attrs, endPos: pos };
+  return { tagName, isClosing, selfClosing, attrs, endPos: pos };
 }
 
-function findRawTextCloseEnd(html: string, from: number, tagName: "script" | "style"): number {
+function matchesAsciiCaseInsensitiveAt(
+  haystack: string,
+  offset: number,
+  lowerNeedle: string,
+): boolean {
+  if (offset + lowerNeedle.length > haystack.length) return false;
+  for (let i = 0; i < lowerNeedle.length; i += 1) {
+    let ch = haystack.charCodeAt(offset + i);
+    if (ch >= 65 && ch <= 90) ch += 32;
+    if (ch !== lowerNeedle.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function findRawTextCloseEnd(html: string, from: number, tagName: string): number {
   const len = html.length;
   const target = `</${tagName}`;
   let search = from;
   while (search < len) {
-    const idx = html.toLowerCase().indexOf(target, search);
+    const idx = html.indexOf("<", search);
     if (idx < 0) return len;
-    const after = idx + target.length;
-    if (after >= len) return len;
-    const ch = html.charCodeAt(after);
-    if (isAsciiWhitespace(ch) || ch === 62 /* > */ || ch === 47 /* / */) {
-      const gt = html.indexOf(">", after);
-      return gt >= 0 ? gt + 1 : len;
+    if (matchesAsciiCaseInsensitiveAt(html, idx, target)) {
+      const after = idx + target.length;
+      if (after >= len) return len;
+      const ch = html.charCodeAt(after);
+      if (isAsciiWhitespace(ch) || ch === 62 /* > */ || ch === 47 /* / */) {
+        const parsedClose = parseHtmlTagAt(html, idx);
+        if (parsedClose) return parsedClose.endPos;
+        const gt = html.indexOf(">", after);
+        return gt >= 0 ? gt + 1 : len;
+      }
     }
-    search = after;
+    search = idx + 1;
   }
   return len;
 }
+
+const FOREIGN_CONTENT_TAGS: ReadonlySet<string> = new Set(["svg", "math"]);
+
+const RCDATA_OR_RAWTEXT_CONTAINER_TAGS: ReadonlySet<string> = new Set([
+  "textarea",
+  "title",
+  "xmp",
+  "noembed",
+  "noframes",
+]);
+
+const STRIPPED_RAWTEXT_BLOCK_TAGS: ReadonlySet<string> = new Set(["iframe", "noscript"]);
 
 const ALWAYS_STRIPPED_TAGS: ReadonlySet<string> = new Set([
   "base",
@@ -279,6 +360,7 @@ const ALWAYS_STRIPPED_TAGS: ReadonlySet<string> = new Set([
   "applet",
   "form",
   "link",
+  "noscript",
 ]);
 
 const SAFE_META_NAMES: ReadonlySet<string> = new Set([
@@ -315,6 +397,7 @@ function sanitizeInteractiveSpaceHtmlPass(input: string): string {
   const len = input.length;
   let out = "";
   let cursor = 0;
+  let foreignDepth = 0;
 
   while (cursor < len) {
     const lt = input.indexOf("<", cursor);
@@ -326,16 +409,24 @@ function sanitizeInteractiveSpaceHtmlPass(input: string): string {
       out += input.slice(cursor, lt);
     }
 
-    // HTML comments `<!-- ... -->`
+    // HTML5 comments (13.2.5.45/46/50): `<!-->`, `<!--->`, `-->`, `--!>`
     if (input.startsWith("<!--", lt)) {
-      const endComment = input.indexOf("-->", lt + 4);
-      const nextPos = endComment >= 0 ? endComment + 3 : len;
+      const nextPos = findHtmlCommentEnd(input, lt);
       out += input.slice(lt, nextPos);
       cursor = nextPos;
       continue;
     }
 
-    // Declarations / processing instructions (`<!DOCTYPE ...>`, `<?...?>`)
+    // Foreign-content CDATA sections (`<![CDATA[ ... ]]>`) inside `<svg>`/`<math>`.
+    if (foreignDepth > 0 && input.startsWith("<![CDATA[", lt)) {
+      const endCdata = input.indexOf("]]>", lt + 9);
+      const nextPos = endCdata >= 0 ? endCdata + 3 : len;
+      out += input.slice(lt, nextPos);
+      cursor = nextPos;
+      continue;
+    }
+
+    // Declarations / processing instructions (`<!DOCTYPE ...>`, `<?...?>`, bogus comments `<!...>`)
     const nextCode = lt + 1 < len ? input.charCodeAt(lt + 1) : -1;
     if (nextCode === 33 /* ! */ || nextCode === 63 /* ? */) {
       const gt = input.indexOf(">", lt + 2);
@@ -352,11 +443,45 @@ function sanitizeInteractiveSpaceHtmlPass(input: string): string {
       continue;
     }
 
-    // Preserve raw-text `<script>` and `<style>` blocks without misinterpreting `<` inside JS/CSS.
-    if (!parsed.isClosing && (parsed.tagName === "script" || parsed.tagName === "style")) {
+    // Track foreign-content nesting (`<svg>`/`<math>`) so `<script>`/`<style>` inside foreign
+    // content never enters HTML rawtext skip.
+    if (FOREIGN_CONTENT_TAGS.has(parsed.tagName)) {
+      if (parsed.isClosing) {
+        foreignDepth = Math.max(0, foreignDepth - 1);
+      } else if (!parsed.selfClosing) {
+        foreignDepth += 1;
+      }
+      out += input.slice(lt, parsed.endPos);
+      cursor = parsed.endPos;
+      continue;
+    }
+
+    // Preserve HTML rawtext/RCDATA blocks (`<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>`,
+    // `<noembed>`, `<noframes>`) in HTML namespace only — NEVER inside foreign content and NEVER
+    // when self-closing (`<script/>`/`<style/>`).
+    if (
+      foreignDepth === 0 &&
+      !parsed.isClosing &&
+      !parsed.selfClosing &&
+      (parsed.tagName === "script" ||
+        parsed.tagName === "style" ||
+        RCDATA_OR_RAWTEXT_CONTAINER_TAGS.has(parsed.tagName))
+    ) {
       const rawEnd = findRawTextCloseEnd(input, parsed.endPos, parsed.tagName);
       out += input.slice(lt, rawEnd);
       cursor = rawEnd;
+      continue;
+    }
+
+    // Strip blocked rawtext containers (`<iframe>`, `<noscript>`) along with their rawtext bodies
+    // in HTML namespace so `<script>` inside them cannot desync downstream parsing.
+    if (
+      foreignDepth === 0 &&
+      !parsed.isClosing &&
+      !parsed.selfClosing &&
+      STRIPPED_RAWTEXT_BLOCK_TAGS.has(parsed.tagName)
+    ) {
+      cursor = findRawTextCloseEnd(input, parsed.endPos, parsed.tagName);
       continue;
     }
 
@@ -380,19 +505,24 @@ function sanitizeInteractiveSpaceHtmlPass(input: string): string {
   return out;
 }
 
+const MAX_HTML_SANITIZE_PASSES = 64;
+
 /**
- * Quote- and entity-aware HTML sanitizer that strips blocked tags (`base`, `iframe`, `object`,
- * `embed`, `applet`, `form`, `link`, and non-allowlisted `meta`) to a fixed point.
+ * WHATWG-aligned quote- and entity-aware HTML sanitizer that strips blocked tags (`base`,
+ * `iframe`, `object`, `embed`, `applet`, `form`, `link`, `noscript`, and non-allowlisted `meta`)
+ * to a true fixed point. Fails closed (`""`) if obfuscated nested markup has not converged within
+ * the safety iteration cap.
  */
 export function sanitizeInteractiveSpaceHtml(rawHtml: string): string {
   if (!rawHtml) return "";
   let current = rawHtml.replaceAll("\u0000", "");
-  for (let pass = 0; pass < 4; pass += 1) {
+  for (let pass = 0; pass < MAX_HTML_SANITIZE_PASSES; pass += 1) {
     const next = sanitizeInteractiveSpaceHtmlPass(current);
     if (next === current) return next;
     current = next;
   }
-  return current;
+  // Fail closed when deeply nested tag-reassembly markup fails to converge.
+  return "";
 }
 
 function utf8ByteLength(text: string): number {

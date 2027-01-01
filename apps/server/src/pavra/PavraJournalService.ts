@@ -1339,16 +1339,12 @@ export const make = Effect.gen(function* () {
         Effect.result,
       );
       if (Result.isSuccess(exclusionsRes)) {
-        let lookup = mergeExclusionLookups(
+        // Scope shared `space-apps` disk writes strictly to Main Chat + Space Editor exclusions so
+        // a viewing Side Chat's private Forget exclusions can NEVER poison shared `lastResponse`.
+        const lookup = mergeExclusionLookups(
           buildExclusionLookup(exclusionsRes.success, binding.threadId),
           buildExclusionLookup(exclusionsRes.success, editor.threadId),
         );
-        if (threadId !== binding.threadId && threadId !== editor.threadId) {
-          lookup = mergeExclusionLookups(
-            lookup,
-            buildExclusionLookup(exclusionsRes.success, threadId),
-          );
-        }
         yield* files(() =>
           spaceAppsStore(stateDir).proposeApp(
             binding.id,

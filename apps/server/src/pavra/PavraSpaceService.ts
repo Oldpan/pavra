@@ -633,18 +633,15 @@ const make = Effect.gen(function* () {
     }
 
     let appRecord = yield* tryFiles(() => appsStore.getSpace(binding.id, space.id, generation));
+    let exclusionsStore: MemoryExclusionsStore | null = null;
     if (options?.scanEditor && editor && !editor.archived) {
-      const exclusionsStore = yield* tryFiles(() => memStore.readExclusions(binding.id));
-      let editorLookup = mergeExclusionLookups(
+      exclusionsStore = yield* tryFiles(() => memStore.readExclusions(binding.id));
+      // Scope shared `space-apps` disk writes strictly to Main Chat + Space Editor exclusions so
+      // a viewing Side Chat's private Forget exclusions can NEVER poison shared `lastResponse`!
+      const sharedEditorLookup = mergeExclusionLookups(
         buildExclusionLookup(exclusionsStore, binding.threadId),
         buildExclusionLookup(exclusionsStore, editor.threadId),
       );
-      if (threadId !== binding.threadId && threadId !== editor.threadId) {
-        editorLookup = mergeExclusionLookups(
-          editorLookup,
-          buildExclusionLookup(exclusionsStore, threadId),
-        );
-      }
       const pageRes = yield* threads
         .getTimelinePage(editor.threadId, {
           view: "messages",
@@ -662,7 +659,7 @@ const make = Effect.gen(function* () {
         if (latestAppReply) {
           const proposed = yield* tryFiles(() =>
             appsStore.proposeApp(binding.id, space.id, generation, latestAppReply, {
-              exclusions: editorLookup,
+              exclusions: sharedEditorLookup,
             }),
           ).pipe(Effect.orElseSucceed(() => ({ changed: false, record: appRecord })));
           appRecord = proposed.record;
@@ -679,12 +676,25 @@ const make = Effect.gen(function* () {
       appRecord,
     });
 
-    const visibleProposal =
+    let visibleProposal =
       editor &&
       appRecord.proposal &&
       appRecord.lastResponse === taskKey(editor.threadId, appRecord.proposal.messageId)
         ? appRecord.proposal
         : null;
+    // Project out proposals matching a viewing Side Chat's private Forget exclusions at read time
+    // without mutating or poisoning the shared Space Editor proposal on disk.
+    if (visibleProposal && threadId !== binding.threadId && threadId !== editor?.threadId) {
+      const viewerExclusionsStore =
+        exclusionsStore ?? (yield* tryFiles(() => memStore.readExclusions(binding.id)));
+      const viewerLookup = buildExclusionLookup(viewerExclusionsStore, threadId);
+      if (
+        htmlMatchesSecretOrExclusion(visibleProposal.html, viewerLookup).matched ||
+        textMatchesExclusionLookupChunked(visibleProposal.summary, viewerLookup)
+      ) {
+        visibleProposal = null;
+      }
+    }
 
     const revision = taskKey(
       "space-app",
@@ -1325,8 +1335,22 @@ const make = Effect.gen(function* () {
         if (settled || Exit.isSuccess(exit)) return Effect.void;
         return Effect.uninterruptible(
           Effect.gen(function* () {
-            yield* rollbackCreatedSpace;
             const finishedAt = DateTime.formatIso(yield* DateTime.now) as IsoDateTime;
+            if (createdNewSpaceId !== null) {
+              const targetSpaceId = createdNewSpaceId;
+              const allowedToRollback = yield* tryFiles(() =>
+                proposalsStore.canRollbackBuildAttempt(
+                  binding.id,
+                  input.proposalId,
+                  buildAttemptId,
+                  targetSpaceId,
+                  finishedAt,
+                ),
+              ).pipe(Effect.orElseSucceed(() => false));
+              if (allowedToRollback) {
+                yield* rollbackCreatedSpace;
+              }
+            }
             const errMessage = extractExitErrorMessage(exit);
             yield* tryFiles(() =>
               proposalsStore.failBuild(binding.id, input.proposalId, {

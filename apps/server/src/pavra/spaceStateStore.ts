@@ -28,6 +28,13 @@ const isUuid = Schema.is(uuid);
 const MAX_ENVELOPE_BYTES = PAVRA_SPACE_STATE_MAX_BYTES + 4096;
 
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+const SECRET_FIELD_NAMES: ReadonlySet<string> = new Set([
+  "db_pass",
+  "pgpass",
+  "aws_key",
+  "db_password",
+  "aws_secret",
+]);
 
 const StoredSpaceStateEnvelopeSchema = Schema.Struct({
   version: Schema.Literal(1),
@@ -134,7 +141,16 @@ function validateSpaceStateObject(
         if (key.includes("\u0000")) {
           throw invalid("Space state keys cannot contain NUL bytes.");
         }
+        const rawChild = value[key];
         if (!options?.skipSecretAndExclusionCheck) {
+          if (
+            SECRET_FIELD_NAMES.has(key.trim().toLowerCase()) &&
+            rawChild !== null &&
+            rawChild !== undefined &&
+            rawChild !== ""
+          ) {
+            throw invalid("Space state cannot store secrets, tokens, or private keys.");
+          }
           if (redactMemorySecrets(key).redactedCount > 0) {
             throw invalid("Space state cannot store secrets, tokens, or private keys.");
           }
@@ -142,7 +158,6 @@ function validateSpaceStateObject(
             throw invalid("Space state matches a forgotten topic and cannot be saved.");
           }
         }
-        const rawChild = value[key];
         if (rawChild === undefined) {
           if (depth === 1 && options?.allowNullTopLevelValues) {
             continue;

@@ -9,8 +9,10 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   canConfirmSpacePageRestore,
+  canExportSpaceHtml,
   evaluateSpacePageDraft,
   normalizePageContent,
+  shouldShowSpaceDrawerPreview,
   toggleSpacePageChecklist,
 } from "./AssistantSpacePage.logic";
 
@@ -135,5 +137,86 @@ describe("AssistantSpacePage.logic", () => {
       conflict: true,
       allowed: false,
     });
+  });
+
+  it("allows exportHtml and drawer preview action on interactive-only Spaces and pending proposals", () => {
+    // Interactive-only Space (no Markdown version yet) MUST allow exportHtml!
+    expect(
+      canExportSpaceHtml({
+        canExportHtml: true,
+        hasMarkdownVersion: false,
+        hasInteractiveApp: true,
+        exportingHtml: false,
+      }),
+    ).toBe(true);
+    // Markdown-only Space still allows exportHtml
+    expect(
+      canExportSpaceHtml({
+        canExportHtml: true,
+        hasMarkdownVersion: true,
+        hasInteractiveApp: false,
+        exportingHtml: false,
+      }),
+    ).toBe(true);
+    // Blocks when empty, unsupported, or already exporting
+    expect(
+      canExportSpaceHtml({
+        canExportHtml: true,
+        hasMarkdownVersion: false,
+        hasInteractiveApp: false,
+        exportingHtml: false,
+      }),
+    ).toBe(false);
+    expect(
+      canExportSpaceHtml({
+        canExportHtml: false,
+        hasMarkdownVersion: false,
+        hasInteractiveApp: true,
+        exportingHtml: false,
+      }),
+    ).toBe(false);
+    expect(
+      canExportSpaceHtml({
+        canExportHtml: true,
+        hasMarkdownVersion: false,
+        hasInteractiveApp: true,
+        exportingHtml: true,
+      }),
+    ).toBe(false);
+
+    // SpacePageDrawerCard primary label uses preview whenever markdown, interactive app,
+    // markdown proposal, or interactive app proposal exists; edit only when completely blank.
+    expect(
+      shouldShowSpaceDrawerPreview({
+        hasMarkdownVersion: false,
+        hasInteractiveApp: true,
+        hasMarkdownProposal: false,
+        hasAppProposal: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowSpaceDrawerPreview({
+        hasMarkdownVersion: false,
+        hasInteractiveApp: false,
+        hasMarkdownProposal: true,
+        hasAppProposal: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowSpaceDrawerPreview({
+        hasMarkdownVersion: false,
+        hasInteractiveApp: false,
+        hasMarkdownProposal: false,
+        hasAppProposal: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowSpaceDrawerPreview({
+        hasMarkdownVersion: false,
+        hasInteractiveApp: false,
+        hasMarkdownProposal: false,
+        hasAppProposal: false,
+      }),
+    ).toBe(false);
   });
 });

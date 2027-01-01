@@ -49,7 +49,13 @@ import { completedExchanges } from "./journalDigest.ts";
 import { editorId, pageFile } from "./journalStore.ts";
 import * as JournalWriter from "./JournalWriter.ts";
 import { buildForgetPlan, executeForgetSweep } from "./memoryForget.ts";
-import { fingerprintMemoryContent } from "./memoryRedaction.ts";
+import {
+  fingerprintMemoryContent,
+  htmlMatchesExclusion,
+  htmlMatchesSecretOrExclusion,
+  redactMemorySecrets,
+  textMatchesExclusionLookupChunked,
+} from "./memoryRedaction.ts";
 import { applyPauseTransition, memoryStatePaths, memoryVersionStore } from "./memoryVersioning.ts";
 import { readNetwork } from "./network.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
@@ -481,6 +487,11 @@ describe("Phase 3B Interactive Live Spaces", () => {
       readonly networkRole: "coordinator" | "member";
       readonly runner?: PavraBackgroundRunner["Service"];
       readonly sendShouldFail?: boolean;
+      readonly sendHook?: (req: {
+        readonly commandId: CommandId;
+        readonly threadId: ThreadId;
+        readonly text: string;
+      }) => Effect.Effect<void, OrchestrationDispatchCommandError>;
       readonly openEditorShouldFail?: boolean;
       readonly openEditorHook?: () => Effect.Effect<void>;
     }) {
@@ -712,6 +723,9 @@ describe("Phase 3B Interactive Live Spaces", () => {
           readonly text: string;
         }) =>
           Effect.gen(function* () {
+            if (options.sendHook) {
+              yield* options.sendHook(req);
+            }
             if (options.sendShouldFail) {
               return yield* new OrchestrationDispatchCommandError({
                 message: "sendToThread failed",
@@ -2776,6 +2790,700 @@ describe("Phase 3B Interactive Live Spaces", () => {
             }
           }),
       );
+    });
+
+    describe("8. Round 2 Re-Review security, rollback fencing, CJK chunking, Side Chat isolation & bonus cleanups", () => {
+      it("P1-1: closes WHATWG HTML5 comment/leading-=/foreign-content/RCDATA parser differentials, converges 8+ layer tag reassembly, fails closed above cap, and catches entity-encoded comment differentials", () => {
+        const deep8 =
+          '<m<b<b<b<b<b<b<b<base>ase>ase>ase>ase>ase>ase>ase>eta http-equiv="refresh" content="0;url=https://evil.test/">';
+        const payloads = [
+          `<!--><meta http-equiv="refresh" content="0;url=https://evil.test/"><iframe src="https://evil.test/"></iframe><!-- -->`,
+          `<!---><meta http-equiv="refresh" content="0;url=https://evil.test/"><!-- -->`,
+          `<!--x--!><meta http-equiv="refresh" content="0;url=https://evil.test/"><!-- -->`,
+          `<div ="><meta http-equiv='refresh' content='0;url=https://evil.test/'>">`,
+          `<svg><script/></svg><meta http-equiv="refresh" content="0;url=https://evil.test/"><iframe src="https://evil.test/"></iframe>`,
+          `<svg><style/></svg><base href="https://evil.test/"><form action="https://evil.test/"></form>`,
+          `<math><script/></math><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<textarea><script></textarea><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<title><script></title><iframe src="https://evil.test/"></iframe>`,
+          `<xmp><script></xmp><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<noembed><script></noembed><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<noframes><script></noframes><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<noscript><script></noscript><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          deep8,
+        ];
+
+        for (const payload of payloads) {
+          const sanitized = sanitizeInteractiveSpaceHtml(`<main>Safe</main>${payload}`);
+          expect(sanitized).toContain("<main>Safe</main>");
+          expect(sanitized.toLowerCase()).not.toContain("evil.test");
+          expect(sanitized.toLowerCase()).not.toContain("http-equiv");
+          expect(sanitized.toLowerCase()).not.toContain("<iframe");
+          expect(sanitized.toLowerCase()).not.toContain("<base");
+          expect(sanitized.toLowerCase()).not.toContain("<form");
+
+          const doc = buildSandboxedSpaceDocument({
+            html: `<main>Safe</main>${payload}`,
+            bridgeToken: "tok-re-review",
+            initialContext: makeSpaceContext(),
+            platform: "web",
+          });
+          expect(doc.toLowerCase()).not.toContain("evil.test");
+        }
+
+        // Unconverged 70-layer nested tag-reassembly attack (> 64 pass cap) MUST fail closed!
+        const deep70 =
+          "<m" +
+          "<b".repeat(70) +
+          "<base>" +
+          "ase>".repeat(70) +
+          'eta http-equiv="refresh" content="0;url=https://evil.test/">';
+        expect(sanitizeInteractiveSpaceHtml(deep70)).toBe("");
+
+        // Entity-encoded secrets & hash-only forgotten phrases after HTML5 abrupt/bang comments
+        // MUST be caught by htmlMatchesSecretOrExclusion!
+        const apolloLookup = {
+          contentHashes: new Set([fingerprintMemoryContent("Project Apollo")]),
+          sourceHandleHashes: new Set<string>(),
+        };
+        expect(
+          htmlMatchesSecretOrExclusion("<!--><p>&#115;k-ant-secret1234567890</p>", apolloLookup),
+        ).toEqual({ matched: true, reason: "secret" });
+        expect(
+          htmlMatchesSecretOrExclusion("<!---><p>&#115;k-ant-secret1234567890</p>", apolloLookup),
+        ).toEqual({ matched: true, reason: "secret" });
+        expect(
+          htmlMatchesSecretOrExclusion(
+            "<!--x--!><p>&#115;k-ant-secret1234567890</p>",
+            apolloLookup,
+          ),
+        ).toEqual({ matched: true, reason: "secret" });
+        expect(
+          htmlMatchesSecretOrExclusion("<!--><p>&#80;roject &#65;pollo</p>", apolloLookup),
+        ).toEqual({ matched: true, reason: "excluded" });
+        expect(
+          htmlMatchesSecretOrExclusion('<div ="><p>&#80;roject &#65;pollo</p>">', apolloLookup),
+        ).toEqual({ matched: true, reason: "excluded" });
+      });
+
+      it.live(
+        "P1-2: fences rollbackCreatedSpace by buildAttemptId so stale attempt A1 exiting AFTER retry A2 reached ready (or while A2 is building) leaves A2's Space, Editor, apps, state, and ready proposal intact",
+        () =>
+          Effect.gen(function* () {
+            const stateDir = yield* Effect.promise(() => makeTempStateDir());
+            yield* Effect.addFinalizer(() =>
+              Effect.promise(() => NodeFSP.rm(stateDir, { recursive: true, force: true })),
+            );
+            const { binding, secretsDir } = yield* Effect.promise(() =>
+              setupCoordinatorBinding(stateDir),
+            );
+            const props = spaceProposalsStore(stateDir);
+            const wsStore = assistantWorkspaceStore(stateDir);
+            const apps = spaceAppsStore(stateDir);
+            const st = spaceStateStore(stateDir);
+
+            // 1. Direct unit check of canRollbackBuildAttempt ownership semantics
+            const pUnit = yield* Effect.promise(() =>
+              props.propose(binding.id, {
+                requestId: "req-rollback-unit",
+                originThreadId: binding.threadId,
+                title: "Rollback Unit Space",
+                description: "Direct ownership check",
+                kind: "markdown",
+                planPrompt: "Plan",
+                nowIso: ISO_1,
+              }),
+            );
+            const b1 = yield* Effect.promise(() =>
+              props.tryBeginBuild(binding.id, pUnit.proposal.proposalId, { nowIso: ISO_1 }),
+            );
+            const tok1 = b1.status === "started" ? b1.buildAttemptId : "";
+            expect(
+              yield* Effect.promise(() =>
+                props.canRollbackBuildAttempt(binding.id, pUnit.proposal.proposalId, tok1, SPACE_1),
+              ),
+            ).toBe(true);
+            const b2 = yield* Effect.promise(() =>
+              props.tryBeginBuild(binding.id, pUnit.proposal.proposalId, {
+                nowIso: ISO_STALE,
+                nowMs: Date.parse(ISO_STALE),
+                staleBuildingMs: STALE_SPACE_PROPOSAL_BUILDING_MS,
+              }),
+            );
+            const tok2 = b2.status === "started" ? b2.buildAttemptId : "";
+            // Superseded attempt tok1 MUST NOT roll back while tok2 owns building!
+            expect(
+              yield* Effect.promise(() =>
+                props.canRollbackBuildAttempt(binding.id, pUnit.proposal.proposalId, tok1, SPACE_1),
+              ),
+            ).toBe(false);
+            expect(
+              yield* Effect.promise(() =>
+                props.canRollbackBuildAttempt(binding.id, pUnit.proposal.proposalId, tok2, SPACE_1),
+              ),
+            ).toBe(true);
+            yield* Effect.promise(() =>
+              props.completeBuild(binding.id, pUnit.proposal.proposalId, {
+                buildAttemptId: tok2,
+                spaceId: SPACE_1,
+                nowIso: ISO_STALE,
+              }),
+            );
+            // Neither tok1 nor tok2 may roll back once proposal is ready!
+            expect(
+              yield* Effect.promise(() =>
+                props.canRollbackBuildAttempt(binding.id, pUnit.proposal.proposalId, tok1, SPACE_1),
+              ),
+            ).toBe(false);
+            expect(
+              yield* Effect.promise(() =>
+                props.canRollbackBuildAttempt(binding.id, pUnit.proposal.proposalId, tok2, SPACE_1),
+              ),
+            ).toBe(false);
+            // Missing proposal (e.g. forgotten/pruned) returns true for its own orphan spaceId,
+            // while still protecting a spaceId owned by another ready proposal!
+            expect(
+              yield* Effect.promise(() =>
+                props.canRollbackBuildAttempt(
+                  binding.id,
+                  "f".repeat(64),
+                  tok1,
+                  "99999999-9999-4999-8999-999999999999",
+                ),
+              ),
+            ).toBe(true);
+            expect(
+              yield* Effect.promise(() =>
+                props.canRollbackBuildAttempt(binding.id, "f".repeat(64), tok1, SPACE_1),
+              ),
+            ).toBe(false);
+
+            // 2. End-to-end concurrent race (A1 exits AFTER A2 reached "ready"):
+            // A1 creates Space & Editor, stalls in sendToThread, A2 takes over after stale TTL
+            // and reaches "ready", then A1 wakes up & fails!
+            const pRace = yield* Effect.promise(() =>
+              props.propose(binding.id, {
+                requestId: "req-stale-a1-after-a2-ready",
+                originThreadId: binding.threadId,
+                title: "Concurrent Retry Space",
+                description: "Stale attempt must not destroy ready Space",
+                kind: "markdown",
+                planPrompt: "Plan",
+                nowIso: ISO_1,
+              }),
+            );
+            const a1EnteredSend = yield* Deferred.make<void>();
+            const releaseA1 = yield* Deferred.make<void>();
+            let sendCalls = 0;
+
+            const raceHarness = buildServiceHarness({
+              stateDir,
+              secretsDir,
+              binding,
+              networkRole: "coordinator",
+              sendHook: () =>
+                Effect.gen(function* () {
+                  sendCalls += 1;
+                  if (sendCalls === 1) {
+                    // Attempt A1 stalls here AFTER creating Space & Space Editor!
+                    yield* Deferred.succeed(a1EnteredSend, undefined);
+                    yield* Deferred.await(releaseA1);
+                    return yield* new OrchestrationDispatchCommandError({
+                      message: "Stale attempt A1 timed out",
+                    });
+                  }
+                }),
+            });
+
+            yield* Effect.gen(function* () {
+              const svc = yield* PavraSpaceService.PavraSpaceService;
+              const fiberA1 = yield* Effect.forkChild(
+                svc.buildProposal({
+                  threadId: binding.threadId,
+                  proposalId: pRace.proposal.proposalId,
+                }),
+              );
+              // Wait until A1 has created Space + Editor and paused inside sendToThread.
+              yield* Deferred.await(a1EnteredSend);
+
+              // Retry A2 takes over via stale TTL and completes cleanly to "ready"!
+              const staleNowMs =
+                DateTime.toEpochMillis(yield* DateTime.now) +
+                STALE_SPACE_PROPOSAL_BUILDING_MS +
+                60_000;
+              const a2Result = yield* svc.buildProposal(
+                {
+                  threadId: binding.threadId,
+                  proposalId: pRace.proposal.proposalId,
+                },
+                {
+                  nowMs: staleNowMs,
+                  staleBuildingMs: STALE_SPACE_PROPOSAL_BUILDING_MS,
+                },
+              );
+              expect(a2Result.status).toBe("ready");
+              expect(a2Result.spaceId).toBeTruthy();
+              expect(a2Result.editorThreadId).toBeTruthy();
+              const readySpaceId = a2Result.spaceId!;
+              const readyEditorId = a2Result.editorThreadId!;
+
+              // Persist app & state on A2's live Space to verify A1 does not delete sidecars either!
+              const wsNow = yield* Effect.promise(() => wsStore.read(binding));
+              const readySpace = wsNow.spaces.find((s) => s.id === readySpaceId);
+              expect(readySpace).toBeDefined();
+              yield* Effect.promise(() =>
+                apps.publishApp(binding.id, readySpaceId, readySpace!.generation ?? 0, {
+                  html: "<main>Live A2 Space</main>",
+                  updatedAt: ISO_2,
+                }),
+              );
+              yield* Effect.promise(() =>
+                st.setState(binding.id, readySpaceId, { owner: "attempt-2" }, ISO_2),
+              );
+
+              // Release stale attempt A1 so it exits with failure and runs onExit!
+              yield* Deferred.succeed(releaseA1, undefined);
+              const exitA1 = yield* Fiber.await(fiberA1);
+              expect(Exit.isFailure(exitA1)).toBe(true);
+
+              // A2's Space, Space Editor chat, space-apps, space-state, and "ready" proposal MUST remain intact!
+              const wsAfter = yield* Effect.promise(() => wsStore.read(binding));
+              expect(wsAfter.spaces.some((s) => s.id === readySpaceId)).toBe(true);
+              expect(wsAfter.chats.some((c) => c.threadId === readyEditorId)).toBe(true);
+              const pinsAfter = yield* Effect.promise(() =>
+                chatPinStore(stateDir).read(binding.id),
+              );
+              expect(pinsAfter.deletedThreadIds.includes(readyEditorId)).toBe(false);
+              expect(
+                (yield* Effect.promise(() =>
+                  apps.getSpace(binding.id, readySpaceId, readySpace!.generation ?? 0),
+                )).versions.length,
+              ).toBe(1);
+              expect(
+                (yield* Effect.promise(() => st.readState(binding.id, readySpaceId))).state,
+              ).toEqual({ owner: "attempt-2" });
+              const propAfter = (yield* Effect.promise(() =>
+                props.read(binding.id),
+              )).proposals.find((p) => p.proposalId === pRace.proposal.proposalId);
+              expect(propAfter?.status).toBe("ready");
+              expect(propAfter?.spaceId).toBe(readySpaceId);
+              expect(propAfter?.editorThreadId).toBe(readyEditorId);
+            }).pipe(Effect.provide(raceHarness.layer));
+
+            // 3. End-to-end concurrent race (A1 exits WHILE A2 is still "building"):
+            // A1 must NOT delete the Space/Editor while A2 owns "building", and A2 must finish "ready"!
+            const pRaceBuilding = yield* Effect.promise(() =>
+              props.propose(binding.id, {
+                requestId: "req-stale-a1-while-a2-building",
+                originThreadId: binding.threadId,
+                title: "Concurrent Building Space",
+                description: "Stale attempt must not destroy Space while retry is building",
+                kind: "markdown",
+                planPrompt: "Plan",
+                nowIso: ISO_1,
+              }),
+            );
+            const bA1Paused = yield* Deferred.make<void>();
+            const bReleaseA1 = yield* Deferred.make<void>();
+            const bA2Paused = yield* Deferred.make<void>();
+            const bReleaseA2 = yield* Deferred.make<void>();
+            let bSendCalls = 0;
+
+            const raceBuildingHarness = buildServiceHarness({
+              stateDir,
+              secretsDir,
+              binding,
+              networkRole: "coordinator",
+              sendHook: () =>
+                Effect.gen(function* () {
+                  bSendCalls += 1;
+                  if (bSendCalls === 1) {
+                    yield* Deferred.succeed(bA1Paused, undefined);
+                    yield* Deferred.await(bReleaseA1);
+                    return yield* new OrchestrationDispatchCommandError({
+                      message: "Stale A1 failed while A2 building",
+                    });
+                  }
+                  yield* Deferred.succeed(bA2Paused, undefined);
+                  yield* Deferred.await(bReleaseA2);
+                }),
+            });
+
+            yield* Effect.gen(function* () {
+              const svc = yield* PavraSpaceService.PavraSpaceService;
+              const fiberA1 = yield* Effect.forkChild(
+                svc.buildProposal({
+                  threadId: binding.threadId,
+                  proposalId: pRaceBuilding.proposal.proposalId,
+                }),
+              );
+              yield* Deferred.await(bA1Paused);
+
+              // Start A2 via stale TTL and wait until A2 is actively in sendToThread ("building").
+              const staleNowMs2 =
+                DateTime.toEpochMillis(yield* DateTime.now) +
+                STALE_SPACE_PROPOSAL_BUILDING_MS +
+                60_000;
+              const fiberA2 = yield* Effect.forkChild(
+                svc.buildProposal(
+                  {
+                    threadId: binding.threadId,
+                    proposalId: pRaceBuilding.proposal.proposalId,
+                  },
+                  {
+                    nowMs: staleNowMs2,
+                    staleBuildingMs: STALE_SPACE_PROPOSAL_BUILDING_MS,
+                  },
+                ),
+              );
+              yield* Deferred.await(bA2Paused);
+
+              // Release A1 so A1 fails and exits while A2 is STILL "building"!
+              yield* Deferred.succeed(bReleaseA1, undefined);
+              const exitA1 = yield* Fiber.await(fiberA1);
+              expect(Exit.isFailure(exitA1)).toBe(true);
+
+              // Release A2 -> A2 completes cleanly to "ready" with Space & Editor intact!
+              yield* Deferred.succeed(bReleaseA2, undefined);
+              const a2Done = yield* Fiber.join(fiberA2);
+              expect(a2Done.status).toBe("ready");
+              const wsAfterB = yield* Effect.promise(() => wsStore.read(binding));
+              expect(wsAfterB.spaces.some((s) => s.id === a2Done.spaceId)).toBe(true);
+              expect(wsAfterB.chats.some((c) => c.threadId === a2Done.editorThreadId)).toBe(true);
+            }).pipe(Effect.provide(raceBuildingHarness.layer));
+          }),
+      );
+
+      it("P1-3: detects forgotten CJK term in sentence 26 after 25 distinct ~22-char Chinese sentences across space-separated, period-separated, and HTML inputs", () => {
+        const lookup = {
+          contentHashes: new Set([
+            fingerprintMemoryContent("秘密项目"),
+            fingerprintMemoryContent("秘密Apollo2026"),
+          ]),
+          sourceHandleHashes: new Set<string>(),
+        };
+
+        // 25 distinct ~22-char Chinese sentences (each <= 128 chars; together > 4,096 sliding checks!)
+        const prefixes = [
+          "甲",
+          "乙",
+          "丙",
+          "丁",
+          "戊",
+          "己",
+          "庚",
+          "辛",
+          "壬",
+          "癸",
+          "子",
+          "丑",
+          "寅",
+          "卯",
+          "辰",
+          "巳",
+          "午",
+          "未",
+          "申",
+          "酉",
+          "戌",
+          "亥",
+          "春",
+          "夏",
+          "秋",
+        ];
+        const sentences25 = prefixes.map(
+          (tag, idx) =>
+            `${tag}号晨间复盘记录今天完成了第${prefixes[(idx + 7) % prefixes.length]}轮日常运动整理与规划清单`,
+        );
+        const targetSentence = "冬号最终归档条目提到秘密项目核心交付里程碑计划";
+        const mixedTargetSentence = "冬号混合归档包含秘密Apollo2026核心交付计划";
+
+        // Control: first 25 sentences alone must NOT match
+        expect(textMatchesExclusionLookupChunked(sentences25.join(" "), lookup)).toBe(false);
+        expect(textMatchesExclusionLookupChunked(sentences25.join("。"), lookup)).toBe(false);
+
+        // 1. Space-separated 26 sentences
+        expect(
+          textMatchesExclusionLookupChunked([...sentences25, targetSentence].join(" "), lookup),
+        ).toBe(true);
+        // 2. Period (`。`)-separated 26 sentences
+        expect(
+          textMatchesExclusionLookupChunked([...sentences25, targetSentence].join("。"), lookup),
+        ).toBe(true);
+        // 3. HTML `<main><p>...</p></main>` with 26 paragraphs
+        const html26 = `<main>${[...sentences25, targetSentence].map((s) => `<p>${s}</p>`).join("")}</main>`;
+        expect(htmlMatchesExclusion(html26, lookup)).toBe(true);
+        expect(htmlMatchesSecretOrExclusion(html26, lookup)).toEqual({
+          matched: true,
+          reason: "excluded",
+        });
+        // 4. Mixed CJK+ASCII forgotten run in sentence 26
+        expect(
+          textMatchesExclusionLookupChunked(
+            [...sentences25, mixedTargetSentence].join("。"),
+            lookup,
+          ),
+        ).toBe(true);
+      });
+
+      it.live(
+        "P2-1: Side Chat with private Forget subscribing to Space filters proposal at read time without poisoning shared spaceAppsStore.lastResponse for Main Chat (both PavraSpaceService & PavraJournalService)",
+        () =>
+          Effect.gen(function* () {
+            const stateDir = yield* Effect.promise(() => makeTempStateDir());
+            yield* Effect.addFinalizer(() =>
+              Effect.promise(() => NodeFSP.rm(stateDir, { recursive: true, force: true })),
+            );
+            const { binding, secretsDir } = yield* Effect.promise(() =>
+              setupCoordinatorBinding(stateDir),
+            );
+            const sideA = sideChatThreadId(SIDE_UUID_ACTIVE);
+            const space = {
+              id: SPACE_1,
+              title: "Shared Studio",
+              projectId: null,
+              updatedAt: ISO_1,
+            };
+            const edThread = sideChatThreadId(editorId(binding, space));
+            const wsStore = assistantWorkspaceStore(stateDir);
+            const ws = yield* Effect.promise(() => wsStore.read(binding));
+            yield* Effect.promise(() =>
+              wsStore.write(binding, {
+                ...ws,
+                revision: ws.revision + 1,
+                spaces: [space],
+                chats: [
+                  {
+                    threadId: sideA,
+                    title: "Side A",
+                    spaceId: null,
+                    archived: false,
+                    updatedAt: ISO_1,
+                  },
+                  {
+                    threadId: edThread,
+                    title: space.title,
+                    spaceId: space.id,
+                    archived: false,
+                    updatedAt: ISO_1,
+                  },
+                ],
+              }),
+            );
+
+            // Seed a Side-Chat-A-ONLY private Forget exclusion for "Phoenix" (Main Chat did NOT forget it!).
+            yield* Effect.promise(() =>
+              memoryVersionStore(stateDir).writeExclusions({
+                version: 1,
+                bindingId: binding.id,
+                exclusions: [
+                  {
+                    id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+                    scopeKey: `thread:${sideA}`,
+                    contentHash: fingerprintMemoryContent("Phoenix"),
+                    normalizedV2: true,
+                    createdAt: ISO_1,
+                  },
+                ],
+              }),
+            );
+
+            const runId = RunId.make("run-phoenix-editor");
+            const editorTimeline: OrchestrationV2ProjectedTurnItem[] = [
+              {
+                position: 0,
+                visibility: "local",
+                sourceThreadId: edThread,
+                sourceItemId: TurnItemId.make("ti-ph-1"),
+                item: {
+                  id: TurnItemId.make("ti-ph-1"),
+                  type: "user_message",
+                  threadId: edThread,
+                  runId,
+                  messageId: MessageId.make("msg-user-phoenix"),
+                  text: "Build a Phoenix tracker",
+                  createdBy: "user",
+                  creationSource: "client",
+                  status: "completed",
+                  updatedAt: DateTime.makeUnsafe(Date.parse(ISO_1)),
+                } as never,
+              },
+              {
+                position: 1,
+                visibility: "local",
+                sourceThreadId: edThread,
+                sourceItemId: TurnItemId.make("ti-ph-2"),
+                item: {
+                  id: TurnItemId.make("ti-ph-2"),
+                  type: "assistant_message",
+                  threadId: edThread,
+                  runId,
+                  messageId: MessageId.make("msg-app-phoenix-1"),
+                  text: "```pavra-app\n<!-- summary: Phoenix tracker v1 -->\n<main>Phoenix Live Tracker</main>\n```",
+                  streaming: false,
+                  status: "completed",
+                  updatedAt: DateTime.makeUnsafe(Date.parse(ISO_2)),
+                } as never,
+              },
+            ];
+
+            const spaceHarness = buildServiceHarness({
+              stateDir,
+              secretsDir,
+              binding,
+              networkRole: "coordinator",
+            });
+            spaceHarness.timelines.set(edThread, editorTimeline);
+
+            // 1. Side Chat A subscribes via PavraJournalService.subscribePage FIRST -> must NOT poison spaceAppsStore!
+            const fakeJournalAssistant = PavraAssistant.of({
+              ...spaceHarness.assistant,
+              commitPage: (_tid, page) =>
+                Effect.promise(async () => {
+                  await pageFile(stateDir, binding, space).write(page);
+                  return true;
+                }),
+            });
+            const journalLayer = Layer.effect(
+              PavraJournalService,
+              PavraJournalServiceModule.make,
+            ).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  NodeServices.layer,
+                  NodeCrypto.layer,
+                  Layer.succeed(ServerConfig, { stateDir, secretsDir } as never),
+                  Layer.succeed(PavraAssistant, fakeJournalAssistant),
+                  Layer.succeed(
+                    PavraTaskEngine,
+                    PavraTaskEngine.of({ subscribe: () => Stream.make([]) } as never),
+                  ),
+                  Layer.succeed(ThreadManagementService, {
+                    getTimelinePage: (tid: ThreadId) =>
+                      Effect.succeed({
+                        items: tid === edThread ? editorTimeline : [],
+                        nextBeforePosition: null,
+                      }),
+                  } as never),
+                  Layer.succeed(JournalWriter.JournalWriter, {
+                    write: () => Effect.succeed([]),
+                  }),
+                ),
+              ),
+            );
+            yield* Effect.gen(function* () {
+              const journal = yield* PavraJournalService;
+              yield* Stream.runHead(journal.subscribePage(sideA, SPACE_1));
+            }).pipe(Effect.provide(journalLayer));
+
+            // Shared disk record MUST have the proposal intact (NOT wiped to null)!
+            const afterJournalSub = yield* Effect.promise(() =>
+              spaceAppsStore(stateDir).getSpace(binding.id, SPACE_1, 0),
+            );
+            expect(afterJournalSub.proposal?.messageId).toBe("msg-app-phoenix-1");
+            expect(afterJournalSub.proposal?.html).toContain("Phoenix Live Tracker");
+
+            // Reset spaceAppsStore and test Side Chat A subscribing via PavraSpaceService.subscribeApp FIRST!
+            yield* Effect.promise(() => spaceAppsStore(stateDir).removeSpace(binding.id, SPACE_1));
+            yield* Effect.gen(function* () {
+              const svc = yield* PavraSpaceService.PavraSpaceService;
+              // Side Chat A views Space -> proposal projected as null for Side Chat A!
+              const sideSnap = yield* Stream.runHead(svc.subscribeApp(sideA, SPACE_1));
+              expect(Option.isSome(sideSnap)).toBe(true);
+              if (Option.isSome(sideSnap)) {
+                expect(sideSnap.value.proposal).toBeNull();
+              }
+
+              // Main Chat views Space -> pending proposal is INTACT on disk and visible to Main Chat!
+              const mainSnap = yield* Stream.runHead(svc.subscribeApp(binding.threadId, SPACE_1));
+              expect(Option.isSome(mainSnap)).toBe(true);
+              if (Option.isSome(mainSnap)) {
+                expect(mainSnap.value.proposal?.messageId).toBe("msg-app-phoenix-1");
+                expect(mainSnap.value.proposal?.html).toContain("Phoenix Live Tracker");
+              }
+            }).pipe(Effect.provide(spaceHarness.layer));
+          }),
+      );
+
+      it("P3-1 & P3-2: blocks DB_PASS/PGPASS/AWS_KEY/DB_PASSWORD/AWS_SECRET JSON keys in spaceStateStore and isolates requestId deduplication per originThreadId", async () => {
+        const stateDir = await makeTempStateDir();
+        try {
+          const { binding } = await setupCoordinatorBinding(stateDir);
+          const st = spaceStateStore(stateDir);
+          const props = spaceProposalsStore(stateDir);
+
+          // P3-1: credential-named JSON keys blocked in spaceStateStore AND redacted by redactMemorySecrets!
+          for (const badState of [
+            { DB_PASS: "secret" },
+            { PGPASS: "secret" },
+            { AWS_KEY: "secret" },
+            { DB_PASSWORD: "secret" },
+            { AWS_SECRET: "secret" },
+            { nested: { db_pass: "secret" } },
+          ]) {
+            await expect(st.setState(binding.id, SPACE_1, badState, ISO_1)).rejects.toThrow(
+              /secrets/u,
+            );
+            await expect(st.patchState(binding.id, SPACE_1, badState, ISO_1)).rejects.toThrow(
+              /secrets/u,
+            );
+            expect(redactMemorySecrets(JSON.stringify(badState)).redactedCount).toBeGreaterThan(0);
+          }
+
+          // P3-2: Side Chat A and Side Chat B can independently reuse the same requestId without collision!
+          const sideA = sideChatThreadId(SIDE_UUID_ACTIVE);
+          const sideB = sideChatThreadId("77777777-7777-4777-8777-777777777777");
+          const resA = await props.propose(binding.id, {
+            requestId: "shared-req-id-1",
+            originThreadId: sideA,
+            title: "Side A Space",
+            description: "Created from Side A",
+            kind: "interactive",
+            planPrompt: "Plan A",
+            nowIso: ISO_1,
+          });
+          const resB = await props.propose(binding.id, {
+            requestId: "shared-req-id-1",
+            originThreadId: sideB,
+            title: "Side B Space",
+            description: "Created from Side B",
+            kind: "markdown",
+            planPrompt: "Plan B",
+            nowIso: ISO_2,
+          });
+          expect(resA.created).toBe(true);
+          expect(resB.created).toBe(true);
+          expect(resA.proposal.proposalId).not.toBe(resB.proposal.proposalId);
+
+          // Same originThreadId + same requestId + same payload stays idempotent
+          const replayA = await props.propose(binding.id, {
+            requestId: "shared-req-id-1",
+            originThreadId: sideA,
+            title: "Side A Space",
+            description: "Created from Side A",
+            kind: "interactive",
+            planPrompt: "Plan A",
+            nowIso: ISO_3,
+          });
+          expect(replayA.created).toBe(false);
+          expect(replayA.proposal.proposalId).toBe(resA.proposal.proposalId);
+
+          // Same originThreadId + same requestId + DIFFERENT payload still rejects
+          await expect(
+            props.propose(binding.id, {
+              requestId: "shared-req-id-1",
+              originThreadId: sideA,
+              title: "Conflicting Side A Space",
+              description: "Different payload",
+              kind: "interactive",
+              planPrompt: "Plan A2",
+              nowIso: ISO_3,
+            }),
+          ).rejects.toThrow(/requestId/u);
+        } finally {
+          await NodeFSP.rm(stateDir, { recursive: true, force: true });
+        }
+      });
     });
   });
 });

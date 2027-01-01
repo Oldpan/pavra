@@ -205,7 +205,9 @@ export function spaceProposalsStore(stateDir: string) {
     }
     return withBindingSpaceProposalsLock(stateDir, bindingId, async () => {
       const current = await readUnlocked(bindingId);
-      const existingByReq = current.proposals.find((p) => p.requestId === requestId);
+      const existingByReq = current.proposals.find(
+        (p) => p.originThreadId === input.originThreadId && p.requestId === requestId,
+      );
       if (existingByReq) {
         const same =
           existingByReq.originThreadId === input.originThreadId &&
@@ -332,6 +334,51 @@ export function spaceProposalsStore(stateDir: string) {
         proposals: [updated, ...current.proposals.filter((p) => p.proposalId !== proposalId)],
       });
       return toPublicProposal(updated);
+    });
+  }
+
+  function canRollbackBuildAttempt(
+    bindingId: string,
+    proposalId: string,
+    buildAttemptId: string,
+    targetSpaceId?: string,
+    nowIso?: IsoDateTime,
+  ): Promise<boolean> {
+    return withBindingSpaceProposalsLock(stateDir, bindingId, async () => {
+      const current = await readUnlocked(bindingId);
+      if (
+        targetSpaceId &&
+        current.proposals.some(
+          (p) => p.proposalId !== proposalId && p.spaceId === targetSpaceId && p.status === "ready",
+        )
+      ) {
+        return false;
+      }
+      const existing = current.proposals.find((p) => p.proposalId === proposalId);
+      if (!existing) return true;
+      if (existing.status === "dismissed") return true;
+      if (existing.status === "building" && existing.buildAttemptId === buildAttemptId) {
+        if (nowIso) {
+          const nextMs = Date.parse(nowIso);
+          const curMs = Date.parse(existing.updatedAt);
+          if (Number.isFinite(nextMs) && (!Number.isFinite(curMs) || nextMs > curMs)) {
+            const refreshed: StoredSpaceProposalRecord = {
+              ...existing,
+              updatedAt: nowIso,
+            };
+            await writeUnlocked(bindingId, {
+              ...current,
+              sequence: current.sequence + 1,
+              proposals: [
+                refreshed,
+                ...current.proposals.filter((p) => p.proposalId !== proposalId),
+              ],
+            });
+          }
+        }
+        return true;
+      }
+      return false;
     });
   }
 
@@ -509,6 +556,7 @@ export function spaceProposalsStore(stateDir: string) {
     propose,
     tryBeginBuild,
     completeBuild,
+    canRollbackBuildAttempt,
     failBuild,
     dismiss,
     removeBySpaceId,

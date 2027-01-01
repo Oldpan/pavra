@@ -1,7 +1,11 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Deterministic SHA-256 content/handle fingerprints for exclusion tombstones.
 import * as NodeCrypto from "node:crypto";
 import type { PavraMemoryEvidenceHandle } from "@t3tools/contracts/pavraMemory";
-import { decodeHtmlEntities } from "@t3tools/shared/pavra/interactiveSpace";
+import {
+  decodeHtmlEntities,
+  findHtmlCommentEnd,
+  parseHtmlTagAt,
+} from "@t3tools/shared/pavra/interactiveSpace";
 
 export interface RedactionResult {
   readonly text: string;
@@ -48,7 +52,7 @@ const CLI_SPACED_PASS_FLAG_RE =
 const CLI_COOKIE_SHORT_FLAG_RE =
   /(^|[\s;|&(])(-b\s+)(?:"([^"\r\n]*=[^"\r\n]*)"|'([^'\r\n]*=[^'\r\n]*)'|([^\s;|&)'"`]*=[^\s;|&)'"`]*))/gu;
 const SECRET_FIELD_NAMES =
-  "(?:password|passwd|passcode|api[ _-]?key|apikey|access[ _-]?token|refresh[ _-]?token|client[ _-]?secret|secret(?:[ _-]?key)?|auth(?:orization)?|cookie|set-cookie|x-api-key|pairing[ _-]?code|private[ _-]?key|token|私钥|密钥|密码|口令|验证码|配对码)";
+  "(?:password|passwd|passcode|db[ _-]?pass(?:word|wd)?|pgpass|aws[ _-]?(?:key|secret)|api[ _-]?key|apikey|access[ _-]?token|refresh[ _-]?token|client[ _-]?secret|secret(?:[ _-]?key)?|auth(?:orization)?|cookie|set-cookie|x-api-key|pairing[ _-]?code|private[ _-]?key|token|私钥|密钥|密码|口令|验证码|配对码)";
 const QUOTED_LABELED_SECRET_RE = new RegExp(
   `(["']?${SECRET_FIELD_NAMES}["']?\\s*[:：=]\\s*)(["'\`])([^"'\`\\r\\n]{2,})\\2`,
   "giu",
@@ -701,23 +705,27 @@ export function textMatchesExclusionLookupChunked(
     }
 
     if (CJK_SCRIPT_RE.test(candidate)) {
-      const checkLongRuns = (re: RegExp): boolean => {
+      const seenCjkChunks = new Set<string>();
+      const checkCjkRuns = (re: RegExp, requireAsciiMix: boolean): boolean => {
         for (const match of candidate.matchAll(re)) {
-          const chars = Array.from(match[0]);
-          if (chars.length <= MAX_EXCLUSION_CJK_RUN_CHARS) continue;
-          for (
-            let pos = CHUNKED_EXCLUSION_CJK_STRIDE;
-            pos < chars.length;
-            pos += CHUNKED_EXCLUSION_CJK_STRIDE
-          ) {
+          const run = match[0];
+          if (requireAsciiMix && (!CJK_SCRIPT_RE.test(run) || !/[A-Za-z0-9_-]/u.test(run))) {
+            continue;
+          }
+          const chars = Array.from(run);
+          if (chars.length < MIN_EXCLUSION_CJK_SPAN) continue;
+          for (let pos = 0; pos < chars.length; pos += CHUNKED_EXCLUSION_CJK_STRIDE) {
             const chunk = chars.slice(pos, pos + CHUNKED_EXCLUSION_CJK_WINDOW).join("");
-            if (chunk && textMatchesExclusionLookup(chunk, exclusions)) return true;
+            if (chunk && !seenCjkChunks.has(chunk)) {
+              seenCjkChunks.add(chunk);
+              if (textMatchesExclusionLookup(chunk, exclusions)) return true;
+            }
             if (pos + CHUNKED_EXCLUSION_CJK_WINDOW >= chars.length) break;
           }
         }
         return false;
       };
-      if (checkLongRuns(CJK_PURE_RUN_RE) || checkLongRuns(CJK_MIXED_RUN_RE)) {
+      if (checkCjkRuns(CJK_PURE_RUN_RE, false) || checkCjkRuns(CJK_MIXED_RUN_RE, true)) {
         return true;
       }
     }
@@ -737,27 +745,25 @@ function stripHtmlTagsQuoteAware(html: string): string {
     }
     if (lt > pos) out += html.slice(pos, lt);
     if (html.startsWith("<!--", lt)) {
-      const end = html.indexOf("-->", lt + 4);
       out += " ";
-      pos = end >= 0 ? end + 3 : len;
+      pos = findHtmlCommentEnd(html, lt);
       continue;
     }
-    let cursor = lt + 1;
-    let quote = 0;
-    while (cursor < len) {
-      const ch = html.charCodeAt(cursor);
-      if (quote !== 0) {
-        if (ch === quote) quote = 0;
-      } else if (ch === 34 /* " */ || ch === 39 /* ' */) {
-        quote = ch;
-      } else if (ch === 62 /* > */) {
-        cursor += 1;
-        break;
-      }
-      cursor += 1;
+    const nextCode = lt + 1 < len ? html.charCodeAt(lt + 1) : -1;
+    if (nextCode === 33 /* ! */ || nextCode === 63 /* ? */) {
+      const gt = html.indexOf(">", lt + 2);
+      out += " ";
+      pos = gt >= 0 ? gt + 1 : len;
+      continue;
+    }
+    const parsed = parseHtmlTagAt(html, lt);
+    if (!parsed) {
+      out += "<";
+      pos = lt + 1;
+      continue;
     }
     out += " ";
-    pos = cursor;
+    pos = parsed.endPos;
   }
   return out;
 }
@@ -769,99 +775,27 @@ function extractHtmlTagAttributeValues(html: string, out: Set<string>): void {
     const lt = html.indexOf("<", pos);
     if (lt < 0) break;
     if (html.startsWith("<!--", lt)) {
-      const end = html.indexOf("-->", lt + 4);
-      pos = end >= 0 ? end + 3 : len;
+      pos = findHtmlCommentEnd(html, lt);
       continue;
     }
-    let cursor = lt + 1;
-    if (cursor < len && html.charCodeAt(cursor) === 47 /* / */) {
-      const gt = html.indexOf(">", cursor + 1);
+    const nextCode = lt + 1 < len ? html.charCodeAt(lt + 1) : -1;
+    if (nextCode === 33 /* ! */ || nextCode === 63 /* ? */) {
+      const gt = html.indexOf(">", lt + 2);
       pos = gt >= 0 ? gt + 1 : len;
       continue;
     }
-    // Skip tag name
-    while (cursor < len) {
-      const ch = html.charCodeAt(cursor);
-      if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 12 || ch === 47 || ch === 62) {
-        break;
-      }
-      cursor += 1;
+    const parsed = parseHtmlTagAt(html, lt);
+    if (!parsed) {
+      pos = lt + 1;
+      continue;
     }
-    // Parse attributes
-    while (cursor < len) {
-      while (cursor < len) {
-        const ch = html.charCodeAt(cursor);
-        if (ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13 && ch !== 12 && ch !== 47) break;
-        cursor += 1;
-      }
-      if (cursor >= len) break;
-      if (html.charCodeAt(cursor) === 62 /* > */) {
-        cursor += 1;
-        break;
-      }
-      while (cursor < len) {
-        const ch = html.charCodeAt(cursor);
-        if (
-          ch === 32 ||
-          ch === 9 ||
-          ch === 10 ||
-          ch === 13 ||
-          ch === 12 ||
-          ch === 61 ||
-          ch === 62 ||
-          ch === 47
-        ) {
-          break;
-        }
-        cursor += 1;
-      }
-      while (
-        cursor < len &&
-        (html.charCodeAt(cursor) === 32 ||
-          html.charCodeAt(cursor) === 9 ||
-          html.charCodeAt(cursor) === 10 ||
-          html.charCodeAt(cursor) === 13 ||
-          html.charCodeAt(cursor) === 12)
-      ) {
-        cursor += 1;
-      }
-      if (cursor < len && html.charCodeAt(cursor) === 61 /* = */) {
-        cursor += 1;
-        while (
-          cursor < len &&
-          (html.charCodeAt(cursor) === 32 ||
-            html.charCodeAt(cursor) === 9 ||
-            html.charCodeAt(cursor) === 10 ||
-            html.charCodeAt(cursor) === 13 ||
-            html.charCodeAt(cursor) === 12)
-        ) {
-          cursor += 1;
-        }
-        let rawVal = "";
-        if (
-          cursor < len &&
-          (html.charCodeAt(cursor) === 34 /* " */ || html.charCodeAt(cursor) === 39) /* ' */
-        ) {
-          const quote = html.charCodeAt(cursor);
-          cursor += 1;
-          const start = cursor;
-          while (cursor < len && html.charCodeAt(cursor) !== quote) cursor += 1;
-          rawVal = html.slice(start, cursor);
-          if (cursor < len && html.charCodeAt(cursor) === quote) cursor += 1;
-        } else {
-          const start = cursor;
-          while (cursor < len) {
-            const ch = html.charCodeAt(cursor);
-            if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 12 || ch === 62) break;
-            cursor += 1;
-          }
-          rawVal = html.slice(start, cursor);
-        }
-        const decoded = decodeHtmlEntities(rawVal).trim();
-        if (decoded) out.add(decoded);
+    if (!parsed.isClosing) {
+      for (const attr of parsed.attrs) {
+        const trimmed = attr.value.trim();
+        if (trimmed) out.add(trimmed);
       }
     }
-    pos = cursor;
+    pos = parsed.endPos;
   }
 }
 
@@ -932,8 +866,34 @@ export function extractHtmlInspectableSegments(html: string): readonly string[] 
     if (trimmed) segments.add(trimmed);
   };
 
-  for (const match of html.matchAll(/<!--([\s\S]*?)-->/gu)) {
-    add(decodeHtmlEntities(match[1] ?? ""));
+  // Always inspect entity-decoded raw HTML so HTML comment/parser differentials can never hide
+  // entity-encoded secrets (`&#115;k-ant-...`) or forgotten phrases (`&#80;roject &#65;pollo`).
+  add(decodeHtmlEntities(html));
+
+  // Extract HTML5 comment bodies per WHATWG 13.2.5.45/46/50 (`<!-->`, `<!--->`, `-->`, `--!>`).
+  for (let pos = 0; pos < html.length;) {
+    const lt = html.indexOf("<!--", pos);
+    if (lt < 0) break;
+    const end = findHtmlCommentEnd(html, lt);
+    const bodyStart = lt + 4;
+    let bodyEnd = end;
+    if (end === lt + 5 && html.charCodeAt(bodyStart) === 62 /* > */) {
+      bodyEnd = bodyStart;
+    } else if (
+      end === lt + 6 &&
+      html.charCodeAt(bodyStart) === 45 /* - */ &&
+      html.charCodeAt(bodyStart + 1) === 62 /* > */
+    ) {
+      bodyEnd = bodyStart;
+    } else if (end >= bodyStart + 4 && html.endsWith("--!>", end)) {
+      bodyEnd = end - 4;
+    } else if (end >= bodyStart + 3 && html.endsWith("-->", end)) {
+      bodyEnd = end - 3;
+    }
+    if (bodyEnd > bodyStart) {
+      add(decodeHtmlEntities(html.slice(bodyStart, bodyEnd)));
+    }
+    pos = end;
   }
   for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/giu)) {
     const body = match[1] ?? "";

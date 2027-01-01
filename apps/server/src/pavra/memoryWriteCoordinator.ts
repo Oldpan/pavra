@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Shared process-wide per-binding FIFO mutexes for memory and task handoff sidecar mutations.
 import * as NodeAsyncHooks from "node:async_hooks";
 import * as NodePath from "node:path";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 
 function createKeyedMutex() {
   const tails = new Map<string, Promise<void>>();
@@ -53,6 +54,8 @@ const feedTasteLock = createKeyedMutex();
 
 const goalBookkeepingChangeListeners = new Map<string, Set<() => void>>();
 const feedTasteChangeListeners = new Map<string, Set<() => void>>();
+type SideChatRetiredListener = (bindingId: string, threadId: ThreadId) => void;
+const sideChatRetiredListeners = new Map<string, Set<SideChatRetiredListener>>();
 
 function subscribeStateDirListeners(
   registry: Map<string, Set<() => void>>,
@@ -331,4 +334,39 @@ export function onFeedTasteStoreChanged(stateDir: string, listener: () => void):
 
 export function emitFeedTasteStoreChanged(stateDir: string): void {
   emitStateDirListeners(feedTasteChangeListeners, stateDir);
+}
+
+/**
+ * Registers a scoped listener notified immediately when a side chat is archived or deleted,
+ * allowing PavraMemoryService to abort any in-flight side-chat Dreaming / reflective LLM call
+ * without introducing a circular Effect layer dependency with PavraAssistant.
+ */
+export function onSideChatRetired(stateDir: string, listener: SideChatRetiredListener): () => void {
+  const key = NodePath.resolve(stateDir);
+  let set = sideChatRetiredListeners.get(key);
+  if (!set) {
+    set = new Set();
+    sideChatRetiredListeners.set(key, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = sideChatRetiredListeners.get(key);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0 && sideChatRetiredListeners.get(key) === current) {
+      sideChatRetiredListeners.delete(key);
+    }
+  };
+}
+
+export function emitSideChatRetired(stateDir: string, bindingId: string, threadId: ThreadId): void {
+  const set = sideChatRetiredListeners.get(NodePath.resolve(stateDir));
+  if (!set || set.size === 0) return;
+  for (const listener of Array.from(set)) {
+    try {
+      listener(bindingId, threadId);
+    } catch {
+      // Never let one cancellation listener block archival/deletion cleanup.
+    }
+  }
 }

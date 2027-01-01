@@ -23,6 +23,7 @@ import type { Exchange } from "./journalDigest.ts";
 import { conversationFile } from "./journalStore.ts";
 import {
   canonicalEvidenceHandleKey,
+  claimIdHandleHashes,
   filterExcludedMemoryLines,
   fingerprintMemoryContent,
   fingerprintMemoryContentCandidates,
@@ -44,6 +45,7 @@ import {
   buildDeterministicReflectiveOutputs,
   type ReflectiveDreamOutputs,
 } from "./memoryReflectiveDreaming.ts";
+import { parseAlignmentSynthesisProvenance } from "./memoryStandingFiles.ts";
 import {
   buildClaimExclusionFilter,
   buildExclusionLookup,
@@ -799,14 +801,25 @@ function tokenSet(text: string): Set<string> {
   return tokens;
 }
 
-const INTERROGATIVE_START_RE =
-  /^(?:do|does|did|am|is|are|was|were|can|could|would|will|should|have|has|had|what|which|who|where|when|why|how|compare|explain|tell\s+me|list|describe|recommend|suggest|对比|比较|介绍|说说|讲讲|什么是|怎么|如何|为什么|能不能|可以帮我|帮我(?:对比|比较|查|看看|推荐)|请问|有没有|是不是)\b/iu;
+const INTERROGATIVE_START_EN_RE =
+  /^(?:do|does|did|am|is|are|was|were|can|could|would|will|should|have|has|had|what|which|who|where|when|why|how|compare|explain|tell\s+me|list|describe|recommend|suggest|maybe|perhaps|wondering\s+if|thinking\s+(?:of|about))\b/iu;
+
+const INTERROGATIVE_START_ZH_RE =
+  /^(?:(?:我|你|我们|大家)?(?:是不是|要不要|该不该|能不能|可不可以|会不会|有没有|值不值得|适不适合|是否|能否|应该换|该换)|(?:对比|比较|介绍|说说|讲讲|什么是|怎么|如何|为什么|可以帮我|帮我(?:对比|比较|查|看看|推荐)|请问|如果|假如|要是|或许|也许))/u;
+
+const INTERROGATIVE_BODY_RE =
+  /(?:\b(?:what\s+if|should\s+i|wondering\s+(?:if|whether)|considering\s+(?:switching|trying|using))\b|(?:是不是|要不要|该不该|能不能|可不可以|值不值得|适不适合)|(?:吗|呢|行不行|好不好|怎么样)\s*$)/iu;
 
 const NEGATION_POLARITY_RE =
-  /(?:\b(?:never|no|not|don't|do\s+not|doesn't|does\s+not|didn't|did\s+not|won't|will\s+not|can't|cannot|avoid|hate|dislike|stop(?:ped)?|without|refuse|quit|unsweetened|sugar-free)\b|(?:从不|决不|绝不|不要|不用|不喜欢|讨厌|不喝|不吃|不加|无糖|避免|拒绝|别再|不再|没有|并非|不是))/iu;
+  /(?:\b(?:never|no|not|don't|do\s+not|doesn't|does\s+not|didn't|did\s+not|won't|will\s+not|can't|cannot|avoid|hate|dislike|stop(?:ped)?|without|refuse|quit|unsweetened|sugar-free)\b|(?:从不|决不|绝不|不要|不想|不用|不喜欢|不爱|不希望|不接受|讨厌|不喝|不吃|不加|无糖|避免|拒绝|别再|不再|没有|并非|不是|请勿|禁止|切勿|免打扰|勿扰|少发|停止|禁用|取消|(?<![特区个类性辨识告分派差])别(?![人处格致墅])))/iu;
 
 const POLARITY_CLAUSE_SPLIT_RE =
-  /(?:\s*[,;—]\s*|\s+\b(?:but|however|rather\s+than|instead\s+of|except|whereas|while)\b\s*|[，；]|(?:但是|不过|而不是|而非))/iu;
+  /(?:\s*[,;—]\s*|\s+\b(?:but|however|rather\s+than|instead\s+of|except|whereas|while)\b\s*|[，；。!！\r\n]|(?:\.(?!\d))|(?:但是|不过|可是|而不是|而非))/iu;
+
+const PAST_PREF_SHIFT_RE =
+  /(?:\b(?:used\s+to|formerly|previously)\b|(?:以前|之前|原来|过去|曾经|早先|起初|一开始))/iu;
+const PRESENT_PREF_SHIFT_RE =
+  /(?:\b(?:now|nowadays|switched\s+to|moved\s+to|instead)\b|(?:现在|如今|目前|后来|最近|改用|换成|转向|改成了|换成了|更喜欢|偏爱|只用|改喝|改吃))/iu;
 
 const GENERIC_CLAIM_FRAMING_TOKENS = new Set([
   "user",
@@ -851,7 +864,6 @@ const GENERIC_CLAIM_FRAMING_TOKENS = new Set([
   "could",
   "should",
   "really",
-  "every",
   "very",
   "more",
   "also",
@@ -862,11 +874,6 @@ const GENERIC_CLAIM_FRAMING_TOKENS = new Set([
   "been",
   "were",
   "being",
-  "report",
-  "reports",
-  "short",
-  "brief",
-  "concise",
   "用户",
   "偏好",
   "喜欢",
@@ -876,33 +883,107 @@ const GENERIC_CLAIM_FRAMING_TOKENS = new Set([
   "需要",
 ]);
 
-function stemEnglishToken(token: string): string {
+export function stemEnglishToken(token: string): string {
   if (!/^[a-z]+$/u.test(token) || token.length < 5) return token;
+  if (token.endsWith("ies") && token.length >= 5) return `${token.slice(0, -3)}y`;
   if (token.endsWith("ing") && token.length >= 6) return token.slice(0, -3);
-  if (token.endsWith("es") && token.length >= 5) return token.slice(0, -2);
   if (token.endsWith("ed") && token.length >= 5) return token.slice(0, -2);
+  if (token.endsWith("es") && token.length >= 5) {
+    const base = token.slice(0, -2);
+    if (/(?:ch|sh|x|z|s|o)$/u.test(base)) return base;
+    return token.slice(0, -1);
+  }
   if (token.endsWith("s") && !token.endsWith("ss")) return token.slice(0, -1);
   return token;
 }
 
-function extractDeclarativeUserText(userText: string): string {
+/**
+ * Coarse inflection stem used to block assistant-only vocabulary leaks across morphological
+ * variants (e.g. `deployments`/`deployment`, `pipelines`/`pipeline`, `automating`/`automated`/`automation`).
+ */
+export function stemEnglishFamily(token: string): string {
+  let s = stemEnglishToken(token);
+  if (!/^[a-z]+$/u.test(s) || s.length < 5) return s;
+  if (s.endsWith("ation") && s.length >= 8) {
+    s = `${s.slice(0, -5)}at`;
+  } else if (s.endsWith("e") && s.length >= 5) {
+    s = s.slice(0, -1);
+  }
+  return s;
+}
+
+export function partitionUserSentences(userText: string): {
+  readonly declarative: string;
+  readonly interrogative: string;
+} {
   // Keep decimal numbers (e.g. `3.5 miles`, `v2.16.0`) intact when splitting sentences!
   const segments =
     userText.match(/(?:[^.。!！?？\n]|\.(?=\d))+(?:[。!！?？\n]+|\.(?!\d))?/gu) ?? [];
-  const kept: string[] = [];
+  const declarative: string[] = [];
+  const interrogative: string[] = [];
   for (const rawSeg of segments) {
     const seg = rawSeg.trim();
     if (!seg) continue;
-    if (/[?？]\s*$/u.test(seg)) continue;
     const withoutPunct = seg.replace(/[.。!！?？\s]+$/u, "").trim();
-    if (!withoutPunct || INTERROGATIVE_START_RE.test(withoutPunct)) continue;
-    kept.push(seg);
+    const isQuestion =
+      /[?？]\s*$/u.test(seg) ||
+      !withoutPunct ||
+      INTERROGATIVE_START_EN_RE.test(withoutPunct) ||
+      INTERROGATIVE_START_ZH_RE.test(withoutPunct) ||
+      INTERROGATIVE_BODY_RE.test(withoutPunct);
+    if (isQuestion) {
+      if (withoutPunct) interrogative.push(seg);
+      continue;
+    }
+    declarative.push(seg);
   }
-  return kept.join(" ").trim();
+  return {
+    declarative: declarative.join(" ").trim(),
+    interrogative: interrogative.join(" ").trim(),
+  };
 }
 
-function hasNegationPolarity(text: string): boolean {
-  return NEGATION_POLARITY_RE.test(text);
+function extractDeclarativeUserText(userText: string): string {
+  return partitionUserSentences(userText).declarative;
+}
+
+interface PolarityPartition {
+  readonly positiveSource: string;
+  readonly negatedSource: string;
+  readonly clauses: readonly {
+    readonly text: string;
+    readonly isNegated: boolean;
+    readonly isSuperseded: boolean;
+  }[];
+}
+
+function partitionPolarityClauses(text: string): PolarityPartition {
+  const rawClauses = text
+    .split(POLARITY_CLAUSE_SPLIT_RE)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  const hasLaterPresentShift = (idx: number): boolean => {
+    for (let j = idx + 1; j < rawClauses.length; j += 1) {
+      if (PRESENT_PREF_SHIFT_RE.test(rawClauses[j]!)) return true;
+    }
+    return false;
+  };
+  const clauses = rawClauses.map((clause, idx) => {
+    const isSuperseded = PAST_PREF_SHIFT_RE.test(clause) && hasLaterPresentShift(idx);
+    const isNegated = isSuperseded || NEGATION_POLARITY_RE.test(clause);
+    return { text: clause, isNegated, isSuperseded };
+  });
+  return {
+    positiveSource: clauses
+      .filter((c) => !c.isNegated)
+      .map((c) => c.text)
+      .join(" ; "),
+    negatedSource: clauses
+      .filter((c) => c.isNegated)
+      .map((c) => c.text)
+      .join(" ; "),
+    clauses,
+  };
 }
 
 function extractTokenPolarities(text: string): {
@@ -911,13 +992,10 @@ function extractTokenPolarities(text: string): {
 } {
   const pos = new Set<string>();
   const neg = new Set<string>();
-  const clauses = text.split(POLARITY_CLAUSE_SPLIT_RE);
-  for (const rawClause of clauses) {
-    const clause = rawClause.trim();
-    if (!clause) continue;
-    const isNeg = NEGATION_POLARITY_RE.test(clause);
-    const target = isNeg ? neg : pos;
-    for (const tok of tokenSet(clause)) {
+  const { clauses } = partitionPolarityClauses(text);
+  for (const clause of clauses) {
+    const target = clause.isNegated ? neg : pos;
+    for (const tok of tokenSet(clause.text)) {
       if (GENERIC_CLAIM_FRAMING_TOKENS.has(tok)) continue;
       target.add(tok);
       target.add(stemEnglishToken(tok));
@@ -991,7 +1069,9 @@ function filterSourceClausesForActor(sourceText: string, claimText: string): str
   if (clauses.length <= 1) {
     return THIRD_PARTY_CLAUSE_SUBJECT_RE.test(sourceText) ? "" : sourceText;
   }
-  return clauses.filter((clause) => !THIRD_PARTY_CLAUSE_SUBJECT_RE.test(clause)).join(" ; ");
+  const kept = clauses.filter((clause) => !THIRD_PARTY_CLAUSE_SUBJECT_RE.test(clause));
+  if (kept.length === clauses.length) return sourceText;
+  return kept.join(" ; ");
 }
 
 function extractDirectedPairs(
@@ -1115,110 +1195,187 @@ function simpleMovesRespectDirectionSource(
   return true;
 }
 
+const ENGLISH_NUMBER_WORDS: Readonly<Record<string, number>> = {
+  zero: 0,
+  one: 1,
+  once: 1,
+  two: 2,
+  twice: 2,
+  three: 3,
+  thrice: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+  eleven: 11,
+  twelve: 12,
+  thirteen: 13,
+  fourteen: 14,
+  fifteen: 15,
+  sixteen: 16,
+  seventeen: 17,
+  eighteen: 18,
+  nineteen: 19,
+  twenty: 20,
+};
+
+const ENGLISH_NUMBER_WORD_RE = new RegExp(
+  `\\b(${Object.keys(ENGLISH_NUMBER_WORDS).join("|")})\\b`,
+  "giu",
+);
+
+const CHINESE_DIGIT_VALUES: Readonly<Record<string, number>> = {
+  零: 0,
+  一: 1,
+  二: 2,
+  两: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+};
+
+// Strip weekdays (`周六`, `星期三`) and non-numeric idioms (`一点`, `一起`, `一直`, `一般`)
+// before extracting Chinese numerals so they are never mistaken for cardinal quantities.
+const CHINESE_NON_NUMERIC_COMPOUND_RE =
+  /(?:(?:周|星期|礼拜)[一二三四五六]|(?:一点|一起|一直|一般|一下|一些|一定|一样|唯一|统一|万一|一切|一向|一贯|一再|十分|十足|二次元|两难|三思|再三|四处|五花八门|七嘴八舌|八成|九成|十有八九))/gu;
+
+const CHINESE_NUMERAL_RE = /(?:二十|十[一二三四五六七八九]|[零一二两三四五六七八九十])/gu;
+
+export function extractNormalizedNumbers(text: string): Set<string> {
+  const numbers = new Set<string>();
+  const norm = normalizeMemoryBulletKey(text)
+    .replace(/\u2212/gu, "-")
+    .replace(/(?<=^|[^a-z0-9.])-[$£€¥](?=\d)/gu, "-");
+  for (const m of norm.matchAll(
+    /(?:(?<=^|\p{Script=Han}|[^\p{L}\p{N}.])-\d+(?:\.\d+)*)|\d+(?:\.\d+)+|\d+/gu,
+  )) {
+    numbers.add(m[0]);
+  }
+  for (const m of norm.matchAll(ENGLISH_NUMBER_WORD_RE)) {
+    const val = ENGLISH_NUMBER_WORDS[m[1]!.toLowerCase()];
+    if (val !== undefined) numbers.add(String(val));
+  }
+  const strippedZh = norm.replace(CHINESE_NON_NUMERIC_COMPOUND_RE, " ");
+  for (const m of strippedZh.matchAll(CHINESE_NUMERAL_RE)) {
+    const token = m[0];
+    if (token === "二十") {
+      numbers.add("20");
+    } else if (token === "十") {
+      numbers.add("10");
+    } else if (token.startsWith("十") && token.length === 2) {
+      const ones = CHINESE_DIGIT_VALUES[token[1]!];
+      if (ones !== undefined) numbers.add(String(10 + ones));
+    } else {
+      const val = CHINESE_DIGIT_VALUES[token];
+      if (val !== undefined) numbers.add(String(val));
+    }
+  }
+  return numbers;
+}
+
 function numericClausesSupported(claimText: string, sourceText: string): boolean {
+  const allClaimNumbers = extractNormalizedNumbers(claimText);
+  if (allClaimNumbers.size === 0) return true;
+  const allSourceNumbers = extractNormalizedNumbers(sourceText);
+  for (const num of allClaimNumbers) {
+    if (!allSourceNumbers.has(num)) return false;
+  }
   const claimClauses = claimText
     .split(EVIDENCE_CLAUSE_SPLIT_RE)
     .map((c) => c.trim())
-    .filter((c) => /\d/u.test(c));
+    .filter((c) => extractNormalizedNumbers(c).size > 0);
   if (claimClauses.length === 0) return true;
   const sourceClauses = sourceText
     .split(EVIDENCE_CLAUSE_SPLIT_RE)
     .map((c) => c.trim())
     .filter(Boolean);
   if (sourceClauses.length <= 1) return true;
-  const sourceClauseSets = sourceClauses.map((clause) => {
+  const sourceClauseData = sourceClauses.map((clause) => {
     const toks = tokenSet(clause);
     const stems = new Set(Array.from(toks, stemEnglishToken));
-    return { toks, stems };
+    const nums = extractNormalizedNumbers(clause);
+    return { clause, toks, stems, nums };
   });
   for (const clause of claimClauses) {
+    const clauseNums = extractNormalizedNumbers(clause);
+    const clauseHasHan = HAN_SCRIPT_RE.test(clause);
+    const sourceHasHan = HAN_SCRIPT_RE.test(sourceText);
+    const isCrossScriptClause = clauseHasHan !== sourceHasHan;
+    if (isCrossScriptClause) {
+      const supportedBySingleClause = sourceClauseData.some(({ clause: sc, toks, stems, nums }) => {
+        for (const n of clauseNums) {
+          if (!nums.has(n)) return false;
+        }
+        // Verify at least one non-numeric topic concept from the claim clause matches the same source clause.
+        const claimConcepts = extractMatchedBilingualConceptIds(clause);
+        const sourceConcepts = extractMatchedBilingualConceptIds(sc);
+        for (const cid of claimConcepts) {
+          if (sourceConcepts.has(cid)) return true;
+        }
+        for (const tok of tokenSet(clause)) {
+          if (
+            !HAN_SCRIPT_RE.test(tok) &&
+            !/\d/u.test(tok) &&
+            !CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(tok) &&
+            (toks.has(tok) || stems.has(stemEnglishToken(tok)))
+          ) {
+            return true;
+          }
+        }
+        return claimConcepts.size === 0;
+      });
+      if (!supportedBySingleClause) return false;
+      continue;
+    }
     const clauseTokens = Array.from(tokenSet(clause)).filter(
-      (tok) => !GENERIC_CLAIM_FRAMING_TOKENS.has(tok),
+      (tok) =>
+        !GENERIC_CLAIM_FRAMING_TOKENS.has(tok) &&
+        ENGLISH_NUMBER_WORDS[tok] === undefined &&
+        !/^\d+(?:\.\d+)*$/u.test(tok),
     );
-    if (clauseTokens.length === 0) continue;
-    const supportedBySingleClause = sourceClauseSets.some(({ toks, stems }) =>
-      clauseTokens.every((tok) => toks.has(tok) || stems.has(stemEnglishToken(tok))),
-    );
+    const supportedBySingleClause = sourceClauseData.some(({ toks, stems, nums }) => {
+      for (const n of clauseNums) {
+        if (!nums.has(n)) return false;
+      }
+      return clauseTokens.every((tok) => toks.has(tok) || stems.has(stemEnglishToken(tok)));
+    });
     if (!supportedBySingleClause) return false;
   }
   return true;
 }
 
+// Strict neutral structural framing tokens ONLY — NO opposing, polarity-bearing, or temporal modifiers!
 const CALIBRATED_PARAPHRASE_FRAMING_TOKENS = new Set([
   ...GENERIC_CLAIM_FRAMING_TOKENS,
-  "always",
-  "usually",
-  "often",
-  "each",
-  "every",
-  "daily",
-  "weekly",
-  "monthly",
-  "typically",
-  "normally",
-  "generally",
-  "frequently",
-  "regularly",
-  "consistently",
-  "concise",
-  "brief",
-  "terse",
-  "succinct",
-  "crisp",
-  "detailed",
-  "short",
-  "long",
   "reply",
   "replies",
   "response",
   "responses",
   "answer",
   "answers",
-  "message",
-  "messages",
-  "summary",
-  "summaries",
-  "update",
-  "updates",
-  "work",
-  "working",
   "style",
   "format",
-  "bullet",
-  "bullets",
-  "point",
-  "points",
-  "list",
-  "lists",
-  "morning",
-  "afternoon",
-  "evening",
-  "night",
-  "weekly",
-  "weekday",
-  "weekdays",
+  "way",
   "communication",
   "沟通",
-  "回复",
-  "简洁",
-  "简短",
-  "详细",
-  "每天",
-  "平时",
-  "经常",
   "方式",
   "风格",
-  "要点",
-  "总结",
-  "内容",
-  "工作",
 ]);
 
 const PARAPHRASE_SYNONYM_GROUPS: readonly (readonly string[])[] = [
   ["pr", "prs", "pull", "request", "requests"],
   ["concise", "brief", "short", "terse", "succinct", "compact"],
+  ["detailed", "verbose", "thorough", "comprehensive", "long"],
   ["morning", "breakfast", "am", "early"],
   ["evening", "night", "dinner", "pm", "late"],
+  ["always", "every", "each"],
   ["typescript", "ts"],
   ["javascript", "js"],
   ["python", "py"],
@@ -1232,8 +1389,11 @@ const PARAPHRASE_SYNONYM_GROUPS: readonly (readonly string[])[] = [
   ["code", "coding", "programming", "development", "dev"],
   ["coffee", "espresso", "americano", "latte", "brew", "brewing"],
   ["tea", "matcha", "oolong"],
-  ["dark", "light", "theme", "mode"],
-  ["unsweetened", "sugar", "sweet"],
+  ["dark", "darkmode"],
+  ["light", "lightmode"],
+  ["theme", "mode"],
+  ["sweet", "sugar", "sweetened"],
+  ["unsweetened", "sugarfree"],
 ];
 
 const PARAPHRASE_SYNONYMS_MAP: ReadonlyMap<string, ReadonlySet<string>> = (() => {
@@ -1251,8 +1411,524 @@ const PARAPHRASE_SYNONYMS_MAP: ReadonlyMap<string, ReadonlySet<string>> = (() =>
   return map;
 })();
 
+interface BilingualConcept {
+  readonly id: string;
+  readonly en: readonly string[];
+  readonly zh: readonly string[];
+}
+
+// Curated polarity-safe EN<->ZH bilingual equivalence table. Antonyms NEVER share a concept!
+const BILINGUAL_EQUIVALENCE_CONCEPTS: readonly BilingualConcept[] = [
+  {
+    id: "concise",
+    en: ["concise", "brief", "short", "terse", "succinct", "compact"],
+    zh: ["简洁", "精简", "简短", "简要", "言简意赅"],
+  },
+  {
+    id: "detailed",
+    en: ["detailed", "verbose", "thorough", "comprehensive", "long"],
+    zh: ["详细", "详尽", "展开", "具体", "长篇"],
+  },
+  {
+    id: "conclusion",
+    en: ["conclusion", "conclusions", "takeaway", "takeaways", "tldr", "bottomline"],
+    zh: ["先给结论", "结论先行", "结论", "重点", "先说重点"],
+  },
+  {
+    id: "first",
+    en: ["first", "upfront", "lead"],
+    zh: ["先给结论", "结论先行", "先说", "先给", "优先", "首先", "先"],
+  },
+  {
+    id: "summary",
+    en: ["summary", "summaries", "summarize", "recap", "overview"],
+    zh: ["总结", "摘要", "概述", "汇总"],
+  },
+  {
+    id: "bullet",
+    en: ["bullet", "bullets", "list", "lists", "point", "points"],
+    zh: ["要点", "分点", "列表", "条目", "清单"],
+  },
+  { id: "dark", en: ["dark", "darkmode"], zh: ["深色", "暗色", "暗黑", "深烘"] },
+  { id: "black", en: ["black"], zh: ["黑咖啡", "黑色", "黑"] },
+  {
+    id: "light",
+    en: ["light", "lightmode", "bright", "white"],
+    zh: ["浅色", "亮色", "明亮", "白色", "浅烘"],
+  },
+  { id: "theme", en: ["theme", "mode", "ui", "interface"], zh: ["主题", "模式", "界面"] },
+  {
+    id: "morning",
+    en: ["morning", "mornings", "am", "breakfast", "early"],
+    zh: ["早上", "上午", "早晨", "清晨", "早间", "晨间", "早起"],
+  },
+  { id: "afternoon", en: ["afternoon", "afternoons"], zh: ["下午", "午后"] },
+  {
+    id: "evening",
+    en: ["evening", "evenings", "night", "nights", "pm", "tonight", "late"],
+    zh: ["晚上", "夜间", "夜晚", "晚间", "傍晚", "睡前"],
+  },
+  { id: "monday", en: ["monday", "mondays", "mon"], zh: ["周一", "星期一", "礼拜一"] },
+  { id: "tuesday", en: ["tuesday", "tuesdays", "tue"], zh: ["周二", "星期二", "礼拜二"] },
+  { id: "wednesday", en: ["wednesday", "wednesdays", "wed"], zh: ["周三", "星期三", "礼拜三"] },
+  { id: "thursday", en: ["thursday", "thursdays", "thu"], zh: ["周四", "星期四", "礼拜四"] },
+  { id: "friday", en: ["friday", "fridays", "fri"], zh: ["周五", "星期五", "礼拜五"] },
+  { id: "saturday", en: ["saturday", "saturdays", "sat"], zh: ["周六", "星期六", "礼拜六"] },
+  {
+    id: "sunday",
+    en: ["sunday", "sundays", "sun"],
+    zh: ["周日", "周天", "星期日", "星期天", "礼拜天"],
+  },
+  { id: "weekend", en: ["weekend", "weekends"], zh: ["周末"] },
+  { id: "weekday", en: ["weekday", "weekdays"], zh: ["工作日", "平日"] },
+  {
+    id: "every",
+    en: ["every", "each", "always", "daily"],
+    zh: ["每天", "每日", "天天", "每次", "每", "总是", "一直"],
+  },
+  { id: "weekly", en: ["weekly", "week", "weeks"], zh: ["每周", "每星期", "周报", "星期", "周"] },
+  { id: "monthly", en: ["monthly", "month", "months"], zh: ["每月", "每个月", "月报", "月"] },
+  { id: "day", en: ["day", "days"], zh: ["天", "日"] },
+  { id: "times", en: ["times", "time", "per"], zh: ["次", "遍", "回", "每"] },
+  {
+    id: "code_review",
+    en: ["review", "reviews", "reviewing", "audit", "pr", "prs"],
+    zh: ["代码评审", "代码审查", "评审", "审查", "复盘", "审阅"],
+  },
+  {
+    id: "code",
+    en: ["code", "coding", "programming", "development", "dev", "software", "engineering"],
+    zh: ["代码", "编程", "开发", "写代码", "工程", "研发"],
+  },
+  {
+    id: "briefing",
+    en: ["briefing", "briefings", "report", "reports", "update", "updates", "digest"],
+    zh: ["汇报", "简报", "报告", "周报", "日报", "进展", "动态"],
+  },
+  {
+    id: "reply",
+    en: ["reply", "replies", "response", "responses", "answer", "answers"],
+    zh: ["回复", "回答", "应答"],
+  },
+  {
+    id: "message",
+    en: ["message", "messages", "chat"],
+    zh: ["消息", "信息", "私信", "对话"],
+  },
+  {
+    id: "notification",
+    en: [
+      "notification",
+      "notifications",
+      "alert",
+      "alerts",
+      "notify",
+      "push",
+      "ping",
+      "pings",
+      "reminder",
+      "reminders",
+    ],
+    zh: ["通知", "提醒", "推送", "告警", "打扰", "免打扰", "勿扰"],
+  },
+  { id: "editor", en: ["editor", "ide"], zh: ["编辑器", "开发环境"] },
+  { id: "language", en: ["language", "languages"], zh: ["语言", "编程语言"] },
+  { id: "chinese", en: ["chinese", "mandarin", "zh"], zh: ["中文", "汉语", "普通话"] },
+  { id: "english", en: ["english", "en"], zh: ["英文", "英语"] },
+  {
+    id: "work",
+    en: ["work", "working", "job", "office", "project", "projects"],
+    zh: ["工作", "办公", "上班", "项目"],
+  },
+  { id: "remote", en: ["remote", "wfh", "home"], zh: ["远程", "居家", "在家"] },
+  {
+    id: "meeting",
+    en: ["meeting", "meetings", "call", "calls", "sync", "standup"],
+    zh: ["会议", "开会", "站会", "同步会", "例会"],
+  },
+  {
+    id: "coffee",
+    en: ["coffee", "espresso", "americano", "latte", "brew", "brewing", "roast"],
+    zh: ["黑咖啡", "冰美式", "咖啡", "美式", "意式", "拿铁", "手冲", "浓缩"],
+  },
+  { id: "pourover", en: ["pour", "pourover", "drip", "handbrew"], zh: ["手冲", "滴滤"] },
+  { id: "iced", en: ["iced", "cold"], zh: ["冰美式", "冷萃", "冰的", "冷饮", "冰"] },
+  { id: "hot", en: ["hot", "warm"], zh: ["热饮", "热的", "热"] },
+  {
+    id: "tea",
+    en: ["tea", "matcha", "oolong"],
+    zh: ["乌龙茶", "绿茶", "抹茶", "红茶", "喝茶", "茶"],
+  },
+  { id: "sweet", en: ["sweet", "sugar", "sweetened"], zh: ["太甜", "加糖", "甜", "糖"] },
+  { id: "unsweetened", en: ["unsweetened", "sugarfree"], zh: ["无糖", "不加糖"] },
+  {
+    id: "run",
+    en: ["run", "runs", "running", "jog", "jogging"],
+    zh: ["跑步", "慢跑", "晨跑", "夜跑", "跑"],
+  },
+  { id: "along", en: ["along"], zh: ["沿着", "沿"] },
+  { id: "river", en: ["river", "riverside", "riverbank"], zh: ["河边", "江边", "沿河", "河"] },
+  {
+    id: "trail",
+    en: ["trail", "path", "park", "track"],
+    zh: ["步道", "小路", "跑道", "绿道", "公园"],
+  },
+  {
+    id: "walk",
+    en: ["walk", "walking", "hike", "hiking"],
+    zh: ["散步", "走路", "步行", "徒步", "爬山"],
+  },
+  { id: "swim", en: ["swim", "swimming"], zh: ["游泳"] },
+  { id: "cycle", en: ["cycle", "cycling", "bike", "biking"], zh: ["骑行", "骑车"] },
+  { id: "gym", en: ["gym", "workout", "exercise", "fitness"], zh: ["健身", "锻炼", "运动"] },
+  { id: "drink", en: ["drink", "drinks", "drinking"], zh: ["饮用", "喝"] },
+  { id: "eat", en: ["eat", "eating", "food", "diet", "meal"], zh: ["饮食", "食物", "吃", "餐"] },
+  { id: "spicy", en: ["spicy"], zh: ["辛辣", "吃辣", "辣"] },
+  { id: "vegetarian", en: ["vegetarian", "vegan"], zh: ["素食", "吃素"] },
+  { id: "cilantro", en: ["cilantro", "coriander"], zh: ["香菜"] },
+  {
+    id: "music",
+    en: ["music", "podcast", "podcasts", "audio"],
+    zh: ["音乐", "播客", "音频", "听歌"],
+  },
+  { id: "book", en: ["book", "books", "read", "reading"], zh: ["读书", "阅读", "看书", "书"] },
+  {
+    id: "write",
+    en: ["write", "writing", "draft", "notes", "documentation", "docs"],
+    zh: ["写作", "文档", "笔记", "起草", "记录"],
+  },
+  { id: "test", en: ["test", "tests", "testing", "unit"], zh: ["单元测试", "单测", "测试"] },
+  {
+    id: "deploy",
+    en: ["deploy", "deployment", "release", "production"],
+    zh: ["部署", "发布", "上线", "生产"],
+  },
+  { id: "email", en: ["email", "emails", "mail", "inbox"], zh: ["邮件", "邮箱"] },
+  {
+    id: "schedule",
+    en: ["calendar", "schedule", "scheduling", "deadline"],
+    zh: ["日程", "日历", "排期", "截止"],
+  },
+  {
+    id: "focus",
+    en: ["focus", "deep", "quiet", "dnd", "disturb"],
+    zh: ["专注", "深度", "安静", "免打扰", "勿扰"],
+  },
+  { id: "tokyo", en: ["tokyo"], zh: ["东京"] },
+  { id: "kyoto", en: ["kyoto"], zh: ["京都"] },
+  { id: "seoul", en: ["seoul"], zh: ["首尔"] },
+  { id: "beijing", en: ["beijing"], zh: ["北京"] },
+  { id: "shanghai", en: ["shanghai"], zh: ["上海"] },
+  { id: "shenzhen", en: ["shenzhen"], zh: ["深圳"] },
+  { id: "hangzhou", en: ["hangzhou"], zh: ["杭州"] },
+  { id: "singapore", en: ["singapore"], zh: ["新加坡"] },
+  { id: "london", en: ["london"], zh: ["伦敦"] },
+  { id: "paris", en: ["paris"], zh: ["巴黎"] },
+  { id: "berlin", en: ["berlin"], zh: ["柏林"] },
+  { id: "zurich", en: ["zurich"], zh: ["苏黎世"] },
+  { id: "seattle", en: ["seattle"], zh: ["西雅图"] },
+];
+
+const BILINGUAL_BY_EN: ReadonlyMap<string, readonly BilingualConcept[]> = (() => {
+  const map = new Map<string, BilingualConcept[]>();
+  const add = (key: string, concept: BilingualConcept) => {
+    let list = map.get(key);
+    if (!list) {
+      list = [];
+      map.set(key, list);
+    }
+    if (!list.includes(concept)) list.push(concept);
+  };
+  for (const concept of BILINGUAL_EQUIVALENCE_CONCEPTS) {
+    for (const w of concept.en) {
+      add(w, concept);
+      add(stemEnglishToken(w), concept);
+    }
+  }
+  return map;
+})();
+
+const NEUTRAL_ZH_FRAMING_TERMS: readonly string[] = [
+  "用户",
+  "偏好",
+  "喜欢",
+  "偏爱",
+  "倾向",
+  "习惯",
+  "使用",
+  "希望",
+  "需要",
+  "选择",
+  "采用",
+  "进行",
+  "方式",
+  "风格",
+  "沟通",
+  "回复",
+  "比较",
+  "非常",
+  "爱",
+  "的",
+  "在",
+  "于",
+  "对",
+  "与",
+  "和",
+  "并",
+  "也",
+  "都",
+  "会",
+  "是",
+  "有",
+  "把",
+  "将",
+  "给",
+  "为",
+  "了",
+  "着",
+  "过",
+  "很",
+  "更",
+  "最",
+  "用",
+  "不",
+  "别",
+  "无",
+  "非",
+  "勿",
+  "避免",
+  "拒绝",
+  "停止",
+  "从不",
+  "不要",
+  "不想",
+  "不用",
+  "不再",
+  "不喜欢",
+  "不希望",
+  "请勿",
+  "禁止",
+  "切勿",
+];
+
+// Explicit opposing concept / modifier pairs — never allowed to substitute for one another!
+const ANTONYM_TOKEN_GROUPS: readonly (readonly [readonly string[], readonly string[]])[] = [
+  [
+    ["dark", "darkmode", "深色", "暗色", "暗黑"],
+    ["light", "lightmode", "浅色", "亮色", "明亮"],
+  ],
+  [
+    ["concise", "brief", "short", "terse", "succinct", "compact", "简洁", "简短", "精简"],
+    ["detailed", "verbose", "thorough", "comprehensive", "long", "详细", "详尽", "长篇"],
+  ],
+  [
+    ["morning", "am", "early", "breakfast", "早上", "上午", "早晨", "清晨"],
+    ["evening", "night", "pm", "late", "later", "dinner", "晚上", "夜间", "夜晚", "晚间"],
+  ],
+  [
+    ["always", "every", "all", "总是", "每天"],
+    ["never", "rarely", "seldom", "none", "从不", "决不", "绝不"],
+  ],
+  [
+    ["hot", "warm", "热饮", "热的"],
+    ["iced", "cold", "冰美式", "冷萃", "冷饮", "冰的"],
+  ],
+  [
+    ["sweet", "sugar", "sweetened", "太甜", "加糖"],
+    ["unsweetened", "sugarfree", "无糖", "不加糖"],
+  ],
+  [
+    ["before", "earlier"],
+    ["after", "later"],
+  ],
+];
+
 const HAN_SCRIPT_RE = /\p{Script=Han}/u;
 const LATIN_WORD_RE = /[a-z]{2,}/iu;
+
+function conceptMatchesSource(
+  concept: BilingualConcept,
+  sourceText: string,
+  sourceTokens: ReadonlySet<string>,
+  sourceStems: ReadonlySet<string>,
+): boolean {
+  for (const en of concept.en) {
+    if (sourceTokens.has(en) || sourceStems.has(stemEnglishToken(en))) return true;
+  }
+  const normSource = normalizeMemoryMatchText(sourceText);
+  for (const zh of concept.zh) {
+    if (normSource.includes(zh)) return true;
+  }
+  return false;
+}
+
+function extractMatchedBilingualConceptIds(text: string): Set<string> {
+  const matched = new Set<string>();
+  const toks = tokenSet(text);
+  const stems = new Set(Array.from(toks, stemEnglishToken));
+  const norm = normalizeMemoryMatchText(text);
+  for (const concept of BILINGUAL_EQUIVALENCE_CONCEPTS) {
+    if (conceptMatchesSource(concept, norm, toks, stems)) {
+      matched.add(concept.id);
+    }
+  }
+  return matched;
+}
+
+function tokenSupportedByBilingualSource(
+  token: string,
+  sourceText: string,
+  sourceTokens: ReadonlySet<string>,
+  sourceStems: ReadonlySet<string>,
+): boolean {
+  const concepts = BILINGUAL_BY_EN.get(token) ?? BILINGUAL_BY_EN.get(stemEnglishToken(token));
+  if (!concepts) return false;
+  return concepts.some((c) => conceptMatchesSource(c, sourceText, sourceTokens, sourceStems));
+}
+
+function textMatchesTerm(
+  term: string,
+  normText: string,
+  tokens: ReadonlySet<string>,
+  stems: ReadonlySet<string>,
+): boolean {
+  if (HAN_SCRIPT_RE.test(term)) return normText.includes(term);
+  return tokens.has(term) || stems.has(stemEnglishToken(term));
+}
+
+function hasAntonymConflict(
+  claimText: string,
+  claimTokens: ReadonlySet<string>,
+  claimStems: ReadonlySet<string>,
+  sourceText: string,
+  sourceTokens: ReadonlySet<string>,
+  sourceStems: ReadonlySet<string>,
+): boolean {
+  const normClaim = normalizeMemoryMatchText(claimText);
+  const normSource = normalizeMemoryMatchText(sourceText);
+  for (const [sideA, sideB] of ANTONYM_TOKEN_GROUPS) {
+    const claimHasA = sideA.some((t) => textMatchesTerm(t, normClaim, claimTokens, claimStems));
+    const claimHasB = sideB.some((t) => textMatchesTerm(t, normClaim, claimTokens, claimStems));
+    const sourceHasA = sideA.some((t) => textMatchesTerm(t, normSource, sourceTokens, sourceStems));
+    const sourceHasB = sideB.some((t) => textMatchesTerm(t, normSource, sourceTokens, sourceStems));
+    if (claimHasA && !claimHasB && sourceHasB && !sourceHasA) return true;
+    if (claimHasB && !claimHasA && sourceHasA && !sourceHasB) return true;
+  }
+  return false;
+}
+
+/**
+ * Verifies every Han run in a ZH claim is 100% covered by either neutral ZH framing terms,
+ * literal Han matches in `sourceText`, curated bilingual concepts whose EN peer is present in
+ * `sourceText`, or matching Chinese numerals — and returns how many concrete domain anchors hit.
+ */
+function verifyHanCoverageAgainstEnSource(
+  claimText: string,
+  sourceText: string,
+  sourceTokens: ReadonlySet<string>,
+  sourceStems: ReadonlySet<string>,
+  sourceNumbers: ReadonlySet<string>,
+): { readonly allCovered: boolean; readonly domainAnchors: number } {
+  const normClaim = normalizeMemoryMatchText(claimText);
+  const normSource = normalizeMemoryMatchText(sourceText);
+  const activeZhTerms: string[] = [];
+  for (const concept of BILINGUAL_EQUIVALENCE_CONCEPTS) {
+    const enPresent = concept.en.some(
+      (w) => sourceTokens.has(w) || sourceStems.has(stemEnglishToken(w)),
+    );
+    if (enPresent) {
+      activeZhTerms.push(...concept.zh);
+    }
+  }
+  // Sort longest-first so compound terms (e.g. `先给结论`, `黑咖啡`) claim full spans cleanly.
+  activeZhTerms.sort((a, b) => b.length - a.length);
+  const framingSorted = [...NEUTRAL_ZH_FRAMING_TERMS].sort((a, b) => b.length - a.length);
+
+  let domainAnchors = 0;
+  for (const match of normClaim.matchAll(/\p{Script=Han}+/gu)) {
+    const run = match[0];
+    const covered = new Array<boolean>(run.length).fill(false);
+
+    // 1. Mark concrete bilingual domain matches whose EN side is in source
+    for (const term of activeZhTerms) {
+      let from = 0;
+      while (from < run.length) {
+        const idx = run.indexOf(term, from);
+        if (idx === -1) break;
+        let newlyCovered = false;
+        for (let k = idx; k < idx + term.length; k += 1) {
+          if (!covered[k]) newlyCovered = true;
+          covered[k] = true;
+        }
+        if (newlyCovered) domainAnchors += 1;
+        from = idx + 1;
+      }
+    }
+
+    // 2. Mark literal Han substring matches (length >= 2, or single char if present in source)
+    if (HAN_SCRIPT_RE.test(normSource)) {
+      for (let start = 0; start < run.length; start += 1) {
+        for (let len = Math.min(8, run.length - start); len >= 2; len -= 1) {
+          const sub = run.slice(start, start + len);
+          if (normSource.includes(sub)) {
+            let newlyCovered = false;
+            for (let k = start; k < start + len; k += 1) {
+              if (!covered[k]) newlyCovered = true;
+              covered[k] = true;
+            }
+            if (newlyCovered) domainAnchors += 1;
+            break;
+          }
+        }
+      }
+    }
+
+    // 3. Mark Chinese numerals whose numeric value matches a number in source
+    const runWithoutNonNumeric = run.replace(CHINESE_NON_NUMERIC_COMPOUND_RE, (m) =>
+      " ".repeat(m.length),
+    );
+    for (const nm of runWithoutNonNumeric.matchAll(CHINESE_NUMERAL_RE)) {
+      const tok = nm[0];
+      const idx = nm.index;
+      if (idx === undefined) continue;
+      let val: number | undefined;
+      if (tok === "二十") val = 20;
+      else if (tok === "十") val = 10;
+      else if (tok.startsWith("十") && tok.length === 2) {
+        const ones = CHINESE_DIGIT_VALUES[tok[1]!];
+        if (ones !== undefined) val = 10 + ones;
+      } else {
+        val = CHINESE_DIGIT_VALUES[tok];
+      }
+      if (val !== undefined && sourceNumbers.has(String(val))) {
+        let newlyCovered = false;
+        for (let k = idx; k < idx + tok.length; k += 1) {
+          if (!covered[k]) newlyCovered = true;
+          covered[k] = true;
+        }
+        if (newlyCovered) domainAnchors += 1;
+      }
+    }
+
+    // 4. Mark neutral ZH framing terms ONLY on remaining uncovered characters
+    for (const term of framingSorted) {
+      let from = 0;
+      while (from < run.length) {
+        const idx = run.indexOf(term, from);
+        if (idx === -1) break;
+        for (let k = idx; k < idx + term.length; k += 1) {
+          covered[k] = true;
+        }
+        from = idx + 1;
+      }
+    }
+
+    if (covered.some((flag) => !flag)) {
+      return { allCovered: false, domainAnchors };
+    }
+  }
+  return { allCovered: true, domainAnchors };
+}
 
 function tokenSupportedByParaphraseSynonyms(
   token: string,
@@ -1268,16 +1944,34 @@ function tokenSupportedByParaphraseSynonyms(
   return false;
 }
 
-function extractQuoteContainingClause(sourceText: string, verifiedQuote: string): string | null {
-  const normQuote = normalizeMemoryMatchText(verifiedQuote);
-  if (!normQuote) return null;
-  const clauses = sourceText
-    .split(/[\n\r.!?。！？;；,，]+/u)
-    .map((c) => c.trim())
-    .filter((c) => c.length > 0);
-  const matching = clauses.filter((c) => normalizeMemoryMatchText(c).includes(normQuote));
-  if (matching.length === 0) return null;
-  return matching.join(" ");
+export function hasStemmedAssistantOnlyLeak(
+  candidateText: string,
+  userSourceText: string,
+  assistantText: string | undefined,
+): boolean {
+  if (!assistantText) return false;
+  const candTokens = tokenSet(candidateText);
+  const srcTokens = tokenSet(userSourceText);
+  const srcStems = new Set(Array.from(srcTokens, stemEnglishToken));
+  const srcFamilies = new Set(Array.from(srcTokens, stemEnglishFamily));
+  const asstTokens = tokenSet(assistantText);
+  const asstStems = new Set(Array.from(asstTokens, stemEnglishToken));
+  const asstFamilies = new Set(Array.from(asstTokens, stemEnglishFamily));
+  for (const token of candTokens) {
+    if (CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(token)) continue;
+    const stem = stemEnglishToken(token);
+    const family = stemEnglishFamily(token);
+    const inSource =
+      srcTokens.has(token) ||
+      srcStems.has(stem) ||
+      srcFamilies.has(family) ||
+      tokenSupportedByBilingualSource(token, userSourceText, srcTokens, srcStems);
+    if (inSource) continue;
+    if (asstTokens.has(token) || asstStems.has(stem) || asstFamilies.has(family)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function overlapsSource(
@@ -1290,22 +1984,74 @@ function overlapsSource(
     readonly allowCalibratedParaphrase?: boolean;
   },
 ): boolean {
-  const declarativeSource = options?.strictUserEvidence
-    ? extractDeclarativeUserText(sourceText)
-    : sourceText;
+  const partitioned = options?.strictUserEvidence
+    ? partitionUserSentences(sourceText)
+    : { declarative: sourceText, interrogative: "" };
+  const declarativeSource = partitioned.declarative;
   const effectiveSource = options?.strictUserEvidence
     ? filterSourceClausesForActor(declarativeSource, claimText)
     : declarativeSource;
   const normSource = normalizeMemoryBulletKey(effectiveSource);
   const normClaim = normalizeMemoryBulletKey(claimText);
   if (!normSource || !normClaim) return false;
+
+  const claimTokens = tokenSet(claimText);
+  const claimStems = new Set(Array.from(claimTokens, stemEnglishToken));
+  const sourceTokens = tokenSet(effectiveSource);
+  const sourceStems = new Set(Array.from(sourceTokens, stemEnglishToken));
+  const claimNumbers = extractNormalizedNumbers(claimText);
+  const sourceNumbers = extractNormalizedNumbers(effectiveSource);
+
+  let polarityScopeText = effectiveSource;
+  let polarityScopeTokens = sourceTokens;
+  let polarityScopeStems = sourceStems;
+  let polarityScopeNumbers = sourceNumbers;
+
   if (options?.strictUserEvidence) {
-    const polarityScope =
-      options.allowCalibratedParaphrase === true && options.verifiedUserQuote
-        ? (extractQuoteContainingClause(effectiveSource, options.verifiedUserQuote) ??
-          effectiveSource)
-        : effectiveSource;
-    if (hasNegationPolarity(polarityScope) !== hasNegationPolarity(claimText)) return false;
+    // 1. Interrogative entity/topic contamination guard: if the user asked a question about
+    //    an entity/topic in the same message (e.g. `我是不是该换Zed？昨天听朋友聊起编辑器。`),
+    //    treat that entity/topic as non-declarative!
+    if (partitioned.interrogative) {
+      const qTokens = tokenSet(partitioned.interrogative);
+      const qStems = new Set(Array.from(qTokens, stemEnglishToken));
+      const qConcepts = extractMatchedBilingualConceptIds(partitioned.interrogative);
+      const claimConcepts = extractMatchedBilingualConceptIds(claimText);
+      for (const tok of claimTokens) {
+        if (CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(tok)) continue;
+        if (qTokens.has(tok) || qStems.has(stemEnglishToken(tok))) {
+          return false;
+        }
+      }
+      for (const cid of claimConcepts) {
+        if (qConcepts.has(cid)) return false;
+      }
+    }
+
+    // 2. Full-source clause-aware polarity + Chinese/English preference-shift verification:
+    //    NEVER narrow polarity checking in a way that drops negations or superseded clauses!
+    const srcPartition = partitionPolarityClauses(effectiveSource);
+    const claimPartition = partitionPolarityClauses(claimText);
+    const claimHasNeg = claimPartition.negatedSource.length > 0;
+    const claimHasPos = claimPartition.positiveSource.length > 0;
+
+    if (!claimHasNeg && srcPartition.positiveSource.length === 0) return false;
+    if (claimHasNeg && srcPartition.negatedSource.length === 0) return false;
+
+    // If a verified quote is supplied, ensure the quote-containing clause(s) respect claim polarity
+    // and never ground a positive claim from a negated or superseded pre-shift clause!
+    if (options.verifiedUserQuote) {
+      const normQuote = normalizeMemoryMatchText(options.verifiedUserQuote);
+      if (normQuote) {
+        const quoteClauses = srcPartition.clauses.filter((c) =>
+          normalizeMemoryMatchText(c.text).includes(normQuote),
+        );
+        if (quoteClauses.length > 0) {
+          if (!claimHasNeg && quoteClauses.every((c) => c.isNegated)) return false;
+          if (claimHasNeg && !claimHasPos && quoteClauses.every((c) => !c.isNegated)) return false;
+        }
+      }
+    }
+
     const srcPol = extractTokenPolarities(effectiveSource);
     const claimPol = extractTokenPolarities(claimText);
     for (const tok of claimPol.pos) {
@@ -1314,8 +2060,55 @@ function overlapsSource(
     for (const tok of claimPol.neg) {
       if (srcPol.pos.has(tok) && !srcPol.neg.has(tok)) return false;
     }
-    // Preserve comparative preference direction (`prefer A over B`), directional movement
-    // (`from A to B`), and clause-local numeric assignments (`5 miles on Monday` vs `9 on Friday`).
+
+    // Cross-lingual / bilingual polarity conflict check across full effectiveSource!
+    const posSrcConcepts = srcPartition.positiveSource
+      ? extractMatchedBilingualConceptIds(srcPartition.positiveSource)
+      : new Set<string>();
+    const negSrcConcepts = srcPartition.negatedSource
+      ? extractMatchedBilingualConceptIds(srcPartition.negatedSource)
+      : new Set<string>();
+    if (!claimHasNeg) {
+      for (const cid of extractMatchedBilingualConceptIds(claimText)) {
+        if (negSrcConcepts.has(cid) && !posSrcConcepts.has(cid)) return false;
+      }
+      // Restrict grounding scope for positive claims to the POSITIVE (non-negated, non-superseded)
+      // clauses ONLY when effectiveSource actually contains negated/superseded clauses — keeping
+      // effectiveSource verbatim otherwise so conjunction tokens (`instead of`, `rather than`) stay intact!
+      if (srcPartition.negatedSource.length > 0) {
+        polarityScopeText = srcPartition.positiveSource;
+        polarityScopeTokens = tokenSet(polarityScopeText);
+        polarityScopeStems = new Set(Array.from(polarityScopeTokens, stemEnglishToken));
+        polarityScopeNumbers = extractNormalizedNumbers(polarityScopeText);
+      }
+    } else if (!claimHasPos) {
+      for (const cid of extractMatchedBilingualConceptIds(claimText)) {
+        if (posSrcConcepts.has(cid) && !negSrcConcepts.has(cid)) return false;
+      }
+      if (srcPartition.positiveSource.length > 0) {
+        polarityScopeText = srcPartition.negatedSource;
+        polarityScopeTokens = tokenSet(polarityScopeText);
+        polarityScopeStems = new Set(Array.from(polarityScopeTokens, stemEnglishToken));
+        polarityScopeNumbers = extractNormalizedNumbers(polarityScopeText);
+      }
+    }
+
+    // 3. Antonym / opposing-modifier conflict guard across literal, synonym, and bilingual terms!
+    if (
+      hasAntonymConflict(
+        claimText,
+        claimTokens,
+        claimStems,
+        polarityScopeText,
+        polarityScopeTokens,
+        polarityScopeStems,
+      )
+    ) {
+      return false;
+    }
+
+    // 4. Preserve comparative preference direction (`prefer A over B`), directional movement
+    //    (`from A to B`), and clause-local numeric assignments (`5 miles on Monday` vs `9 on Friday`).
     const sourceComps = extractDirectedPairs(effectiveSource, COMPARATIVE_PREF_RE);
     const claimComps = extractDirectedPairs(claimText, COMPARATIVE_PREF_RE);
     if (claimComps.length > 0) {
@@ -1331,37 +2124,37 @@ function overlapsSource(
     if (!simpleMovesRespectDirectionSource(claimText, sourceMoves, effectiveSource)) {
       return false;
     }
-    if (!numericClausesSupported(claimText, effectiveSource)) return false;
-  }
-  const claimTokens = tokenSet(claimText);
-  const sourceTokens = tokenSet(effectiveSource);
-  const sourceStems = new Set(Array.from(sourceTokens, stemEnglishToken));
-  if (options?.strictUserEvidence) {
-    if (options.assistantText) {
-      const assistantTokens = tokenSet(options.assistantText);
-      for (const token of claimTokens) {
-        if (!sourceTokens.has(token) && assistantTokens.has(token)) {
-          return false;
-        }
-      }
+    if (!numericClausesSupported(claimText, polarityScopeText)) return false;
+
+    // 5. Stemmed assistant-only token leak guard (`deployments`/`pipelines`/`automating` ->
+    //    blocks `deployment`/`pipeline`/`automated`!).
+    if (hasStemmedAssistantOnlyLeak(claimText, effectiveSource, options.assistantText)) {
+      return false;
     }
-    // Hard numeric safety: NEVER permit fabricated or mutated numbers even with a verified quote!
-    for (const token of claimTokens) {
-      if (/\d/u.test(token) && !sourceTokens.has(token)) {
+
+    // 6. Hard numeric safety (digits + spelled-out English + Chinese numerals):
+    //    NEVER permit fabricated or mutated numbers even with a verified quote!
+    for (const num of claimNumbers) {
+      if (!polarityScopeNumbers.has(num)) {
         return false;
       }
     }
 
-    const allowedIanaRegions = supportedIanaRegionTokens(claimText, sourceTokens, sourceStems);
+    const normPolarityScope = normalizeMemoryBulletKey(polarityScopeText);
+    const allowedIanaRegions = supportedIanaRegionTokens(
+      claimText,
+      polarityScopeTokens,
+      polarityScopeStems,
+    );
     let strictAllSupported = true;
     for (const token of claimTokens) {
       if (GENERIC_CLAIM_FRAMING_TOKENS.has(token)) continue;
       if (allowedIanaRegions.has(token)) continue;
-      if (sourceTokens.has(token)) continue;
+      if (polarityScopeTokens.has(token)) continue;
       const stem = stemEnglishToken(token);
-      if (sourceStems.has(stem)) continue;
-      if (token.length >= 4 && !/\d/u.test(token) && normSource.includes(token)) continue;
-      if (stem.length >= 4 && !/\d/u.test(stem) && normSource.includes(stem)) continue;
+      if (polarityScopeStems.has(stem)) continue;
+      if (token.length >= 4 && !/\d/u.test(token) && normPolarityScope.includes(token)) continue;
+      if (stem.length >= 4 && !/\d/u.test(stem) && normPolarityScope.includes(stem)) continue;
       strictAllSupported = false;
       break;
     }
@@ -1377,28 +2170,98 @@ function overlapsSource(
         normalizeMemoryMatchText(effectiveSource).includes(normQuote);
       if (!hasDeclarativeVerifiedQuote) return false;
 
-      // Calibrated Path A: Cross-lingual EN <-> ZH paraphrase backed by a verbatim declarative user quote.
-      const sourceHasHan = HAN_SCRIPT_RE.test(effectiveSource);
+      // Calibrated Path A: Strict cross-lingual EN <-> ZH paraphrase backed by a verbatim
+      // declarative user quote AND per-token / per-Han-run literal or curated bilingual anchoring!
+      const sourceHasHan = HAN_SCRIPT_RE.test(polarityScopeText);
       const claimHasHan = HAN_SCRIPT_RE.test(claimText);
-      const sourceHasLatin = LATIN_WORD_RE.test(effectiveSource);
+      const sourceHasLatin = LATIN_WORD_RE.test(polarityScopeText);
       const claimHasLatin = LATIN_WORD_RE.test(claimText);
       const isCrossLingualEnZh =
         (sourceHasHan && !claimHasHan && claimHasLatin) ||
         (!sourceHasHan && sourceHasLatin && claimHasHan);
       if (isCrossLingualEnZh) {
-        // Ensure any Latin tokens in an EN->ZH claim (e.g. "TypeScript", "Tokyo", "Rust") remain grounded.
-        if (claimHasHan && !sourceHasHan) {
+        if (sourceHasHan && !claimHasHan) {
+          // ZH source -> EN claim: EVERY concrete EN token MUST be anchored literally,
+          // by matching number, or via the curated polarity-safe bilingual table!
+          let anchoredDomainCount = 0;
           for (const token of claimTokens) {
-            if (HAN_SCRIPT_RE.test(token)) continue;
             if (CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(token)) continue;
-            if (allowedIanaRegions.has(token)) continue;
-            if (sourceTokens.has(token) || sourceStems.has(stemEnglishToken(token))) continue;
-            if (tokenSupportedByParaphraseSynonyms(token, sourceTokens, sourceStems)) continue;
-            if (token.length >= 4 && normSource.includes(token)) continue;
+            if (allowedIanaRegions.has(token)) {
+              anchoredDomainCount += 1;
+              continue;
+            }
+            const numWordVal = ENGLISH_NUMBER_WORDS[token];
+            if (numWordVal !== undefined) {
+              if (!polarityScopeNumbers.has(String(numWordVal))) return false;
+              anchoredDomainCount += 1;
+              continue;
+            }
+            if (/\d/u.test(token)) {
+              if (!polarityScopeNumbers.has(token)) return false;
+              anchoredDomainCount += 1;
+              continue;
+            }
+            const stem = stemEnglishToken(token);
+            const literalMatch =
+              polarityScopeTokens.has(token) ||
+              polarityScopeStems.has(stem) ||
+              (token.length >= 4 && normPolarityScope.includes(token)) ||
+              tokenSupportedByParaphraseSynonyms(token, polarityScopeTokens, polarityScopeStems);
+            if (literalMatch) {
+              anchoredDomainCount += 1;
+              continue;
+            }
+            if (
+              tokenSupportedByBilingualSource(
+                token,
+                polarityScopeText,
+                polarityScopeTokens,
+                polarityScopeStems,
+              )
+            ) {
+              anchoredDomainCount += 1;
+              continue;
+            }
+            // Unanchored concrete entity/topic token (e.g. MemeCoinZ, Reykjavik, Terraform, bash) -> REJECT!
             return false;
           }
+          return anchoredDomainCount >= 1;
         }
-        return claimTokens.size >= 1;
+        // EN source -> ZH claim: EVERY Latin/number token MUST be anchored literally/synonym/number,
+        // AND EVERY Han run MUST have 100% character coverage via bilingual/literal/numeral/framing!
+        let latinDomainAnchors = 0;
+        for (const token of claimTokens) {
+          if (HAN_SCRIPT_RE.test(token)) continue;
+          if (CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(token)) continue;
+          if (allowedIanaRegions.has(token)) {
+            latinDomainAnchors += 1;
+            continue;
+          }
+          if (/\d/u.test(token)) {
+            if (!polarityScopeNumbers.has(token)) return false;
+            latinDomainAnchors += 1;
+            continue;
+          }
+          const stem = stemEnglishToken(token);
+          if (
+            polarityScopeTokens.has(token) ||
+            polarityScopeStems.has(stem) ||
+            tokenSupportedByParaphraseSynonyms(token, polarityScopeTokens, polarityScopeStems) ||
+            (token.length >= 4 && normPolarityScope.includes(token))
+          ) {
+            latinDomainAnchors += 1;
+            continue;
+          }
+          return false;
+        }
+        const hanCoverage = verifyHanCoverageAgainstEnSource(
+          claimText,
+          polarityScopeText,
+          polarityScopeTokens,
+          polarityScopeStems,
+          polarityScopeNumbers,
+        );
+        return hanCoverage.allCovered && hanCoverage.domainAnchors + latinDomainAnchors >= 1;
       }
 
       // Calibrated Path B: Same-language paraphrase backed by a verbatim declarative user quote (>= 8 chars).
@@ -1408,14 +2271,17 @@ function overlapsSource(
       let matchedHan = 0;
       for (const token of claimTokens) {
         const stem = stemEnglishToken(token);
+        const numWordVal = ENGLISH_NUMBER_WORDS[token];
         const directMatch =
-          sourceTokens.has(token) ||
-          sourceStems.has(stem) ||
+          polarityScopeTokens.has(token) ||
+          polarityScopeStems.has(stem) ||
           allowedIanaRegions.has(token) ||
-          (token.length >= 4 && !/\d/u.test(token) && normSource.includes(token)) ||
-          (stem.length >= 4 && !/\d/u.test(stem) && normSource.includes(stem));
+          (numWordVal !== undefined && polarityScopeNumbers.has(String(numWordVal))) ||
+          (token.length >= 4 && !/\d/u.test(token) && normPolarityScope.includes(token)) ||
+          (stem.length >= 4 && !/\d/u.test(stem) && normPolarityScope.includes(stem));
         const synonymMatch =
-          !directMatch && tokenSupportedByParaphraseSynonyms(token, sourceTokens, sourceStems);
+          !directMatch &&
+          tokenSupportedByParaphraseSynonyms(token, polarityScopeTokens, polarityScopeStems);
         const framingMatch =
           !directMatch && !synonymMatch && CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(token);
         if (!directMatch && !synonymMatch && !framingMatch) {
@@ -1437,8 +2303,13 @@ function overlapsSource(
       return matchedDomain >= 2 && matchedTotal / claimTokens.size >= 0.5;
     }
   }
-  if (normClaim.length >= 4 && normSource.includes(normClaim)) return true;
-  if (claimTokens.size === 0 || sourceTokens.size === 0) return false;
+  const activeNormSource = options?.strictUserEvidence
+    ? normalizeMemoryBulletKey(polarityScopeText)
+    : normSource;
+  const activeSourceTokens = options?.strictUserEvidence ? polarityScopeTokens : sourceTokens;
+  const activeSourceStems = options?.strictUserEvidence ? polarityScopeStems : sourceStems;
+  if (normClaim.length >= 4 && activeNormSource.includes(normClaim)) return true;
+  if (claimTokens.size === 0 || activeSourceTokens.size === 0) return false;
   let shared = 0;
   let sharedHan = 0;
   let claimHanCount = 0;
@@ -1446,7 +2317,7 @@ function overlapsSource(
     const isHan = HAN_SCRIPT_RE.test(token);
     if (isHan) claimHanCount += 1;
     const stem = stemEnglishToken(token);
-    if (sourceTokens.has(token) || sourceStems.has(stem)) {
+    if (activeSourceTokens.has(token) || activeSourceStems.has(stem)) {
       shared += 1;
       if (isHan) sharedHan += 1;
     }
@@ -1461,6 +2332,94 @@ function overlapsSource(
   if (sharedHan >= 1) return true;
   if (claimTokens.size === 1) return shared === 1;
   return shared >= 2 || shared / claimTokens.size >= 0.5;
+}
+
+/**
+ * Grounding helper exported for Reflective Dreaming playbooks and relationship observations:
+ * enforces strict polarity/antonym/numeric/assistant-leak checks and requires grounded token
+ * or bilingual overlap against the user's declarative text.
+ */
+export function isReflectiveTextGroundedInUser(input: {
+  readonly text: string;
+  readonly userText: string;
+  readonly assistantText?: string | undefined;
+  readonly verifiedUserQuote?: string | undefined;
+  readonly minSharedFraction?: number;
+}): boolean {
+  if (
+    overlapsSource(input.text, input.userText, {
+      strictUserEvidence: true,
+      ...(input.assistantText ? { assistantText: input.assistantText } : {}),
+      ...(input.verifiedUserQuote ? { verifiedUserQuote: input.verifiedUserQuote } : {}),
+      allowCalibratedParaphrase: true,
+    })
+  ) {
+    return true;
+  }
+  // Allow concise workflow/relationship paraphrases that keep high grounded domain overlap
+  // while STILL strictly enforcing declarative-only, polarity, antonym, numeric, and
+  // stemmed assistant-only leak invariants!
+  const { declarative, interrogative } = partitionUserSentences(input.userText);
+  if (!declarative) return false;
+  if (hasStemmedAssistantOnlyLeak(input.text, declarative, input.assistantText)) return false;
+
+  const candNums = extractNormalizedNumbers(input.text);
+  const srcNums = extractNormalizedNumbers(declarative);
+  for (const n of candNums) {
+    if (!srcNums.has(n)) return false;
+  }
+
+  const candTokens = tokenSet(input.text);
+  const candStems = new Set(Array.from(candTokens, stemEnglishToken));
+  const srcPartition = partitionPolarityClauses(declarative);
+  const candPartition = partitionPolarityClauses(input.text);
+  const candHasNeg =
+    candPartition.negatedSource.length > 0 ||
+    /\b(?:skip|omit|bypass|ignore|disable|drop)\b/iu.test(input.text);
+  if (candHasNeg && srcPartition.negatedSource.length === 0) return false;
+  if (!candHasNeg && srcPartition.positiveSource.length === 0) return false;
+  const scopeText = candHasNeg ? srcPartition.negatedSource : srcPartition.positiveSource;
+  const scopeTokens = tokenSet(scopeText);
+  const scopeStems = new Set(Array.from(scopeTokens, stemEnglishToken));
+  const normScope = normalizeMemoryBulletKey(scopeText);
+
+  if (interrogative) {
+    const qTokens = tokenSet(interrogative);
+    const qStems = new Set(Array.from(qTokens, stemEnglishToken));
+    for (const tok of candTokens) {
+      if (CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(tok)) continue;
+      if (
+        (qTokens.has(tok) || qStems.has(stemEnglishToken(tok))) &&
+        !(scopeTokens.has(tok) || scopeStems.has(stemEnglishToken(tok)))
+      ) {
+        return false;
+      }
+    }
+  }
+
+  if (hasAntonymConflict(input.text, candTokens, candStems, scopeText, scopeTokens, scopeStems)) {
+    return false;
+  }
+
+  const domainTokens = Array.from(candTokens).filter(
+    (tok) => !CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(tok),
+  );
+  if (domainTokens.length === 0) return false;
+  let supported = 0;
+  for (const tok of domainTokens) {
+    const stem = stemEnglishToken(tok);
+    if (
+      scopeTokens.has(tok) ||
+      scopeStems.has(stem) ||
+      tokenSupportedByParaphraseSynonyms(tok, scopeTokens, scopeStems) ||
+      tokenSupportedByBilingualSource(tok, scopeText, scopeTokens, scopeStems) ||
+      (tok.length >= 4 && !/\d/u.test(tok) && normScope.includes(tok))
+    ) {
+      supported += 1;
+    }
+  }
+  const minFraction = input.minSharedFraction ?? 0.5;
+  return supported >= 1 && supported / domainTokens.length >= minFraction;
 }
 
 export function parseDreamCandidates(
@@ -2664,8 +3623,33 @@ export async function commitDreamingPlan(input: {
       effectiveSupersededCount > 0 ||
       hasExpiredExisting ||
       Boolean(rawLlmReflective?.synthesisContent);
+    const llmSynthesisProv =
+      rawLlmReflective?.synthesisContent !== undefined
+        ? parseAlignmentSynthesisProvenance(rawLlmReflective.synthesisContent)
+        : null;
+    const activeMergedClaimIdsLower = new Set(
+      mergedClaims
+        .filter(
+          (c) =>
+            c.status === "active" &&
+            isClaimEffective(c, effectiveNowMs) &&
+            !isClaimExcluded(c, liveExclusions) &&
+            !existingClaimExcluded(c),
+        )
+        .map((c) => c.claimId.toLowerCase()),
+    );
+    const llmSynthesisProvenanceValid =
+      llmSynthesisProv !== null &&
+      llmSynthesisProv.mode === "llm" &&
+      llmSynthesisProv.claimIds.length > 0 &&
+      llmSynthesisProv.claimIds.every(
+        (cid) =>
+          activeMergedClaimIdsLower.has(cid.toLowerCase()) &&
+          !claimIdHandleHashes(cid).some((h) => liveExclusions.sourceHandleHashes.has(h)),
+      );
     const llmSynthesisUntainted =
       rawLlmReflective?.synthesisContent !== undefined &&
+      llmSynthesisProvenanceValid &&
       contradictedClaimIds.size === 0 &&
       filterExcludedMemoryLines(rawLlmReflective.synthesisContent, liveExclusions).removedCount ===
         0 &&

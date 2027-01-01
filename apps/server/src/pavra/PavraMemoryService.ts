@@ -103,10 +103,12 @@ import {
   buildClaimExclusionFilter,
   buildConflictExclusionFilter,
   buildExclusionLookup,
+  buildExpiredClaimIndex,
   buildOriginExcludedClaimLookup,
   computeEffectiveClaimSalience,
   countMemoryLines,
   isClaimEffective,
+  isClaimExcluded,
   isConflictExcluded,
   isTimestampInPausedRange,
   memoryVersionStore,
@@ -119,7 +121,7 @@ import {
   toPublicRetrievalConfig,
   type PausedRange,
 } from "./memoryVersioning.ts";
-import { withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
+import { onSideChatRetired, withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraChatService } from "./PavraChatService.ts";
 import { PavraGoalBookkeepingService } from "./PavraGoalBookkeepingService.ts";
@@ -159,6 +161,7 @@ export class PavraMemoryService extends Context.Service<
       callerThreadId: ThreadId,
       input: PavraMemoryMcpInput,
     ) => Effect.Effect<{ readonly message: string }, OrchestratorMcpFailure>;
+    readonly cancelSideDreaming: (bindingId: string, threadId: ThreadId) => Effect.Effect<void>;
     readonly tick: Effect.Effect<void>;
     readonly run: Effect.Effect<never>;
   }
@@ -347,7 +350,8 @@ export const make = Effect.gen(function* () {
     }),
   );
 
-  // Per-binding active Dreaming job fence + abort signal (cancelled immediately on Pause or Forget).
+  // Per-binding active Dreaming job fence + abort signal (cancelled immediately on Pause, Forget,
+  // or side-chat archive/delete).
   const activeDreamJobs = new Map<
     string,
     {
@@ -356,6 +360,20 @@ export const make = Effect.gen(function* () {
       readonly stop: Deferred.Deferred<void>;
     }
   >();
+  const makeServices = yield* Effect.context<never>();
+  const runSyncWithMakeServices = Effect.runSyncWith(makeServices);
+  yield* Effect.acquireRelease(
+    Effect.sync(() =>
+      onSideChatRetired(stateDir, (bindingId, threadId) => {
+        const running = activeDreamJobs.get(bindingId);
+        if (running && running.sourceThreadId === threadId) {
+          activeDreamJobs.delete(bindingId);
+          runSyncWithMakeServices(Deferred.succeed(running.stop, undefined));
+        }
+      }),
+    ),
+    (unsubscribe) => Effect.sync(unsubscribe),
+  );
   const forgetPlans = new Map<string, StoredForgetPlan>();
   const recoveredBindings = new Set<string>();
   const lastNotifiedExpiredClaimKeys = new Map<string, string>();
@@ -416,6 +434,7 @@ export const make = Effect.gen(function* () {
               stateDir,
               binding,
               threadId: binding.threadId,
+              incremental: true,
               getNowMs: () =>
                 runWithServices(DateTime.now.pipe(Effect.map(DateTime.toEpochMillis))),
               nowIso: DateTime.formatIso(now),
@@ -442,6 +461,13 @@ export const make = Effect.gen(function* () {
       activeDreamJobs.delete(bindingId);
       yield* Deferred.succeed(running.stop, undefined);
     }
+  });
+
+  const cancelSideDreaming = Effect.fn("PavraMemoryService.cancelSideDreaming")(function* (
+    bindingId: string,
+    threadId: ThreadId,
+  ) {
+    yield* cancelActiveDreamJob(bindingId, threadId);
   });
 
   const pruneForgetPlans = (nowMs: number) => {
@@ -531,7 +557,8 @@ export const make = Effect.gen(function* () {
       indexStats,
       mainExclusionEpoch,
       sideSearchEpoch,
-      reflectiveCounts,
+      workspaceForCounts,
+      pinStateForCounts,
     ] = yield* files(() =>
       Promise.all([
         store.readAllClaims(binding.id),
@@ -542,11 +569,38 @@ export const make = Effect.gen(function* () {
         memoryEmbeddingIndexStore(stateDir).readStats(binding.id),
         readExclusionEpoch(stateDir, binding.id),
         readSideSearchInvalidationEpoch(stateDir, binding.id),
-        countReflectiveArtifacts({ stateDir, binding }),
+        assistantWorkspaceStore(stateDir)
+          .read(binding)
+          .catch(() => null),
+        chatPinStore(stateDir)
+          .read(binding.id)
+          .catch(() => null),
       ]),
     );
     const searchInvalidationEpoch = mainExclusionEpoch + sideSearchEpoch;
     const exclusions = buildExclusionLookup(exclusionsStore);
+    const inactiveSideThreadsForCounts = new Set<string>(pinStateForCounts?.deletedThreadIds ?? []);
+    for (const chat of workspaceForCounts?.chats ?? []) {
+      if (chat.archived && chat.threadId !== binding.threadId) {
+        inactiveSideThreadsForCounts.add(chat.threadId);
+      }
+    }
+    const expiredIndexForCounts = buildExpiredClaimIndex(
+      claimsStore.claims,
+      nowMs,
+      claimMetaEntries,
+      { includeNorms: false },
+    );
+    const reflectiveCounts = yield* files(() =>
+      countReflectiveArtifacts({
+        stateDir,
+        binding,
+        exclusions,
+        exclusionsStore,
+        inactiveSideThreads: inactiveSideThreadsForCounts,
+        expiredIndex: expiredIndexForCounts,
+      }),
+    );
     const memoryExclusions = mergeExclusionLookups(
       exclusions,
       buildOriginExcludedClaimLookup({
@@ -1166,7 +1220,48 @@ export const make = Effect.gen(function* () {
           const preReflectEpoch = yield* files(() => readExclusionEpoch(stateDir, binding.id)).pipe(
             Effect.orElseSucceed(() => -1),
           );
-          if (!preReflectPaused && preReflectEpoch === snapshot.exclusionEpoch) {
+          let preReflectSideOk = true;
+          if (snapshot.sourceKind === "side_chat_idle" && snapshot.sourceThreadId !== undefined) {
+            const sideTid = snapshot.sourceThreadId;
+            const [owned, shell, workspaceLive, pinLive, liveSideEpoch] = yield* Effect.all([
+              assistant.resolvePersonalConversation(sideTid).pipe(Effect.orElseSucceed(() => null)),
+              threads.getThreadShell(sideTid).pipe(Effect.orElseSucceed(() => null)),
+              files(() => assistantWorkspaceStore(stateDir).read(binding)).pipe(
+                Effect.orElseSucceed(() => null),
+              ),
+              files(() => chatPinStore(stateDir).read(binding.id)).pipe(
+                Effect.orElseSucceed(() => null),
+              ),
+              files(() => store.readSideExclusionIndicator(binding.id, sideTid)).pipe(
+                Effect.orElseSucceed(() => -1),
+              ),
+            ]);
+            const wsChat = workspaceLive?.chats.find((c) => c.threadId === sideTid);
+            const sideLive =
+              owned !== null &&
+              owned.binding.id === binding.id &&
+              owned.binding.threadId === binding.threadId &&
+              !owned.archived &&
+              shell !== null &&
+              shell.deletedAt === null &&
+              shell.archivedAt === null &&
+              wsChat !== undefined &&
+              !wsChat.archived &&
+              pinLive !== null &&
+              !pinLive.deletedThreadIds.includes(sideTid);
+            const sideEpochUnchanged =
+              snapshot.sideExclusionEpoch !== undefined &&
+              liveSideEpoch === snapshot.sideExclusionEpoch;
+            preReflectSideOk = sideLive && sideEpochUnchanged;
+          }
+          const stopAlreadySignaled = yield* Deferred.isDone(stop);
+          if (
+            !preReflectSideOk ||
+            stopAlreadySignaled ||
+            activeDreamJobs.get(binding.id)?.jobId !== snapshot.jobId
+          ) {
+            reflectiveAborted = true;
+          } else if (!preReflectPaused && preReflectEpoch === snapshot.exclusionEpoch) {
             const durableClaimsForSynth = preValidatedPlan.updatedClaims.filter(
               (c) =>
                 c.status === "active" &&
@@ -2183,8 +2278,8 @@ export const make = Effect.gen(function* () {
                     ];
                 const boundedClaims = allNextClaims.slice(0, PAVRA_MEMORY_CLAIMS_TOTAL_MAX);
                 const rolledOffClaims = allNextClaims.slice(
-                  PAVRA_MEMORY_CLAIMS_MAX,
-                  PAVRA_MEMORY_CLAIMS_MAX + 4,
+                  PAVRA_MEMORY_CLAIMS_TOTAL_MAX,
+                  PAVRA_MEMORY_CLAIMS_TOTAL_MAX + 4,
                 );
                 const rolledOffMeta = allNextClaims
                   .slice(PAVRA_MEMORY_CLAIMS_TOTAL_MAX)
@@ -3424,88 +3519,121 @@ export const make = Effect.gen(function* () {
     const tickNow = yield* DateTime.now;
     const tickNowMs = DateTime.toEpochMillis(tickNow);
     const tickNowIso = DateTime.formatIso(tickNow);
-    const claimState = yield* files(() =>
-      Promise.all([
-        store.readAllClaims(binding.value.id),
-        store.readClaimMetaEntries(binding.value.id),
-        store.readClaimLifecycle(binding.value.id).catch(() => new Map()),
-      ]),
-    ).pipe(Effect.orElseSucceed(() => null));
-    if (claimState) {
-      const [claimsStore, claimMetaEntries, claimLifecycle] = claimState;
-      const expiredIdSet = new Set<string>();
-      for (const claim of claimsStore.claims) {
-        if (claim.status === "active" && !isClaimEffective(claim, tickNowMs)) {
-          expiredIdSet.add(claim.claimId);
+    const expiryNotifyNeeded = yield* files(() =>
+      withBindingMemoryLock(stateDir, binding.value.id, async () => {
+        if (await readMemoryPaused(stateDir, binding.value.id)) return false;
+        const [claimsStore, claimMetaEntries, claimLifecycle, exclusionsStore] = await Promise.all([
+          store.readAllClaims(binding.value.id),
+          store.readClaimMetaEntries(binding.value.id),
+          store.readClaimLifecycle(binding.value.id).catch(() => new Map()),
+          store.readExclusions(binding.value.id),
+        ]);
+        const expiredIdSet = new Set<string>();
+        for (const claim of claimsStore.claims) {
+          if (claim.status === "active" && !isClaimEffective(claim, tickNowMs)) {
+            expiredIdSet.add(claim.claimId);
+          }
         }
-      }
-      for (const meta of claimMetaEntries) {
-        if (
-          meta.expired === true ||
-          (meta.validUntil !== undefined && Date.parse(meta.validUntil) <= tickNowMs)
-        ) {
-          expiredIdSet.add(meta.claimId);
+        for (const meta of claimMetaEntries) {
+          if (
+            meta.expired === true ||
+            (meta.validUntil !== undefined && Date.parse(meta.validUntil) <= tickNowMs)
+          ) {
+            expiredIdSet.add(meta.claimId);
+          }
         }
-      }
-      const expiredKey = Array.from(expiredIdSet).toSorted().join(",");
-      const prevKey = lastNotifiedExpiredClaimKeys.get(binding.value.id) ?? "";
-      if (expiredKey !== prevKey) {
+        const expiredKey = Array.from(expiredIdSet).toSorted().join(",");
+        const prevKey = lastNotifiedExpiredClaimKeys.get(binding.value.id) ?? "";
+        if (expiredKey === prevKey) return false;
         lastNotifiedExpiredClaimKeys.set(binding.value.id, expiredKey);
         if (expiredIdSet.size > 0) {
-          yield* files(async () => {
-            if (await readMemoryPaused(stateDir, binding.value.id)) return;
-            await withBindingMemoryLock(stateDir, binding.value.id, async () => {
-              const homeDir = assistantHome(stateDir, "personal").directory(binding.value);
-              const synthPath = NodePath.join(
-                homeDir,
-                "dreams",
-                "alignment",
-                "derived",
-                "ALIGNMENT_SYNTHESIS.md",
-              );
-              const rawSynth = await readPrivateFile(synthPath, { maxBytes: 16 * 1024 }).catch(
-                () => null,
-              );
-              if (!rawSynth) return;
-              const prov = parseAlignmentSynthesisProvenance(rawSynth);
-              const expiredLower = new Set(Array.from(expiredIdSet, (id) => id.toLowerCase()));
-              if (
-                prov?.mode === "llm" &&
-                prov.claimIds.some((id) => expiredLower.has(id.toLowerCase()))
-              ) {
-                const surviving = claimsStore.claims
-                  .filter(
-                    (c) =>
-                      isClaimEffective(c, tickNowMs) &&
-                      (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
-                  )
-                  .map((c) => ({
-                    claim: c,
-                    score: computeEffectiveClaimSalience(
-                      c,
-                      claimLifecycle.get(c.claimId),
-                      tickNowMs,
-                    ),
-                  }))
-                  .sort(
-                    (a, b) =>
-                      b.score - a.score ||
-                      Date.parse(b.claim.updatedAt) - Date.parse(a.claim.updatedAt),
-                  )
-                  .slice(0, 24)
-                  .map(({ claim }) => formatCanonicalMemoryBullet(claim.text));
-                await rebuildAlignmentSynthesis({
-                  stateDir,
-                  binding: binding.value,
-                  nowIso: tickNowIso,
-                  synthesisLines: surviving,
-                });
-              }
+          const homeDir = assistantHome(stateDir, "personal").directory(binding.value);
+          const synthPath = NodePath.join(
+            homeDir,
+            "dreams",
+            "alignment",
+            "derived",
+            "ALIGNMENT_SYNTHESIS.md",
+          );
+          const rawSynth = await readPrivateFile(synthPath, { maxBytes: 16 * 1024 }).catch(
+            () => null,
+          );
+          if (rawSynth) {
+            const prov = parseAlignmentSynthesisProvenance(rawSynth);
+            const expiredLower = new Set(Array.from(expiredIdSet, (id) => id.toLowerCase()));
+            const claimExcluded = buildClaimExclusionFilter(
+              exclusionsStore,
+              binding.value.threadId,
+            );
+            const mainExclLookup = buildExclusionLookup(exclusionsStore, binding.value.threadId);
+            const originExcludedLookup = buildOriginExcludedClaimLookup({
+              claims: claimsStore.claims,
+              exclusionsStore,
+              callerThreadId: binding.value.threadId,
+              nowMs: tickNowMs,
             });
-          }).pipe(Effect.ignore);
+            const activeValidIdsLower = new Set(
+              claimsStore.claims
+                .filter(
+                  (c) =>
+                    isClaimEffective(c, tickNowMs) &&
+                    !claimExcluded(c) &&
+                    !isClaimExcluded(c, mainExclLookup) &&
+                    !isClaimExcluded(c, originExcludedLookup),
+                )
+                .map((c) => c.claimId.toLowerCase()),
+            );
+            const synthTainted =
+              prov?.mode === "llm" &&
+              (prov.claimIds.length === 0 ||
+                prov.claimIds.some(
+                  (id) =>
+                    expiredLower.has(id.toLowerCase()) ||
+                    !activeValidIdsLower.has(id.toLowerCase()),
+                ));
+            if (synthTainted) {
+              const rankedSurviving = claimsStore.claims
+                .filter(
+                  (c) =>
+                    isClaimEffective(c, tickNowMs) &&
+                    !claimExcluded(c) &&
+                    !isClaimExcluded(c, mainExclLookup) &&
+                    !isClaimExcluded(c, originExcludedLookup) &&
+                    (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
+                )
+                .map((c) => ({
+                  claim: c,
+                  score: computeEffectiveClaimSalience(c, claimLifecycle.get(c.claimId), tickNowMs),
+                }))
+                .sort(
+                  (a, b) =>
+                    b.score - a.score ||
+                    Date.parse(b.claim.updatedAt) - Date.parse(a.claim.updatedAt),
+                );
+              const seenKeys = new Set<string>();
+              const surviving: string[] = [];
+              for (const { claim } of rankedSurviving) {
+                const bullet = formatCanonicalMemoryBullet(claim.text);
+                const key = normalizeMemoryBulletKey(bullet);
+                if (!key || seenKeys.has(key)) continue;
+                seenKeys.add(key);
+                surviving.push(bullet);
+                if (surviving.length >= 24) break;
+              }
+              await rebuildAlignmentSynthesis({
+                stateDir,
+                binding: binding.value,
+                nowIso: tickNowIso,
+                synthesisLines: surviving,
+              });
+            }
+          }
         }
-        yield* notify;
-      }
+        return true;
+      }),
+    ).pipe(Effect.orElseSucceed(() => false));
+    if (expiryNotifyNeeded) {
+      yield* notify;
     }
   });
 
@@ -3516,7 +3644,7 @@ export const make = Effect.gen(function* () {
 
   void countMemoryLines;
 
-  return PavraMemoryService.of({ subscribe, command, mcpQuery, tick, run });
+  return PavraMemoryService.of({ subscribe, command, mcpQuery, cancelSideDreaming, tick, run });
 });
 
 export const layer = Layer.effect(

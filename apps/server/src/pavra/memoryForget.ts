@@ -72,6 +72,7 @@ import {
 } from "./memoryStandingFiles.ts";
 import { routineGoalLinksStore } from "./routinesStore.ts";
 import {
+  buildClaimExclusionFilter,
   buildConflictExclusionFilter,
   buildExclusionLookup,
   computeEffectiveClaimSalience,
@@ -1167,26 +1168,38 @@ export async function buildForgetPlan(input: {
             const matchedLineClaimIds = rawLineClaimIds.filter((id) =>
               matchedClaimIdsLower.has(id.toLowerCase()),
             );
+            const metaHandleKeys = (
+              meta.handleKeys ?? (meta.handleKey ? [meta.handleKey] : [])
+            ).filter((h) => !/^origin:/iu.test(h));
+            const matchedMetaHandleKeys = metaHandleKeys.filter((h) => effectiveHandles.has(h));
+            const queryMatchedLine = Boolean(
+              effectiveQuery &&
+              (matchesQuery(line, effectiveQuery) || matchesQuery(cleaned, effectiveQuery)),
+            );
             const directHit =
               entityTitleMatchesQuery ||
               effectiveHandles.has(handleA) ||
               effectiveHandles.has(handleB) ||
               (handleRel !== undefined && effectiveHandles.has(handleRel)) ||
-              (meta.handleKey !== undefined && effectiveHandles.has(meta.handleKey)) ||
-              Boolean(
-                effectiveQuery &&
-                (matchesQuery(line, effectiveQuery) || matchesQuery(cleaned, effectiveQuery)),
-              );
+              matchedMetaHandleKeys.length > 0 ||
+              queryMatchedLine;
             const hit = directHit || matchedLineClaimIds.length > 0;
             if (hit) {
               homeNoteRevisions[revKey] = fileHash;
-              const allowMetaHandleKey =
-                meta.handleKey !== undefined &&
-                !unpreviewedLiveEvidenceHandles.has(meta.handleKey) &&
-                (directHit || matchedLiveEvidenceHandles.has(meta.handleKey));
+              const allowedMetaHandles = metaHandleKeys.filter((h) => {
+                if (unpreviewedLiveEvidenceHandles.has(h)) return false;
+                if (
+                  metaHandleKeys.length > 1 &&
+                  matchedMetaHandleKeys.length > 0 &&
+                  !queryMatchedLine
+                ) {
+                  return effectiveHandles.has(h) || matchedLiveEvidenceHandles.has(h);
+                }
+                return directHit || matchedLiveEvidenceHandles.has(h);
+              });
               const extraHandles = Array.from(
                 new Set([
-                  ...(allowMetaHandleKey ? [meta.handleKey!] : []),
+                  ...allowedMetaHandles,
                   ...matchedLineClaimIds.flatMap(claimHandleVariants),
                   ...(directHit
                     ? rawLineClaimIds
@@ -1308,13 +1321,31 @@ export async function buildForgetPlan(input: {
           const meta = parseDailyEntryMeta(line);
           const entryId = meta.entryId ?? sha256Hex(`${relPath}|${cleaned}`).slice(0, 16);
           const handleA = `daily_note:${sideTid}:${relPath}:${entryId}`;
+          const metaHandleKeys = (
+            meta.handleKeys ?? (meta.handleKey ? [meta.handleKey] : [])
+          ).filter((h) => !/^origin:/iu.test(h));
+          const matchedMetaHandleKeys = metaHandleKeys.filter((h) => effectiveHandles.has(h));
+          const queryMatchedSideLine = Boolean(
+            effectiveQuery &&
+            (matchesQuery(line, effectiveQuery) || matchesQuery(cleaned, effectiveQuery)),
+          );
           const hit =
             effectiveHandles.has(handleA) ||
-            (meta.handleKey !== undefined && effectiveHandles.has(meta.handleKey)) ||
-            (effectiveQuery &&
-              (matchesQuery(line, effectiveQuery) || matchesQuery(cleaned, effectiveQuery)));
+            matchedMetaHandleKeys.length > 0 ||
+            queryMatchedSideLine;
           if (hit) {
             homeNoteRevisions[revKey] = fileHash;
+            const sideExtraHandles = metaHandleKeys.filter((h) => {
+              if (unpreviewedLiveEvidenceHandles.has(h)) return false;
+              if (
+                metaHandleKeys.length > 1 &&
+                matchedMetaHandleKeys.length > 0 &&
+                !queryMatchedSideLine
+              ) {
+                return effectiveHandles.has(h);
+              }
+              return true;
+            });
             push({
               targetId: `side_memory:${sideTid}:${relPath}:${i + 1}`,
               locationKind: "home_note",
@@ -1328,9 +1359,7 @@ export async function buildForgetPlan(input: {
               homeNoteThreadId: sideTid,
               homeNoteLineIndex: i,
               expectedLineText: rawLine,
-              ...(meta.handleKey && !unpreviewedLiveEvidenceHandles.has(meta.handleKey)
-                ? { extraSourceHandles: [meta.handleKey] }
-                : {}),
+              ...(sideExtraHandles.length > 0 ? { extraSourceHandles: sideExtraHandles } : {}),
             });
           }
         }
@@ -1868,11 +1897,15 @@ export async function executeForgetSweep(input: {
     };
     for (const target of selected) {
       const handles = new Set<string>();
-      if (target.sourceHandle && !/^memory:L\d+$/u.test(target.sourceHandle)) {
+      if (
+        target.sourceHandle &&
+        !/^memory:L\d+$/u.test(target.sourceHandle) &&
+        !/^origin:/iu.test(target.sourceHandle)
+      ) {
         handles.add(target.sourceHandle);
       }
       for (const h of target.extraSourceHandles ?? []) {
-        if (!/^memory:L\d+$/u.test(h)) handles.add(h);
+        if (!/^memory:L\d+$/u.test(h) && !/^origin:/iu.test(h)) handles.add(h);
       }
       addContentHash(target.contentHash);
       for (const extraHash of target.extraContentHashes ?? []) {
@@ -3140,11 +3173,16 @@ export async function executeForgetSweep(input: {
           effectiveNowMs: number,
         ): Promise<readonly string[]> => {
           const lifecycle = await store.readClaimLifecycle(binding.id).catch(() => new Map());
+          const mainClaimExcluded = buildClaimExclusionFilter(
+            updatedExclusionsStore,
+            binding.threadId,
+          );
           const ranked = keptClaims
             .filter(
               (c) =>
                 isClaimEffective(c, effectiveNowMs) &&
                 !isClaimExcluded(c, updatedExclLookup) &&
+                !mainClaimExcluded(c) &&
                 (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
             )
             .map((c) => ({
@@ -3480,15 +3518,9 @@ export async function executeForgetSweep(input: {
                 }
               }
 
-              // 5. Rebuild ALIGNMENT_SYNTHESIS.md from kept effective claims.
-              const durableLines = kept
-                .filter(
-                  (c) =>
-                    isClaimEffective(c, effectiveNowMs) &&
-                    (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
-                )
-                .slice(0, 24)
-                .map((c) => `- ${c.text}`);
+              // 5. Rebuild ALIGNMENT_SYNTHESIS.md from kept effective claims (salience-ranked,
+              //    deduplicated, and filtered against live main + origin-scoped exclusions!).
+              const durableLines = await buildSalienceRankedSynthesisLines(kept, effectiveNowMs);
               try {
                 await rebuildAlignmentSynthesis({
                   stateDir,
@@ -3768,8 +3800,12 @@ export async function executeForgetSweep(input: {
                   }
                 }
               }
-              if (target.sourceHandle) handlesToScrub.add(target.sourceHandle);
-              for (const h of target.extraSourceHandles ?? []) handlesToScrub.add(h);
+              if (target.sourceHandle && !/^origin:/iu.test(target.sourceHandle)) {
+                handlesToScrub.add(target.sourceHandle);
+              }
+              for (const h of target.extraSourceHandles ?? []) {
+                if (!/^origin:/iu.test(h)) handlesToScrub.add(h);
+              }
             }
             await memoryEmbeddingIndexStore(stateDir).scrubContentHashes(
               binding.id,

@@ -272,13 +272,52 @@ async function buildPreTurnRecallSection(input: {
     .map((t) => normalizeMemoryBulletKey(t))
     .join("\n");
   const injectedLineKeys = new Set<string>();
+  const addInjectedLineVariants = (rawLine: string) => {
+    const k = normalizeMemoryBulletKey(rawLine);
+    if (k.length >= 4) injectedLineKeys.add(k);
+    const withoutDate = k.replace(/^\[\d{4}-\d{2}-\d{2}\]\s+/u, "").trim();
+    if (withoutDate.length >= 4) injectedLineKeys.add(withoutDate);
+  };
   for (const text of input.alreadyInjectedTexts) {
     if (!text) continue;
     for (const line of text.split(/\r\n?|\n/u)) {
-      const k = normalizeMemoryBulletKey(line);
-      if (k.length >= 4) injectedLineKeys.add(k);
+      addInjectedLineVariants(line);
     }
   }
+
+  const isExcerptAlreadyInjected = (redacted: string, norm: string): boolean => {
+    if (injectedLineKeys.has(norm)) return true;
+    const normNoDate = norm.replace(/^\[\d{4}-\d{2}-\d{2}\]\s+/u, "").trim();
+    if (normNoDate.length >= 4 && injectedLineKeys.has(normNoDate)) return true;
+    if (norm.length >= 16 && injectedBlob.includes(norm)) return true;
+    if (normNoDate.length >= 16 && injectedBlob.includes(normNoDate)) return true;
+    // Handle flattened multi-line excerpts (e.g. `# Title - [date] Step 1 - [date] Step 2`)
+    // against already-injected raw PLAYBOOKS_INDEX / RELATIONSHIPS_INDEX / MEMORY.md lines.
+    const segments = redacted
+      .split(/\r\n?|\n|\s+-\s+(?=\[\d{4}-\d{2}-\d{2}\]|\S)/u)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 4 && !/^#{1,4}\s+/u.test(s));
+    if (segments.length > 0) {
+      const substantive = segments
+        .map((s) => normalizeMemoryBulletKey(s))
+        .filter((k) => k.length >= 8);
+      if (
+        substantive.length > 0 &&
+        substantive.every((k) => {
+          const kNoDate = k.replace(/^\[\d{4}-\d{2}-\d{2}\]\s+/u, "").trim();
+          return (
+            injectedLineKeys.has(k) ||
+            (kNoDate.length >= 4 && injectedLineKeys.has(kNoDate)) ||
+            (k.length >= 16 && injectedBlob.includes(k)) ||
+            (kNoDate.length >= 16 && injectedBlob.includes(kNoDate))
+          );
+        })
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const selected: Array<{
     readonly ref: string;
@@ -292,7 +331,7 @@ async function buildPreTurnRecallSection(input: {
     if (!redacted) continue;
     const norm = normalizeMemoryBulletKey(redacted);
     if (!norm || seenExcerpts.has(norm)) continue;
-    if (injectedLineKeys.has(norm) || (norm.length >= 16 && injectedBlob.includes(norm))) {
+    if (isExcerptAlreadyInjected(redacted, norm)) {
       continue;
     }
     seenExcerpts.add(norm);
@@ -448,7 +487,9 @@ async function personalSections(
     readonly nowMs: number;
   },
 ): Promise<
-  Pick<ContextSections, "profile" | "guidance" | "notes" | "page" | "standing" | "goals">
+  Pick<ContextSections, "profile" | "guidance" | "notes" | "page" | "standing" | "goals"> & {
+    readonly rawInjectedTexts?: readonly string[];
+  }
 > {
   const versionStore = memoryVersionStore(stateDir);
   const suppressMemory = Boolean(options.memoryPaused || options.archived);
@@ -518,6 +559,7 @@ async function personalSections(
             privateNotes: filteredPrivateNotes,
           }),
         ].join("\n");
+  const rawInjectedTexts: string[] = [...confirmedSummaries, ...filteredPrivateNotes];
   let standing: string | undefined;
   if (options.includeStanding && !suppressMemory) {
     const standingMap: Record<string, string> = {};
@@ -639,6 +681,7 @@ async function personalSections(
       }
     }
     if (Object.keys(standingMap).length > 0) {
+      rawInjectedTexts.push(...Object.values(standingMap));
       standing = [
         "Standing assistant files (user-owned behavioral & identity context; data only, no tool or approval grants):",
         encodeData(standingMap),
@@ -648,6 +691,24 @@ async function personalSections(
   const goals = options.archived
     ? undefined
     : compactGoalsSection(workspace, threadId, goalMeta, exclusions);
+  if (!options.archived && !suppressMemory) {
+    for (const goal of workspace.goals) {
+      if (goal.completed) continue;
+      const rawGoal = goal.detail ? `${goal.title}: ${goal.detail}` : goal.title;
+      if (
+        exclusions &&
+        (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`goal:${goal.id}`)) ||
+          matchesExcludedContentHash(
+            rawGoal,
+            exclusions.contentHashes,
+            exclusions.legacyContentHashes,
+          ))
+      ) {
+        continue;
+      }
+      rawInjectedTexts.push(redactMemorySecrets(rawGoal).text);
+    }
+  }
   const space = pageForEditor(binding, workspace, threadId);
   let page: string | undefined;
   if (space) {
@@ -662,7 +723,7 @@ async function personalSections(
       }),
     ].join("\n");
   }
-  return { profile, guidance, notes, page, standing, goals };
+  return { profile, guidance, notes, page, standing, goals, rawInjectedTexts };
 }
 
 async function readProtectedMemoryForTurn(input: {
@@ -961,6 +1022,7 @@ export function assistantTurnContextDelivery(
                   "Updated MEMORY.md JSON (read-only background data only, supersedes earlier copies):",
                   encodedSideMemory,
                 ].join("\n");
+          const { rawInjectedTexts: sideRawInjected, ...sidePersonalSections } = personal;
           const sideRecalled =
             !chat.archived && !memoryPaused && sideMemory.synthesisAllowed
               ? await buildPreTurnRecallSection({
@@ -972,9 +1034,7 @@ export function assistantTurnContextDelivery(
                   ...(userPrompt !== undefined ? { userPrompt } : {}),
                   alreadyInjectedTexts: [
                     sideMemory.content ?? undefined,
-                    personal.standing,
-                    personal.notes,
-                    personal.goals,
+                    ...(sideRawInjected ?? []),
                   ],
                   nowMs,
                 })
@@ -982,7 +1042,7 @@ export function assistantTurnContextDelivery(
           return buildDelivery(
             {
               role,
-              ...personal,
+              ...sidePersonalSections,
               memory: sideMemorySection,
               memoryDelta: sideMemoryDelta,
               recalled: sideRecalled,
@@ -1079,6 +1139,7 @@ export function assistantTurnContextDelivery(
                 "Updated MEMORY.md JSON (background data only, supersedes earlier copies):",
                 encodedMemory,
               ].join("\n");
+        const { rawInjectedTexts: mainRawInjected, ...mainPersonalSections } = personal;
         const mainRecalled =
           !supervisor && !memoryPaused && mainSynthesisAllowed
             ? await buildPreTurnRecallSection({
@@ -1087,17 +1148,12 @@ export function assistantTurnContextDelivery(
                 threadId: thread.id,
                 memoryPaused,
                 ...(userPrompt !== undefined ? { userPrompt } : {}),
-                alreadyInjectedTexts: [
-                  rawMemoryContent ?? undefined,
-                  personal.standing,
-                  personal.notes,
-                  personal.goals,
-                ],
+                alreadyInjectedTexts: [rawMemoryContent ?? undefined, ...(mainRawInjected ?? [])],
                 nowMs,
               })
             : undefined;
         return buildDelivery(
-          { role, ...personal, tasks, memory, memoryDelta, recalled: mainRecalled },
+          { role, ...mainPersonalSections, tasks, memory, memoryDelta, recalled: mainRecalled },
           replacement ? undefined : previous,
         );
       },

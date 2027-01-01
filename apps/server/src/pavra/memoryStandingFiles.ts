@@ -24,6 +24,8 @@ import {
   readPrivateFile,
   replacePrivateFile,
 } from "./assistantHome.ts";
+import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
+import { chatPinStore } from "./chatPinStore.ts";
 import {
   buildExclusionLookup,
   buildExpiredClaimIndex,
@@ -595,29 +597,41 @@ export function parseDailyEntryMeta(rawLine: string): {
   readonly entryId?: string;
   readonly claimId?: string;
   readonly claimIds?: readonly string[];
+  readonly originThreadId?: string;
   readonly handleKey?: string;
+  readonly handleKeys?: readonly string[];
 } {
   const match = /<!--\s*([^>]+?)\s*-->\s*$/u.exec(rawLine);
   if (!match) return {};
   const parts = match[1]!.split("|").map((p) => p.trim());
   let entryId: string | undefined;
+  let originThreadId: string | undefined;
   const claimIds: string[] = [];
   const seenClaimIdsLower = new Set<string>();
-  let handleKey: string | undefined;
+  const handleKeys: string[] = [];
+  const seenHandleKeys = new Set<string>();
   for (const part of parts) {
-    if (part.startsWith("entry:")) entryId = part.slice("entry:".length).trim();
-    else if (/^claim:/iu.test(part)) {
+    if (part.startsWith("entry:")) {
+      entryId = part.slice("entry:".length).trim() || undefined;
+    } else if (/^origin:/iu.test(part)) {
+      const tid = part.slice("origin:".length).trim();
+      if (tid && !originThreadId) originThreadId = tid;
+    } else if (/^claim:/iu.test(part)) {
       const cid = part.slice("claim:".length).trim();
       if (cid && !seenClaimIdsLower.has(cid.toLowerCase())) {
         seenClaimIdsLower.add(cid.toLowerCase());
         claimIds.push(cid);
       }
-    } else if (part.length > 0 && !handleKey) handleKey = part;
+    } else if (part.length > 0 && !seenHandleKeys.has(part)) {
+      seenHandleKeys.add(part);
+      handleKeys.push(part);
+    }
   }
   return {
     ...(entryId ? { entryId } : {}),
+    ...(originThreadId ? { originThreadId } : {}),
     ...(claimIds.length > 0 ? { claimId: claimIds[0]!, claimIds } : {}),
-    ...(handleKey ? { handleKey } : {}),
+    ...(handleKeys.length > 0 ? { handleKey: handleKeys[0]!, handleKeys } : {}),
   };
 }
 
@@ -931,16 +945,29 @@ export async function rebuildAlignmentSynthesis(input: {
     }
   };
   if (input.synthesisContent !== undefined) {
-    const redactedContent = redactMemorySecrets(input.synthesisContent).text.trim();
-    if (!redactedContent) {
+    const provMatch =
+      /\s*(<!--\s*synthesis:mode=(?:llm|deterministic)\s*\|\s*claims=[a-f0-9,-]*\s*-->)\s*$/iu.exec(
+        input.synthesisContent,
+      );
+    const provSuffix = provMatch ? provMatch[1]!.trim() : "";
+    const rawBody = provMatch
+      ? input.synthesisContent.slice(0, provMatch.index).trimEnd()
+      : input.synthesisContent;
+    const redactedBody = redactMemorySecrets(rawBody).text.trim();
+    if (!redactedBody) {
       await removeSynthesis();
       return;
     }
     const derivedDir = await ensureSubdirChain(homeDir, ["dreams", "alignment", "derived"], true);
     const synthesisPath = NodePath.join(derivedDir, "ALIGNMENT_SYNTHESIS.md");
-    await replacePrivateFile(synthesisPath, (redactedContent + "\n").slice(0, 4_000), {
-      syncDir: true,
-    });
+    const finalContent = provSuffix
+      ? (() => {
+          const tail = `\n${provSuffix}\n`;
+          const bodyBudget = Math.max(0, 4_000 - tail.length);
+          return `${redactedBody.slice(0, bodyBudget).trimEnd()}${tail}`;
+        })()
+      : (redactedBody + "\n").slice(0, 4_000);
+    await replacePrivateFile(synthesisPath, finalContent, { syncDir: true });
     return;
   }
   const safeLines = input.synthesisLines
@@ -1064,9 +1091,17 @@ export async function readAlignmentSynthesis(input: {
     });
     const prov = parseAlignmentSynthesisProvenance(raw);
     if (prov && prov.mode === "llm") {
-      // Fail closed on LLM-paraphrased ALIGNMENT_SYNTHESIS.md whenever ANY source claim ID
-      // is forgotten/excluded, expired, or no longer active — projecting cleanly from surviving
-      // durable claims instead so a paraphrased forgotten or expired fact NEVER leaks!
+      // Fail CLOSED on LLM-paraphrased ALIGNMENT_SYNTHESIS.md when called without claims &
+      // expiredIndex OR when claim provenance is empty — never return unverified mode=llm content!
+      if (
+        (input.claims === undefined && input.expiredIndex === undefined) ||
+        prov.claimIds.length === 0
+      ) {
+        return "";
+      }
+      // Also fail closed whenever ANY source claim ID is forgotten/excluded, expired, or no longer
+      // active — projecting cleanly from surviving durable claims instead so a paraphrased
+      // forgotten or expired fact NEVER leaks!
       const effectiveNowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
       const activeByIdLower =
         input.claims !== undefined
@@ -1611,6 +1646,7 @@ export async function readPlaybooksIndexHead(input: {
       const originFiltered = filterOriginScopedMarkdownLines(raw, {
         ...(input.inactiveSideThreads ? { inactiveSideThreads: input.inactiveSideThreads } : {}),
         ...(input.exclusionsStore ? { exclusionsStore: input.exclusionsStore } : {}),
+        ...(input.exclusions ? { mainExclusions: input.exclusions } : {}),
       }).content;
       const exclFiltered = input.exclusions
         ? filterExcludedMemoryLines(originFiltered, input.exclusions).content
@@ -1655,6 +1691,11 @@ export async function readPlaybooksIndexHead(input: {
 export async function countReflectiveArtifacts(input: {
   readonly stateDir: string;
   readonly binding: Binding;
+  readonly exclusions?: ExclusionLookup;
+  readonly exclusionsStore?: MemoryExclusionsStore;
+  readonly inactiveSideThreads?: ReadonlySet<string>;
+  readonly expiredIndex?: ExpiredClaimIndex;
+  readonly failClosedExplicitClaims?: boolean;
 }): Promise<{
   readonly dreams: number;
   readonly relationships: number;
@@ -1667,33 +1708,115 @@ export async function countReflectiveArtifacts(input: {
     if (isMissingFileError(cause)) return { dreams: 0, relationships: 0, playbooks: 0 };
     throw cause;
   }
+
+  let inactiveSideThreads = input.inactiveSideThreads;
+  if (!inactiveSideThreads) {
+    const [workspace, pinState] = await Promise.all([
+      assistantWorkspaceStore(input.stateDir)
+        .read(input.binding)
+        .catch(() => null),
+      chatPinStore(input.stateDir)
+        .read(input.binding.id)
+        .catch(() => null),
+    ]);
+    const inactive = new Set<string>(pinState?.deletedThreadIds ?? []);
+    for (const chat of workspace?.chats ?? []) {
+      if (chat.archived && chat.threadId !== input.binding.threadId) {
+        inactive.add(chat.threadId);
+      }
+    }
+    inactiveSideThreads = inactive;
+  }
+
+  const exclusionsStore =
+    input.exclusionsStore ??
+    (await memoryVersionStore(input.stateDir)
+      .readExclusions(input.binding.id)
+      .catch(() => undefined));
+  const exclusions =
+    input.exclusions ??
+    (exclusionsStore ? buildExclusionLookup(exclusionsStore, input.binding.threadId) : undefined);
+
   const countMatching = async (
     segments: readonly string[],
     match: (name: string) => boolean,
+    maxBytes: number,
+    pruneEmptySubheadings: boolean,
   ): Promise<number> => {
     try {
       const dir = await ensureSubdirChain(homeDir, segments, false);
       const dirents = await NodeFSP.readdir(dir, { withFileTypes: true, encoding: "utf8" });
-      return dirents.filter(
+      const candidates = dirents.filter(
         (d) => d.isFile() && !d.isSymbolicLink() && !d.name.startsWith(".") && match(d.name),
-      ).length;
+      );
+      let activeCount = 0;
+      for (const d of candidates) {
+        try {
+          const raw = await readPrivateFile(NodePath.join(dir, d.name), { maxBytes });
+          const originFiltered = filterOriginScopedMarkdownLines(raw, {
+            inactiveSideThreads,
+            ...(exclusionsStore ? { exclusionsStore } : {}),
+            ...(exclusions ? { mainExclusions: exclusions } : {}),
+            pruneEmptySubheadings,
+          }).content;
+          const exclFiltered = exclusions
+            ? filterExcludedMemoryLines(originFiltered, exclusions).content
+            : originFiltered;
+          let filtered = exclFiltered;
+          if (/\bclaim:[0-9a-f-]{36}\b/iu.test(exclFiltered)) {
+            if (input.failClosedExplicitClaims) {
+              filtered = exclFiltered
+                .split(/\r\n?|\n/u)
+                .filter((line) => !/\bclaim:[0-9a-f-]{36}\b/iu.test(line))
+                .join("\n");
+            } else if (input.expiredIndex) {
+              filtered = filterExpiredClaimLinesWithIndex(exclFiltered, input.expiredIndex, {
+                explicitClaimIdOnly: true,
+              }).content;
+            }
+          }
+          const hasVisibleBody = filtered.split(/\r\n?|\n/u).some((line) => {
+            const trimmed = line.trim();
+            if (!trimmed || /^#{1,4}\s+/u.test(trimmed)) return false;
+            const body = trimmed.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
+            if (!body) return false;
+            if (exclusions && textMatchesExclusionLookup(body, exclusions)) return false;
+            return true;
+          });
+          if (hasVisibleBody) activeCount += 1;
+        } catch {
+          // Ignore unreadable or oversized artifact files safely.
+        }
+      }
+      return activeCount;
     } catch {
       return 0;
     }
   };
   const [dreams, people, groups, playbooks] = await Promise.all([
-    countMatching(["dreams"], (name) => DAILY_LOG_FILE_RE.test(name)),
+    countMatching(
+      ["dreams"],
+      (name) => DAILY_LOG_FILE_RE.test(name),
+      MAX_DREAM_REFLECTION_BYTES * 2,
+      true,
+    ),
     countMatching(
       ["memory", "people"],
       (name) => name.toLowerCase() !== "index.md" && isSafeTextNoteFilename(name),
+      MAX_RELATIONSHIP_FILE_BYTES * 2,
+      false,
     ),
     countMatching(
       ["memory", "groups"],
       (name) => name.toLowerCase() !== "index.md" && isSafeTextNoteFilename(name),
+      MAX_RELATIONSHIP_FILE_BYTES * 2,
+      false,
     ),
     countMatching(
       ["playbooks"],
       (name) => name.toLowerCase() !== "index.md" && isSafeTextNoteFilename(name),
+      MAX_PLAYBOOK_FILE_BYTES * 2,
+      false,
     ),
   ]);
   return { dreams, relationships: people + groups, playbooks };
@@ -1740,6 +1863,7 @@ export async function readRelationshipIndexHead(input: {
       const originFiltered = filterOriginScopedMarkdownLines(raw, {
         ...(input.inactiveSideThreads ? { inactiveSideThreads: input.inactiveSideThreads } : {}),
         ...(input.exclusionsStore ? { exclusionsStore: input.exclusionsStore } : {}),
+        ...(input.exclusions ? { mainExclusions: input.exclusions } : {}),
       }).content;
       const exclFiltered = input.exclusions
         ? filterExcludedMemoryLines(originFiltered, input.exclusions).content

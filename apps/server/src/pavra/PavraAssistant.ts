@@ -129,6 +129,7 @@ import { routineGoalLinksStore, routineReportModeStore } from "./routinesStore.t
 import { sha256Hex, stableSavedExcerptRef } from "./memoryRedaction.ts";
 import { removeSideChatMemoryDir } from "./memoryStandingFiles.ts";
 import { buildExclusionLookup, memoryVersionStore } from "./memoryVersioning.ts";
+import { emitSideChatRetired } from "./memoryWriteCoordinator.ts";
 import { readNetwork, type PavraNetwork } from "./network.ts";
 import { proactiveEditionsStore } from "./proactiveEditions.ts";
 import { taskHandoffStore } from "./taskHandoffStore.ts";
@@ -723,6 +724,7 @@ export const make = Effect.gen(function* () {
     binding: Binding,
     targetThreadId: ThreadId,
   ): Effect.fn.Return<boolean> {
+    emitSideChatRetired(config.stateDir, binding.id, targetThreadId);
     let allSucceeded = true;
     const threadRetired = yield* threads
       .dispatch({
@@ -1575,6 +1577,7 @@ export const make = Effect.gen(function* () {
           return yield* failed("A space's dedicated editor chat cannot be deleted separately.");
         }
         yield* files(() => pinStore.markDeleted(binding.id, change.targetThreadId));
+        emitSideChatRetired(config.stateDir, binding.id, change.targetThreadId);
         const cleanedOk = yield* retireDeletedSideChat(binding, change.targetThreadId);
         if (cleanedOk) {
           yield* files(() => pinStore.markCleanupComplete(binding.id, change.targetThreadId)).pipe(
@@ -2023,6 +2026,9 @@ export const make = Effect.gen(function* () {
           }
 
           yield* files(() => workspaceStore.write(binding, outcome.next));
+          if (change.action === "chat" && change.archived === true) {
+            emitSideChatRetired(config.stateDir, binding.id, change.threadId);
+          }
           if (goalMetaPatch) {
             yield* files(() =>
               goalMeta.upsert(binding.id, goalMetaPatch.goalId, goalMetaPatch.patch),

@@ -1226,6 +1226,7 @@ async function filterLiveAuthorizedDocs(input: {
           const originRes = filterOriginScopedMarkdownLines(baseText, {
             inactiveSideThreads,
             exclusionsStore,
+            mainExclusions: callerLookup,
             pruneEmptySubheadings: doc.sourceKind === "dream_log",
           });
           const exclRes = filterExcludedMemoryLines(originRes.content, callerLookup);
@@ -2247,6 +2248,7 @@ async function ensureIndexedEmbeddings(input: {
   readonly expectedConfigFingerprint: string;
   readonly outboundQueries?: readonly string[];
   readonly forceRebuild?: boolean;
+  readonly preserveOtherScopeVectors?: boolean;
   readonly isBindingLive?: () => Promise<boolean>;
   readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
   readonly resolveSideThreadState?: (threadId: ThreadId) => Promise<SideThreadLiveState>;
@@ -2627,16 +2629,83 @@ async function ensureIndexedEmbeddings(input: {
     if (vecs.length > 0) vectorMap.set(doc.ref, vecs);
   }
 
-  // Prune stale hashes on full rebuild; on incremental updates prioritize ACTIVE corpus entries
-  // FIRST so a full 20,000-entry stale cache can NEVER evict live chunks or overstate coverage!
+  // Prioritize ACTIVE corpus entries first; when `preserveOtherScopeVectors` is enabled, keep
+  // valid `chat_history` and active `side_chat` vectors while pruning archived/excluded ones.
   const activeEntries = Array.from(allActiveHashes)
     .map((h) => byHash.get(h))
     .filter((e): e is IndexedVectorEntry => e !== undefined && (dim === 0 || e.dim === dim));
-  const inactiveCachedEntries = input.forceRebuild
-    ? []
-    : Array.from(byHash.values()).filter(
-        (entry) => !allActiveHashes.has(entry.contentHash) && (dim === 0 || entry.dim === dim),
-      );
+  let inactiveCachedEntries: IndexedVectorEntry[] = [];
+  if (!input.forceRebuild) {
+    const rawInactive = Array.from(byHash.values()).filter(
+      (entry) => !allActiveHashes.has(entry.contentHash) && (dim === 0 || entry.dim === dim),
+    );
+    if (input.preserveOtherScopeVectors && rawInactive.length > 0) {
+      const [exclStore, workspace, pinState] = await Promise.all([
+        store.readExclusions(bindingId).catch(() => null),
+        assistantWorkspaceStore(input.stateDir)
+          .read(input.binding)
+          .catch(() => null),
+        chatPinStore(input.stateDir)
+          .read(bindingId)
+          .catch(() => null),
+      ]);
+      if (exclStore && workspace && pinState) {
+        const deletedSet = new Set<string>(pinState.deletedThreadIds);
+        const activeSideSet = new Set<string>(
+          workspace.chats
+            .filter((c) => !c.archived && !deletedSet.has(c.threadId))
+            .map((c) => c.threadId),
+        );
+        const mainLookup = buildExclusionLookup(exclStore, input.binding.threadId);
+        const sideLookupCache = new Map<string, ExclusionLookup>();
+        const sideLookupFor = (tid: string): ExclusionLookup => {
+          let cached = sideLookupCache.get(tid);
+          if (!cached) {
+            cached = buildExclusionLookup(exclStore, tid);
+            sideLookupCache.set(tid, cached);
+          }
+          return cached;
+        };
+        const matchesLookup = (entry: IndexedVectorEntry, lookup: ExclusionLookup): boolean => {
+          if (
+            lookup.contentHashes.has(entry.contentHash) ||
+            lookup.legacyContentHashes?.has(entry.contentHash)
+          ) {
+            return true;
+          }
+          if (
+            entry.sourceHandles?.some((h) =>
+              lookup.sourceHandleHashes.has(fingerprintSourceHandle(h)),
+            )
+          ) {
+            return true;
+          }
+          return false;
+        };
+        inactiveCachedEntries = rawInactive.filter((entry) => {
+          const origins = entry.originThreadIds ?? [];
+          const sideOrigins = origins.filter(
+            (tid) => isPavraSideChat(tid) && tid !== input.binding.threadId,
+          );
+          // Drop any cached vector referencing a retired, deleted, or archived side chat.
+          if (sideOrigins.some((tid) => !activeSideSet.has(tid))) return false;
+          // Preserve ONLY `chat_history` or live `side_chat` vectors (prune replaced/deleted personal docs).
+          const isChatHistoryVector = Boolean(
+            entry.sourceHandles?.some((h) => h.startsWith("chat:") || h.startsWith("message:")),
+          );
+          const isLiveSideChatVector = sideOrigins.length > 0;
+          if (!isChatHistoryVector && !isLiveSideChatVector) return false;
+          if (matchesLookup(entry, mainLookup)) return false;
+          for (const tid of sideOrigins) {
+            if (matchesLookup(entry, sideLookupFor(tid))) return false;
+          }
+          return true;
+        });
+      }
+    } else {
+      inactiveCachedEntries = rawInactive;
+    }
+  }
   const entriesToSave = [...activeEntries, ...inactiveCachedEntries];
 
   const statsChanged =
@@ -2645,6 +2714,7 @@ async function ensureIndexedEmbeddings(input: {
     existing.activeIndexedEntries !== activeIndexedHashes.size;
   const activeSetChanged =
     !existing ||
+    existing.entries.length !== entriesToSave.length ||
     existing.entries.some(
       (entry) => Boolean(entry.active) !== allActiveHashes.has(entry.contentHash),
     );
@@ -2715,6 +2785,7 @@ export async function reindexScopedMemory(input: {
   readonly fetchImpl?: RetrievalFetch;
   readonly chatHistory?: readonly ScopedChatHistorySnippet[];
   readonly authorizedSideThreadIds?: readonly ThreadId[];
+  readonly incremental?: boolean;
   readonly isBindingLive?: () => Promise<boolean>;
   readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
 }): Promise<PavraRetrievalIndexStats> {
@@ -2797,7 +2868,10 @@ export async function reindexScopedMemory(input: {
       expectedExpiredFingerprint: startExpiredFingerprint,
       expectedConfigRevision: retrievalConfig.configRevision ?? 0,
       expectedConfigFingerprint: retrievalConfigFingerprint(retrievalConfig),
-      forceRebuild: true,
+      forceRebuild: input.incremental !== true,
+      ...(input.incremental === true && !input.chatHistory
+        ? { preserveOtherScopeVectors: true }
+        : {}),
       ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
       ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
     });

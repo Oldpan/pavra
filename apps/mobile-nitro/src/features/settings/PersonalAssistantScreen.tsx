@@ -173,6 +173,22 @@ function AssistantSection({ target }: { readonly target: SettingsTarget }) {
           disabled
         />
       ) : null}
+      {config?.pavraExecutableIdeas === true ? (
+        <GroupedRow
+          title={pCopy.executableIdeasTitle}
+          subtitle={pCopy.executableIdeasSummary}
+          detail={pCopy.proactiveSettingsActive}
+          disabled
+        />
+      ) : null}
+      {config?.pavraGoalBookkeeping === true ? (
+        <GroupedRow
+          title={pCopy.goalBookkeepingTitle}
+          subtitle={pCopy.goalBookkeepingSummary}
+          detail={pCopy.proactiveSettingsActive}
+          disabled
+        />
+      ) : null}
     </GroupedSection>
   );
 }

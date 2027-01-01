@@ -22,7 +22,12 @@ import {
 } from "@t3tools/contracts/pavraJournal";
 import { briefExplanation, pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
-import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
+import {
+  ideaLaneLabel,
+  pavraProactiveCopy,
+  readerLinkLabel,
+  stakeTypeLabel,
+} from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
@@ -487,6 +492,7 @@ export function BriefItemRow({
   onMoveItem,
   onDismissIdea,
   onActivateIdea,
+  onExecuteIdea,
 }: {
   readonly item: PavraJournalItem;
   readonly journal: PavraJournal;
@@ -511,6 +517,7 @@ export function BriefItemRow({
   readonly onMoveItem?: (direction: "up" | "down") => void;
   readonly onDismissIdea?: () => void;
   readonly onActivateIdea?: (target: "chat" | "goal" | "space") => void;
+  readonly onExecuteIdea?: (target?: "side_chat" | "goal" | "space") => void;
 }) {
   const messages = useMessages();
   const copy = pavraWorkspaceCopy(messages);
@@ -559,6 +566,26 @@ export function BriefItemRow({
           : item.editionKind === "adhoc"
             ? pCopy.editionAdhoc
             : null;
+  const executableEnabled =
+    ideas && session.executableIdeasSupported === true && onExecuteIdea !== undefined;
+  const laneBadge = ideas ? ideaLaneLabel(item.lane, pCopy) : null;
+  const verifiedSources = (item.sources ?? []).filter((src) => /^https:\/\//u.test(src.url));
+  const showInlineWhy =
+    !ideas &&
+    (verifiedSources.length > 0 || item.readerLink !== undefined || item.stakeType !== undefined) &&
+    presentation.whyText.trim().length > 0;
+
+  const openExecutionResult = () => {
+    const ref = item.resultRef;
+    if (!ref) return;
+    if (ref.kind === "side_chat") {
+      session.openChat(ref.threadId);
+    } else if (ref.kind === "goal") {
+      session.openGoal?.(ref.goalId);
+    } else {
+      session.openSpace(ref.spaceId);
+    }
+  };
 
   const isUnread = isBriefItemUnread(journal, view, item.id);
   const activeFeedback = activeItemFeedback(journal.briefing, item.id, nowMs);
@@ -743,12 +770,47 @@ export function BriefItemRow({
         borderColor: theme.assistantBubbleBorder,
       }}
     >
-      {kickerBadge || editionBadge || item.featured || item.activationStatus === "activated" ? (
+      {kickerBadge ||
+      editionBadge ||
+      item.featured ||
+      item.activationStatus === "activated" ||
+      (!ideas && (item.stakeType || item.readerLink || item.actBy)) ||
+      (ideas && (laneBadge || item.scores)) ? (
         <View className="mb-1.5 flex-row flex-wrap items-center gap-1.5">
           {kickerBadge ? (
             <View className="rounded-full bg-subtle px-2 py-0.5">
               <Text className="font-t3-medium text-2xs text-foreground-secondary">
                 {kickerBadge}
+              </Text>
+            </View>
+          ) : null}
+          {!ideas && item.stakeType ? (
+            <View className="rounded-full bg-subtle px-2 py-0.5">
+              <Text
+                className={cn(
+                  "font-t3-semibold text-2xs",
+                  item.stakeType === "act"
+                    ? "text-warning-foreground"
+                    : item.stakeType === "decide"
+                      ? "text-primary-text"
+                      : "text-foreground-secondary",
+                )}
+              >
+                {stakeTypeLabel(item.stakeType, pCopy)}
+              </Text>
+            </View>
+          ) : null}
+          {!ideas && item.actBy ? (
+            <View className="rounded-full bg-subtle px-2 py-0.5">
+              <Text className="font-t3-medium text-2xs text-warning-foreground">
+                {`${pCopy.actByLabel}: ${formatTime(item.actBy)}`}
+              </Text>
+            </View>
+          ) : null}
+          {!ideas && item.readerLink ? (
+            <View className="rounded-full bg-subtle px-2 py-0.5">
+              <Text className="font-t3-medium text-2xs text-foreground-muted">
+                {readerLinkLabel(item.readerLink, pCopy)}
               </Text>
             </View>
           ) : null}
@@ -763,6 +825,18 @@ export function BriefItemRow({
             <View className="rounded-full bg-subtle px-2 py-0.5">
               <Text className="font-t3-semibold text-2xs text-primary-text">
                 {pCopy.ideasFeatured}
+              </Text>
+            </View>
+          ) : null}
+          {ideas && laneBadge ? (
+            <View className="rounded-full bg-subtle px-2 py-0.5">
+              <Text className="font-t3-medium text-2xs text-foreground-secondary">{laneBadge}</Text>
+            </View>
+          ) : null}
+          {ideas && item.scores ? (
+            <View className="rounded-full bg-subtle px-2 py-0.5">
+              <Text className="font-t3-medium text-2xs text-foreground-secondary tabular-nums">
+                {`${pCopy.ideaScoreLabel} ${item.scores.composite.toFixed(1)}/10`}
               </Text>
             </View>
           ) : null}
@@ -893,6 +967,44 @@ export function BriefItemRow({
         </Pressable>
       ) : null}
 
+      {showInlineWhy ? (
+        <Text className="mt-1.5 text-xs leading-relaxed text-foreground-muted">
+          {presentation.whyText}
+        </Text>
+      ) : null}
+
+      {!ideas && verifiedSources.length > 0 ? (
+        <View className="mt-2 flex-row flex-wrap items-center gap-1.5">
+          <Text className="text-2xs font-t3-medium text-foreground-muted">
+            {`${pCopy.verifiedSourcesLabel}:`}
+          </Text>
+          {verifiedSources.map((src) => (
+            <Pressable
+              key={src.url}
+              accessibilityRole="link"
+              onPress={() => {
+                void tryOpenExternalUrl(src.url, "external-link").then((opened) => {
+                  if (!opened) Dialog.alert(copy.unavailable);
+                });
+              }}
+              className="max-w-full flex-row items-center gap-1 rounded-full border px-2 py-0.5 active:opacity-70"
+              style={{ borderColor: theme.controlBorder, backgroundColor: theme.controlFill }}
+            >
+              <SymbolView name="safari" size={11} tintColorClassName="accent-foreground-muted" />
+              <Text numberOfLines={1} className="shrink text-2xs text-foreground-secondary">
+                {src.publisher ? `${src.publisher}: ${src.title}` : src.title}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
+
+      {executableEnabled && item.buildStatus === "failed" ? (
+        <Text accessibilityRole="alert" className="mt-1.5 text-xs text-danger-foreground">
+          {item.buildError ?? pCopy.ideaBuildFailed}
+        </Text>
+      ) : null}
+
       <View className="mt-1.5 flex-row flex-wrap items-center gap-x-1 gap-y-1">
         {inRecoveryView ? (
           <>
@@ -976,7 +1088,62 @@ export function BriefItemRow({
                   />
                 </Pressable>
               ) : null}
-              {ideas && onActivateIdea ? (
+              {executableEnabled ? (
+                item.buildStatus === "in_progress" ? (
+                  <BriefActionPill
+                    icon="clock"
+                    label={pCopy.ideaBuilding}
+                    disabled
+                    onPress={() => {}}
+                  />
+                ) : item.buildStatus === "ready" && item.resultRef ? (
+                  <BriefActionPill
+                    icon={
+                      item.resultRef.kind === "side_chat"
+                        ? "bubble.left"
+                        : item.resultRef.kind === "goal"
+                          ? "target"
+                          : "folder"
+                    }
+                    label={
+                      item.resultRef.kind === "side_chat"
+                        ? pCopy.openSideChat
+                        : item.resultRef.kind === "goal"
+                          ? pCopy.openGoal
+                          : pCopy.openSpace
+                    }
+                    onPress={openExecutionResult}
+                  />
+                ) : item.buildStatus === "failed" ? (
+                  <BriefActionPill
+                    icon="arrow.uturn.backward"
+                    label={pCopy.ideaRetry}
+                    disabled={busy}
+                    onPress={() => onExecuteIdea?.(item.actionPlan?.target)}
+                  />
+                ) : (
+                  <>
+                    <BriefActionPill
+                      icon="bubble.left"
+                      label={pCopy.activateChat}
+                      disabled={busy}
+                      onPress={() => onExecuteIdea?.("side_chat")}
+                    />
+                    <BriefActionPill
+                      icon="plus"
+                      label={pCopy.activateGoal}
+                      disabled={busy}
+                      onPress={() => onExecuteIdea?.("goal")}
+                    />
+                    <BriefActionPill
+                      icon="folder.badge.plus"
+                      label={pCopy.activateSpace}
+                      disabled={busy}
+                      onPress={() => onExecuteIdea?.("space")}
+                    />
+                  </>
+                )
+              ) : ideas && onActivateIdea ? (
                 <>
                   <BriefActionPill
                     icon="bubble.left"

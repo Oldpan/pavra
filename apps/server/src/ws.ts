@@ -333,6 +333,7 @@ import * as PavraFamilyChat from "./pavra/PavraFamilyChat.ts";
 import * as PavraFamilyGateway from "./pavra/PavraFamilyGateway.ts";
 import * as PavraFamilyGatewayBridge from "./pavra/PavraFamilyGatewayBridge.ts";
 import * as PavraFleet from "./pavra/PavraFleet.ts";
+import { PavraGoalBookkeepingService } from "./pavra/PavraGoalBookkeepingService.ts";
 import { PavraJournalService } from "./pavra/PavraJournalService.ts";
 import { PavraMemoryService } from "./pavra/PavraMemoryService.ts";
 import { PavraRoutines } from "./pavra/PavraRoutines.ts";
@@ -1400,6 +1401,9 @@ const PAVRA_WS_RPC_TAGS = [
   WS_METHODS.pavraAssistant,
   WS_METHODS.pavraSubscribeWorkspace,
   WS_METHODS.pavraUpdateWorkspace,
+  WS_METHODS.pavraSubscribeGoalBookkeeping,
+  WS_METHODS.pavraStudyGoalNow,
+  WS_METHODS.pavraDecideGoalSuggestion,
   WS_METHODS.pavraSubscribeRoutines,
   WS_METHODS.pavraUpdateRoutine,
   WS_METHODS.pavraDispatchTask,
@@ -3774,6 +3778,7 @@ export const makeLayerPavraWsRpc = (options?: { readonly isLocalSession?: boolea
       const pavraFamilyGatewayBridge = yield* PavraFamilyGatewayBridge.PavraFamilyGatewayBridge;
       const pavraFleet = yield* PavraFleet.PavraFleet;
       const journal = yield* PavraJournalService;
+      const pavraGoalBookkeepingOpt = yield* Effect.serviceOption(PavraGoalBookkeepingService);
       const pavraMemory = yield* PavraMemoryService;
       const routines = yield* PavraRoutines;
       const deliveries = yield* PavraDeliveries;
@@ -3809,6 +3814,38 @@ export const makeLayerPavraWsRpc = (options?: { readonly isLocalSession?: boolea
           startup
             .enqueueCommand(pavraAssistant.updateWorkspace(input))
             .pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraSubscribeGoalBookkeeping]: ({ threadId }) =>
+          Option.isSome(pavraGoalBookkeepingOpt)
+            ? Stream.unwrap(
+                startup.awaitCommandReady.pipe(
+                  Effect.as(pavraGoalBookkeepingOpt.value.subscribe(threadId)),
+                ),
+              ).pipe(Stream.mapError(taskDispatchError))
+            : Stream.fail(
+                new OrchestrationDispatchCommandError({
+                  message: "Goal bookkeeping is unavailable on this host.",
+                }),
+              ),
+        [WS_METHODS.pavraStudyGoalNow]: ({ threadId, goalId }) =>
+          Option.isSome(pavraGoalBookkeepingOpt)
+            ? startup
+                .enqueueCommand(pavraGoalBookkeepingOpt.value.studyGoalNow(threadId, goalId))
+                .pipe(Effect.mapError(taskDispatchError))
+            : Effect.fail(
+                new OrchestrationDispatchCommandError({
+                  message: "Goal bookkeeping is unavailable on this host.",
+                }),
+              ),
+        [WS_METHODS.pavraDecideGoalSuggestion]: (input) =>
+          Option.isSome(pavraGoalBookkeepingOpt)
+            ? startup
+                .enqueueCommand(pavraGoalBookkeepingOpt.value.decideGoalSuggestion(input))
+                .pipe(Effect.mapError(taskDispatchError))
+            : Effect.fail(
+                new OrchestrationDispatchCommandError({
+                  message: "Goal bookkeeping is unavailable on this host.",
+                }),
+              ),
         [WS_METHODS.pavraSubscribeRoutines]: ({ threadId }) =>
           Stream.unwrap(
             startup.awaitCommandReady.pipe(Effect.as(routines.subscribe(threadId))),

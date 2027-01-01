@@ -149,6 +149,8 @@ export class PavraAssistant extends Context.Service<
       | "pavraMemory"
       | "pavraProactive"
       | "pavraProactiveOutreach"
+      | "pavraExecutableIdeas"
+      | "pavraGoalBookkeeping"
       | "pavraMuse"
       | "pavraAssistantModelSettings"
       | "pavraPersonalProviderSwitch"
@@ -2808,6 +2810,8 @@ export const make = Effect.gen(function* () {
             pavraMemory: true as const,
             pavraProactive: true as const,
             pavraProactiveOutreach: true as const,
+            pavraExecutableIdeas: true as const,
+            pavraGoalBookkeeping: true as const,
             pavraMuse: true as const,
             pavraAssistantModelSettings: { projectId: personalProjectId },
             pavraPersonalProviderSwitch: true as const,

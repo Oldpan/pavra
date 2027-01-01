@@ -365,6 +365,32 @@ function AuthorizedJournalFeedPage({
     }
   };
 
+  const executeIdea = async (item: PavraJournalItem, target?: "side_chat" | "goal" | "space") => {
+    if (!journal || session.executableIdeasSupported !== true) return;
+    if (session.executeIdea) {
+      await session.executeIdea(item.id, target, journal.revision);
+      return;
+    }
+    if (busy) return;
+    setActionFailed(false);
+    const outcome = await updateJournal({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        threadId: session.threadRef.threadId,
+        revision: journal.revision,
+        change: {
+          action: "executeIdea",
+          itemId: item.id,
+          ...(target !== undefined ? { target } : {}),
+        },
+      },
+    });
+    if (outcome._tag !== "Success" && registry.get(permissionAtom)) {
+      if (sectionRef.current?.isConnected) setActionFailed(true);
+      else toastManager.add({ type: "error", title: copy.saveError });
+    }
+  };
+
   const activateIdea = async (item: PavraJournalItem, target: "chat" | "goal" | "space") => {
     if (!journal || !museSupportedRef.current) return;
     if (session.activateIdea) {
@@ -774,6 +800,11 @@ function AuthorizedJournalFeedPage({
                                   onMoveItem: (id, dir) => void moveFeedItem(id, dir),
                                   onDismissIdea: (it) => void dismissIdeaImmediate(it),
                                   onActivateIdea: (it, target) => void activateIdea(it, target),
+                                }
+                              : {})}
+                            {...(session.executableIdeasSupported === true
+                              ? {
+                                  onExecuteIdea: (it, target) => void executeIdea(it, target),
                                 }
                               : {})}
                           />

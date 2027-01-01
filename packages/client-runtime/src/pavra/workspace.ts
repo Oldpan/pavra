@@ -75,6 +75,8 @@ export interface AssistantSession {
   readonly deliveriesSupported?: boolean;
   readonly proactiveSupported?: boolean;
   readonly proactiveOutreachSupported?: boolean;
+  readonly executableIdeasSupported?: boolean;
+  readonly goalBookkeepingSupported?: boolean;
   readonly memorySupported?: boolean;
   readonly museSupported?: boolean;
   /** Open the separate work review. No work is sent from a draft. */
@@ -85,6 +87,11 @@ export interface AssistantSession {
   readonly activateIdea?: (
     itemId: string,
     target: "chat" | "goal" | "space",
+    journalRevision: string,
+  ) => Promise<boolean>;
+  readonly executeIdea?: (
+    itemId: string,
+    target: "side_chat" | "goal" | "space" | undefined,
     journalRevision: string,
   ) => Promise<boolean>;
   readonly openQuickSearch?: () => void;

@@ -416,3 +416,106 @@ export const PavraWorkspaceUpdate = Schema.Struct({
   change: PavraWorkspaceChange,
 });
 export type PavraWorkspaceUpdate = typeof PavraWorkspaceUpdate.Type;
+
+// Phase 2B Autonomous Goal Bookkeeping & Actionable Suggestions (stored in sibling 0o600 sidecar,
+// exposed via dedicated RPCs gated on ServerConfig.pavraGoalBookkeeping so v2.18.1 stays intact).
+export const PavraGoalBookkeepingUpdate = Schema.Struct({
+  at: IsoDateTime,
+  summary: TrimmedNonEmptyString.check(Schema.isMaxLength(280)),
+  evidence: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(280))),
+});
+export type PavraGoalBookkeepingUpdate = typeof PavraGoalBookkeepingUpdate.Type;
+
+export const PavraGoalSuggestionActionKind = Schema.Literals([
+  "start_side_chat",
+  "add_subgoal",
+  "propose_routine",
+]);
+export type PavraGoalSuggestionActionKind = typeof PavraGoalSuggestionActionKind.Type;
+
+export const PavraGoalSuggestionStatus = Schema.Literals(["pending", "accepted", "dismissed"]);
+export type PavraGoalSuggestionStatus = typeof PavraGoalSuggestionStatus.Type;
+
+export const PavraGoalSuggestionPayload = Schema.Union([
+  Schema.Struct({
+    actionKind: Schema.Literal("start_side_chat"),
+    chatTitle: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+    initialPrompt: TrimmedNonEmptyString.check(Schema.isMaxLength(2000)),
+  }),
+  Schema.Struct({
+    actionKind: Schema.Literal("add_subgoal"),
+    subgoalTitle: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+    subgoalDetail: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(500))),
+  }),
+  Schema.Struct({
+    actionKind: Schema.Literal("propose_routine"),
+    machineId: Schema.optionalKey(PavraTaskId),
+    text: TrimmedNonEmptyString.check(Schema.isMaxLength(2000)),
+    repeat: Schema.Literals(["daily", "weekly"]),
+    timeZone: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(80))),
+    reportMode: Schema.optionalKey(
+      Schema.Literals(["notify_changes", "always", "failures_only", "silent"]),
+    ),
+  }),
+]);
+export type PavraGoalSuggestionPayload = typeof PavraGoalSuggestionPayload.Type;
+
+export const PavraGoalSuggestionResultRef = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("side_chat"), threadId: ThreadId }),
+  Schema.Struct({ kind: Schema.Literal("subgoal"), goalId: id }),
+  Schema.Struct({ kind: Schema.Literal("routine_proposal"), proposalId: PavraTaskId }),
+]);
+export type PavraGoalSuggestionResultRef = typeof PavraGoalSuggestionResultRef.Type;
+
+export const PavraGoalSuggestion = Schema.Struct({
+  suggestionId: PavraTaskId,
+  title: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+  reason: TrimmedNonEmptyString.check(Schema.isMaxLength(280)),
+  actionKind: PavraGoalSuggestionActionKind,
+  payload: PavraGoalSuggestionPayload,
+  status: PavraGoalSuggestionStatus,
+  fingerprint: PavraTaskId,
+  createdAt: IsoDateTime,
+  decidedAt: Schema.optionalKey(IsoDateTime),
+  resultRef: Schema.optionalKey(PavraGoalSuggestionResultRef),
+});
+export type PavraGoalSuggestion = typeof PavraGoalSuggestion.Type;
+
+export const PavraGoalBookkeepingEntry = Schema.Struct({
+  goalId: id,
+  briefingSummary: Schema.String.check(Schema.isMaxLength(500)),
+  lastStudiedAt: Schema.NullOr(IsoDateTime),
+  usedModel: Schema.Boolean,
+  updates: Schema.Array(PavraGoalBookkeepingUpdate).check(Schema.isMaxLength(12)),
+  suggestions: Schema.Array(PavraGoalSuggestion).check(Schema.isMaxLength(8)),
+});
+export type PavraGoalBookkeepingEntry = typeof PavraGoalBookkeepingEntry.Type;
+
+export const PavraGoalBookkeepingSnapshot = Schema.Struct({
+  threadId: ThreadId,
+  entries: Schema.Array(PavraGoalBookkeepingEntry).check(Schema.isMaxLength(64)),
+});
+export type PavraGoalBookkeepingSnapshot = typeof PavraGoalBookkeepingSnapshot.Type;
+
+export const PavraStudyGoalNowInput = Schema.Struct({
+  threadId: ThreadId,
+  goalId: id,
+});
+export type PavraStudyGoalNowInput = typeof PavraStudyGoalNowInput.Type;
+
+export const PavraDecideGoalSuggestionInput = Schema.Struct({
+  threadId: ThreadId,
+  goalId: id,
+  suggestionId: PavraTaskId,
+  decision: Schema.Literals(["accept", "dismiss"]),
+});
+export type PavraDecideGoalSuggestionInput = typeof PavraDecideGoalSuggestionInput.Type;
+
+export const PavraDecideGoalSuggestionResult = Schema.Struct({
+  status: Schema.Literals(["accepted", "dismissed"]),
+  suggestionId: PavraTaskId,
+  threadId: Schema.optionalKey(ThreadId),
+  goalId: Schema.optionalKey(id),
+  proposalId: Schema.optionalKey(PavraTaskId),
+});
+export type PavraDecideGoalSuggestionResult = typeof PavraDecideGoalSuggestionResult.Type;

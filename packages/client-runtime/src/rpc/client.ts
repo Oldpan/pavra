@@ -70,6 +70,7 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof WS_METHODS.peerLinksSubscribeThread
   | typeof WS_METHODS.pavraSubscribeTasks
   | typeof WS_METHODS.pavraSubscribeWorkspace
+  | typeof WS_METHODS.pavraSubscribeGoalBookkeeping
   | typeof WS_METHODS.pavraSubscribeJournal
   | typeof WS_METHODS.pavraSubscribeRoutines
   | typeof WS_METHODS.pavraSubscribeSpacePage

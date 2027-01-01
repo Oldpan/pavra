@@ -1,4 +1,9 @@
-import type { PavraHeartbeatStatus } from "@t3tools/contracts/pavraJournal";
+import type {
+  PavraHeartbeatStatus,
+  PavraJournalReaderLink,
+  PavraJournalStakeType,
+} from "@t3tools/contracts/pavraJournal";
+import type { PavraGoalSuggestionActionKind } from "@t3tools/contracts/pavraWorkspace";
 import { msg, type M } from "gt-i18n";
 
 export function pavraProactiveCopy(resolve: M) {
@@ -311,9 +316,111 @@ export function pavraProactiveCopy(resolve: M) {
       msg("Autonomous HEARTBEAT.md checks and quiet-hours-aware main-chat outreach."),
     ),
     proactiveSettingsActive: resolve(msg("Active on coordinator")),
+
+    // Phase 2B Web-Researched Feed, Executable Ideas, and Autonomous Goal Bookkeeping
+    stakeInform: resolve(msg("Inform")),
+    stakeDecide: resolve(msg("Decide")),
+    stakeAct: resolve(msg("Act")),
+    stakeWatch: resolve(msg("Watch")),
+    actByLabel: resolve(msg("Act by")),
+    verifiedSourcesLabel: resolve(msg("Sources")),
+    readerLinkGoal: resolve(msg("Linked to goal")),
+    readerLinkBrief: resolve(msg("Matches your brief")),
+    readerLinkTaste: resolve(msg("Matches your interests")),
+    readerLinkTopic: resolve(msg("Followed topic")),
+
+    laneExplore: resolve(msg("Explore")),
+    laneExploit: resolve(msg("Optimize")),
+    laneStretch: resolve(msg("Stretch")),
+    ideaScoreLabel: resolve(msg("Score")),
+    ideaBuilding: resolve(msg("Building…")),
+    ideaBuildFailed: resolve(msg("Could not run this idea")),
+    ideaRetry: resolve(msg("Retry")),
+    openSideChat: resolve(msg("Open chat")),
+    openGoal: resolve(msg("Open goal")),
+    openSpace: resolve(msg("Open space")),
+    executableIdeasTitle: resolve(msg("Executable ideas")),
+    executableIdeasSummary: resolve(
+      msg("One-click idea execution into side chats, goals, and spaces."),
+    ),
+
+    goalAiBriefingTitle: resolve(msg("AI goal briefing")),
+    goalAiBriefingEmpty: resolve(msg("No AI progress analysis yet.")),
+    goalStudyNow: resolve(msg("Study now")),
+    goalStudying: resolve(msg("Analyzing…")),
+    goalStudiedToast: resolve(msg("Goal analysis updated")),
+    goalStudyFailed: resolve(msg("Could not analyze goal right now")),
+    goalRecentUpdates: resolve(msg("Recent updates")),
+    goalSuggestionsTitle: resolve(msg("Suggested next steps")),
+    goalSuggestionStartChat: resolve(msg("Side chat")),
+    goalSuggestionAddSubgoal: resolve(msg("Subgoal")),
+    goalSuggestionProposeRoutine: resolve(msg("Routine proposal")),
+    goalSuggestionAccept: resolve(msg("Accept")),
+    goalSuggestionDismiss: resolve(msg("Dismiss")),
+    goalSuggestionAccepted: resolve(msg("Accepted")),
+    goalSuggestionDismissed: resolve(msg("Dismissed")),
+    goalSuggestionReviewRoutine: resolve(msg("Review routine")),
+    goalSuggestionOpenSubgoal: resolve(msg("Open subgoal")),
+    goalBookkeepingTitle: resolve(msg("Goal bookkeeping")),
+    goalBookkeepingSummary: resolve(
+      msg("Periodic AI progress briefings and actionable next-step suggestions."),
+    ),
   };
 }
 export type PavraProactiveCopy = ReturnType<typeof pavraProactiveCopy>;
+
+export function stakeTypeLabel(stakeType: PavraJournalStakeType, copy: PavraProactiveCopy): string {
+  switch (stakeType) {
+    case "inform":
+      return copy.stakeInform;
+    case "decide":
+      return copy.stakeDecide;
+    case "act":
+      return copy.stakeAct;
+    case "watch":
+      return copy.stakeWatch;
+  }
+}
+
+export function readerLinkLabel(link: PavraJournalReaderLink, copy: PavraProactiveCopy): string {
+  switch (link) {
+    case "goal":
+      return copy.readerLinkGoal;
+    case "brief":
+      return copy.readerLinkBrief;
+    case "taste":
+      return copy.readerLinkTaste;
+    case "topic":
+      return copy.readerLinkTopic;
+  }
+}
+
+export function ideaLaneLabel(lane: string | undefined, copy: PavraProactiveCopy): string | null {
+  switch (lane) {
+    case "explore":
+      return copy.laneExplore;
+    case "exploit":
+      return copy.laneExploit;
+    case "stretch":
+      return copy.laneStretch;
+    default:
+      return null;
+  }
+}
+
+export function goalSuggestionKindLabel(
+  kind: PavraGoalSuggestionActionKind,
+  copy: PavraProactiveCopy,
+): string {
+  switch (kind) {
+    case "start_side_chat":
+      return copy.goalSuggestionStartChat;
+    case "add_subgoal":
+      return copy.goalSuggestionAddSubgoal;
+    case "propose_routine":
+      return copy.goalSuggestionProposeRoutine;
+  }
+}
 
 export function heartbeatStatusLabel(
   status: PavraHeartbeatStatus | undefined,

@@ -494,6 +494,24 @@ function JournalStreamInner({
     void submitStreamAction("resetIdeas", journal.revision, { action: "resetIdeas" });
   };
 
+  const executeIdea = (item: PavraJournalItem, target?: "side_chat" | "goal" | "space") => {
+    if (!journal || session.executableIdeasSupported !== true) return;
+    if (session.executeIdea) {
+      void session.executeIdea(item.id, target, journal.revision);
+      return;
+    }
+    void submitStreamAction(
+      `executeIdea:${item.id}:${target ?? "default"}`,
+      journal.revision,
+      {
+        action: "executeIdea",
+        itemId: item.id,
+        ...(target !== undefined ? { target } : {}),
+      },
+      { alertOnUnmountFailure: copy.saveError },
+    );
+  };
+
   const activateIdea = (item: PavraJournalItem, target: "chat" | "goal" | "space") => {
     if (!journal || !museSupportedRef.current) return;
     if (session.activateIdea) {
@@ -771,6 +789,11 @@ function JournalStreamInner({
               onActivateIdea={
                 tab === "ideas" && museSupported
                   ? (target) => activateIdea(item, target)
+                  : undefined
+              }
+              onExecuteIdea={
+                tab === "ideas" && session.executableIdeasSupported === true
+                  ? (target) => executeIdea(item, target)
                   : undefined
               }
             />

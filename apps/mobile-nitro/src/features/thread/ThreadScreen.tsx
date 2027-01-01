@@ -202,6 +202,7 @@ import { BackgroundWorkLines } from "./ThreadBackgroundWorkScreen.tsx";
 import { ThreadGuestShareBar, useThreadGuestShare } from "./ThreadGuestShareBar.tsx";
 import { useCanShareWithGuest } from "./ThreadGuestShareScreen.tsx";
 import { ThreadHandoffCard } from "./ThreadHandoffCard.tsx";
+import { PavraAssistantInsightsCard } from "../pavra/PavraAssistantInsightsCard.tsx";
 import { PavraTaskProgressCard } from "../pavra/PavraTaskProgressCard.tsx";
 import {
   showThreadHostPressureNote,
@@ -1351,6 +1352,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
           />
         ) : null}
         <PavraTaskProgressCard environmentId={environmentId} threadId={threadId} />
+        <PavraAssistantInsightsCard environmentId={environmentId} threadId={threadId} />
         {backgroundTasks.length > 0 ? (
           <BackgroundWorkLines
             threadRef={threadRef}

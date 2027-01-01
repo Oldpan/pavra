@@ -167,6 +167,7 @@ export function changeJournal(
     case "reorderFeed":
     case "ideaFeedback":
     case "activateIdea":
+    case "executeIdea":
     case "resetIdeas":
     case "checkHeartbeatNow":
       return unchanged;

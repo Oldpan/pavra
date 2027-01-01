@@ -256,6 +256,15 @@ export type DetailRoutes = AddProjectRoutes & {
     readonly threadId: ThreadId;
     readonly taskId: string;
   };
+  PavraIdeasDetail: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+  };
+  PavraGoalDetail: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly goalId?: string;
+  };
   ThreadPullRequests: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
   ThreadGuestShare: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
   ThreadHandoff: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };

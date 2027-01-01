@@ -719,7 +719,7 @@ export function sanitizeSavedExcerptForEditorial(text: string): string | null {
  * editorial Feed writer (Muse 04 §4 taste-summary boundary). Never passes raw user/assistant
  * sentences, sensitive health/personal disclosures, or verbatim short clauses to the Feed writer.
  */
-function distillTasteThemeTags(pair: Exchange): {
+export function distillTasteThemeTags(pair: Exchange): {
   readonly language: "zh" | "en";
   readonly topics: readonly string[];
   readonly hasActionableIntent: boolean;

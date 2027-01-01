@@ -203,6 +203,11 @@ export function createProjectEnvironmentAtoms<R, E>(
     tag: WS_METHODS.pavraSubscribeJournal,
     idleTtlMs: 0,
   });
+  const pavraGoalBookkeeping = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:pavra:goal-bookkeeping",
+    tag: WS_METHODS.pavraSubscribeGoalBookkeeping,
+    idleTtlMs: 0,
+  });
   const pavraMemory = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
     label: "environment-data:pavra:memory",
     tag: WS_METHODS.pavraSubscribeMemory,
@@ -484,6 +489,40 @@ export function createProjectEnvironmentAtoms<R, E>(
       label: "environment-data:pavra:fetch-delivery",
       tag: WS_METHODS.pavraFetchDelivery,
     }),
+    pavraGoalBookkeepingAtom: ({ environmentId, threadId }: ScopedThreadRef) =>
+      pavraGoalBookkeeping({ environmentId, input: { threadId } }),
+    pavraStudyGoalNow: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:study-goal-now",
+      tag: WS_METHODS.pavraStudyGoalNow,
+      scheduler: projectScheduler,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) => `${environmentId}:pavra-study:${input.goalId}`,
+      },
+      execute: (input, registry, environmentId) =>
+        requireCapability(
+          registry,
+          environmentId,
+          (config) => config.pavraGoalBookkeeping === true,
+          "Goal bookkeeping capability is unavailable.",
+        ).pipe(Effect.andThen(() => requestGuarded(WS_METHODS.pavraStudyGoalNow, input))),
+    }),
+    pavraDecideGoalSuggestion: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:decide-goal-suggestion",
+      tag: WS_METHODS.pavraDecideGoalSuggestion,
+      scheduler: projectScheduler,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) => `${environmentId}:pavra-sugg:${input.suggestionId}`,
+      },
+      execute: (input, registry, environmentId) =>
+        requireCapability(
+          registry,
+          environmentId,
+          (config) => config.pavraGoalBookkeeping === true,
+          "Goal bookkeeping capability is unavailable.",
+        ).pipe(Effect.andThen(() => requestGuarded(WS_METHODS.pavraDecideGoalSuggestion, input))),
+    }),
     pavraJournalAtom: ({ environmentId, threadId }: ScopedThreadRef) =>
       pavraJournal({ environmentId, input: { threadId } }),
     pavraUpdateJournal: createEnvironmentRpcCommand(runtime, {
@@ -493,33 +532,42 @@ export function createProjectEnvironmentAtoms<R, E>(
       concurrency: {
         mode: "serial",
         key: ({ environmentId, input }) =>
-          input.change.action === "activateIdea"
-            ? `${environmentId}:pavra-activate`
-            : input.change.action === "visitFeed"
-              ? `${environmentId}:pavra-visit`
-              : environmentId,
+          input.change.action === "executeIdea"
+            ? `${environmentId}:pavra-exec:${input.change.itemId}`
+            : input.change.action === "activateIdea"
+              ? `${environmentId}:pavra-activate`
+              : input.change.action === "visitFeed"
+                ? `${environmentId}:pavra-visit`
+                : environmentId,
       },
       execute: (input, registry, environmentId) =>
-        (input.change.action === "checkHeartbeatNow"
+        (input.change.action === "executeIdea"
           ? requireCapability(
               registry,
               environmentId,
-              (config) => config.pavraProactiveOutreach === true && config.pavraJournal === true,
-              "Proactive heartbeat capability is unavailable.",
+              (config) => config.pavraExecutableIdeas === true && config.pavraJournal === true,
+              "Executable ideas capability is unavailable.",
             )
-          : MUSE_JOURNAL_ACTIONS.has(input.change.action)
+          : input.change.action === "checkHeartbeatNow"
             ? requireCapability(
                 registry,
                 environmentId,
-                (config) => config.pavraMuse === true && config.pavraJournal === true,
-                "Muse journal capability is unavailable.",
+                (config) => config.pavraProactiveOutreach === true && config.pavraJournal === true,
+                "Proactive heartbeat capability is unavailable.",
               )
-            : requireCapability(
-                registry,
-                environmentId,
-                (config) => config.pavraJournal === true,
-                "Journal capability is unavailable.",
-              )
+            : MUSE_JOURNAL_ACTIONS.has(input.change.action)
+              ? requireCapability(
+                  registry,
+                  environmentId,
+                  (config) => config.pavraMuse === true && config.pavraJournal === true,
+                  "Muse journal capability is unavailable.",
+                )
+              : requireCapability(
+                  registry,
+                  environmentId,
+                  (config) => config.pavraJournal === true,
+                  "Journal capability is unavailable.",
+                )
         ).pipe(Effect.andThen(() => requestGuarded(WS_METHODS.pavraUpdateJournal, input))),
     }),
     pavraMemoryAtom: ({ environmentId, threadId }: ScopedThreadRef) =>

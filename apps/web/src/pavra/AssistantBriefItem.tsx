@@ -15,7 +15,12 @@ import type {
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { briefExplanation, pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
-import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
+import {
+  ideaLaneLabel,
+  pavraProactiveCopy,
+  readerLinkLabel,
+  stakeTypeLabel,
+} from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react";
@@ -34,6 +39,7 @@ import {
   HeartIcon,
   InfoIcon,
   LightbulbIcon,
+  Loader2Icon,
   MessageCircleIcon,
   MonitorIcon,
   PlusIcon,
@@ -276,6 +282,10 @@ export interface AssistantBriefItemProps {
   readonly onMoveItem?: (itemId: string, direction: "up" | "down") => void;
   readonly onDismissIdea?: (item: PavraJournalItem) => void;
   readonly onActivateIdea?: (item: PavraJournalItem, target: "chat" | "goal" | "space") => void;
+  readonly onExecuteIdea?: (
+    item: PavraJournalItem,
+    target?: "side_chat" | "goal" | "space",
+  ) => void;
 }
 
 export function AssistantBriefItem({
@@ -302,6 +312,7 @@ export function AssistantBriefItem({
   onMoveItem,
   onDismissIdea,
   onActivateIdea,
+  onExecuteIdea,
 }: AssistantBriefItemProps) {
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
@@ -363,6 +374,38 @@ export function AssistantBriefItem({
             ? pcopy.editionAdhoc
             : null;
   const whyText = presentation.whyText;
+  const executableEnabled =
+    ideas &&
+    session.executableIdeasSupported === true &&
+    (Boolean(onExecuteIdea) ||
+      item.buildStatus === "in_progress" ||
+      (item.buildStatus === "ready" && Boolean(item.resultRef)));
+  const laneBadge = ideas ? ideaLaneLabel(item.lane, pcopy) : null;
+  const verifiedSources = (item.sources ?? []).filter((src) => /^https:\/\//u.test(src.url));
+  const showInlineWhy =
+    !ideas &&
+    (verifiedSources.length > 0 || item.readerLink !== undefined || item.stakeType !== undefined) &&
+    whyText.trim().length > 0;
+  const stakeBadgeVariant =
+    item.stakeType === "act"
+      ? ("warning" as const)
+      : item.stakeType === "decide"
+        ? ("info" as const)
+        : item.stakeType === "watch"
+          ? ("outline" as const)
+          : ("secondary" as const);
+
+  const openExecutionResult = () => {
+    const ref = item.resultRef;
+    if (!ref) return;
+    if (ref.kind === "side_chat") {
+      session.openChat(ref.threadId);
+    } else if (ref.kind === "goal") {
+      session.openGoal?.(ref.goalId);
+    } else {
+      session.openSpace(ref.spaceId);
+    }
+  };
 
   const openSource = () => {
     if (item.source.kind !== "news" && !presentation.syntheticSource) {
@@ -488,13 +531,45 @@ export function AssistantBriefItem({
 
   const body = (
     <>
-      {(presentation.kicker || (ideas && item.featured)) && (
+      {(presentation.kicker ||
+        (ideas && (item.featured || laneBadge || item.scores)) ||
+        (!ideas && (item.stakeType || item.readerLink))) && (
         <span className="mb-1 flex flex-wrap items-center gap-1.5 text-2xs font-semibold tracking-wide text-muted-foreground uppercase">
           {item.emoji && <span aria-hidden>{item.emoji}</span>}
           {presentation.kicker && <span>{presentation.kicker}</span>}
+          {!ideas && item.stakeType && (
+            <Badge size="sm" variant={stakeBadgeVariant}>
+              {stakeTypeLabel(item.stakeType, pcopy)}
+            </Badge>
+          )}
+          {!ideas && item.actBy && (
+            <Badge size="sm" variant="warning">
+              <span>{pcopy.actByLabel}:</span>
+              <TimelineRowTimestamp
+                alwaysVisible
+                createdAt={item.actBy}
+                timestampFormat={timestampFormat}
+              />
+            </Badge>
+          )}
+          {!ideas && item.readerLink && (
+            <Badge size="sm" variant="outline">
+              {readerLinkLabel(item.readerLink, pcopy)}
+            </Badge>
+          )}
           {ideas && item.featured && (
             <Badge size="sm" variant="info">
               {pcopy.ideasFeatured}
+            </Badge>
+          )}
+          {ideas && laneBadge && (
+            <Badge size="sm" variant="outline">
+              {laneBadge}
+            </Badge>
+          )}
+          {ideas && item.scores && (
+            <Badge size="sm" variant="secondary">
+              {pcopy.ideaScoreLabel} {item.scores.composite.toFixed(1)}/10
             </Badge>
           )}
           {ideas && item.activationStatus === "activated" && (
@@ -640,6 +715,38 @@ export function AssistantBriefItem({
           <p className="mt-1 text-xs text-warning-foreground">{taskCopy.unreachable}</p>
         )}
 
+        {showInlineWhy && (
+          <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">{whyText}</p>
+        )}
+
+        {!ideas && verifiedSources.length > 0 && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+            <span className="text-2xs font-medium text-muted-foreground">
+              {pcopy.verifiedSourcesLabel}:
+            </span>
+            {verifiedSources.map((src) => (
+              <a
+                key={src.url}
+                href={src.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/70 bg-muted/30 px-2 py-0.5 text-xs text-foreground/85 hover:border-border hover:text-foreground"
+              >
+                <ExternalLinkIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+                <span className="truncate">
+                  {src.publisher ? `${src.publisher}: ${src.title}` : src.title}
+                </span>
+              </a>
+            ))}
+          </div>
+        )}
+
+        {executableEnabled && item.buildStatus === "failed" && (
+          <p role="alert" className="mt-1.5 text-xs text-destructive-foreground">
+            {item.buildError ?? pcopy.ideaBuildFailed}
+          </p>
+        )}
+
         {whyOpen && (
           <Dialog
             open
@@ -727,21 +834,91 @@ export function AssistantBriefItem({
             </Button>
           ) : null}
 
-          <Button size="xs-multiline" variant="ghost" disabled={!canDiscuss} onClick={discuss}>
-            <MessageCircleIcon aria-hidden />
-            {ideas && onActivateIdea ? pcopy.activateChat : copy.discuss}
-          </Button>
-
-          {ideas && onActivateIdea && (
+          {executableEnabled ? (
+            item.buildStatus === "in_progress" ? (
+              <Button size="xs-multiline" variant="secondary" disabled>
+                <Loader2Icon aria-hidden className="animate-spin" />
+                {pcopy.ideaBuilding}
+              </Button>
+            ) : item.buildStatus === "ready" && item.resultRef ? (
+              <Button size="xs-multiline" variant="secondary" onClick={openExecutionResult}>
+                {item.resultRef.kind === "side_chat" ? (
+                  <>
+                    <MessageCircleIcon aria-hidden />
+                    {pcopy.openSideChat}
+                  </>
+                ) : item.resultRef.kind === "goal" ? (
+                  <>
+                    <PlusIcon aria-hidden />
+                    {pcopy.openGoal}
+                  </>
+                ) : (
+                  <>
+                    <FolderPlusIcon aria-hidden />
+                    {pcopy.openSpace}
+                  </>
+                )}
+              </Button>
+            ) : item.buildStatus === "failed" ? (
+              <Button
+                size="xs-multiline"
+                variant="outline"
+                disabled={busy}
+                onClick={() => onExecuteIdea?.(item, item.actionPlan?.target)}
+              >
+                <RotateCcwIcon aria-hidden />
+                {pcopy.ideaRetry}
+              </Button>
+            ) : (
+              <>
+                <Button
+                  size="xs-multiline"
+                  variant={item.actionPlan?.target === "side_chat" ? "secondary" : "ghost"}
+                  disabled={busy}
+                  onClick={() => onExecuteIdea?.(item, "side_chat")}
+                >
+                  <MessageCircleIcon aria-hidden />
+                  {pcopy.activateChat}
+                </Button>
+                <Button
+                  size="xs-multiline"
+                  variant={item.actionPlan?.target === "goal" ? "secondary" : "ghost"}
+                  disabled={busy}
+                  onClick={() => onExecuteIdea?.(item, "goal")}
+                >
+                  <PlusIcon aria-hidden />
+                  {pcopy.activateGoal}
+                </Button>
+                <Button
+                  size="xs-multiline"
+                  variant={item.actionPlan?.target === "space" ? "secondary" : "ghost"}
+                  disabled={busy}
+                  onClick={() => onExecuteIdea?.(item, "space")}
+                >
+                  <FolderPlusIcon aria-hidden />
+                  {pcopy.activateSpace}
+                </Button>
+              </>
+            )
+          ) : (
             <>
-              <Button size="xs-multiline" variant="ghost" onClick={createGoal}>
-                <PlusIcon aria-hidden />
-                {pcopy.activateGoal}
+              <Button size="xs-multiline" variant="ghost" disabled={!canDiscuss} onClick={discuss}>
+                <MessageCircleIcon aria-hidden />
+                {ideas && onActivateIdea ? pcopy.activateChat : copy.discuss}
               </Button>
-              <Button size="xs-multiline" variant="ghost" onClick={createSpace}>
-                <FolderPlusIcon aria-hidden />
-                {pcopy.activateSpace}
-              </Button>
+
+              {ideas && onActivateIdea && (
+                <>
+                  <Button size="xs-multiline" variant="ghost" onClick={createGoal}>
+                    <PlusIcon aria-hidden />
+                    {pcopy.activateGoal}
+                  </Button>
+                  <Button size="xs-multiline" variant="ghost" onClick={createSpace}>
+                    <FolderPlusIcon aria-hidden />
+                    {pcopy.activateSpace}
+                  </Button>
+                </>
+              )}
             </>
           )}
 

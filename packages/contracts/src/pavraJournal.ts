@@ -57,6 +57,73 @@ export const PavraJournalPreferences = Schema.Struct({
 });
 export type PavraJournalPreferences = typeof PavraJournalPreferences.Type;
 
+export const PavraJournalReaderLink = Schema.Literals(["goal", "brief", "taste", "topic"]);
+export type PavraJournalReaderLink = typeof PavraJournalReaderLink.Type;
+
+export const PavraJournalStakeType = Schema.Literals(["inform", "decide", "act", "watch"]);
+export type PavraJournalStakeType = typeof PavraJournalStakeType.Type;
+
+export const PavraJournalVerifiedSource = Schema.Struct({
+  title: TrimmedNonEmptyString.check(Schema.isMaxLength(200)),
+  url: Schema.String.check(Schema.isPattern(/^https:\/\//u), Schema.isMaxLength(2048)),
+  publisher: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(160))),
+});
+export type PavraJournalVerifiedSource = typeof PavraJournalVerifiedSource.Type;
+
+export const PavraIdeaDomain = Schema.Literals([
+  "work",
+  "learning",
+  "life",
+  "automation",
+  "research",
+  "projects",
+]);
+export type PavraIdeaDomain = typeof PavraIdeaDomain.Type;
+
+export const PavraIdeaLane = Schema.Literals(["explore", "exploit", "stretch"]);
+export type PavraIdeaLane = typeof PavraIdeaLane.Type;
+
+export const PavraIdeaScores = Schema.Struct({
+  relevance: Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 10 })),
+  novelty: Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 10 })),
+  feasibility: Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 10 })),
+  value: Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 10 })),
+  composite: Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 10 })),
+});
+export type PavraIdeaScores = typeof PavraIdeaScores.Type;
+
+export const PavraIdeaExecutionTarget = Schema.Literals(["side_chat", "goal", "space"]);
+export type PavraIdeaExecutionTarget = typeof PavraIdeaExecutionTarget.Type;
+
+export const PavraIdeaActionPlan = Schema.Struct({
+  target: PavraIdeaExecutionTarget,
+  title: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+  detail: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(500))),
+  prompt: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(2000))),
+  spaceId: Schema.optionalKey(id),
+});
+export type PavraIdeaActionPlan = typeof PavraIdeaActionPlan.Type;
+
+export const PavraIdeaBuildStatus = Schema.Literals(["pending", "in_progress", "ready", "failed"]);
+export type PavraIdeaBuildStatus = typeof PavraIdeaBuildStatus.Type;
+
+export const PavraIdeaResultRef = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("side_chat"),
+    threadId: ThreadId,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("goal"),
+    goalId: id,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("space"),
+    spaceId: id,
+    editorThreadId: Schema.optionalKey(ThreadId),
+  }),
+]);
+export type PavraIdeaResultRef = typeof PavraIdeaResultRef.Type;
+
 export const PavraJournalItem = Schema.Struct({
   id: key,
   title: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
@@ -99,6 +166,17 @@ export const PavraJournalItem = Schema.Struct({
   collectionTitle: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(120))),
   collectionSubtitle: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
   activationStatus: Schema.optionalKey(Schema.Literals(["idle", "activated", "dismissed"])),
+  // Additive Phase 2B web-researched Feed & executable Ideas fields (omitted on disk / v2.18.1-safe).
+  readerLink: Schema.optionalKey(PavraJournalReaderLink),
+  stakeType: Schema.optionalKey(PavraJournalStakeType),
+  sources: Schema.optionalKey(
+    Schema.Array(PavraJournalVerifiedSource).check(Schema.isMaxLength(6)),
+  ),
+  scores: Schema.optionalKey(PavraIdeaScores),
+  actionPlan: Schema.optionalKey(PavraIdeaActionPlan),
+  buildStatus: Schema.optionalKey(PavraIdeaBuildStatus),
+  resultRef: Schema.optionalKey(PavraIdeaResultRef),
+  buildError: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(280))),
 });
 export type PavraJournalItem = typeof PavraJournalItem.Type;
 
@@ -316,6 +394,11 @@ export const PavraJournalChange = Schema.Union([
     action: Schema.Literal("activateIdea"),
     itemId: key,
     target: Schema.Literals(["chat", "goal", "space"]),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("executeIdea"),
+    itemId: key,
+    target: Schema.optionalKey(PavraIdeaExecutionTarget),
   }),
   Schema.Struct({
     action: Schema.Literal("resetIdeas"),

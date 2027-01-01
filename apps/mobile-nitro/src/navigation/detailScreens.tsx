@@ -1,4 +1,5 @@
 import { msg } from "gt-i18n";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { createStackNavigator } from "nitro-ui-navigation";
 
@@ -47,6 +48,10 @@ import { LinkedThreadScreen } from "../features/thread/LinkedThreadScreen.tsx";
 import { McpAppScreen } from "../features/thread/McpApp.tsx";
 import { ThreadAgentsScreen } from "../features/thread/ThreadAgentsScreen.tsx";
 import { ThreadBackgroundWorkScreen } from "../features/thread/ThreadBackgroundWorkScreen.tsx";
+import {
+  PavraGoalDetailScreen,
+  PavraIdeasDetailScreen,
+} from "../features/pavra/PavraAssistantInsightsCard.tsx";
 import { PavraTaskDetailScreen } from "../features/pavra/PavraTaskProgressCard.tsx";
 import { NativeChildWorkSheet } from "../features/thread/NativeChildWorkSheet.tsx";
 import { ThreadGuestShareScreen } from "../features/thread/ThreadGuestShareScreen.tsx";
@@ -288,6 +293,16 @@ export function detailScreens(m: MessageResolver) {
         name="PavraTaskDetail"
         component={PavraTaskDetailScreen}
         options={{ title: pavraTaskCopy(m).tasks }}
+      />
+      <DetailStack.Screen
+        name="PavraIdeasDetail"
+        component={PavraIdeasDetailScreen}
+        options={{ title: pavraProactiveCopy(m).executableIdeasTitle }}
+      />
+      <DetailStack.Screen
+        name="PavraGoalDetail"
+        component={PavraGoalDetailScreen}
+        options={{ title: pavraProactiveCopy(m).goalAiBriefingTitle }}
       />
       <DetailStack.Screen
         name="Workflows"

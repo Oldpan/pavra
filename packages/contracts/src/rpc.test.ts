@@ -13,6 +13,7 @@ import {
   AuthOrchestrationReadScope,
 } from "./auth.ts";
 import { CLIENT_GUARDED_RPC_SCOPES, clientRpcRequiredScopes } from "./clientRpcPermissions.ts";
+import { PavraJournalChange, PavraJournalItem } from "./pavraJournal.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
 import { WS_METHODS, WsRpcGroup } from "./rpc.ts";
 
@@ -185,5 +186,88 @@ describe("WebSocket RPC contracts", () => {
       ),
     ).toBe(true);
     expect(Exit.isFailure(decodePayload({ threadId: "pavra-assistant-main" }))).toBe(true);
+  });
+
+  it("registers Phase 2B goal bookkeeping RPCs with proper scopes and preserves v2.18.1 optional journal schemas", () => {
+    const subRpc = WsRpcGroup.requests.get(WS_METHODS.pavraSubscribeGoalBookkeeping);
+    const studyRpc = WsRpcGroup.requests.get(WS_METHODS.pavraStudyGoalNow);
+    const decideRpc = WsRpcGroup.requests.get(WS_METHODS.pavraDecideGoalSuggestion);
+    if (!subRpc || !studyRpc || !decideRpc) {
+      throw new Error("Phase 2B goal bookkeeping RPCs are not registered");
+    }
+
+    expect(clientRpcRequiredScopes(WS_METHODS.pavraSubscribeGoalBookkeeping, undefined)).toContain(
+      AuthOrchestrationReadScope,
+    );
+    expect(CLIENT_GUARDED_RPC_SCOPES[WS_METHODS.pavraStudyGoalNow]).toBe(
+      AuthOrchestrationOperateScope,
+    );
+    expect(CLIENT_GUARDED_RPC_SCOPES[WS_METHODS.pavraDecideGoalSuggestion]).toBe(
+      AuthOrchestrationOperateScope,
+    );
+    expect(RpcSchema.isStreamSchema(subRpc.successSchema)).toBe(true);
+    expect(RpcSchema.isStreamSchema(studyRpc.successSchema)).toBe(false);
+    expect(RpcSchema.isStreamSchema(decideRpc.successSchema)).toBe(false);
+
+    const decodeStudy = Schema.decodeUnknownExit(studyRpc.payloadSchema);
+    expect(
+      Exit.isSuccess(
+        decodeStudy({
+          threadId: "pavra-assistant-main",
+          goalId: "11111111-1111-4111-8111-111111111111",
+        }),
+      ),
+    ).toBe(true);
+    expect(Exit.isFailure(decodeStudy({ threadId: "pavra-assistant-main", goalId: "bad" }))).toBe(
+      true,
+    );
+
+    const decodeDecide = Schema.decodeUnknownExit(decideRpc.payloadSchema);
+    expect(
+      Exit.isSuccess(
+        decodeDecide({
+          threadId: "pavra-assistant-main",
+          goalId: "11111111-1111-4111-8111-111111111111",
+          suggestionId: "b".repeat(64),
+          decision: "accept",
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isFailure(
+        decodeDecide({
+          threadId: "pavra-assistant-main",
+          goalId: "11111111-1111-4111-8111-111111111111",
+          suggestionId: "b".repeat(64),
+          decision: "invalid",
+        }),
+      ),
+    ).toBe(true);
+
+    // v2.18.1 journal item without Phase 2B fields decodes cleanly
+    const decodeItem = Schema.decodeUnknownExit(PavraJournalItem);
+    expect(
+      Exit.isSuccess(
+        decodeItem({
+          id: "a".repeat(64),
+          title: "Legacy item",
+          detail: "Still works on v2.18.1",
+          updatedAt: "2026-12-26T08:00:00.000Z",
+          reason: "conversation",
+          source: { kind: "message", threadId: "pavra-assistant-main", messageId: "m1" },
+        }),
+      ),
+    ).toBe(true);
+
+    // executeIdea journal change decodes cleanly
+    const decodeChange = Schema.decodeUnknownExit(PavraJournalChange);
+    expect(Exit.isSuccess(decodeChange({ action: "executeIdea", itemId: "a".repeat(64) }))).toBe(
+      true,
+    );
+    expect(
+      Exit.isSuccess(
+        decodeChange({ action: "executeIdea", itemId: "a".repeat(64), target: "side_chat" }),
+      ),
+    ).toBe(true);
   });
 });

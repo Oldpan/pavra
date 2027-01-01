@@ -23,6 +23,7 @@ import {
 import { sideChatThreadId, type StoredWorkspace } from "./assistantWorkspace.ts";
 import { projectBriefing, validStoredBriefing } from "./briefing.ts";
 import { projectMuseFeedAndIdeas, type StoredFeedTaste } from "./feedTasteStore.ts";
+import type { StoredIdeaExecutions } from "./ideaExecutionsStore.ts";
 import { taskKey } from "./taskLedger.ts";
 
 const id = Schema.String.check(Schema.isUUID());
@@ -284,6 +285,7 @@ export function journalView(
     readonly isMainChat?: boolean | undefined;
     readonly nowIso?: string | undefined;
     readonly proactiveBudget?: PavraProactiveBudget | undefined;
+    readonly ideaExecutions?: StoredIdeaExecutions | undefined;
   },
 ): PavraJournal {
   const projected = options?.taste
@@ -296,6 +298,7 @@ export function journalView(
         ignored: local.ignored,
         isMainChat: options.isMainChat ?? false,
         nowIso: options.nowIso ?? DateTime.formatIso(DateTime.nowUnsafe()),
+        ...(options.ideaExecutions ? { ideaExecutions: options.ideaExecutions.entries } : {}),
       })
     : { feed: local.feed, ideas: local.ideas };
   return {
@@ -307,6 +310,9 @@ export function journalView(
       String(common.sequence),
       ...(feedBrief?.updatedAt ? [feedBrief.updatedAt] : []),
       ...(options?.taste && options.taste.sequence > 0 ? [`taste:${options.taste.sequence}`] : []),
+      ...(options?.ideaExecutions && options.ideaExecutions.sequence > 0
+        ? [`idea-exec:${options.ideaExecutions.sequence}`]
+        : []),
     ),
     preferences: local.preferences,
     notes: local.notes,

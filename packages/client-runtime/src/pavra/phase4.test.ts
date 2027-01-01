@@ -5,6 +5,8 @@ import { pavraMemoryCopy } from "@t3tools/shared/pavra/memoryCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  isPavraExecutableIdeasSupported,
+  isPavraGoalBookkeepingSupported,
   isPavraMemorySupported,
   isPavraMuseSupported,
   isPavraProactiveOutreachSupported,
@@ -266,6 +268,8 @@ describe("Pavra Phase 4 client helpers", () => {
       memory: true,
       proactive: true,
       proactiveOutreach: false,
+      executableIdeas: false,
+      goalBookkeeping: false,
       muse: true,
     });
 
@@ -420,6 +424,52 @@ describe("Pavra Phase 4 client helpers", () => {
       memory: true,
       muse: true,
       proactiveOutreach: false,
+      executableIdeas: false,
+      goalBookkeeping: false,
+    });
+  });
+
+  it("negotiates Phase 2B pavraExecutableIdeas and pavraGoalBookkeeping capabilities cleanly across coordinator, v2.18.1, and member hosts", () => {
+    expect(isPavraExecutableIdeasSupported(null)).toBe(false);
+    expect(isPavraGoalBookkeepingSupported(null)).toBe(false);
+    expect(isPavraExecutableIdeasSupported({ pavraJournal: true })).toBe(false);
+    expect(isPavraGoalBookkeepingSupported({ pavraWorkspace: true })).toBe(false);
+
+    const phase2bCoordinator = {
+      pavraAssistant: true,
+      pavraWorkspace: true,
+      pavraJournal: true,
+      pavraExecutableIdeas: true,
+      pavraGoalBookkeeping: true,
+      pavraMachine: {
+        role: "coordinator",
+        id: "a".repeat(64),
+        name: "Spark",
+        supervisorThreadId: ThreadId.make("pavra-supervisor-spark"),
+      },
+    } as const;
+    expect(isPavraExecutableIdeasSupported(phase2bCoordinator)).toBe(true);
+    expect(isPavraGoalBookkeepingSupported(phase2bCoordinator)).toBe(true);
+    expect(pavraHostCapabilities(phase2bCoordinator)).toMatchObject({
+      executableIdeas: true,
+      goalBookkeeping: true,
+    });
+
+    const memberHost = {
+      pavraExecutableIdeas: true,
+      pavraGoalBookkeeping: true,
+      pavraMachine: {
+        role: "member",
+        id: "b".repeat(64),
+        name: "Mac",
+        supervisorThreadId: ThreadId.make("pavra-supervisor-mac"),
+      },
+    } as const;
+    expect(isPavraExecutableIdeasSupported(memberHost)).toBe(false);
+    expect(isPavraGoalBookkeepingSupported(memberHost)).toBe(false);
+    expect(pavraHostCapabilities(memberHost)).toMatchObject({
+      executableIdeas: false,
+      goalBookkeeping: false,
     });
   });
 });

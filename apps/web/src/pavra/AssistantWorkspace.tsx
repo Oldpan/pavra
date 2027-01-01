@@ -457,6 +457,46 @@ function PersonalWorkspace({
   const consumePageFocus = (token: number) => {
     setPageFocus((current) => (current && current.token === token ? null : current));
   };
+  const executeIdea = async (
+    itemId: string,
+    target: "side_chat" | "goal" | "space" | undefined,
+    journalRevision: string,
+  ): Promise<boolean> => {
+    const canExecuteNow = () => {
+      const liveServerConfig = registry
+        .get(environmentPresentations.presentationsAtom)
+        .get(threadRef.environmentId)?.serverConfig;
+      const liveCaps = pavraHostCapabilities(liveServerConfig);
+      return (
+        liveCaps.executableIdeas &&
+        liveServerConfig?.pavraJournal === true &&
+        registry.get(projectEnvironment.pavraUpdateJournal.permissionAtom(threadRef.environmentId))
+      );
+    };
+    if (!canExecuteNow()) {
+      return false;
+    }
+    const outcome = await updateJournal({
+      environmentId: threadRef.environmentId,
+      input: {
+        threadId: threadRef.threadId,
+        revision: journalRevision,
+        change: {
+          action: "executeIdea",
+          itemId,
+          ...(target !== undefined ? { target } : {}),
+        },
+      },
+    });
+    if (!canExecuteNow()) {
+      return false;
+    }
+    if (outcome._tag !== "Success") {
+      toastManager.add({ type: "error", title: copy.saveError });
+      return false;
+    }
+    return true;
+  };
   const activateIdea = async (
     itemId: string,
     target: "chat" | "goal" | "space",
@@ -561,11 +601,16 @@ function PersonalWorkspace({
         tasksSupported: tasksSupported && canReadTasks,
         proactiveSupported: hostCaps.proactive,
         proactiveOutreachSupported: hostCaps.proactiveOutreach,
+        executableIdeasSupported: hostCaps.executableIdeas,
+        goalBookkeepingSupported: hostCaps.goalBookkeeping,
         memorySupported: hostCaps.memory,
         museSupported: hostCaps.muse,
         openQuickSearch: () => setQuickSearchOpen(true),
         openLibrary,
         ...(hostCaps.muse && journalSupported === true && canUseJournal ? { activateIdea } : {}),
+        ...(hostCaps.executableIdeas && journalSupported === true && canUseJournal
+          ? { executeIdea }
+          : {}),
         ...(hasTracking ? { openGoal } : {}),
         save,
         edit,

@@ -1,10 +1,11 @@
-import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import {
   PAVRA_TOPIC_REFRESH_MS,
   type PavraFeedBriefResult,
   type PavraJournalChange,
+  type PavraJournalItem,
   type PavraSpacePage,
 } from "@t3tools/contracts/pavraJournal";
 import * as DateTime from "effect/DateTime";
@@ -17,11 +18,12 @@ import type { ThreadManagementServiceShape } from "../orchestration-v2/ThreadMan
 import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
 import { AssistantFileError } from "./assistantHome.ts";
 import { goalMetaStore } from "./goalMetaStore.ts";
-import { dueTopics, finishTopic } from "./journalChanges.ts";
+import { dueTopics, finishTopic, mergeItems } from "./journalChanges.ts";
 import {
   appendDigests,
   appendInstructionDigests,
   digestBatch,
+  distillTasteThemeTags,
   eligibleExchanges,
   isSensitivePersonalClause,
   regenerateDigestBatch,
@@ -36,10 +38,18 @@ import {
   feedBriefFile,
 } from "./feedBriefStore.ts";
 import {
+  maybeSynthesizeTasteProjection,
+  runScoredIdeasDiscovery,
+  runTwoStageFeedResearch,
+} from "./feedResearch.ts";
+import {
   buildTasteSignalsBlock,
   feedTasteFile,
   type StoredEditorialProvenance,
+  type StoredFeedEnrichment,
 } from "./feedTasteStore.ts";
+import { ideaExecutionsStore, type StoredIdeaExecutionEntry } from "./ideaExecutionsStore.ts";
+import { pruneBriefing } from "./briefing.ts";
 import { conversationFile, pageForEditor, type Conversation } from "./journalStore.ts";
 import {
   filterExcludedMemoryLines,
@@ -65,11 +75,15 @@ import {
 import { fetchTopicNews } from "./topicNews.ts";
 import type { JournalWriter } from "./JournalWriter.ts";
 import type { PavraAssistant } from "./PavraAssistant.ts";
+import type { PavraBackgroundRunner } from "./PavraBackgroundRunner.ts";
+import type { PavraWebResearch } from "./pavraWebResearch.ts";
 
 interface ScheduleInput {
   readonly assistant: PavraAssistant["Service"];
   readonly threads: ThreadManagementServiceShape;
   readonly writer: JournalWriter["Service"];
+  readonly runner?: PavraBackgroundRunner["Service"] | undefined;
+  readonly webResearch?: PavraWebResearch["Service"] | undefined;
   readonly stateDir: string;
   readonly dirty: Set<ThreadId>;
   readonly lock: ReturnType<Semaphore.Semaphore["withPermits"]>;
@@ -200,6 +214,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
       change.action === "reorderFeed" ||
       change.action === "ideaFeedback" ||
       change.action === "activateIdea" ||
+      change.action === "executeIdea" ||
       change.action === "resetIdeas" ||
       change.action === "checkHeartbeatNow"
     )
@@ -480,6 +495,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           return {
             activeGoals: liveActiveGoals,
             activeGoalTitles: liveActiveGoalTitles,
+            safeSavedExcerpts,
             guidance: liveGuidance,
           };
         };
@@ -521,14 +537,15 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
         );
         // Fail closed when goal metadata is unreadable so paused/archived goals can neither
         // re-enter editorial prompts nor bypass Feed cadence via urgent slots!
-        const { activeGoals, activeGoalTitles, guidance } = buildEditorialContextFromState(
-          workspace,
-          goalMetaAvailable,
-          metaById,
-          storedBrief,
-          storedTaste,
-          initialExclusions,
-        );
+        const { activeGoals, activeGoalTitles, safeSavedExcerpts, guidance } =
+          buildEditorialContextFromState(
+            workspace,
+            goalMetaAvailable,
+            metaById,
+            storedBrief,
+            storedTaste,
+            initialExclusions,
+          );
         const newsGuidance = buildNewsBriefGuidance(storedBrief.text);
         const dueActiveGoals = activeGoals.filter(
           (g) => g.followUp?.threadId === id && g.followUp.state === "due",
@@ -765,6 +782,31 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 activeGoalTitles,
               })
             : null;
+        const webResearchEligible = Boolean(
+          input.runner &&
+          input.webResearch &&
+          before.preferences.autoBriefs &&
+          !postRecentPaused &&
+          (feedDeliveryAllowed || urgentOnlyMode) &&
+          (manualRegenerate || visitEditionStale || scheduledSlotDue || editorialBatch !== null) &&
+          (storedBrief.text.trim().length > 0 ||
+            activeGoalTitles.length > 0 ||
+            before.topics.some((t) => t.enabled) ||
+            Boolean(storedTaste.preferencesProjection?.summary) ||
+            editorialBatch !== null),
+        );
+        const scoredIdeasEligible = Boolean(
+          input.runner &&
+          id === binding.threadId &&
+          before.preferences.autoBriefs &&
+          feedDeliveryAllowed &&
+          !postRecentPaused &&
+          (manualRegenerate || visitEditionStale || scheduledSlotDue || editorialBatch !== null) &&
+          (activeGoalTitles.length > 0 ||
+            storedBrief.text.trim().length > 0 ||
+            safeSavedExcerpts.length > 0 ||
+            before.ideas.some((item) => item.source.kind === "task")),
+        );
         const deferred =
           !manualRegenerate &&
           (notesBatch !== null || editorialBatch !== null) &&
@@ -781,7 +823,13 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           !shell.activeRunId && eligibleAt > nowMs ? eligibleAt : Number.POSITIVE_INFINITY,
           nextSlotWakeMs,
         );
-        if ((!process || deferred) && !topic && !regenBatch) {
+        if (
+          (!process || deferred) &&
+          !topic &&
+          !regenBatch &&
+          !webResearchEligible &&
+          !scoredIdeasEligible
+        ) {
           if (manualRegenerate) {
             yield* writeManualStatus({
               lastResult: "no_new_signal",
@@ -821,6 +869,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
             readonly proactivePublish?: boolean;
             readonly urgent?: boolean;
             readonly editorialLinks?: readonly StoredEditorialProvenance[];
+            readonly feedEnrichments?: readonly StoredFeedEnrichment[];
+            readonly ideaExecMeta?: readonly StoredIdeaExecutionEntry[];
           },
           apply: (
             local: Conversation,
@@ -995,6 +1045,19 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                         ),
                       ].slice(0, 64)
                     : latestTaste.editorialProvenance;
+                const incomingEnrichments = (options.feedEnrichments ?? []).filter((row) =>
+                  addedFeedIds.includes(row.itemId),
+                );
+                const incomingEnrichIds = new Set(incomingEnrichments.map((row) => row.itemId));
+                const mergedEnrichments =
+                  incomingEnrichments.length > 0
+                    ? [
+                        ...incomingEnrichments,
+                        ...(latestTaste.feedEnrichment ?? []).filter(
+                          (row) => !incomingEnrichIds.has(row.itemId),
+                        ),
+                      ].slice(0, 48)
+                    : latestTaste.feedEnrichment;
                 yield* file(() =>
                   tasteStore.write({
                     ...latestTaste,
@@ -1003,10 +1066,21 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                     ...(mergedProvenance !== undefined
                       ? { editorialProvenance: mergedProvenance }
                       : {}),
+                    ...(mergedEnrichments !== undefined
+                      ? { feedEnrichment: mergedEnrichments }
+                      : {}),
                     ...(addedIdeaIds.length > 0 ? { onboardingSeenRealIdeas: true } : {}),
                     updatedAt: commitNowIso,
                   }),
                 );
+                const incomingIdeaMeta = (options.ideaExecMeta ?? []).filter((row) =>
+                  addedIdeaIds.includes(row.itemId),
+                );
+                if (incomingIdeaMeta.length > 0) {
+                  yield* file(() =>
+                    ideaExecutionsStore(stateDir).upsertMetadata(binding.id, incomingIdeaMeta),
+                  );
+                }
                 yield* file(() => proactiveStore.clearPendingEdition());
                 yield* input.notify;
               }
@@ -1120,25 +1194,30 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               }
 
               // Stage 2: Editorial Feed & Ideas synthesis from anonymized taste summary ONLY.
-              if (
-                (!notesOnlyDueToCadence || urgentOnlyMode) &&
-                editorialBatch &&
-                !pausedMidFlight
-              ) {
-                if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
+              let webFeedCommitted = false;
+              let pendingScoredIdeas: {
+                readonly ideas: readonly PavraJournalItem[];
+                readonly metadata: readonly StoredIdeaExecutionEntry[];
+                readonly provenanceLinks: readonly StoredEditorialProvenance[];
+              } | null = null;
+              if ((!notesOnlyDueToCadence || urgentOnlyMode) && !pausedMidFlight) {
+                const isPausedNow = file(() => readMemoryPaused(stateDir, binding.id)).pipe(
+                  Effect.orElseSucceed(() => true),
+                );
+                if (yield* isPausedNow) {
                   pausedMidFlight = true;
                 } else {
                   const preEditExcl = buildExclusionLookup(
                     yield* file(() => versionStore.readExclusions(binding.id)),
                     id,
                   );
-                  // Reload live conversation (for prior headlines!), workspace saved excerpts,
-                  // goals, brief, and taste AFTER recent() and Stage 1 so any Forget or goal
-                  // pause completed mid-tick NEVER leaks into Stage 2 prompts or bypasses cadence!
-                  const [liveLocalForEdit, liveEditCtx] = yield* Effect.all([
-                    file(localFile.read),
-                    loadLiveEditorialContext(preEditExcl),
-                  ]);
+                  const [liveLocalForEdit, liveEditCtx, liveTasteForEdit, liveBriefForEdit] =
+                    yield* Effect.all([
+                      file(localFile.read),
+                      loadLiveEditorialContext(preEditExcl),
+                      file(tasteStore.read),
+                      file(briefStore.read),
+                    ]);
                   const liveDueGoalsNow = liveEditCtx.activeGoals.filter(
                     (g) => g.followUp?.threadId === id && g.followUp.state === "due",
                   );
@@ -1147,7 +1226,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                     liveLocalForEdit.feed.some(
                       (item) => item.reason === "waiting" || item.reason === "failed",
                     );
-                  const stage2NowIso = DateTime.formatIso(yield* DateTime.now);
+                  const stage2NowIso = DateTime.formatIso(yield* DateTime.now) as IsoDateTime;
+                  const stage2NowMs = DateTime.toEpochMillis(yield* DateTime.now);
                   const stage2Cadence = yield* file(() =>
                     proactiveStore.canEmitEdition({
                       nowIso: stage2NowIso,
@@ -1156,89 +1236,405 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                       convSequence: liveLocalForEdit.sequence,
                     }),
                   );
+
+                  // Periodic LLM Taste Projection (Main Chat only) before pulse:pick.
+                  let effectiveTasteSummary = buildTasteSignalsBlock(liveTasteForEdit);
+                  if (input.runner && id === binding.threadId && !pausedMidFlight) {
+                    const avoidTerms = (liveLocalForEdit.briefing?.signals ?? [])
+                      .filter((s) => s.kind === "irrelevant")
+                      .flatMap((s) => s.terms);
+                    const repetitiveTerms = (liveLocalForEdit.briefing?.signals ?? [])
+                      .filter((s) => s.kind === "repetitive")
+                      .flatMap((s) => s.terms);
+                    const projectedTaste = yield* maybeSynthesizeTasteProjection({
+                      runner: input.runner,
+                      bindingId: binding.id,
+                      projectId: binding.projectId,
+                      mainThreadId: binding.threadId,
+                      taste: liveTasteForEdit,
+                      ...(liveLocalForEdit.briefing?.focus
+                        ? { focusText: liveLocalForEdit.briefing.focus }
+                        : {}),
+                      avoidTerms,
+                      repetitiveTerms,
+                      exclusions: preEditExcl,
+                      nowIso: stage2NowIso,
+                      nowMs: stage2NowMs,
+                      isPaused: isPausedNow,
+                    });
+                    if (projectedTaste) {
+                      yield* lock(
+                        Effect.gen(function* () {
+                          if (yield* isPausedNow) return;
+                          const curTaste = yield* file(tasteStore.read);
+                          yield* file(() =>
+                            tasteStore.write({
+                              ...curTaste,
+                              sequence: curTaste.sequence + 1,
+                              preferencesProjection: projectedTaste,
+                              updatedAt: stage2NowIso,
+                            }),
+                          );
+                        }),
+                      ).pipe(Effect.ignore);
+                      effectiveTasteSummary = projectedTaste.summary;
+                    }
+                  }
+
                   const liveFreshForEdit = eligibleExchanges(
                     before,
                     fresh,
                     pausedRanges,
                     preEditExcl,
                   );
-                  const liveEditorialBatch =
-                    stage2Cadence.allowed && liveFreshForEdit.length > 0
-                      ? digestBatch(
-                          liveLocalForEdit,
-                          liveFreshForEdit,
-                          started - idleMs,
-                          liveEditCtx.guidance,
-                          {
-                            feedOnly: true,
-                            activeGoalTitles: liveEditCtx.activeGoalTitles,
-                            exclusions: preEditExcl,
-                          },
-                        )
-                      : null;
-                  if (liveEditorialBatch) {
-                    const rawEditorial = yield* input.writer.write(
-                      binding.projectId,
-                      liveEditorialBatch.prompt,
-                    );
-                    if (rawEditorial === null) modelUnavailable = true;
-                    const editorialDigests = liveEditorialBatch.match(rawEditorial);
-                    const editorialFinishedAt = DateTime.formatIso(yield* DateTime.now);
-                    const collectedLinks: StoredEditorialProvenance[] = [];
-                    const editorialCommitted = yield* commit(
+                  const anonymizedThemes = Array.from(
+                    new Set(liveFreshForEdit.flatMap((p) => distillTasteThemeTags(p).topics)),
+                  ).slice(0, 8);
+                  const safePriorHeadlines = liveLocalForEdit.feed
+                    .filter((item) => !isSensitivePersonalClause(item.title))
+                    .slice(0, 8)
+                    .map((item) => item.title);
+                  const originatingMessages = liveFreshForEdit.map((p) => ({
+                    requestMessageId: p.request.messageId,
+                    answerMessageId: p.answer.messageId,
+                  }));
+
+                  // Independent Scored Ideas discovery (Main Chat, objective: "ideas").
+                  if (
+                    input.runner &&
+                    id === binding.threadId &&
+                    stage2Cadence.allowed &&
+                    scoredIdeasEligible &&
+                    !pausedMidFlight
+                  ) {
+                    const recurringTaskPatterns = liveLocalForEdit.ideas
+                      .filter((item) => item.source.kind === "task")
+                      .map((item) => item.title)
+                      .slice(0, 4);
+                    const ideasRes = yield* runScoredIdeasDiscovery({
+                      runner: input.runner,
+                      bindingId: binding.id,
+                      projectId: binding.projectId,
+                      mainThreadId: binding.threadId,
+                      threadId: id,
+                      activeGoalTitles: liveEditCtx.activeGoalTitles,
+                      recurringTaskPatterns,
+                      savedExcerpts: liveEditCtx.safeSavedExcerpts,
+                      feedBriefText: liveBriefForEdit.text,
+                      tasteSummary: effectiveTasteSummary,
+                      priorIdeaTitles: liveLocalForEdit.ideas
+                        .map((item) => item.title)
+                        .slice(0, 10),
+                      originatingMessages,
+                      exclusions: preEditExcl,
+                      nowIso: stage2NowIso,
+                      manual: manualRegenerate,
+                      maxIdeas: Math.min(3, stage2Cadence.policy.maxItemsPerEdition),
+                      isPaused: isPausedNow,
+                    });
+                    if (ideasRes.kind === "paused") {
+                      pausedMidFlight = true;
+                    } else if (ideasRes.kind === "ok") {
+                      pendingScoredIdeas = ideasRes;
+                    }
+                  }
+
+                  // Stage 1 (pulse:pick) -> Stage 2 (pulse:research) web-researched editorial Feed.
+                  if (
+                    input.runner &&
+                    input.webResearch &&
+                    stage2Cadence.allowed &&
+                    webResearchEligible &&
+                    !pausedMidFlight
+                  ) {
+                    const webRes = yield* runTwoStageFeedResearch({
+                      runner: input.runner,
+                      webResearch: input.webResearch,
+                      bindingId: binding.id,
+                      projectId: binding.projectId,
+                      mainThreadId: binding.threadId,
+                      threadId: id,
+                      feedBriefText: liveBriefForEdit.text,
+                      activeGoalTitles: liveEditCtx.activeGoalTitles,
+                      tasteSummary: effectiveTasteSummary,
+                      enabledTopics: liveLocalForEdit.topics
+                        .filter((t) => t.enabled)
+                        .map((t) => t.query),
+                      tasteThemes: anonymizedThemes,
+                      priorHeadlines: safePriorHeadlines,
+                      originatingMessages,
+                      exclusions: preEditExcl,
+                      nowIso: stage2NowIso,
+                      manual: manualRegenerate,
+                      maxItems: stage2Cadence.policy.maxItemsPerEdition,
+                      isPaused: isPausedNow,
+                    });
+                    if (webRes.kind === "paused") {
+                      pausedMidFlight = true;
+                    } else if (webRes.kind === "ok") {
+                      const finishedAt = DateTime.formatIso(yield* DateTime.now);
+                      const combinedLinks: StoredEditorialProvenance[] = [
+                        ...webRes.provenanceLinks,
+                        ...(pendingScoredIdeas?.provenanceLinks ?? []),
+                      ];
+                      const webCommitted = yield* commit(
+                        {
+                          checkPaused: true,
+                          proactivePublish: true,
+                          urgent: liveUrgentNow,
+                          editorialLinks: combinedLinks,
+                          feedEnrichments: webRes.enrichments,
+                          ...(pendingScoredIdeas
+                            ? { ideaExecMeta: pendingScoredIdeas.metadata }
+                            : {}),
+                        },
+                        (local, liveExclusions, livePolicy) => {
+                          const safeFeed = webRes.items
+                            .filter(
+                              (item) =>
+                                filterExcludedMemoryLines(item.title, liveExclusions)
+                                  .removedCount === 0 &&
+                                filterExcludedMemoryLines(item.detail, liveExclusions)
+                                  .removedCount === 0,
+                            )
+                            .slice(0, livePolicy.maxItemsPerEdition);
+                          const remainingForIdeas = Math.max(
+                            0,
+                            livePolicy.maxItemsPerEdition - safeFeed.length,
+                          );
+                          const safeIdeas = (pendingScoredIdeas?.ideas ?? [])
+                            .filter(
+                              (item) =>
+                                filterExcludedMemoryLines(item.title, liveExclusions)
+                                  .removedCount === 0 &&
+                                filterExcludedMemoryLines(item.detail, liveExclusions)
+                                  .removedCount === 0,
+                            )
+                            .slice(0, remainingForIdeas > 0 ? remainingForIdeas : 2);
+                          if (safeFeed.length === 0 && safeIdeas.length === 0) return local;
+                          const commitMs = Date.parse(finishedAt);
+                          const briefing = pruneBriefing(local.briefing, { nowMs: commitMs });
+                          const mergeOpts = { briefing, topics: local.topics, nowMs: commitMs };
+                          const combinedFeed = mergeItems(
+                            safeFeed,
+                            local.feed,
+                            local.ignored,
+                            24,
+                            undefined,
+                            mergeOpts,
+                          );
+                          return {
+                            ...local,
+                            sequence: local.sequence + 1,
+                            feed: combinedFeed,
+                            ideas: mergeItems(
+                              safeIdeas,
+                              local.ideas,
+                              local.ignored,
+                              12,
+                              undefined,
+                              {
+                                ...mergeOpts,
+                                dedupeIdeas: true,
+                              },
+                            ),
+                            reminders: local.reminders.filter((rid) =>
+                              combinedFeed.some((item) => item.id === rid),
+                            ),
+                            ...(briefing !== undefined ? { briefing } : {}),
+                          };
+                        },
+                      );
+                      if (!webCommitted) {
+                        if (yield* isPausedNow) pausedMidFlight = true;
+                        return;
+                      }
+                      webFeedCommitted = true;
+                      pendingScoredIdeas = null;
+                      if (webCommitted.feedChanged) updatedAnything = true;
+                      if (
+                        !manualRegenerate &&
+                        !pausedMidFlight &&
+                        storedBrief.text.trim().length > 0 &&
+                        isWakingEditionSlot(nowIso)
+                      ) {
+                        yield* lock(
+                          Effect.gen(function* () {
+                            const latestBrief = yield* file(briefStore.read);
+                            yield* file(() =>
+                              briefStore.write({
+                                ...latestBrief,
+                                lastScheduledSlot: currentSlotKey,
+                                lastAttemptAt: finishedAt,
+                                ...(webCommitted.feedChanged
+                                  ? { lastGeneratedAt: finishedAt }
+                                  : {}),
+                              }),
+                            );
+                          }),
+                        ).pipe(Effect.ignore);
+                      }
+                    }
+                  }
+
+                  // Graceful offline fallback: existing JournalWriter editorial Feed path.
+                  if (!webFeedCommitted && !pausedMidFlight && editorialBatch) {
+                    const liveEditorialBatch =
+                      stage2Cadence.allowed && liveFreshForEdit.length > 0
+                        ? digestBatch(
+                            liveLocalForEdit,
+                            liveFreshForEdit,
+                            started - idleMs,
+                            liveEditCtx.guidance,
+                            {
+                              feedOnly: true,
+                              activeGoalTitles: liveEditCtx.activeGoalTitles,
+                              exclusions: preEditExcl,
+                            },
+                          )
+                        : null;
+                    if (liveEditorialBatch) {
+                      const rawEditorial = yield* input.writer.write(
+                        binding.projectId,
+                        liveEditorialBatch.prompt,
+                      );
+                      if (rawEditorial === null) modelUnavailable = true;
+                      const editorialDigests = liveEditorialBatch.match(rawEditorial);
+                      const editorialFinishedAt = DateTime.formatIso(yield* DateTime.now);
+                      const collectedLinks: StoredEditorialProvenance[] = [];
+                      const ideasToAttach = pendingScoredIdeas;
+                      const editorialCommitted = yield* commit(
+                        {
+                          checkPaused: true,
+                          proactivePublish: true,
+                          urgent: liveUrgentNow,
+                          editorialLinks: collectedLinks,
+                          ...(ideasToAttach ? { ideaExecMeta: ideasToAttach.metadata } : {}),
+                        },
+                        (local, liveExclusions, livePolicy) => {
+                          collectedLinks.length = 0;
+                          const withEditorial = appendDigests(
+                            local,
+                            liveFreshForEdit,
+                            editorialDigests,
+                            through,
+                            editorialFinishedAt,
+                            {
+                              feedOnly: true,
+                              editorialBoundary: true,
+                              exclusions: liveExclusions,
+                              maxTotalItems: livePolicy.maxItemsPerEdition,
+                              onEditorialLink: (link) => collectedLinks.push(link),
+                            },
+                          );
+                          if (!ideasToAttach) return withEditorial;
+                          const safeIdeas = ideasToAttach.ideas.filter(
+                            (item) =>
+                              filterExcludedMemoryLines(item.title, liveExclusions).removedCount ===
+                                0 &&
+                              filterExcludedMemoryLines(item.detail, liveExclusions)
+                                .removedCount === 0,
+                          );
+                          if (safeIdeas.length === 0) return withEditorial;
+                          for (const link of ideasToAttach.provenanceLinks) {
+                            collectedLinks.push(link);
+                          }
+                          const commitMs = Date.parse(editorialFinishedAt);
+                          const briefing = pruneBriefing(withEditorial.briefing, {
+                            nowMs: commitMs,
+                          });
+                          return {
+                            ...withEditorial,
+                            sequence:
+                              withEditorial === local ? local.sequence + 1 : withEditorial.sequence,
+                            ideas: mergeItems(
+                              safeIdeas,
+                              withEditorial.ideas,
+                              withEditorial.ignored,
+                              12,
+                              undefined,
+                              {
+                                briefing,
+                                topics: withEditorial.topics,
+                                nowMs: commitMs,
+                                dedupeIdeas: true,
+                              },
+                            ),
+                            ...(briefing !== undefined ? { briefing } : {}),
+                          };
+                        },
+                      );
+                      if (!editorialCommitted) {
+                        if (yield* isPausedNow) {
+                          pausedMidFlight = true;
+                        }
+                        return;
+                      }
+                      pendingScoredIdeas = null;
+                      if (editorialCommitted.feedChanged) updatedAnything = true;
+                      if (
+                        !manualRegenerate &&
+                        !pausedMidFlight &&
+                        storedBrief.text.trim().length > 0 &&
+                        isWakingEditionSlot(nowIso)
+                      ) {
+                        yield* lock(
+                          Effect.gen(function* () {
+                            const latestBrief = yield* file(briefStore.read);
+                            yield* file(() =>
+                              briefStore.write({
+                                ...latestBrief,
+                                lastScheduledSlot: currentSlotKey,
+                                lastAttemptAt: editorialFinishedAt,
+                                ...(editorialCommitted.feedChanged
+                                  ? { lastGeneratedAt: editorialFinishedAt }
+                                  : {}),
+                              }),
+                            );
+                          }),
+                        ).pipe(Effect.ignore);
+                      }
+                    }
+                  }
+
+                  // Commit standalone scored Ideas if neither web feed nor offline editorial ran.
+                  if (!pausedMidFlight && pendingScoredIdeas) {
+                    const ideasFinishedAt = DateTime.formatIso(yield* DateTime.now);
+                    const standaloneIdeas = pendingScoredIdeas;
+                    const ideasCommitted = yield* commit(
                       {
                         checkPaused: true,
                         proactivePublish: true,
-                        urgent: liveUrgentNow,
-                        editorialLinks: collectedLinks,
+                        urgent: false,
+                        editorialLinks: standaloneIdeas.provenanceLinks,
+                        ideaExecMeta: standaloneIdeas.metadata,
                       },
-                      (local, liveExclusions, livePolicy) => {
-                        collectedLinks.length = 0;
-                        return appendDigests(
-                          local,
-                          liveFreshForEdit,
-                          editorialDigests,
-                          through,
-                          editorialFinishedAt,
-                          {
-                            feedOnly: true,
-                            editorialBoundary: true,
-                            exclusions: liveExclusions,
-                            maxTotalItems: livePolicy.maxItemsPerEdition,
-                            onEditorialLink: (link) => collectedLinks.push(link),
-                          },
+                      (local, liveExclusions) => {
+                        const safeIdeas = standaloneIdeas.ideas.filter(
+                          (item) =>
+                            filterExcludedMemoryLines(item.title, liveExclusions).removedCount ===
+                              0 &&
+                            filterExcludedMemoryLines(item.detail, liveExclusions).removedCount ===
+                              0,
                         );
+                        if (safeIdeas.length === 0) return local;
+                        const commitMs = Date.parse(ideasFinishedAt);
+                        const briefing = pruneBriefing(local.briefing, { nowMs: commitMs });
+                        return {
+                          ...local,
+                          sequence: local.sequence + 1,
+                          ideas: mergeItems(safeIdeas, local.ideas, local.ignored, 12, undefined, {
+                            briefing,
+                            topics: local.topics,
+                            nowMs: commitMs,
+                            dedupeIdeas: true,
+                          }),
+                          ...(briefing !== undefined ? { briefing } : {}),
+                        };
                       },
                     );
-                    if (!editorialCommitted) {
-                      if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
-                        pausedMidFlight = true;
-                      }
-                      return;
-                    }
-                    if (editorialCommitted.feedChanged) updatedAnything = true;
-                    if (
-                      !manualRegenerate &&
-                      !pausedMidFlight &&
-                      storedBrief.text.trim().length > 0 &&
-                      isWakingEditionSlot(nowIso)
-                    ) {
-                      yield* lock(
-                        Effect.gen(function* () {
-                          const latestBrief = yield* file(briefStore.read);
-                          yield* file(() =>
-                            briefStore.write({
-                              ...latestBrief,
-                              lastScheduledSlot: currentSlotKey,
-                              lastAttemptAt: editorialFinishedAt,
-                              ...(editorialCommitted.feedChanged
-                                ? { lastGeneratedAt: editorialFinishedAt }
-                                : {}),
-                            }),
-                          );
-                        }),
-                      ).pipe(Effect.ignore);
-                    }
+                    pendingScoredIdeas = null;
+                    if (ideasCommitted && ideasCommitted.feedChanged) updatedAnything = true;
                   }
                 }
               }
@@ -1246,20 +1642,27 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           } else if (
             !pausedMidFlight &&
             (manualRegenerate || visitEditionStale || scheduledSlotDue) &&
-            regenBatch
+            (regenBatch || webResearchEligible || scoredIdeasEligible)
           ) {
-            if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
+            const isPausedNow = file(() => readMemoryPaused(stateDir, binding.id)).pipe(
+              Effect.orElseSucceed(() => true),
+            );
+            if (yield* isPausedNow) {
               pausedMidFlight = true;
             } else {
               const preRegenExcl = buildExclusionLookup(
                 yield* file(() => versionStore.readExclusions(binding.id)),
                 id,
               );
-              const [liveLocalForRegen, liveRegenCtx] = yield* Effect.all([
-                file(localFile.read),
-                loadLiveEditorialContext(preRegenExcl),
-              ]);
-              const preRegenNowIso = DateTime.formatIso(yield* DateTime.now);
+              const [liveLocalForRegen, liveRegenCtx, liveTasteForRegen, liveBriefForRegen] =
+                yield* Effect.all([
+                  file(localFile.read),
+                  loadLiveEditorialContext(preRegenExcl),
+                  file(tasteStore.read),
+                  file(briefStore.read),
+                ]);
+              const preRegenNowIso = DateTime.formatIso(yield* DateTime.now) as IsoDateTime;
+              const preRegenNowMs = DateTime.toEpochMillis(yield* DateTime.now);
               const preRegenCadence = yield* file(() =>
                 proactiveStore.canEmitEdition({
                   nowIso: preRegenNowIso,
@@ -1268,86 +1671,385 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                   convSequence: liveLocalForRegen.sequence,
                 }),
               );
-              const liveRegenBatch = preRegenCadence.allowed
-                ? regenerateDigestBatch(
-                    liveLocalForRegen,
-                    pairs,
-                    liveRegenCtx.guidance,
-                    pausedRanges,
-                    preRegenExcl,
-                    { activeGoalTitles: liveRegenCtx.activeGoalTitles },
-                  )
-                : null;
-              if (liveRegenBatch) {
-                const rawEntries = yield* input.writer.write(
-                  binding.projectId,
-                  liveRegenBatch.prompt,
-                );
-                if (rawEntries === null) modelUnavailable = true;
-                const finishedAt = DateTime.formatIso(yield* DateTime.now);
-                const collectedLinks: StoredEditorialProvenance[] = [];
-                const committed = yield* commit(
-                  {
-                    checkPaused: true,
-                    proactivePublish: true,
-                    urgent: false,
-                    editorialLinks: collectedLinks,
-                  },
-                  (local, liveExclusions, livePolicy) => {
-                    collectedLinks.length = 0;
-                    if (liveRegenBatch.instructionOnly) {
-                      return appendInstructionDigests(
-                        local,
-                        liveRegenBatch.match(rawEntries),
-                        finishedAt,
-                        {
-                          maxTotalItems: livePolicy.maxItemsPerEdition,
-                          exclusions: liveExclusions,
-                        },
-                      );
-                    }
-                    const digests = liveRegenBatch.match(rawEntries);
-                    const regenThrough =
-                      before.processedAt ??
-                      liveRegenBatch.batch.at(-1)?.answer.updatedAt ??
-                      finishedAt;
-                    return appendDigests(
-                      local,
-                      liveRegenBatch.batch,
-                      digests,
-                      regenThrough,
-                      finishedAt,
-                      {
-                        feedOnly: true,
-                        editorialBoundary: true,
-                        exclusions: liveExclusions,
-                        maxTotalItems: livePolicy.maxItemsPerEdition,
-                        onEditorialLink: (link) => collectedLinks.push(link),
-                      },
-                    );
-                  },
-                );
-                if (committed) {
-                  if (committed.feedChanged) updatedAnything = true;
-                } else if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
-                  pausedMidFlight = true;
-                }
-                if (scheduledSlotDue && !pausedMidFlight) {
+
+              // Periodic LLM Taste Projection (Main Chat only) before pulse:pick.
+              let effectiveTasteSummary = buildTasteSignalsBlock(liveTasteForRegen);
+              if (input.runner && id === binding.threadId && !pausedMidFlight) {
+                const avoidTerms = (liveLocalForRegen.briefing?.signals ?? [])
+                  .filter((s) => s.kind === "irrelevant")
+                  .flatMap((s) => s.terms);
+                const repetitiveTerms = (liveLocalForRegen.briefing?.signals ?? [])
+                  .filter((s) => s.kind === "repetitive")
+                  .flatMap((s) => s.terms);
+                const projectedTaste = yield* maybeSynthesizeTasteProjection({
+                  runner: input.runner,
+                  bindingId: binding.id,
+                  projectId: binding.projectId,
+                  mainThreadId: binding.threadId,
+                  taste: liveTasteForRegen,
+                  ...(liveLocalForRegen.briefing?.focus
+                    ? { focusText: liveLocalForRegen.briefing.focus }
+                    : {}),
+                  avoidTerms,
+                  repetitiveTerms,
+                  exclusions: preRegenExcl,
+                  nowIso: preRegenNowIso,
+                  nowMs: preRegenNowMs,
+                  isPaused: isPausedNow,
+                });
+                if (projectedTaste) {
                   yield* lock(
                     Effect.gen(function* () {
-                      const latestBrief = yield* file(briefStore.read);
+                      if (yield* isPausedNow) return;
+                      const curTaste = yield* file(tasteStore.read);
                       yield* file(() =>
-                        briefStore.write({
-                          ...latestBrief,
-                          lastScheduledSlot: currentSlotKey,
-                          lastAttemptAt: finishedAt,
-                          ...(committed && committed.feedChanged
-                            ? { lastGeneratedAt: finishedAt }
-                            : {}),
+                        tasteStore.write({
+                          ...curTaste,
+                          sequence: curTaste.sequence + 1,
+                          preferencesProjection: projectedTaste,
+                          updatedAt: preRegenNowIso,
                         }),
                       );
                     }),
                   ).pipe(Effect.ignore);
+                  effectiveTasteSummary = projectedTaste.summary;
+                }
+              }
+
+              const safePriorHeadlines = liveLocalForRegen.feed
+                .filter((item) => !isSensitivePersonalClause(item.title))
+                .slice(0, 8)
+                .map((item) => item.title);
+              const liveRegenPairs = eligibleExchanges(
+                { ...liveLocalForRegen, processedAt: null },
+                pairs,
+                pausedRanges,
+                preRegenExcl,
+              ).slice(-4);
+              const anonymizedThemes = Array.from(
+                new Set(liveRegenPairs.flatMap((p) => distillTasteThemeTags(p).topics)),
+              ).slice(0, 8);
+              const originatingMessages = liveRegenPairs.map((p) => ({
+                requestMessageId: p.request.messageId,
+                answerMessageId: p.answer.messageId,
+              }));
+
+              let regenScoredIdeas: {
+                readonly ideas: readonly PavraJournalItem[];
+                readonly metadata: readonly StoredIdeaExecutionEntry[];
+                readonly provenanceLinks: readonly StoredEditorialProvenance[];
+              } | null = null;
+
+              if (
+                input.runner &&
+                id === binding.threadId &&
+                preRegenCadence.allowed &&
+                scoredIdeasEligible &&
+                !pausedMidFlight
+              ) {
+                const recurringTaskPatterns = liveLocalForRegen.ideas
+                  .filter((item) => item.source.kind === "task")
+                  .map((item) => item.title)
+                  .slice(0, 4);
+                const ideasRes = yield* runScoredIdeasDiscovery({
+                  runner: input.runner,
+                  bindingId: binding.id,
+                  projectId: binding.projectId,
+                  mainThreadId: binding.threadId,
+                  threadId: id,
+                  activeGoalTitles: liveRegenCtx.activeGoalTitles,
+                  recurringTaskPatterns,
+                  savedExcerpts: liveRegenCtx.safeSavedExcerpts,
+                  feedBriefText: liveBriefForRegen.text,
+                  tasteSummary: effectiveTasteSummary,
+                  priorIdeaTitles: liveLocalForRegen.ideas.map((item) => item.title).slice(0, 10),
+                  originatingMessages,
+                  exclusions: preRegenExcl,
+                  nowIso: preRegenNowIso,
+                  manual: manualRegenerate,
+                  maxIdeas: Math.min(3, preRegenCadence.policy.maxItemsPerEdition),
+                  isPaused: isPausedNow,
+                });
+                if (ideasRes.kind === "paused") {
+                  pausedMidFlight = true;
+                } else if (ideasRes.kind === "ok") {
+                  regenScoredIdeas = ideasRes;
+                }
+              }
+
+              let regenWebCommitted = false;
+              if (
+                input.runner &&
+                input.webResearch &&
+                preRegenCadence.allowed &&
+                webResearchEligible &&
+                !pausedMidFlight
+              ) {
+                const webRes = yield* runTwoStageFeedResearch({
+                  runner: input.runner,
+                  webResearch: input.webResearch,
+                  bindingId: binding.id,
+                  projectId: binding.projectId,
+                  mainThreadId: binding.threadId,
+                  threadId: id,
+                  feedBriefText: liveBriefForRegen.text,
+                  activeGoalTitles: liveRegenCtx.activeGoalTitles,
+                  tasteSummary: effectiveTasteSummary,
+                  enabledTopics: liveLocalForRegen.topics
+                    .filter((t) => t.enabled)
+                    .map((t) => t.query),
+                  tasteThemes: anonymizedThemes,
+                  priorHeadlines: safePriorHeadlines,
+                  originatingMessages,
+                  exclusions: preRegenExcl,
+                  nowIso: preRegenNowIso,
+                  manual: manualRegenerate,
+                  maxItems: preRegenCadence.policy.maxItemsPerEdition,
+                  isPaused: isPausedNow,
+                });
+                if (webRes.kind === "paused") {
+                  pausedMidFlight = true;
+                } else if (webRes.kind === "ok") {
+                  const finishedAt = DateTime.formatIso(yield* DateTime.now);
+                  const combinedLinks: StoredEditorialProvenance[] = [
+                    ...webRes.provenanceLinks,
+                    ...(regenScoredIdeas?.provenanceLinks ?? []),
+                  ];
+                  const committed = yield* commit(
+                    {
+                      checkPaused: true,
+                      proactivePublish: true,
+                      urgent: false,
+                      editorialLinks: combinedLinks,
+                      feedEnrichments: webRes.enrichments,
+                      ...(regenScoredIdeas ? { ideaExecMeta: regenScoredIdeas.metadata } : {}),
+                    },
+                    (local, liveExclusions, livePolicy) => {
+                      const safeFeed = webRes.items
+                        .filter(
+                          (item) =>
+                            filterExcludedMemoryLines(item.title, liveExclusions).removedCount ===
+                              0 &&
+                            filterExcludedMemoryLines(item.detail, liveExclusions).removedCount ===
+                              0,
+                        )
+                        .slice(0, livePolicy.maxItemsPerEdition);
+                      const remainingForIdeas = Math.max(
+                        0,
+                        livePolicy.maxItemsPerEdition - safeFeed.length,
+                      );
+                      const safeIdeas = (regenScoredIdeas?.ideas ?? [])
+                        .filter(
+                          (item) =>
+                            filterExcludedMemoryLines(item.title, liveExclusions).removedCount ===
+                              0 &&
+                            filterExcludedMemoryLines(item.detail, liveExclusions).removedCount ===
+                              0,
+                        )
+                        .slice(0, remainingForIdeas > 0 ? remainingForIdeas : 2);
+                      if (safeFeed.length === 0 && safeIdeas.length === 0) return local;
+                      const commitMs = Date.parse(finishedAt);
+                      const briefing = pruneBriefing(local.briefing, { nowMs: commitMs });
+                      const mergeOpts = { briefing, topics: local.topics, nowMs: commitMs };
+                      const combinedFeed = mergeItems(
+                        safeFeed,
+                        local.feed,
+                        local.ignored,
+                        24,
+                        undefined,
+                        mergeOpts,
+                      );
+                      return {
+                        ...local,
+                        sequence: local.sequence + 1,
+                        feed: combinedFeed,
+                        ideas: mergeItems(safeIdeas, local.ideas, local.ignored, 12, undefined, {
+                          ...mergeOpts,
+                          dedupeIdeas: true,
+                        }),
+                        reminders: local.reminders.filter((rid) =>
+                          combinedFeed.some((item) => item.id === rid),
+                        ),
+                        ...(briefing !== undefined ? { briefing } : {}),
+                      };
+                    },
+                  );
+                  if (committed) {
+                    if (committed.feedChanged) updatedAnything = true;
+                    regenWebCommitted = true;
+                    regenScoredIdeas = null;
+                  } else if (yield* isPausedNow) {
+                    pausedMidFlight = true;
+                  }
+                  if (scheduledSlotDue && !pausedMidFlight) {
+                    yield* lock(
+                      Effect.gen(function* () {
+                        const latestBrief = yield* file(briefStore.read);
+                        yield* file(() =>
+                          briefStore.write({
+                            ...latestBrief,
+                            lastScheduledSlot: currentSlotKey,
+                            lastAttemptAt: finishedAt,
+                            ...(committed && committed.feedChanged
+                              ? { lastGeneratedAt: finishedAt }
+                              : {}),
+                          }),
+                        );
+                      }),
+                    ).pipe(Effect.ignore);
+                  }
+                }
+              }
+
+              // Graceful offline fallback: existing JournalWriter regenerate path.
+              if (!regenWebCommitted && !pausedMidFlight) {
+                const liveRegenBatch = preRegenCadence.allowed
+                  ? regenerateDigestBatch(
+                      liveLocalForRegen,
+                      pairs,
+                      liveRegenCtx.guidance,
+                      pausedRanges,
+                      preRegenExcl,
+                      { activeGoalTitles: liveRegenCtx.activeGoalTitles },
+                    )
+                  : null;
+                if (liveRegenBatch) {
+                  const rawEntries = yield* input.writer.write(
+                    binding.projectId,
+                    liveRegenBatch.prompt,
+                  );
+                  if (rawEntries === null) modelUnavailable = true;
+                  const finishedAt = DateTime.formatIso(yield* DateTime.now);
+                  const collectedLinks: StoredEditorialProvenance[] = [];
+                  const ideasToAttach = regenScoredIdeas;
+                  const committed = yield* commit(
+                    {
+                      checkPaused: true,
+                      proactivePublish: true,
+                      urgent: false,
+                      editorialLinks: collectedLinks,
+                      ...(ideasToAttach ? { ideaExecMeta: ideasToAttach.metadata } : {}),
+                    },
+                    (local, liveExclusions, livePolicy) => {
+                      collectedLinks.length = 0;
+                      const withRegen = liveRegenBatch.instructionOnly
+                        ? appendInstructionDigests(
+                            local,
+                            liveRegenBatch.match(rawEntries),
+                            finishedAt,
+                            {
+                              maxTotalItems: livePolicy.maxItemsPerEdition,
+                              exclusions: liveExclusions,
+                            },
+                          )
+                        : appendDigests(
+                            local,
+                            liveRegenBatch.batch,
+                            liveRegenBatch.match(rawEntries),
+                            before.processedAt ??
+                              liveRegenBatch.batch.at(-1)?.answer.updatedAt ??
+                              finishedAt,
+                            finishedAt,
+                            {
+                              feedOnly: true,
+                              editorialBoundary: true,
+                              exclusions: liveExclusions,
+                              maxTotalItems: livePolicy.maxItemsPerEdition,
+                              onEditorialLink: (link) => collectedLinks.push(link),
+                            },
+                          );
+                      if (!ideasToAttach) return withRegen;
+                      const safeIdeas = ideasToAttach.ideas.filter(
+                        (item) =>
+                          filterExcludedMemoryLines(item.title, liveExclusions).removedCount ===
+                            0 &&
+                          filterExcludedMemoryLines(item.detail, liveExclusions).removedCount === 0,
+                      );
+                      if (safeIdeas.length === 0) return withRegen;
+                      for (const link of ideasToAttach.provenanceLinks) {
+                        collectedLinks.push(link);
+                      }
+                      const commitMs = Date.parse(finishedAt);
+                      const briefing = pruneBriefing(withRegen.briefing, { nowMs: commitMs });
+                      return {
+                        ...withRegen,
+                        sequence: withRegen === local ? local.sequence + 1 : withRegen.sequence,
+                        ideas: mergeItems(
+                          safeIdeas,
+                          withRegen.ideas,
+                          withRegen.ignored,
+                          12,
+                          undefined,
+                          {
+                            briefing,
+                            topics: withRegen.topics,
+                            nowMs: commitMs,
+                            dedupeIdeas: true,
+                          },
+                        ),
+                        ...(briefing !== undefined ? { briefing } : {}),
+                      };
+                    },
+                  );
+                  regenScoredIdeas = null;
+                  if (committed) {
+                    if (committed.feedChanged) updatedAnything = true;
+                  } else if (yield* isPausedNow) {
+                    pausedMidFlight = true;
+                  }
+                  if (scheduledSlotDue && !pausedMidFlight) {
+                    yield* lock(
+                      Effect.gen(function* () {
+                        const latestBrief = yield* file(briefStore.read);
+                        yield* file(() =>
+                          briefStore.write({
+                            ...latestBrief,
+                            lastScheduledSlot: currentSlotKey,
+                            lastAttemptAt: finishedAt,
+                            ...(committed && committed.feedChanged
+                              ? { lastGeneratedAt: finishedAt }
+                              : {}),
+                          }),
+                        );
+                      }),
+                    ).pipe(Effect.ignore);
+                  }
+                } else if (regenScoredIdeas) {
+                  const finishedAt = DateTime.formatIso(yield* DateTime.now);
+                  const standaloneIdeas = regenScoredIdeas;
+                  const committed = yield* commit(
+                    {
+                      checkPaused: true,
+                      proactivePublish: true,
+                      urgent: false,
+                      editorialLinks: standaloneIdeas.provenanceLinks,
+                      ideaExecMeta: standaloneIdeas.metadata,
+                    },
+                    (local, liveExclusions) => {
+                      const safeIdeas = standaloneIdeas.ideas.filter(
+                        (item) =>
+                          filterExcludedMemoryLines(item.title, liveExclusions).removedCount ===
+                            0 &&
+                          filterExcludedMemoryLines(item.detail, liveExclusions).removedCount === 0,
+                      );
+                      if (safeIdeas.length === 0) return local;
+                      const commitMs = Date.parse(finishedAt);
+                      const briefing = pruneBriefing(local.briefing, { nowMs: commitMs });
+                      return {
+                        ...local,
+                        sequence: local.sequence + 1,
+                        ideas: mergeItems(safeIdeas, local.ideas, local.ignored, 12, undefined, {
+                          briefing,
+                          topics: local.topics,
+                          nowMs: commitMs,
+                          dedupeIdeas: true,
+                        }),
+                        ...(briefing !== undefined ? { briefing } : {}),
+                      };
+                    },
+                  );
+                  regenScoredIdeas = null;
+                  if (committed && committed.feedChanged) updatedAnything = true;
                 }
               }
             }

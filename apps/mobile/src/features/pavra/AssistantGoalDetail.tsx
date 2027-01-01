@@ -16,13 +16,16 @@ import {
 import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
 import type { PavraRoutine, PavraRoutinesSnapshot } from "@t3tools/contracts/pavraRoutines";
 import type {
+  PavraGoalBookkeepingEntry,
+  PavraGoalBookkeepingSnapshot,
   PavraGoalCheck,
   PavraGoalEvent,
+  PavraGoalSuggestion,
   PavraWorkResult,
   PavraWorkspaceChange,
 } from "@t3tools/contracts/pavraWorkspace";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
-import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
+import { goalSuggestionKindLabel, pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy, staleDaysLabel } from "@t3tools/shared/pavra/trackingCopy";
 import {
@@ -75,6 +78,8 @@ import { usePersonalChatTheme } from "./PersonalChatTheme";
 const noTasks: readonly PavraTaskSummary[] = [];
 const noTasksAtom = Atom.make(AsyncResult.success(noTasks));
 const idleRoutinesAtom: Atom.Atom<AsyncResult.AsyncResult<PavraRoutinesSnapshot, never>> =
+  Atom.make(AsyncResult.initial());
+const idleBookkeepingAtom: Atom.Atom<AsyncResult.AsyncResult<PavraGoalBookkeepingSnapshot, never>> =
   Atom.make(AsyncResult.initial());
 const noRoutines: readonly PavraRoutine[] = [];
 
@@ -161,6 +166,27 @@ export function AssistantGoalDetailSheet({
   const updateRoutineCommand = useAtomCommand(projectEnvironment.pavraUpdateRoutine, {
     reportFailure: false,
   });
+  const bookkeepingEnabled = session.goalBookkeepingSupported === true;
+  const bookkeepingProgress = useAtomValue(
+    bookkeepingEnabled
+      ? projectEnvironment.pavraGoalBookkeepingAtom(session.threadRef)
+      : idleBookkeepingAtom,
+  );
+  const bookkeepingSnapshot =
+    bookkeepingEnabled &&
+    bookkeepingProgress._tag === "Success" &&
+    bookkeepingProgress.value.threadId === session.threadRef.threadId
+      ? bookkeepingProgress.value
+      : null;
+  const canStudyGoal = useAtomValue(
+    projectEnvironment.pavraStudyGoalNow.permissionAtom(session.threadRef.environmentId),
+  );
+  const studyGoalCommand = useAtomCommand(projectEnvironment.pavraStudyGoalNow, {
+    reportFailure: false,
+  });
+  const decideSuggestionCommand = useAtomCommand(projectEnvironment.pavraDecideGoalSuggestion, {
+    reportFailure: false,
+  });
   const tasksAtom = tasksSupported
     ? projectEnvironment.pavraTasksAtom(session.threadRef)
     : noTasksAtom;
@@ -168,6 +194,9 @@ export function AssistantGoalDetailSheet({
   const tasks = tasksSupported && tasksProgress._tag === "Success" ? tasksProgress.value : noTasks;
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [studyingGoal, setStudyingGoal] = useState(false);
+  const [localBookkeeping, setLocalBookkeeping] = useState<PavraGoalBookkeepingEntry | null>(null);
+  const [decidingSuggestionId, setDecidingSuggestionId] = useState<string | null>(null);
   const [watchDraft, setWatchDraft] = useState<WatchScheduleDraft | null>(null);
   const [stopConfirmBase, setStopConfirmBase] = useState<string | null>(null);
   const [checksLimit, setChecksLimit] = useState(5);
@@ -204,6 +233,94 @@ export function AssistantGoalDetailSheet({
   const linkedRoutines = routinesSnapshot
     ? sortRoutines(routinesSnapshot.items.filter((routine) => routine.goalId === goal.id))
     : noRoutines;
+  const streamBookkeeping =
+    bookkeepingSnapshot?.entries.find((entry) => entry.goalId === goal.id) ?? null;
+  const aiBookkeeping =
+    streamBookkeeping ?? (localBookkeeping?.goalId === goal.id ? localBookkeeping : null);
+  const visibleSuggestions = (aiBookkeeping?.suggestions ?? []).filter(
+    (s) => s.status !== "dismissed",
+  );
+
+  const runStudyGoalNow = async () => {
+    if (!bookkeepingEnabled || !canStudyGoal || archived || goal.completed || studyingGoal) return;
+    setStudyingGoal(true);
+    const outcome = await studyGoalCommand({
+      environmentId: session.threadRef.environmentId,
+      input: { threadId: session.threadRef.threadId, goalId: goal.id },
+    }).catch(() => null);
+    if (!mounted.current) return;
+    setStudyingGoal(false);
+    if (outcome?._tag === "Success") {
+      setLocalBookkeeping(outcome.value);
+    } else {
+      Dialog.alert(pCopy.goalStudyFailed);
+    }
+  };
+
+  const openSuggestionResult = (ref: NonNullable<PavraGoalSuggestion["resultRef"]>) => {
+    if (ref.kind === "side_chat") {
+      onClose();
+      session.openChat(ref.threadId);
+    } else if (ref.kind === "subgoal") {
+      onSelectGoal(ref.goalId);
+    } else if (session.openWork) {
+      onClose();
+      session.openWork({ text: "", proposalId: ref.proposalId });
+    }
+  };
+
+  const runDecideSuggestion = async (
+    suggestion: PavraGoalSuggestion,
+    decision: "accept" | "dismiss",
+  ) => {
+    if (!bookkeepingEnabled || !canStudyGoal || archived || decidingSuggestionId !== null) return;
+    setDecidingSuggestionId(suggestion.suggestionId);
+    const outcome = await decideSuggestionCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        threadId: session.threadRef.threadId,
+        goalId: goal.id,
+        suggestionId: suggestion.suggestionId,
+        decision,
+      },
+    }).catch(() => null);
+    if (!mounted.current) return;
+    setDecidingSuggestionId(null);
+    if (outcome?._tag !== "Success") {
+      Dialog.alert(wCopy.saveError);
+      return;
+    }
+    const res = outcome.value;
+    if (localBookkeeping && localBookkeeping.goalId === goal.id) {
+      const resultRef =
+        res.threadId !== undefined
+          ? ({ kind: "side_chat", threadId: res.threadId } as const)
+          : res.goalId !== undefined
+            ? ({ kind: "subgoal", goalId: res.goalId } as const)
+            : res.proposalId !== undefined
+              ? ({ kind: "routine_proposal", proposalId: res.proposalId } as const)
+              : undefined;
+      setLocalBookkeeping({
+        ...localBookkeeping,
+        suggestions: localBookkeeping.suggestions.map((item) =>
+          item.suggestionId === suggestion.suggestionId
+            ? { ...item, status: res.status, ...(resultRef ? { resultRef } : {}) }
+            : item,
+        ),
+      });
+    }
+    if (res.status === "accepted") {
+      if (res.threadId !== undefined) {
+        onClose();
+        session.openChat(res.threadId);
+      } else if (res.goalId !== undefined) {
+        onSelectGoal(res.goalId);
+      } else if (res.proposalId !== undefined && session.openWork) {
+        onClose();
+        session.openWork({ text: "", proposalId: res.proposalId });
+      }
+    }
+  };
   const hasResults = session.workspace.results?.threadId === session.threadRef.threadId;
   const canMutateWatch = canChange && canUpdateWorkspace && !archived;
   const parentGoal = goal.parentId
@@ -510,6 +627,128 @@ export function AssistantGoalDetailSheet({
             </View>
           </View>
         )}
+
+        {/* Phase 2B Autonomous AI Goal Briefing & Actionable Suggestions (gated on pavraGoalBookkeeping) */}
+        {bookkeepingEnabled ? (
+          <View
+            className="gap-2.5 rounded-2xl border p-3.5"
+            style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+          >
+            <View className="flex-row flex-wrap items-center justify-between gap-2">
+              <View className="min-w-0 flex-1 flex-row items-center gap-1.5">
+                <SymbolView name="star" size={14} tintColorClassName="accent-primary-text" />
+                <Text className="font-t3-semibold text-sm text-foreground">
+                  {pCopy.goalAiBriefingTitle}
+                </Text>
+              </View>
+              {!goal.completed && !archived && canStudyGoal ? (
+                <Button
+                  size="compact"
+                  tone="secondary"
+                  label={studyingGoal ? pCopy.goalStudying : pCopy.goalStudyNow}
+                  loading={studyingGoal}
+                  disabled={studyingGoal || busy}
+                  onPress={() => void runStudyGoalNow()}
+                />
+              ) : null}
+            </View>
+            {aiBookkeeping?.lastStudiedAt ? (
+              <Text className="text-2xs text-foreground-muted">
+                {format(aiBookkeeping.lastStudiedAt)}
+              </Text>
+            ) : null}
+            <Text className="text-xs leading-relaxed text-foreground-secondary">
+              {aiBookkeeping?.briefingSummary || pCopy.goalAiBriefingEmpty}
+            </Text>
+
+            {aiBookkeeping && aiBookkeeping.updates.length > 0 ? (
+              <View className="gap-1.5 border-t border-border-subtle pt-2">
+                <Text className="text-2xs font-t3-medium text-foreground-muted">
+                  {pCopy.goalRecentUpdates}
+                </Text>
+                {aiBookkeeping.updates.slice(0, 4).map((upd) => (
+                  <View
+                    key={`${upd.at}:${upd.summary}`}
+                    className="gap-0.5 rounded-xl bg-subtle px-2.5 py-2"
+                  >
+                    <Text className="text-xs text-foreground">{upd.summary}</Text>
+                    <Text className="text-2xs text-foreground-muted">
+                      {[format(upd.at), upd.evidence].filter(Boolean).join(" · ")}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            ) : null}
+
+            {visibleSuggestions.length > 0 ? (
+              <View className="gap-2 border-t border-border-subtle pt-2">
+                <Text className="text-2xs font-t3-medium text-foreground-muted">
+                  {pCopy.goalSuggestionsTitle}
+                </Text>
+                {visibleSuggestions.map((sugg) => {
+                  const isDeciding = decidingSuggestionId === sugg.suggestionId;
+                  return (
+                    <View
+                      key={sugg.suggestionId}
+                      className="gap-1.5 rounded-xl border border-border-subtle p-2.5"
+                    >
+                      <View className="flex-row flex-wrap items-center gap-1.5">
+                        <View className="rounded-full bg-subtle px-2 py-0.5">
+                          <Text className="text-2xs font-t3-medium text-foreground-secondary">
+                            {goalSuggestionKindLabel(sugg.actionKind, pCopy)}
+                          </Text>
+                        </View>
+                        {sugg.status === "accepted" ? (
+                          <Text className="text-2xs font-t3-medium text-adaptive-emerald-600-400">
+                            {pCopy.goalSuggestionAccepted}
+                          </Text>
+                        ) : null}
+                      </View>
+                      <Text className="font-t3-medium text-xs text-foreground">{sugg.title}</Text>
+                      <Text className="text-2xs leading-relaxed text-foreground-muted">
+                        {sugg.reason}
+                      </Text>
+                      <View className="flex-row flex-wrap justify-end gap-1.5 pt-0.5">
+                        {sugg.status === "pending" && !archived && canStudyGoal ? (
+                          <>
+                            <Button
+                              size="compact"
+                              tone="text"
+                              label={pCopy.goalSuggestionDismiss}
+                              disabled={isDeciding || decidingSuggestionId !== null}
+                              onPress={() => void runDecideSuggestion(sugg, "dismiss")}
+                            />
+                            <Button
+                              size="compact"
+                              tone="contrast"
+                              label={pCopy.goalSuggestionAccept}
+                              loading={isDeciding}
+                              disabled={isDeciding || decidingSuggestionId !== null}
+                              onPress={() => void runDecideSuggestion(sugg, "accept")}
+                            />
+                          </>
+                        ) : sugg.status === "accepted" && sugg.resultRef ? (
+                          <Button
+                            size="compact"
+                            tone="secondary"
+                            label={
+                              sugg.resultRef.kind === "side_chat"
+                                ? pCopy.openSideChat
+                                : sugg.resultRef.kind === "subgoal"
+                                  ? pCopy.goalSuggestionOpenSubgoal
+                                  : pCopy.goalSuggestionReviewRoutine
+                            }
+                            onPress={() => openSuggestionResult(sugg.resultRef!)}
+                          />
+                        ) : null}
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
 
         <View
           className="gap-3 rounded-2xl border p-4"

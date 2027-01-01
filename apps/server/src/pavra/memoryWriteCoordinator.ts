@@ -47,6 +47,8 @@ const chatHubLock = createKeyedMutex();
 const backgroundBudgetLock = createKeyedMutex();
 const proactiveEditionsLock = createKeyedMutex();
 const routineReportLock = createKeyedMutex();
+const ideaExecutionsLock = createKeyedMutex();
+const goalBookkeepingLock = createKeyedMutex();
 
 const revocationGenerations = new Map<string, number>();
 const activeRevocationWrites = new Map<string, Set<Promise<void>>>();
@@ -239,4 +241,28 @@ export function withBindingRoutineReportLock<A>(
   fn: () => Promise<A>,
 ): Promise<A> {
   return routineReportLock.withLock(bindingKey(stateDir, bindingId), fn);
+}
+
+/**
+ * Shared per-binding FIFO write lock for idea-executions/<bindingId>.json mutations across
+ * PavraJournalService, journalSchedule, idea discovery, and memoryForget.
+ */
+export function withBindingIdeaExecutionsLock<A>(
+  stateDir: string,
+  bindingId: string,
+  fn: () => Promise<A>,
+): Promise<A> {
+  return ideaExecutionsLock.withLock(bindingKey(stateDir, bindingId), fn);
+}
+
+/**
+ * Shared per-binding FIFO write lock for goal-bookkeeping/<bindingId>.json mutations across
+ * PavraGoalBookkeepingService, PavraAssistant, and memoryForget.
+ */
+export function withBindingGoalBookkeepingLock<A>(
+  stateDir: string,
+  bindingId: string,
+  fn: () => Promise<A>,
+): Promise<A> {
+  return goalBookkeepingLock.withLock(bindingKey(stateDir, bindingId), fn);
 }

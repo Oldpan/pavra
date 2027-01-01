@@ -502,6 +502,54 @@ function PersonalWorkspace({ header, children, screen }: Props) {
       : baseActions
         ? { ...baseActions, openQuickSearch }
         : null;
+  const executeIdea = async (
+    itemId: string,
+    target: "side_chat" | "goal" | "space" | undefined,
+    journalRevision: string,
+  ): Promise<boolean> => {
+    const canExecuteNow = () => {
+      const presentation = registry
+        .get(environmentPresentations.presentationsAtom)
+        .get(environmentId);
+      const liveServerConfig = presentation ? presentation.serverConfig : screen.serverConfig;
+      return (
+        liveServerConfig?.pavraExecutableIdeas === true &&
+        liveServerConfig?.pavraJournal === true &&
+        registry.get(projectEnvironment.pavraUpdateJournal.permissionAtom(environmentId))
+      );
+    };
+    if (!canExecuteNow()) {
+      return false;
+    }
+    const change =
+      target !== undefined
+        ? ({ action: "executeIdea", itemId, target } as const)
+        : ({ action: "executeIdea", itemId } as const);
+    let outcome: Awaited<ReturnType<typeof updateJournal>>;
+    try {
+      outcome = await updateJournal({
+        environmentId,
+        input: {
+          threadId,
+          revision: journalRevision,
+          change,
+        },
+      });
+    } catch {
+      if (canExecuteNow() && navigation.isFocused()) {
+        Dialog.alert(copy.saveError);
+      }
+      return false;
+    }
+    if (!canExecuteNow()) {
+      return false;
+    }
+    if (outcome._tag !== "Success") {
+      if (navigation.isFocused()) Dialog.alert(copy.saveError);
+      return false;
+    }
+    return true;
+  };
   const activateIdea = async (
     itemId: string,
     target: "chat" | "goal" | "space",
@@ -578,6 +626,8 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         journalSupported: screen.serverConfig?.pavraJournal === true && canUseJournal,
         proactiveSupported: hostCaps.proactive,
         proactiveOutreachSupported: hostCaps.proactiveOutreach,
+        executableIdeasSupported: hostCaps.executableIdeas,
+        goalBookkeepingSupported: hostCaps.goalBookkeeping,
         memorySupported: hostCaps.memory,
         museSupported,
         tasksSupported,
@@ -585,6 +635,9 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         openLibrary,
         ...(museSupported && screen.serverConfig?.pavraJournal === true && canUseJournal
           ? { activateIdea }
+          : {}),
+        ...(hostCaps.executableIdeas && screen.serverConfig?.pavraJournal === true && canUseJournal
+          ? { executeIdea }
           : {}),
         ...(hasTracking
           ? {

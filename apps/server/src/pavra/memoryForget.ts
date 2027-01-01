@@ -26,8 +26,10 @@ import {
 import { assistantWorkspaceStore, type StoredWorkspace } from "./assistantWorkspace.ts";
 import { chatHubStore } from "./chatHubStore.ts";
 import { feedTasteFile } from "./feedTasteStore.ts";
+import { goalBookkeepingStore } from "./goalBookkeepingStore.ts";
 import { pruneTrackingForGoalChange } from "./goalChecks.ts";
 import { goalMetaStore } from "./goalMetaStore.ts";
+import { ideaExecutionsStore } from "./ideaExecutionsStore.ts";
 import { conversationFile, sharedFile } from "./journalStore.ts";
 import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
 import { proactiveEditionsStore } from "./proactiveEditions.ts";
@@ -44,6 +46,7 @@ import {
   formatCanonicalMemoryBullet,
   matchesExcludedContentHash,
   normalizeMemoryBulletKey,
+  normalizeMemoryMatchText,
   redactMemorySecrets,
   redactMemorySecretsPreservingLines,
   sha256Hex,
@@ -1255,6 +1258,26 @@ export async function buildForgetPlan(input: {
     const provenanceByItemId = new Map(
       (taste.editorialProvenance ?? []).map((row) => [row.itemId, row] as const),
     );
+    const enrichmentByItemId = new Map(
+      (taste.feedEnrichment ?? []).map((row) => [row.itemId, row] as const),
+    );
+    const expandProvHandles = (
+      prov:
+        | (typeof taste.editorialProvenance extends readonly (infer T)[] | undefined ? T : never)
+        | undefined,
+    ) =>
+      prov
+        ? Array.from(
+            new Set([
+              `message:${conv.threadId}:${prov.requestMessageId}`,
+              `message:${conv.threadId}:${prov.answerMessageId}`,
+              ...(prov.extraMessageIds ?? []).flatMap((mid) => [
+                `message:${conv.threadId}:${mid}`,
+                `chat:${conv.threadId}:${mid}`,
+              ]),
+            ]),
+          )
+        : [];
     for (const item of conv.feed) {
       const feedHandle = `brief:${conv.threadId}:${item.id}`;
       const srcHandle =
@@ -1264,15 +1287,20 @@ export async function buildForgetPlan(input: {
             ? `task:${item.source.taskId}`
             : `news:${item.source.topicId}`;
       const prov = provenanceByItemId.get(item.id);
-      const provHandles = prov
-        ? [
-            `message:${conv.threadId}:${prov.requestMessageId}`,
-            `message:${conv.threadId}:${prov.answerMessageId}`,
-          ]
-        : [];
+      const provHandles = expandProvHandles(prov);
+      const enrich = enrichmentByItemId.get(item.id);
+      const enrichText = [
+        enrich?.kicker,
+        enrich?.whyDidISeeThis,
+        ...(enrich?.sources?.map((s) => s.title) ?? []),
+      ]
+        .filter(Boolean)
+        .join(" ");
       const combined = item.detail ? `${item.title} ${item.detail}` : item.title;
       const hit =
-        (effectiveQuery && matchesQuery(combined, effectiveQuery)) ||
+        (effectiveQuery &&
+          (matchesQuery(combined, effectiveQuery) ||
+            (enrichText.length > 0 && matchesQuery(enrichText, effectiveQuery)))) ||
         effectiveHandles.has(feedHandle) ||
         effectiveHandles.has(srcHandle) ||
         provHandles.some((h) => effectiveHandles.has(h));
@@ -1305,12 +1333,7 @@ export async function buildForgetPlan(input: {
             ? `task:${item.source.taskId}`
             : `news:${item.source.topicId}`;
       const prov = provenanceByItemId.get(item.id);
-      const provHandles = prov
-        ? [
-            `message:${conv.threadId}:${prov.requestMessageId}`,
-            `message:${conv.threadId}:${prov.answerMessageId}`,
-          ]
-        : [];
+      const provHandles = expandProvHandles(prov);
       const combined = item.detail ? `${item.title} ${item.detail}` : item.title;
       const hit =
         (effectiveQuery && matchesQuery(combined, effectiveQuery)) ||
@@ -2771,6 +2794,9 @@ export async function executeForgetSweep(input: {
                       const nextProv = taste.editorialProvenance?.filter(
                         (row) => !removedItemIds.has(row.itemId),
                       );
+                      const nextEnrich = taste.feedEnrichment?.filter(
+                        (row) => !removedItemIds.has(row.itemId),
+                      );
                       const nextLoved = taste.lovedIds.filter((id) => !removedItemIds.has(id));
                       const nextOrder = taste.customOrderIds.filter(
                         (id) => !removedItemIds.has(id),
@@ -2780,6 +2806,7 @@ export async function executeForgetSweep(input: {
                       );
                       if (
                         (nextProv?.length ?? 0) !== (taste.editorialProvenance?.length ?? 0) ||
+                        (nextEnrich?.length ?? 0) !== (taste.feedEnrichment?.length ?? 0) ||
                         nextLoved.length !== taste.lovedIds.length ||
                         nextOrder.length !== taste.customOrderIds.length ||
                         nextFb.length !== taste.ideaFeedback.length
@@ -2792,6 +2819,7 @@ export async function executeForgetSweep(input: {
                           customOrderIds: nextOrder,
                           ideaFeedback: nextFb,
                           ...(nextProv !== undefined ? { editorialProvenance: nextProv } : {}),
+                          ...(nextEnrich !== undefined ? { feedEnrichment: nextEnrich } : {}),
                           updatedAt: nowIso,
                         });
                       }
@@ -3423,13 +3451,98 @@ export async function executeForgetSweep(input: {
           }
           // Scrub any pending side-chat hub briefings matching newly recorded exclusions so
           // forgotten side-chat summaries/reports disappear immediately before delivery.
+          const sideScopeThreadId = storedPlan.scope === "side" ? storedPlan.threadId : undefined;
           await chatHubStore(stateDir)
+            .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId)
+            .catch(() => {});
+          // Scrub Phase 2B goal bookkeeping (AI briefings/updates/suggestions) and idea execution
+          // records in BOTH main and side Forget scopes so forgotten content never survives!
+          const forgetQueryForScrub = storedPlan.plan.query?.trim() || undefined;
+          const normalizedForgetQuery = forgetQueryForScrub
+            ? normalizeMemoryMatchText(forgetQueryForScrub)
+            : "";
+          await goalBookkeepingStore(stateDir)
             .scrubForgotten(
               binding.id,
               updatedExclusionsStore,
-              storedPlan.scope === "side" ? storedPlan.threadId : undefined,
+              sideScopeThreadId,
+              forgetQueryForScrub,
             )
             .catch(() => {});
+          await ideaExecutionsStore(stateDir)
+            .scrubForgotten(
+              binding.id,
+              updatedExclusionsStore,
+              sideScopeThreadId,
+              forgetQueryForScrub,
+            )
+            .catch(() => {});
+          // Scrub synthesized taste projection & feed enrichments if they match newly forgotten content.
+          const tasteThreadsToScrub = new Set<ThreadId>([storedPlan.threadId]);
+          if (storedPlan.scope === "main") {
+            tasteThreadsToScrub.add(binding.threadId);
+            const liveWsForScrub = await assistantWorkspaceStore(stateDir)
+              .read(binding)
+              .catch(() => null);
+            for (const c of liveWsForScrub?.chats ?? []) {
+              tasteThreadsToScrub.add(c.threadId);
+            }
+          }
+          for (const tid of tasteThreadsToScrub) {
+            try {
+              const tFile = feedTasteFile(stateDir, binding, tid);
+              const tState = await tFile.read();
+              const tLookup = buildExclusionLookup(updatedExclusionsStore, tid);
+              const projSummary = tState.preferencesProjection?.summary ?? "";
+              const projExcluded = Boolean(
+                projSummary &&
+                (matchesExcludedContentHash(
+                  projSummary,
+                  tLookup.contentHashes,
+                  tLookup.legacyContentHashes,
+                ) ||
+                  filterExcludedMemoryLines(projSummary, tLookup).removedCount > 0 ||
+                  (normalizedForgetQuery.length >= 2 &&
+                    normalizeMemoryMatchText(projSummary).includes(normalizedForgetQuery))),
+              );
+              const nextEnrich = tState.feedEnrichment?.filter((en) => {
+                const combined = [
+                  en.kicker,
+                  en.whyDidISeeThis,
+                  ...(en.sources?.map((s) => s.title) ?? []),
+                ]
+                  .filter(Boolean)
+                  .join(" ");
+                if (!combined) return true;
+                if (filterExcludedMemoryLines(combined, tLookup).removedCount > 0) return false;
+                if (
+                  normalizedForgetQuery.length >= 2 &&
+                  normalizeMemoryMatchText(combined).includes(normalizedForgetQuery)
+                ) {
+                  return false;
+                }
+                return true;
+              });
+              const enrichChanged =
+                (nextEnrich?.length ?? 0) !== (tState.feedEnrichment?.length ?? 0);
+              if (projExcluded || enrichChanged) {
+                const { preferencesProjection: _dropProj, ...restTaste } = tState;
+                await tFile.write({
+                  ...restTaste,
+                  ...(projExcluded
+                    ? {}
+                    : tState.preferencesProjection
+                      ? { preferencesProjection: tState.preferencesProjection }
+                      : {}),
+                  ...(nextEnrich !== undefined ? { feedEnrichment: nextEnrich } : {}),
+                  sequence: tState.sequence + 1,
+                  updatedAt: nowIso,
+                });
+              }
+            } catch {
+              // Ignore unreadable taste sidecars during best-effort post-sweep scrub.
+            }
+          }
         }
 
         return {

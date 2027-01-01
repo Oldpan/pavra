@@ -72,7 +72,15 @@ import {
   PavraDeliveryTicket,
   PavraAuthorizeDelivery,
 } from "./pavraWork.ts";
-import { PavraWorkspaceFrame, PavraWorkspaceUpdate } from "./pavraWorkspace.ts";
+import {
+  PavraDecideGoalSuggestionInput,
+  PavraDecideGoalSuggestionResult,
+  PavraGoalBookkeepingEntry,
+  PavraGoalBookkeepingSnapshot,
+  PavraStudyGoalNowInput,
+  PavraWorkspaceFrame,
+  PavraWorkspaceUpdate,
+} from "./pavraWorkspace.ts";
 import {
   PavraJournal,
   PavraJournalUpdate,
@@ -611,6 +619,9 @@ export const WS_METHODS = {
   pavraAssistant: "pavra.assistant",
   pavraSubscribeWorkspace: "pavra.subscribeWorkspace",
   pavraUpdateWorkspace: "pavra.updateWorkspace",
+  pavraSubscribeGoalBookkeeping: "pavra.subscribeGoalBookkeeping",
+  pavraStudyGoalNow: "pavra.studyGoalNow",
+  pavraDecideGoalSuggestion: "pavra.decideGoalSuggestion",
   pavraSubscribeRoutines: "pavra.subscribeRoutines",
   pavraUpdateRoutine: "pavra.updateRoutine",
   pavraDispatchTask: "pavra.dispatchTask",
@@ -1986,6 +1997,22 @@ const WsPavraUpdateWorkspaceRpc = Rpc.make(WS_METHODS.pavraUpdateWorkspace, {
   success: Schema.Void,
   error: PavraError,
 });
+const WsPavraSubscribeGoalBookkeepingRpc = Rpc.make(WS_METHODS.pavraSubscribeGoalBookkeeping, {
+  payload: Schema.Struct({ threadId: ThreadId }),
+  success: PavraGoalBookkeepingSnapshot,
+  error: PavraError,
+  stream: true,
+});
+const WsPavraStudyGoalNowRpc = Rpc.make(WS_METHODS.pavraStudyGoalNow, {
+  payload: PavraStudyGoalNowInput,
+  success: PavraGoalBookkeepingEntry,
+  error: PavraError,
+});
+const WsPavraDecideGoalSuggestionRpc = Rpc.make(WS_METHODS.pavraDecideGoalSuggestion, {
+  payload: PavraDecideGoalSuggestionInput,
+  success: PavraDecideGoalSuggestionResult,
+  error: PavraError,
+});
 const WsPavraSubscribeRoutinesRpc = Rpc.make(WS_METHODS.pavraSubscribeRoutines, {
   payload: Schema.Struct({ threadId: ThreadId }),
   success: PavraRoutinesSnapshot,
@@ -3217,6 +3244,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsPavraAssistantRpc,
   WsPavraSubscribeWorkspaceRpc,
   WsPavraUpdateWorkspaceRpc,
+  WsPavraSubscribeGoalBookkeepingRpc,
+  WsPavraStudyGoalNowRpc,
+  WsPavraDecideGoalSuggestionRpc,
   WsPavraSubscribeRoutinesRpc,
   WsPavraUpdateRoutineRpc,
   WsPavraDispatchTaskRpc,

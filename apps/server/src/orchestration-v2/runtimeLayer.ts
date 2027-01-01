@@ -71,11 +71,13 @@ import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as PavraAssistant from "../pavra/PavraAssistant.ts";
 import * as PavraBackgroundRunner from "../pavra/PavraBackgroundRunner.ts";
 import * as PavraChatService from "../pavra/PavraChatService.ts";
+import * as PavraGoalBookkeepingService from "../pavra/PavraGoalBookkeepingService.ts";
 import * as PavraHeartbeatService from "../pavra/PavraHeartbeatService.ts";
 import * as PavraJournalService from "../pavra/PavraJournalService.ts";
 import * as PavraMemoryService from "../pavra/PavraMemoryService.ts";
 import * as PavraProactiveService from "../pavra/PavraProactiveService.ts";
 import * as PavraRoutines from "../pavra/PavraRoutines.ts";
+import * as PavraWebResearch from "../pavra/pavraWebResearch.ts";
 import { PavraRoutineProposals } from "../pavra/PavraPlanning.ts";
 import * as PavraDeliveries from "../pavra/PavraDeliveries.ts";
 import * as PavraTaskEngine from "../pavra/PavraTaskEngine.ts";
@@ -470,14 +472,19 @@ export const layerProduction = Layer.mergeAll(
       ),
       Layer.provideMerge(PavraChatService.layer),
     ),
-    Layer.effect(
-      PavraRoutineProposals,
-      Effect.map(PavraRoutines.PavraRoutines, ({ propose }) =>
-        PavraRoutineProposals.of({ propose }),
+    PavraGoalBookkeepingService.layer.pipe(
+      Layer.provideMerge(
+        Layer.effect(
+          PavraRoutineProposals,
+          Effect.map(PavraRoutines.PavraRoutines, ({ propose }) =>
+            PavraRoutineProposals.of({ propose }),
+          ),
+        ).pipe(Layer.provideMerge(PavraRoutines.layer)),
       ),
-    ).pipe(Layer.provideMerge(PavraRoutines.layer)),
+    ),
     PavraDeliveries.layer,
   ).pipe(
+    Layer.provideMerge(PavraWebResearch.layer),
     Layer.provideMerge(PavraBackgroundRunner.layer),
     Layer.provideMerge(PavraTaskEngine.layer),
     Layer.provideMerge(PavraAssistant.layer),

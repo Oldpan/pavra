@@ -1264,6 +1264,8 @@ export const ServerConfig = Schema.Struct({
   pavraMemory: Schema.optionalKey(Schema.Literal(true)),
   pavraProactive: Schema.optionalKey(Schema.Literal(true)),
   pavraProactiveOutreach: Schema.optionalKey(Schema.Literal(true)),
+  pavraExecutableIdeas: Schema.optionalKey(Schema.Literal(true)),
+  pavraGoalBookkeeping: Schema.optionalKey(Schema.Literal(true)),
   pavraMuse: Schema.optionalKey(Schema.Literal(true)),
   pavraFamily: Schema.optionalKey(Schema.Literal(true)),
   pavraFamilyChat: Schema.optionalKey(Schema.Literal(true)),

@@ -2,7 +2,13 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { PavraIdeaFeedbackReason, type PavraJournalItem } from "@t3tools/contracts/pavraJournal";
+import {
+  PavraIdeaFeedbackReason,
+  PavraJournalReaderLink,
+  PavraJournalStakeType,
+  PavraJournalVerifiedSource,
+  type PavraJournalItem,
+} from "@t3tools/contracts/pavraJournal";
 import * as Schema from "effect/Schema";
 import {
   AssistantFileError,
@@ -13,6 +19,7 @@ import {
   replacePrivateFile,
   workspacePaths,
 } from "./assistantHome.ts";
+import type { StoredIdeaExecutionEntry } from "./ideaExecutionsStore.ts";
 import { stripSensitiveInput } from "./memoryRedaction.ts";
 import { isSensitivePersonalClause } from "./journalDigest.ts";
 import { taskKey } from "./taskLedger.ts";
@@ -42,8 +49,33 @@ export const StoredEditorialProvenanceSchema = Schema.Struct({
   kind: Schema.Literals(["feed", "idea"]),
   requestMessageId: Schema.String.check(Schema.isMaxLength(300)),
   answerMessageId: Schema.String.check(Schema.isMaxLength(300)),
+  extraMessageIds: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isMaxLength(300))).check(Schema.isMaxLength(12)),
+  ),
 });
 export type StoredEditorialProvenance = typeof StoredEditorialProvenanceSchema.Type;
+
+export const StoredFeedEnrichmentSchema = Schema.Struct({
+  itemId: key,
+  kicker: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(80))),
+  emoji: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(16))),
+  category: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(40))),
+  whyDidISeeThis: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(280))),
+  readerLink: Schema.optionalKey(PavraJournalReaderLink),
+  stakeType: Schema.optionalKey(PavraJournalStakeType),
+  actBy: Schema.optionalKey(IsoDateTime),
+  sources: Schema.optionalKey(
+    Schema.Array(PavraJournalVerifiedSource).check(Schema.isMaxLength(6)),
+  ),
+});
+export type StoredFeedEnrichment = typeof StoredFeedEnrichmentSchema.Type;
+
+export const StoredPreferencesProjectionSchema = Schema.Struct({
+  summary: Schema.String.check(Schema.isMaxLength(800)),
+  updatedAt: IsoDateTime,
+  feedbackCountAtSynthesis: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+export type StoredPreferencesProjection = typeof StoredPreferencesProjectionSchema.Type;
 
 const StoredFeedTasteSchema = Schema.Struct({
   version: Schema.Literal(1),
@@ -85,6 +117,12 @@ const StoredFeedTasteSchema = Schema.Struct({
   editorialProvenance: Schema.optionalKey(
     Schema.Array(StoredEditorialProvenanceSchema).check(Schema.isMaxLength(64)),
   ),
+  // Additive Phase 2B web-researched Feed enrichment & periodic LLM taste projection (v2.18.1-safe).
+  feedEnrichment: Schema.optionalKey(
+    Schema.Array(StoredFeedEnrichmentSchema).check(Schema.isMaxLength(48)),
+  ),
+  preferencesProjection: Schema.optionalKey(StoredPreferencesProjectionSchema),
+  feedbackEventCount: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
   updatedAt: Schema.NullOr(IsoDateTime),
 });
 export type StoredFeedTaste = typeof StoredFeedTasteSchema.Type;
@@ -237,6 +275,7 @@ export function applyFeedTasteUpdate(
         lovedIds,
         tasteTerms,
         lovedTermsByItem: nextLovedTerms,
+        feedbackEventCount: (current.feedbackEventCount ?? 0) + 1,
         updatedAt: nowIso,
       };
     }
@@ -260,6 +299,7 @@ export function applyFeedTasteUpdate(
       const editorialProvenance = current.editorialProvenance?.filter(
         (row) => row.itemId !== update.itemId,
       );
+      const feedEnrichment = current.feedEnrichment?.filter((row) => row.itemId !== update.itemId);
       const nextLovedTerms = existingLovedTerms.filter((row) => row.itemId !== update.itemId);
       const tasteTerms = recomputeTasteTerms(lovedIds, nextLovedTerms);
       return {
@@ -272,6 +312,7 @@ export function applyFeedTasteUpdate(
         ideaFeedback,
         ...(current.mirroredIdeaFeedbackIds !== undefined ? { mirroredIdeaFeedbackIds } : {}),
         ...(editorialProvenance !== undefined ? { editorialProvenance } : {}),
+        ...(feedEnrichment !== undefined ? { feedEnrichment } : {}),
         tasteTerms,
         lovedTermsByItem: nextLovedTerms,
         updatedAt: nowIso,
@@ -311,6 +352,7 @@ export function applyFeedTasteUpdate(
         ...current,
         sequence: current.sequence + 1,
         ideaFeedback,
+        feedbackEventCount: (current.feedbackEventCount ?? 0) + 1,
         updatedAt: nowIso,
       };
     }
@@ -604,6 +646,7 @@ export function projectMuseFeedAndIdeas(input: {
   readonly ignored: readonly string[];
   readonly isMainChat: boolean;
   readonly nowIso: string;
+  readonly ideaExecutions?: readonly StoredIdeaExecutionEntry[] | undefined;
 }): {
   readonly feed: readonly PavraJournalItem[];
   readonly ideas: readonly PavraJournalItem[];
@@ -614,10 +657,20 @@ export function projectMuseFeedAndIdeas(input: {
   const hiddenIdeaSet = new Set(input.taste.ideaFeedback.map((fb) => fb.itemId));
   const activatedSet = new Set(input.taste.activatedIdeas.map((a) => a.itemId));
   const editionMap = new Map(input.taste.editionKinds.map((e) => [e.itemId, e.kind]));
+  const enrichmentById = new Map(
+    (input.taste.feedEnrichment ?? []).map((row) => [row.itemId, row] as const),
+  );
+  const ideaExecById = new Map(
+    (input.ideaExecutions ?? [])
+      .filter((row) => row.threadId === input.threadId)
+      .map((row) => [row.itemId, row] as const),
+  );
 
   const enrichItem = (item: PavraJournalItem, isIdea: boolean): PavraJournalItem => {
     const { kicker, emoji } = defaultKicker(item);
     const editionKind = item.editionKind ?? editionMap.get(item.id);
+    const enrichment = !isIdea ? enrichmentById.get(item.id) : undefined;
+    const ideaExec = isIdea ? ideaExecById.get(item.id) : undefined;
     const isSyntheticEdition =
       item.source.kind === "message" && item.source.messageId.startsWith("pavra-edition:");
     const origin =
@@ -630,21 +683,35 @@ export function projectMuseFeedAndIdeas(input: {
             ? "task"
             : "conversation");
     const ideaTaxonomy = isIdea ? classifyIdeaTaxonomy(item) : null;
+    const resolvedDomain = ideaExec?.domain ?? ideaTaxonomy?.domain;
+    const resolvedLane = ideaExec?.lane ?? ideaTaxonomy?.lane;
+    const isActivated = activatedSet.has(item.id) || ideaExec?.buildStatus === "ready";
     return {
       ...item,
-      kicker: item.kicker ?? kicker,
-      emoji: item.emoji ?? emoji,
-      whyDidISeeThis: defaultWhyCreated(item),
+      kicker: enrichment?.kicker ?? item.kicker ?? kicker,
+      emoji: enrichment?.emoji ?? item.emoji ?? emoji,
+      whyDidISeeThis: enrichment?.whyDidISeeThis ?? defaultWhyCreated(item),
       origin,
-      ...(!isIdea ? { category: classifyFeedCategory(item) } : {}),
-      ...(ideaTaxonomy ? { domain: ideaTaxonomy.domain, lane: ideaTaxonomy.lane } : {}),
+      ...(!isIdea ? { category: enrichment?.category ?? classifyFeedCategory(item) } : {}),
+      ...(enrichment?.readerLink !== undefined ? { readerLink: enrichment.readerLink } : {}),
+      ...(enrichment?.stakeType !== undefined ? { stakeType: enrichment.stakeType } : {}),
+      ...(enrichment?.actBy !== undefined ? { actBy: enrichment.actBy } : {}),
+      ...(enrichment?.sources && enrichment.sources.length > 0
+        ? { sources: enrichment.sources }
+        : {}),
+      ...(isIdea && resolvedDomain && resolvedLane
+        ? { domain: resolvedDomain, lane: resolvedLane }
+        : {}),
+      ...(isIdea && ideaExec?.scores ? { scores: ideaExec.scores } : {}),
+      ...(isIdea && ideaExec?.actionPlan ? { actionPlan: ideaExec.actionPlan } : {}),
+      ...(isIdea && ideaExec?.buildStatus ? { buildStatus: ideaExec.buildStatus } : {}),
+      ...(isIdea && ideaExec?.resultRef ? { resultRef: ideaExec.resultRef } : {}),
+      ...(isIdea && ideaExec?.error ? { buildError: ideaExec.error } : {}),
       ...(editionKind ? { editionKind } : {}),
       ...(lovedSet.has(item.id) ? { loved: true } : {}),
       ...(isIdea
         ? {
-            activationStatus: activatedSet.has(item.id)
-              ? ("activated" as const)
-              : ("idle" as const),
+            activationStatus: isActivated ? ("activated" as const) : ("idle" as const),
           }
         : {}),
     };
@@ -703,6 +770,10 @@ export function projectMuseFeedAndIdeas(input: {
  */
 export function buildTasteSignalsBlock(taste: StoredFeedTaste): string | null {
   const parts: string[] = [];
+  const projectedSummary = taste.preferencesProjection?.summary?.trim();
+  if (projectedSummary && !isSensitivePersonalClause(projectedSummary)) {
+    parts.push(`Synthesized taste profile: ${stripSensitiveInput(projectedSummary).slice(0, 600)}`);
+  }
   const safeTerms: string[] = [];
   for (const row of taste.lovedTermsByItem ?? []) {
     const joined = row.terms.join(" ");

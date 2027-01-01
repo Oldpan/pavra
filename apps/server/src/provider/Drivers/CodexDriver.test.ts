@@ -238,6 +238,9 @@ it.layer(layerTest)("CodexDriver", (it) => {
           ),
         );
         const observedAccount = yield* Deferred.make<void>();
+        expect(typeof instance.textGeneration.generateAssistantDigest).toBe("function");
+        expect(typeof instance.textGeneration.generateFamilyReply).toBe("function");
+        expect(typeof instance.textGeneration.generateBackgroundText).toBe("function");
         const disconnected = yield* instance.snapshot.streamChanges.pipe(
           Stream.tap((provider) =>
             provider.auth.status === "authenticated"

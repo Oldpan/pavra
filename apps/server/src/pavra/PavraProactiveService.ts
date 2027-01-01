@@ -5,6 +5,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import type { PavraSource } from "@t3tools/contracts/pavraWorkspace";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -22,18 +23,25 @@ import { ThreadManagementService } from "../orchestration-v2/ThreadManagementSer
 import * as DueHint from "../scheduling/DueHint.ts";
 import { Scheduler } from "../scheduling/Scheduler.ts";
 import { isMissingFileError, type Binding } from "./assistantHome.ts";
-import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
-import { chatPinStore } from "./chatPinStore.ts";
+import { assistantWorkspaceStore, type StoredWorkspace } from "./assistantWorkspace.ts";
+import { chatPinStore, type StoredChatPins } from "./chatPinStore.ts";
 import { heartbeatStore, type HeartbeatCandidateFinding } from "./heartbeatStore.ts";
 import { conversationFile } from "./journalStore.ts";
 import {
   filterExcludedMemoryLines,
+  fingerprintSourceHandle,
   matchesExcludedContentHash,
   redactMemorySecrets,
   sha256Hex,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
-import { buildExclusionLookup, memoryVersionStore, readMemoryPaused } from "./memoryVersioning.ts";
+import {
+  buildConflictExclusionFilter,
+  buildExclusionLookup,
+  memoryVersionStore,
+  readMemoryPaused,
+  type MemoryExclusionsStore,
+} from "./memoryVersioning.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraBackgroundRunner } from "./PavraBackgroundRunner.ts";
 import {
@@ -63,6 +71,7 @@ export interface ProactiveOutreachEvaluationResult {
   readonly urgent?: boolean;
   readonly summary?: string;
   readonly candidateCount: number;
+  readonly deliveredFingerprints?: readonly string[];
 }
 
 export class PavraProactiveService extends Context.Service<
@@ -133,6 +142,42 @@ function sanitizeProactiveText(
   const cleaned = filtered.content.trim();
   if (!cleaned) return null;
   return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function isProactiveTextExcluded(raw: string, exclusions: ExclusionLookup): boolean {
+  const redacted = redactMemorySecrets(raw.replace(/\s+/gu, " ").trim()).text;
+  if (!redacted) return false;
+  if (
+    matchesExcludedContentHash(raw, exclusions.contentHashes, exclusions.legacyContentHashes) ||
+    matchesExcludedContentHash(redacted, exclusions.contentHashes, exclusions.legacyContentHashes)
+  ) {
+    return true;
+  }
+  return filterExcludedMemoryLines(redacted, exclusions).removedCount > 0;
+}
+
+function isAnyProactiveHandleExcluded(
+  lookup: ExclusionLookup,
+  handles: readonly string[],
+): boolean {
+  if (handles.length === 0 || lookup.sourceHandleHashes.size === 0) return false;
+  return handles.some((h) => lookup.sourceHandleHashes.has(fingerprintSourceHandle(h)));
+}
+
+function proactiveGoalHandles(goal: {
+  readonly id: string;
+  readonly source: PavraSource | null;
+}): readonly string[] {
+  const handles = [`goal:${goal.id}`];
+  if (goal.source?.kind === "message") {
+    handles.push(
+      `message:${goal.source.threadId}:${goal.source.messageId}`,
+      `chat:${goal.source.threadId}:${goal.source.messageId}`,
+    );
+  } else if (goal.source?.kind === "task") {
+    handles.push(`task:${goal.source.taskId}`);
+  }
+  return handles;
 }
 
 export function isMainChatActiveForPresenceGuard(
@@ -239,25 +284,49 @@ export const make = Effect.gen(function* () {
     }),
   );
 
-  // Stage 1 (Researcher): aggregate secret-redacted, Forget-filtered candidate signals across
-  // HEARTBEAT findings, notable/failed/changed routines, stalled/due goals, and pending memory conflicts.
+  // Stage 1 (Researcher): aggregate secret-redacted, origin-aware Forget-filtered candidate signals
+  // across HEARTBEAT findings, notable/failed/changed routines, stalled/due goals, and pending
+  // memory conflicts.
   const collectCandidates = Effect.fnUntraced(function* (
     binding: Binding,
     nowMs: number,
-    exclusions: ExclusionLookup,
+    exclusionsStore: MemoryExclusionsStore,
+    workspace: StoredWorkspace,
+    pinState: StoredChatPins,
     extraHeartbeatFindings: readonly HeartbeatCandidateFinding[],
   ): Effect.fn.Return<readonly OutreachCandidate[]> {
     const candidates: OutreachCandidate[] = [];
     const seen = new Set<string>();
+    const lookupCache = new Map<string, ExclusionLookup>();
+    const lookupFor = (originThreadId?: ThreadId): ExclusionLookup => {
+      const target = originThreadId ?? binding.threadId;
+      let cached = lookupCache.get(target);
+      if (!cached) {
+        cached = buildExclusionLookup(exclusionsStore, target);
+        lookupCache.set(target, cached);
+      }
+      return cached;
+    };
+    const mainExclusions = lookupFor(binding.threadId);
+    const conflictExcluded = buildConflictExclusionFilter(exclusionsStore, binding.threadId);
+    const deletedThreads = new Set<ThreadId>(pinState.deletedThreadIds);
+    const archivedChats = new Set<ThreadId>(
+      workspace.chats.filter((c) => c.archived).map((c) => c.threadId),
+    );
+
     const pushCandidate = (
       raw: Omit<OutreachCandidate, "title" | "detail"> & {
         readonly title: string;
         readonly detail: string;
       },
+      originThreadId?: ThreadId,
+      handles: readonly string[] = [],
     ) => {
       if (seen.has(raw.fingerprint)) return;
-      const safeTitle = sanitizeProactiveText(raw.title, exclusions, 140);
-      const safeDetail = sanitizeProactiveText(raw.detail, exclusions, 320);
+      const lookup = lookupFor(originThreadId);
+      if (isAnyProactiveHandleExcluded(lookup, handles)) return;
+      const safeTitle = sanitizeProactiveText(raw.title, lookup, 140);
+      const safeDetail = sanitizeProactiveText(raw.detail, lookup, 320);
       if (!safeTitle || !safeDetail) return;
       seen.add(raw.fingerprint);
       candidates.push({
@@ -267,16 +336,36 @@ export const make = Effect.gen(function* () {
       });
     };
 
+    const isGoalExcludedIn = (
+      goal: StoredWorkspace["goals"][number],
+      originThreadId?: ThreadId,
+    ): boolean => {
+      const handles = proactiveGoalHandles(goal);
+      const scopes = new Set<ThreadId>([binding.threadId]);
+      if (originThreadId) scopes.add(originThreadId);
+      if (goal.source?.kind === "message") scopes.add(goal.source.threadId);
+      for (const tid of scopes) {
+        const lookup = lookupFor(tid);
+        if (isAnyProactiveHandleExcluded(lookup, handles)) return true;
+        if (isProactiveTextExcluded(goal.title, lookup)) return true;
+        if (goal.detail && isProactiveTextExcluded(goal.detail, lookup)) return true;
+      }
+      return false;
+    };
+
     // 1. Actionable HEARTBEAT.md findings (freshly passed + recent un-expired stored findings).
     for (const finding of extraHeartbeatFindings) {
-      pushCandidate({
-        fingerprint: finding.fingerprint,
-        source: "heartbeat",
-        urgent: finding.urgency === "urgent",
-        priority: finding.urgency === "urgent" ? 95 : 80,
-        title: finding.title,
-        detail: finding.detail,
-      });
+      pushCandidate(
+        {
+          fingerprint: finding.fingerprint,
+          source: "heartbeat",
+          urgent: finding.urgency === "urgent",
+          priority: finding.urgency === "urgent" ? 95 : 80,
+          title: finding.title,
+          detail: finding.detail,
+        },
+        binding.threadId,
+      );
     }
     const storedHb = yield* Effect.tryPromise({
       try: () => hbStore.read(binding.id),
@@ -284,27 +373,24 @@ export const make = Effect.gen(function* () {
     }).pipe(Effect.orElseSucceed(() => null));
     if (storedHb) {
       for (const finding of storedHb.recentFindings) {
+        if (finding.lastNotifiedAt !== null) continue;
         const seenMs = Date.parse(finding.lastSeenAt);
         if (!Number.isFinite(seenMs) || nowMs - seenMs > RECENT_HEARTBEAT_WINDOW_MS) continue;
-        pushCandidate({
-          fingerprint: finding.fingerprint,
-          source: "heartbeat",
-          urgent: finding.urgency === "urgent",
-          priority: finding.urgency === "urgent" ? 90 : 75,
-          title: finding.title,
-          detail: finding.detail,
-        });
+        pushCandidate(
+          {
+            fingerprint: finding.fingerprint,
+            source: "heartbeat",
+            urgent: finding.urgency === "urgent",
+            priority: finding.urgency === "urgent" ? 90 : 75,
+            title: finding.title,
+            detail: finding.detail,
+          },
+          binding.threadId,
+        );
       }
     }
 
-    // Load deleted side chats so retired chats never leak signals into proactive outreach.
-    const pinState = yield* Effect.tryPromise({
-      try: () => pinStore.read(binding.id),
-      catch: () => null,
-    }).pipe(Effect.orElseSucceed(() => null));
-    const deletedThreads = new Set<ThreadId>(pinState?.deletedThreadIds ?? []);
-
-    // 2. Notable / failed / changed Routine outcomes.
+    // 2. Notable / failed / changed Routine outcomes (excluding deleted, archived, and silent routines).
     if (assistant.network?.role === "coordinator") {
       const [storedRoutines, reportModes, ledger] = yield* Effect.tryPromise({
         try: () =>
@@ -318,23 +404,34 @@ export const make = Effect.gen(function* () {
         catch: () => [null, null, null] as const,
       }).pipe(Effect.orElseSucceed(() => [null, null, null] as const));
 
-      if (storedRoutines) {
+      const outbox = ledger ? pruneCoordinatorLocalTasks(ledger).outbox : [];
+      const outboxById = new Map(outbox.map((row) => [row.id, row] as const));
+
+      // Fail closed if reportModes sidecar could not be read so silent routines never leak.
+      if (storedRoutines && reportModes !== null) {
         for (const routine of storedRoutines.routines) {
-          if (deletedThreads.has(routine.threadId)) continue;
-          const reportEntry = reportModes?.routines.find(
+          if (deletedThreads.has(routine.threadId) || archivedChats.has(routine.threadId)) continue;
+          const reportEntry = reportModes.routines.find(
             (r) => r.threadId === routine.threadId && r.id === routine.id,
           );
-          if (reportEntry?.reportMode === "silent") continue;
+          const effectiveReportMode = reportEntry?.reportMode ?? "notify_changes";
+          if (effectiveReportMode === "silent") continue;
+          const originLookup = lookupFor(routine.threadId);
+          if (isProactiveTextExcluded(routine.text, originLookup)) continue;
           const latestRun = routine.runs[0];
           if (latestRun && latestRun.outcome === "failed" && !latestRun.acknowledged) {
-            pushCandidate({
-              fingerprint: sha256Hex(`proactive:routine-fail:${routine.id}:${latestRun.at}`),
-              source: "routine",
-              urgent: true,
-              priority: 92,
-              title: `Routine dispatch failed: ${summarizeTaskTitle(routine.text)}`,
-              detail: `Scheduled run on ${routine.machineName} could not dispatch at ${latestRun.at}.`,
-            });
+            pushCandidate(
+              {
+                fingerprint: sha256Hex(`proactive:routine-fail:${routine.id}:${latestRun.at}`),
+                source: "routine",
+                urgent: true,
+                priority: 92,
+                title: `Routine dispatch failed: ${summarizeTaskTitle(routine.text)}`,
+                detail: `Scheduled run on ${routine.machineName} could not dispatch at ${latestRun.at}.`,
+              },
+              routine.threadId,
+              [`routine:${routine.id}`],
+            );
           }
           if (
             reportEntry?.lastCompletedDigest &&
@@ -342,95 +439,137 @@ export const make = Effect.gen(function* () {
             Number.isFinite(Date.parse(reportEntry.lastCompletedAt)) &&
             nowMs - Date.parse(reportEntry.lastCompletedAt) <= RECENT_ROUTINE_CHANGE_WINDOW_MS
           ) {
-            pushCandidate({
-              fingerprint: sha256Hex(
-                `proactive:routine-change:${routine.id}:${reportEntry.lastCompletedDigest}`,
-              ),
-              source: "routine",
-              urgent: false,
-              priority: 72,
-              title: `Routine update: ${summarizeTaskTitle(routine.text)}`,
-              detail: `Completed on ${routine.machineName} with updated findings.`,
-            });
+            // Avoid double-notifying Main Chat when PavraTaskEngine already delivered a direct
+            // notify_changes/always completion to Main Chat.
+            const reportedRow = reportEntry.lastReportedTaskId
+              ? outboxById.get(reportEntry.lastReportedTaskId)
+              : undefined;
+            const alreadyDeliveredToMain =
+              routine.threadId === binding.threadId &&
+              (effectiveReportMode === "notify_changes" || effectiveReportMode === "always") &&
+              reportEntry.lastReportedTaskId !== undefined &&
+              (!reportedRow || reportedRow.returned === true);
+            if (!alreadyDeliveredToMain) {
+              pushCandidate(
+                {
+                  fingerprint: sha256Hex(
+                    `proactive:routine-change:${routine.id}:${reportEntry.lastCompletedDigest}`,
+                  ),
+                  source: "routine",
+                  urgent: false,
+                  priority: 72,
+                  title: `Routine update: ${summarizeTaskTitle(routine.text)}`,
+                  detail: `Completed on ${routine.machineName} with updated findings.`,
+                },
+                routine.threadId,
+                [`routine:${routine.id}`],
+              );
+            }
           }
         }
       }
 
-      if (ledger) {
-        const outbox = pruneCoordinatorLocalTasks(ledger).outbox;
+      if (ledger && reportModes !== null) {
         for (const row of outbox) {
-          if (row.routine !== true || deletedThreads.has(row.assistant)) continue;
+          if (
+            row.routine !== true ||
+            deletedThreads.has(row.assistant) ||
+            archivedChats.has(row.assistant)
+          ) {
+            continue;
+          }
+          const taskBinding = (reportModes.taskBindings ?? []).find((b) => b.taskId === row.id);
+          const routineId =
+            taskBinding?.routineId ??
+            storedRoutines?.routines.find(
+              (item) =>
+                item.threadId === row.assistant &&
+                (item.activeTaskId === row.id || item.runs.some((run) => run.taskId === row.id)),
+            )?.id;
+          const liveReportEntry = routineId
+            ? reportModes.routines.find((r) => r.threadId === row.assistant && r.id === routineId)
+            : undefined;
+          const effectiveReportMode =
+            liveReportEntry?.reportMode ?? taskBinding?.reportMode ?? "notify_changes";
+          if (effectiveReportMode === "silent") continue;
+
+          const originLookup = lookupFor(row.assistant);
+          if (isProactiveTextExcluded(row.text, originLookup)) continue;
+          if (row.result && isProactiveTextExcluded(row.result, originLookup)) continue;
+
           if (row.status === "failed" || row.status === "waiting") {
             const label =
               row.status === "waiting"
                 ? `Routine waiting for ${row.pendingAttention ?? "approval"}`
                 : "Routine run failed";
-            pushCandidate({
-              fingerprint: sha256Hex(
-                `proactive:routine-task:${row.id}:${row.status}:${row.updatedAt ?? ""}`,
-              ),
-              source: "routine",
-              urgent: true,
-              priority: 94,
-              title: `${label}: ${summarizeTaskTitle(row.text)}`,
-              detail:
-                row.result?.slice(0, 240) ??
-                `Routine task ${row.workerName ?? row.id.slice(0, 8)} is ${row.status}.`,
-            });
+            pushCandidate(
+              {
+                fingerprint: sha256Hex(
+                  `proactive:routine-task:${row.id}:${row.status}:${row.updatedAt ?? ""}`,
+                ),
+                source: "routine",
+                urgent: true,
+                priority: 94,
+                title: `${label}: ${summarizeTaskTitle(row.text)}`,
+                detail:
+                  row.result?.slice(0, 240) ??
+                  `Routine task ${row.workerName ?? row.id.slice(0, 8)} is ${row.status}.`,
+              },
+              row.assistant,
+              [`task:${row.id}`, ...(routineId ? [`routine:${routineId}`] : [])],
+            );
           }
         }
       }
     }
 
     // 3. Stalled / at-risk active Goals & unacknowledged due goal reminders.
-    const workspace = yield* Effect.tryPromise({
-      try: () => wsStore.read(binding),
-      catch: () => null,
-    }).pipe(Effect.orElseSucceed(() => null));
-    if (workspace) {
-      const archivedChats = new Set<ThreadId>(
-        workspace.chats.filter((c) => c.archived).map((c) => c.threadId),
-      );
-      for (const goal of workspace.goals) {
-        if (goal.completed) continue;
-        if (
-          goal.followUp &&
-          goal.followUp.state === "due" &&
-          !deletedThreads.has(goal.followUp.threadId) &&
-          !archivedChats.has(goal.followUp.threadId)
-        ) {
-          pushCandidate({
+    for (const goal of workspace.goals) {
+      if (goal.completed) continue;
+      if (
+        goal.followUp &&
+        goal.followUp.state === "due" &&
+        !deletedThreads.has(goal.followUp.threadId) &&
+        !archivedChats.has(goal.followUp.threadId) &&
+        !isGoalExcludedIn(goal, goal.followUp.threadId)
+      ) {
+        pushCandidate(
+          {
             fingerprint: sha256Hex(`proactive:goal-due:${goal.id}:${goal.followUp.nextAt}`),
             source: "goal",
             urgent: false,
             priority: 82,
             title: `Goal reminder due: ${goal.title}`,
             detail: goal.detail || `Scheduled reminder is awaiting follow-up.`,
-          });
-        }
+          },
+          goal.followUp.threadId,
+          proactiveGoalHandles(goal),
+        );
       }
-      if (workspace.tracking) {
-        const goalById = new Map(workspace.goals.map((g) => [g.id, g] as const));
-        for (const watch of workspace.tracking.watches) {
-          if (
-            watch.paused ||
-            deletedThreads.has(watch.threadId) ||
-            archivedChats.has(watch.threadId)
-          ) {
-            continue;
-          }
-          const goal = goalById.get(watch.goalId);
-          if (!goal || goal.completed) continue;
-          const latestCheck = workspace.tracking.checks.find(
-            (c) => c.goalId === watch.goalId && c.threadId === watch.threadId,
-          );
-          if (
-            watch.alertAt ||
-            latestCheck?.progress === "behind" ||
-            latestCheck?.progress === "atRisk"
-          ) {
-            const progress = latestCheck?.progress ?? "behind";
-            pushCandidate({
+    }
+    if (workspace.tracking) {
+      const goalById = new Map(workspace.goals.map((g) => [g.id, g] as const));
+      for (const watch of workspace.tracking.watches) {
+        if (
+          watch.paused ||
+          deletedThreads.has(watch.threadId) ||
+          archivedChats.has(watch.threadId)
+        ) {
+          continue;
+        }
+        const goal = goalById.get(watch.goalId);
+        if (!goal || goal.completed || isGoalExcludedIn(goal, watch.threadId)) continue;
+        const latestCheck = workspace.tracking.checks.find(
+          (c) => c.goalId === watch.goalId && c.threadId === watch.threadId,
+        );
+        if (
+          watch.alertAt ||
+          latestCheck?.progress === "behind" ||
+          latestCheck?.progress === "atRisk"
+        ) {
+          const progress = latestCheck?.progress ?? "behind";
+          pushCandidate(
+            {
               fingerprint: sha256Hex(
                 `proactive:goal-track:${goal.id}:${progress}:${watch.alertAt ?? latestCheck?.at ?? ""}`,
               ),
@@ -442,32 +581,43 @@ export const make = Effect.gen(function* () {
                 latestCheck && latestCheck.stalled > 0
                   ? `${latestCheck.stalled} stalled task(s), ${latestCheck.failed} failed, ${latestCheck.waiting} waiting.`
                   : "Progress check flagged an issue needing review.",
-            });
-          }
+            },
+            watch.threadId,
+            proactiveGoalHandles(goal),
+          );
         }
       }
     }
 
-    // 4. Pending memory conflicts awaiting owner decision.
+    // 4. Pending memory conflicts awaiting owner decision (origin-aware Forget filtered).
     const manifest = yield* Effect.tryPromise({
       try: () => memStore.readManifestRaw(binding.id),
       catch: () => null,
     }).pipe(Effect.orElseSucceed(() => null));
-    if (manifest && manifest.pendingConflicts.length > 0) {
-      const first = manifest.pendingConflicts[0]!;
-      pushCandidate({
-        fingerprint: sha256Hex(
-          `proactive:memory-conflict:${manifest.pendingConflicts
-            .map((c) => c.conflictId)
-            .sort()
-            .join(",")}`,
-        ),
-        source: "memory_conflict",
-        urgent: false,
-        priority: 76,
-        title: `${manifest.pendingConflicts.length} memory conflict(s) awaiting decision`,
-        detail: first.candidateText.slice(0, 220) || "Conflicting memory updates need review.",
-      });
+    const visibleConflicts = manifest
+      ? manifest.pendingConflicts.filter((c) => !conflictExcluded(c))
+      : [];
+    if (visibleConflicts.length > 0) {
+      const first = visibleConflicts[0]!;
+      const safeDetail =
+        sanitizeProactiveText(first.candidateText, mainExclusions, 220) ??
+        "Conflicting memory updates need review.";
+      pushCandidate(
+        {
+          fingerprint: sha256Hex(
+            `proactive:memory-conflict:${visibleConflicts
+              .map((c) => c.conflictId)
+              .sort()
+              .join(",")}`,
+          ),
+          source: "memory_conflict",
+          urgent: false,
+          priority: 76,
+          title: `${visibleConflicts.length} memory conflict(s) awaiting decision`,
+          detail: safeDetail,
+        },
+        binding.threadId,
+      );
     }
 
     return candidates;
@@ -623,6 +773,8 @@ export const make = Effect.gen(function* () {
               memStore.readExclusions(binding.id),
               outreachStore.read(binding.id),
               conversationFile(stateDir, binding, binding.threadId).read(),
+              wsStore.read(binding),
+              pinStore.read(binding.id),
             ]),
           catch: () => null,
         }).pipe(Effect.orElseSucceed(() => null));
@@ -634,14 +786,16 @@ export const make = Effect.gen(function* () {
             candidateCount: 0,
           };
         }
-        const [exclusionsStore, outreachState, mainConv] = loadedState;
-        const exclusions = buildExclusionLookup(exclusionsStore);
+        const [exclusionsStore, outreachState, mainConv, workspace, pinState] = loadedState;
+        const exclusions = buildExclusionLookup(exclusionsStore, binding.threadId);
 
         // Stage 1: Researcher
         const allCandidates = yield* collectCandidates(
           binding,
           nowMs,
-          exclusions,
+          exclusionsStore,
+          workspace,
+          pinState,
           input.heartbeatFindings ?? [],
         );
         const freshCandidates = allCandidates.filter(
@@ -703,11 +857,52 @@ export const make = Effect.gen(function* () {
           ...(input.manual !== undefined ? { manual: input.manual } : {}),
         });
 
-        const selection: ProactiveSelectorOutput = llmSelection.ok
+        // Abort immediately on pause or cancellation without running deterministic fallback
+        // or mutating outreach/edition stores!
+        const pausedAfterLlm = yield* Effect.tryPromise({
+          try: () => readMemoryPaused(stateDir, binding.id),
+          catch: () => true,
+        }).pipe(Effect.orElseSucceed(() => true));
+        if (
+          pausedAfterLlm ||
+          (!llmSelection.ok &&
+            (llmSelection.reason === "paused" || llmSelection.reason === "cancelled"))
+        ) {
+          return {
+            outcome: "paused",
+            reason:
+              !llmSelection.ok && llmSelection.reason === "cancelled" && !pausedAfterLlm
+                ? "Proactive outreach run was cancelled."
+                : "Memory is paused.",
+            delivered: false,
+            candidateCount: freshCandidates.length,
+          };
+        }
+
+        const candidateByFp = new Map(freshCandidates.map((c) => [c.fingerprint, c] as const));
+        let selection: ProactiveSelectorOutput = llmSelection.ok
           ? llmSelection.value
           : deterministicSelectOutreach(freshCandidates, nowIso, input.source);
+        let effectiveSelected: readonly OutreachCandidate[] = [];
+        if (selection.decision === "deliver") {
+          const matched = selection.candidateFingerprints
+            .map((fp) => candidateByFp.get(fp))
+            .filter((c): c is OutreachCandidate => c !== undefined);
+          if (matched.length > 0) {
+            effectiveSelected = matched;
+          } else {
+            // Hallucinated fingerprints: fall back to deterministic high-signal selection
+            // instead of pairing an arbitrary LLM summary with an unrelated candidate.
+            selection = deterministicSelectOutreach(freshCandidates, nowIso, input.source);
+            if (selection.decision === "deliver") {
+              effectiveSelected = selection.candidateFingerprints
+                .map((fp) => candidateByFp.get(fp))
+                .filter((c): c is OutreachCandidate => c !== undefined);
+            }
+          }
+        }
 
-        if (selection.decision === "skip") {
+        if (selection.decision === "skip" || effectiveSelected.length === 0) {
           const safeReason =
             sanitizeProactiveText(selection.reason, exclusions, 200) ?? "Skipped by selector.";
           yield* Effect.tryPromise({
@@ -733,12 +928,9 @@ export const make = Effect.gen(function* () {
           };
         }
 
-        const candidateByFp = new Map(freshCandidates.map((c) => [c.fingerprint, c] as const));
-        const selectedCandidates = selection.candidateFingerprints
-          .map((fp) => candidateByFp.get(fp))
-          .filter((c): c is OutreachCandidate => c !== undefined);
-        const effectiveSelected =
-          selectedCandidates.length > 0 ? selectedCandidates : [freshCandidates[0]!];
+        // Server-side urgency cap: the LLM selector can NEVER escalate non-urgent signals past
+        // quiet hours or into the urgent budget slot.
+        const effectiveUrgent = selection.urgent && effectiveSelected.some((c) => c.urgent);
         const safeSummary = sanitizeProactiveText(selection.summary, exclusions, 280);
         const safeReason =
           sanitizeProactiveText(selection.reason, exclusions, 200) ?? "Actionable update.";
@@ -758,7 +950,7 @@ export const make = Effect.gen(function* () {
           fallbackQuietFrom: mainConv.preferences.quietFrom,
           fallbackQuietUntil: mainConv.preferences.quietUntil,
         });
-        if (!selection.urgent && quietNow && !input.manual) {
+        if (!effectiveUrgent && quietNow && !input.manual) {
           yield* Effect.tryPromise({
             try: () =>
               outreachStore.write(binding.id, {
@@ -786,12 +978,20 @@ export const make = Effect.gen(function* () {
           };
         }
 
+        const todaySlug = localEditionDateSlug(nowIso);
+        const sortedFingerprints = effectiveSelected.map((c) => c.fingerprint).sort();
+        const receiptKey = sha256Hex(
+          `proactive-outreach:${binding.id}:${todaySlug}:${sortedFingerprints.join(",")}`,
+        );
+
         const admission = yield* Effect.tryPromise({
           try: () =>
             editionsStore.canEmitEdition({
               nowIso,
-              urgent: selection.urgent,
+              urgent: effectiveUrgent,
               manual: false,
+              bypassQuietHours: Boolean(input.manual),
+              receiptKey,
               convSequence: mainConv.sequence,
               fallbackQuietFrom: mainConv.preferences.quietFrom,
               fallbackQuietUntil: mainConv.preferences.quietUntil,
@@ -863,22 +1063,17 @@ export const make = Effect.gen(function* () {
           };
         }
 
-        // Atomic idempotent delivery to Main Chat (preserving Phase 1A active model selection!).
-        const todaySlug = localEditionDateSlug(nowIso);
-        const sortedFingerprints = effectiveSelected.map((c) => c.fingerprint).sort();
-        const receiptKey = sha256Hex(
-          `proactive-outreach:${binding.id}:${todaySlug}:${sortedFingerprints.join(",")}`,
-        );
+        // Atomic idempotent delivery to Main Chat: omit explicit modelSelection (matching
+        // native.tell) so Orchestrator preserves Main Chat's live Phase 1A modelSelection.
         const commandId = CommandId.make("pavra-proactive-" + receiptKey);
         const messageId = MessageId.make("pavra-proactive-msg-" + receiptKey);
         const alreadySent = yield* threads
           .hasReceipt(commandId)
           .pipe(Effect.orElseSucceed(() => false));
         if (!alreadySent) {
-          const resolvedModel = yield* runner.resolveModel(liveMain.projectId, binding.threadId);
           const text = formatOutreachMainChatMessage({
             kind: selection.kind,
-            urgent: selection.urgent,
+            urgent: effectiveUrgent,
             summary: safeSummary,
             reason: safeReason,
             selected: effectiveSelected,
@@ -892,7 +1087,6 @@ export const make = Effect.gen(function* () {
                 messageId,
                 text,
                 attachments: [],
-                ...(resolvedModel ? { modelSelection: resolvedModel } : {}),
                 mode: "queue",
                 createdBy: "agent",
                 creationSource: "server",
@@ -909,16 +1103,19 @@ export const make = Effect.gen(function* () {
           }
         }
 
-        // Commit budget edition, proactivity_changes ledger, and durable dedupe fingerprints.
+        // Commit budget edition (preserving Journal's pending marker and idempotent by receiptKey),
+        // proactivity_changes ledger, and durable dedupe fingerprints.
         const deliveryId = yield* random.uuidV4();
         yield* Effect.tryPromise({
           try: () =>
             editionsStore.recordEdition({
               at: nowIso,
               kind: selection.kind,
-              urgent: selection.urgent,
+              urgent: effectiveUrgent,
               itemCount: effectiveSelected.length,
               summary: safeSummary.slice(0, 200),
+              keepPending: true,
+              receiptKey,
             }),
           catch: () => undefined,
         }).pipe(Effect.ignore);
@@ -928,7 +1125,7 @@ export const make = Effect.gen(function* () {
             fingerprint: c.fingerprint,
             at: nowIso,
             kind: selection.kind,
-            urgent: selection.urgent,
+            urgent: effectiveUrgent,
             delivered: true,
           })),
           ...outreachState.sentFingerprints.filter(
@@ -950,7 +1147,7 @@ export const make = Effect.gen(function* () {
                   id: deliveryId,
                   at: nowIso,
                   kind: selection.kind,
-                  urgent: selection.urgent,
+                  urgent: effectiveUrgent,
                   summary: safeSummary,
                   reason: safeReason,
                 },
@@ -970,9 +1167,10 @@ export const make = Effect.gen(function* () {
           reason: safeReason,
           delivered: true,
           kind: selection.kind,
-          urgent: selection.urgent,
+          urgent: effectiveUrgent,
           summary: safeSummary,
           candidateCount: freshCandidates.length,
+          deliveredFingerprints: sortedFingerprints,
         };
       }),
     );

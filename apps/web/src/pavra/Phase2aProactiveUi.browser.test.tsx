@@ -164,7 +164,10 @@ function makeJournal(): PavraJournal {
       heartbeatLastSummary: "1 worker waiting for approval on Spark",
       outreachLastAt: ISO,
       outreachLastDecision: "delivered",
-      recentOutreachChanges: [{ at: ISO, summary: "Delivered urgent check-in: worker waiting" }],
+      recentOutreachChanges: [
+        { at: ISO, summary: "Delivered urgent check-in: worker waiting" },
+        { at: ISO, summary: "Delivered urgent check-in: worker waiting" },
+      ],
     },
   };
 }
@@ -419,18 +422,22 @@ describe("Phase 2A Web UI: Goal Detail linked routines and Activity Proactive Ou
       </RegistryContext>,
     );
 
-    await expect.element(page.getByText("Proactive outreach & Heartbeat")).toBeVisible();
-    await expect.element(page.getByText("Actionable")).toBeVisible();
-    await expect.element(page.getByText("1 / 2")).toBeVisible();
-    await expect.element(page.getByText("23:00-08:00")).toBeVisible();
-    await expect.element(page.getByText("1 worker waiting for approval on Spark")).toBeVisible();
-    await expect.element(page.getByText("Delivered urgent check-in: worker waiting")).toBeVisible();
+    try {
+      await expect.element(page.getByText("Proactive outreach & Heartbeat")).toBeVisible();
+      await expect.element(page.getByText("Actionable")).toBeVisible();
+      await expect.element(page.getByText("1 / 2")).toBeVisible();
+      await expect.element(page.getByText("23:00-08:00")).toBeVisible();
+      await expect.element(page.getByText("1 worker waiting for approval on Spark")).toBeVisible();
+      const outreachEntries = page.getByText("Delivered urgent check-in: worker waiting");
+      await expect.element(outreachEntries.first()).toBeVisible();
+      expect(outreachEntries.elements()).toHaveLength(2);
 
-    await page.getByRole("button", { name: "Check heartbeat now" }).click();
-    expect(journalChanges).toContainEqual({ action: "checkHeartbeatNow" });
-    await expect.element(page.getByText("Heartbeat checked")).toBeVisible();
-
-    await screen.unmount();
+      await page.getByRole("button", { name: "Check heartbeat now" }).click();
+      expect(journalChanges).toContainEqual({ action: "checkHeartbeatNow" });
+      await expect.element(page.getByText("Heartbeat checked")).toBeVisible();
+    } finally {
+      await screen.unmount();
+    }
   });
 
   it("allows selecting local coordinator machine, reportMode, and linked goal in RoutineComposeStepView", async () => {
@@ -467,6 +474,8 @@ describe("Phase 2A Web UI: Goal Detail linked routines and Activity Proactive Ou
       <RoutineComposeStepView
         form={latestForm}
         goals={workspace.goals}
+        museSupported
+        proactiveOutreachSupported
         isEditing={false}
         machines={machines}
         overviewLoading={false}
@@ -496,5 +505,80 @@ describe("Phase 2A Web UI: Goal Detail linked routines and Activity Proactive Ou
     expect(latestForm.reportMode).toBe("failures_only");
 
     await screen.unmount();
+
+    // P1-8: Older v2.18.1 host (proactiveOutreachSupported: false, museSupported: false) hides
+    // reportMode selector, Linked goal picker, reportMode badge, and Run now!
+    const legacyCompose = await render(
+      <RoutineComposeStepView
+        form={latestForm}
+        goals={workspace.goals}
+        museSupported={false}
+        proactiveOutreachSupported={false}
+        isEditing={false}
+        machines={machines}
+        overviewLoading={false}
+        overviewError={false}
+        routinesError={false}
+        archived={false}
+        conflict={false}
+        routineRemoved={false}
+        validation={validation}
+        busy={false}
+        reloadToken={0}
+        onChange={onChange}
+        onChangeRepeat={() => {}}
+        onRetryOverview={() => {}}
+        onRetryRoutines={() => {}}
+        onReloadRoutine={() => {}}
+      />,
+    );
+    await expect.element(page.getByText("Updates in chat")).not.toBeInTheDocument();
+    await expect.element(page.getByText("Linked goal")).not.toBeInTheDocument();
+    await legacyCompose.unmount();
+
+    const legacyRoutines: PavraRoutinesSnapshot = {
+      threadId: MAIN_THREAD,
+      revision: 1,
+      items: [makeRoutine()],
+      proposals: [],
+    };
+    const legacyRegistry = makeRegistry({ routines: legacyRoutines });
+    const legacySession: AssistantSession = {
+      threadRef: scopeThreadRef(ENV_ID, MAIN_THREAD),
+      workspace: makeWorkspace(),
+      tasksSupported: true,
+      routinesSupported: true,
+      journalSupported: true,
+      proactiveSupported: true,
+      proactiveOutreachSupported: false,
+      museSupported: false,
+      openWork: () => {},
+      save: async () => true,
+      edit: () => {},
+      openSpace: () => {},
+      openChat: () => {},
+      openSource: () => {},
+      discuss: () => {},
+      draft: () => {},
+    };
+    const legacyGoalDetail = await render(
+      <RegistryContext value={legacyRegistry}>
+        <ToastProvider>
+          <AssistantGoalDetailDialog
+            session={legacySession}
+            goalId={GOAL_ID}
+            timestampFormat="24-hour"
+            onClose={() => {}}
+          />
+        </ToastProvider>
+      </RegistryContext>,
+    );
+    await expect.element(page.getByText("Check Spark disk and container health")).toBeVisible();
+    await expect.element(page.getByText("Failures only")).not.toBeInTheDocument();
+    await expect.element(page.getByRole("button", { name: "Run now" })).not.toBeInTheDocument();
+    await expect
+      .element(page.getByRole("button", { name: "Add recurring task" }))
+      .not.toBeInTheDocument();
+    await legacyGoalDetail.unmount();
   });
 });

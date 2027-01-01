@@ -44,6 +44,9 @@ const memoryLock = createKeyedMutex();
 const handoffLock = createKeyedMutex();
 const hubLock = createKeyedMutex();
 const chatHubLock = createKeyedMutex();
+const backgroundBudgetLock = createKeyedMutex();
+const proactiveEditionsLock = createKeyedMutex();
+const routineReportLock = createKeyedMutex();
 
 const revocationGenerations = new Map<string, number>();
 const activeRevocationWrites = new Map<string, Set<Promise<void>>>();
@@ -200,4 +203,40 @@ export function withBindingChatHubLock<A>(
   fn: () => Promise<A>,
 ): Promise<A> {
   return chatHubLock.withLock(bindingKey(stateDir, bindingId), fn);
+}
+
+/**
+ * Shared per-binding FIFO write lock for background-budget/<bindingId>.json mutations across
+ * concurrent objectives and runner fibers.
+ */
+export function withBindingBackgroundBudgetLock<A>(
+  stateDir: string,
+  bindingId: string,
+  fn: () => Promise<A>,
+): Promise<A> {
+  return backgroundBudgetLock.withLock(bindingKey(stateDir, bindingId), fn);
+}
+
+/**
+ * Shared per-binding FIFO write lock for proactive-editions*.json and pending marker mutations
+ * across PavraProactiveService, PavraJournalService, journalSchedule, memoryForget, and cleanup.
+ */
+export function withBindingProactiveEditionsLock<A>(
+  stateDir: string,
+  bindingId: string,
+  fn: () => Promise<A>,
+): Promise<A> {
+  return proactiveEditionsLock.withLock(bindingKey(stateDir, bindingId), fn);
+}
+
+/**
+ * Shared per-binding FIFO write lock for routines/<bindingId>.report-mode.json mutations across
+ * PavraRoutines, PavraTaskEngine, PavraAssistant, PavraHeartbeatService, and PavraProactiveService.
+ */
+export function withBindingRoutineReportLock<A>(
+  stateDir: string,
+  bindingId: string,
+  fn: () => Promise<A>,
+): Promise<A> {
+  return routineReportLock.withLock(bindingKey(stateDir, bindingId), fn);
 }

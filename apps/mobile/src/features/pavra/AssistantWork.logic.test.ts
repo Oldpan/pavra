@@ -162,6 +162,35 @@ describe("AssistantWork.logic", () => {
       reportMode: "failures_only",
       confirmed: true,
     });
+    // P1-8: Omit reportMode on older v2.18.1 hosts (proactiveOutreachSupported: false) and omit
+    // both goalId and reportMode on v2.16.0 hosts (museSupported: false).
+    expect(
+      buildSaveRoutineChange(localForm, localEval, {
+        museSupported: true,
+        proactiveOutreachSupported: false,
+      }),
+    ).toEqual({
+      action: "save",
+      id: ROUTINE_1,
+      machineId: MACHINE_SPARK,
+      text: "Check local disk usage",
+      schedule: localForm.schedule,
+      goalId: ROUTINE_2,
+      confirmed: true,
+    });
+    expect(
+      buildSaveRoutineChange(localForm, localEval, {
+        museSupported: false,
+        proactiveOutreachSupported: false,
+      }),
+    ).toEqual({
+      action: "save",
+      id: ROUTINE_1,
+      machineId: MACHINE_SPARK,
+      text: "Check local disk usage",
+      schedule: localForm.schedule,
+      confirmed: true,
+    });
 
     const pausedLocal = makeRoutine({ paused: true, machineId: MACHINE_SPARK });
     expect(

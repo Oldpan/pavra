@@ -263,9 +263,11 @@ function PreviewMetaRow({
 function WorkRulesCard({
   isRecurring,
   reportMode,
+  proactiveOutreachSupported = false,
 }: {
   readonly isRecurring: boolean;
   readonly reportMode?: PavraRoutineReportMode | undefined;
+  readonly proactiveOutreachSupported?: boolean;
 }) {
   const workCopy = pavraWorkCopy(useMessages());
   const theme = usePersonalChatTheme();
@@ -304,7 +306,9 @@ function WorkRulesCard({
             />
           </View>
           <Text className="min-w-0 flex-1 text-xs leading-relaxed text-foreground-secondary">
-            {`${routineReportModeHint(reportMode, workCopy)} ${workCopy.pauseAnyTime}`}
+            {proactiveOutreachSupported
+              ? `${routineReportModeHint(reportMode, workCopy)} ${workCopy.pauseAnyTime}`
+              : workCopy.silent}
           </Text>
         </View>
       ) : null}
@@ -354,6 +358,7 @@ export function RoutineListView({
   routines,
   proposals,
   goals = [],
+  proactiveOutreachSupported = false,
   machines,
   overviewLoaded,
   routinesLoading,
@@ -372,6 +377,7 @@ export function RoutineListView({
   readonly routines: readonly PavraRoutine[];
   readonly proposals: readonly PavraRoutineProposal[];
   readonly goals?: readonly AssistantGoal[];
+  readonly proactiveOutreachSupported?: boolean;
   readonly machines: readonly WorkMachine[];
   readonly overviewLoaded: boolean;
   readonly routinesLoading: boolean;
@@ -614,11 +620,13 @@ export function RoutineListView({
                         {routine.paused ? workCopy.paused : scheduleInfo.repeatLabel}
                       </Text>
                     </View>
-                    <View className="rounded-full bg-subtle px-2 py-0.5">
-                      <Text className="font-t3-medium text-2xs text-foreground-secondary">
-                        {routineReportModeLabel(routine.reportMode, workCopy)}
-                      </Text>
-                    </View>
+                    {proactiveOutreachSupported ? (
+                      <View className="rounded-full bg-subtle px-2 py-0.5">
+                        <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                          {routineReportModeLabel(routine.reportMode, workCopy)}
+                        </Text>
+                      </View>
+                    ) : null}
                     {routineAutonomyLabel(routine.autonomy, workCopy) ? (
                       <View className="rounded-full bg-subtle px-2 py-0.5">
                         <Text className="font-t3-medium text-2xs text-foreground-secondary">
@@ -685,6 +693,8 @@ export function RoutineListView({
 export function WorkComposeView({
   form,
   goals = [],
+  museSupported = false,
+  proactiveOutreachSupported = false,
   evaluation,
   machines,
   overviewLoading,
@@ -703,6 +713,8 @@ export function WorkComposeView({
 }: {
   readonly form: WorkFormState;
   readonly goals?: readonly AssistantGoal[];
+  readonly museSupported?: boolean;
+  readonly proactiveOutreachSupported?: boolean;
   readonly evaluation: WorkFormEvaluation;
   readonly machines: readonly WorkMachine[];
   readonly overviewLoading: boolean;
@@ -1031,46 +1043,48 @@ export function WorkComposeView({
             {`${workCopy.tz}: ${form.schedule.timeZone}`}
           </Text>
 
-          <View className="gap-2 pt-2">
-            <Text accessibilityRole="header" className="font-t3-medium text-sm text-foreground">
-              {workCopy.reportModeLabel}
-            </Text>
-            <View accessibilityRole="radiogroup" className="flex-row flex-wrap gap-2">
-              {PAVRA_ROUTINE_REPORT_MODES.map((mode) => {
-                const selected = form.reportMode === mode;
-                return (
-                  <Pressable
-                    key={mode}
-                    accessibilityRole="radio"
-                    accessibilityState={{ checked: selected, disabled: busy }}
-                    disabled={busy}
-                    onPress={() => {
-                      Keyboard.dismiss();
-                      onChangeForm({ ...form, reportMode: mode });
-                    }}
-                    className={cn(
-                      "min-h-10 items-center justify-center rounded-full px-3 active:opacity-70",
-                      selected ? "bg-foreground" : "bg-subtle",
-                    )}
-                  >
-                    <Text
+          {proactiveOutreachSupported ? (
+            <View className="gap-2 pt-2">
+              <Text accessibilityRole="header" className="font-t3-medium text-sm text-foreground">
+                {workCopy.reportModeLabel}
+              </Text>
+              <View accessibilityRole="radiogroup" className="flex-row flex-wrap gap-2">
+                {PAVRA_ROUTINE_REPORT_MODES.map((mode) => {
+                  const selected = form.reportMode === mode;
+                  return (
+                    <Pressable
+                      key={mode}
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked: selected, disabled: busy }}
+                      disabled={busy}
+                      onPress={() => {
+                        Keyboard.dismiss();
+                        onChangeForm({ ...form, reportMode: mode });
+                      }}
                       className={cn(
-                        "text-xs",
-                        selected ? "font-t3-medium text-screen" : "text-foreground",
+                        "min-h-10 items-center justify-center rounded-full px-3 active:opacity-70",
+                        selected ? "bg-foreground" : "bg-subtle",
                       )}
                     >
-                      {routineReportModeLabel(mode, workCopy)}
-                    </Text>
-                  </Pressable>
-                );
-              })}
+                      <Text
+                        className={cn(
+                          "text-xs",
+                          selected ? "font-t3-medium text-screen" : "text-foreground",
+                        )}
+                      >
+                        {routineReportModeLabel(mode, workCopy)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <Text className="text-xs leading-relaxed text-foreground-muted">
+                {routineReportModeHint(form.reportMode, workCopy)}
+              </Text>
             </View>
-            <Text className="text-xs leading-relaxed text-foreground-muted">
-              {routineReportModeHint(form.reportMode, workCopy)}
-            </Text>
-          </View>
+          ) : null}
 
-          {goals.length > 0 ? (
+          {museSupported && goals.length > 0 ? (
             <View className="gap-2 pt-2">
               <Text accessibilityRole="header" className="font-t3-medium text-sm text-foreground">
                 {workCopy.linkedGoalLabel}
@@ -1160,6 +1174,8 @@ export function WorkComposeView({
 export function WorkConfirmView({
   form,
   goals = [],
+  museSupported = false,
+  proactiveOutreachSupported = false,
   evaluation,
   busy,
   submitError,
@@ -1170,6 +1186,8 @@ export function WorkConfirmView({
 }: {
   readonly form?: WorkFormState;
   readonly goals?: readonly AssistantGoal[];
+  readonly museSupported?: boolean;
+  readonly proactiveOutreachSupported?: boolean;
   readonly evaluation: WorkFormEvaluation;
   readonly busy: boolean;
   readonly submitError: string | null;
@@ -1287,12 +1305,14 @@ export function WorkConfirmView({
             {localTime ? (
               <PreviewMetaRow icon="clock" label={workCopy.deviceTime} value={localTime} />
             ) : null}
-            <PreviewMetaRow
-              icon="bell.badge"
-              label={workCopy.reportModeLabel}
-              value={routineReportModeLabel(form?.reportMode, workCopy)}
-            />
-            {form?.goalId && goals.find((goal) => goal.id === form.goalId) ? (
+            {proactiveOutreachSupported ? (
+              <PreviewMetaRow
+                icon="bell.badge"
+                label={workCopy.reportModeLabel}
+                value={routineReportModeLabel(form?.reportMode, workCopy)}
+              />
+            ) : null}
+            {museSupported && form?.goalId && goals.find((goal) => goal.id === form.goalId) ? (
               <PreviewMetaRow
                 icon="target"
                 label={workCopy.linkedGoalLabel}
@@ -1314,6 +1334,7 @@ export function WorkConfirmView({
 
       <WorkRulesCard
         isRecurring={evaluation.isRecurring}
+        proactiveOutreachSupported={proactiveOutreachSupported}
         {...(evaluation.isRecurring && form ? { reportMode: form.reportMode } : {})}
       />
 
@@ -1335,6 +1356,7 @@ export function RoutineProposalReviewView({
   proposal,
   allProposals,
   goals = [],
+  proactiveOutreachSupported = false,
   evaluation,
   busyDecision,
   submitError,
@@ -1346,6 +1368,7 @@ export function RoutineProposalReviewView({
   readonly proposal: PavraRoutineProposal;
   readonly allProposals: readonly PavraRoutineProposal[];
   readonly goals?: readonly AssistantGoal[];
+  readonly proactiveOutreachSupported?: boolean;
   readonly evaluation: RoutineProposalEvaluation;
   readonly busyDecision: "accept" | "dismiss" | null;
   readonly submitError: string | null;
@@ -1481,11 +1504,13 @@ export function RoutineProposalReviewView({
         {localTime ? (
           <PreviewMetaRow icon="clock" label={workCopy.deviceTime} value={localTime} />
         ) : null}
-        <PreviewMetaRow
-          icon="bell.badge"
-          label={workCopy.reportModeLabel}
-          value={routineReportModeLabel(proposal.reportMode, workCopy)}
-        />
+        {proactiveOutreachSupported ? (
+          <PreviewMetaRow
+            icon="bell.badge"
+            label={workCopy.reportModeLabel}
+            value={routineReportModeLabel(proposal.reportMode, workCopy)}
+          />
+        ) : null}
         {proposal.goalId && goals.find((goal) => goal.id === proposal.goalId) ? (
           <PreviewMetaRow
             icon="target"
@@ -1511,7 +1536,11 @@ export function RoutineProposalReviewView({
         </View>
       </View>
 
-      <WorkRulesCard isRecurring reportMode={proposal.reportMode} />
+      <WorkRulesCard
+        isRecurring
+        proactiveOutreachSupported={proactiveOutreachSupported}
+        reportMode={proposal.reportMode}
+      />
 
       <View className="flex-row flex-wrap justify-end gap-2 pt-1">
         <Button
@@ -1538,6 +1567,7 @@ export function RoutineProposalReviewView({
 export function RoutineDetailView({
   routine,
   goals = [],
+  proactiveOutreachSupported = false,
   machines,
   overviewLoaded,
   archived,
@@ -1560,6 +1590,7 @@ export function RoutineDetailView({
 }: {
   readonly routine: PavraRoutine;
   readonly goals?: readonly AssistantGoal[];
+  readonly proactiveOutreachSupported?: boolean;
   readonly machines: readonly WorkMachine[];
   readonly overviewLoaded: boolean;
   readonly archived: boolean;
@@ -1701,11 +1732,13 @@ export function RoutineDetailView({
             label={workCopy.repeat}
             value={`${nextSchedule.repeatLabel} · ${routine.schedule.timeZone}`}
           />
-          <PreviewMetaRow
-            icon="bell.badge"
-            label={workCopy.reportModeLabel}
-            value={routineReportModeLabel(routine.reportMode, workCopy)}
-          />
+          {proactiveOutreachSupported ? (
+            <PreviewMetaRow
+              icon="bell.badge"
+              label={workCopy.reportModeLabel}
+              value={routineReportModeLabel(routine.reportMode, workCopy)}
+            />
+          ) : null}
           {routine.goalId && goals.find((goal) => goal.id === routine.goalId) ? (
             <PreviewMetaRow
               icon="target"
@@ -1811,7 +1844,11 @@ export function RoutineDetailView({
         )}
       </View>
 
-      <WorkRulesCard isRecurring />
+      <WorkRulesCard
+        isRecurring
+        proactiveOutreachSupported={proactiveOutreachSupported}
+        reportMode={routine.reportMode}
+      />
 
       <View className="gap-2">
         <SectionHeading title={workCopy.history} count={routine.runs.length} />

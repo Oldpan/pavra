@@ -1,11 +1,13 @@
 import type { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import type { PavraSource } from "@t3tools/contracts/pavraWorkspace";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -29,12 +31,18 @@ import {
 } from "./heartbeatStore.ts";
 import {
   filterExcludedMemoryLines,
+  fingerprintSourceHandle,
   matchesExcludedContentHash,
   redactMemorySecrets,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import { readDailyMemoryChunks, readStandingIdentityFile } from "./memoryStandingFiles.ts";
-import { buildExclusionLookup, memoryVersionStore, readMemoryPaused } from "./memoryVersioning.ts";
+import {
+  buildExclusionLookup,
+  memoryVersionStore,
+  readMemoryPaused,
+  type MemoryExclusionsStore,
+} from "./memoryVersioning.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import {
   defineBackgroundTool,
@@ -111,11 +119,46 @@ function sanitizeSignalText(
   return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
+function isAnyHandleExcluded(lookup: ExclusionLookup, handles: readonly string[]): boolean {
+  if (handles.length === 0 || lookup.sourceHandleHashes.size === 0) return false;
+  return handles.some((h) => lookup.sourceHandleHashes.has(fingerprintSourceHandle(h)));
+}
+
+function goalExclusionHandles(goal: {
+  readonly id: string;
+  readonly source: PavraSource | null;
+}): readonly string[] {
+  const handles = [`goal:${goal.id}`];
+  if (goal.source?.kind === "message") {
+    handles.push(
+      `message:${goal.source.threadId}:${goal.source.messageId}`,
+      `chat:${goal.source.threadId}:${goal.source.messageId}`,
+    );
+  } else if (goal.source?.kind === "task") {
+    handles.push(`task:${goal.source.taskId}`);
+  }
+  return handles;
+}
+
+function isTextExcluded(raw: string, exclusions: ExclusionLookup): boolean {
+  const redacted = redactMemorySecrets(raw.replace(/\s+/gu, " ").trim()).text;
+  if (!redacted) return false;
+  if (
+    matchesExcludedContentHash(raw, exclusions.contentHashes, exclusions.legacyContentHashes) ||
+    matchesExcludedContentHash(redacted, exclusions.contentHashes, exclusions.legacyContentHashes)
+  ) {
+    return true;
+  }
+  return filterExcludedMemoryLines(redacted, exclusions).removedCount > 0;
+}
+
 interface HeartbeatSignalBundle {
   readonly goals: readonly {
     readonly id: string;
     readonly title: string;
     readonly dueReminder: boolean;
+    readonly reminderOriginThreadId?: ThreadId;
+    readonly watchOriginThreadId?: ThreadId;
     readonly progress?: string;
     readonly stalledTasks: number;
     readonly failedTasks: number;
@@ -124,6 +167,7 @@ interface HeartbeatSignalBundle {
   }[];
   readonly tasks: readonly {
     readonly id: string;
+    readonly originThreadId: ThreadId;
     readonly workerName?: string;
     readonly title: string;
     readonly status: string;
@@ -133,6 +177,7 @@ interface HeartbeatSignalBundle {
   }[];
   readonly routines: readonly {
     readonly id: string;
+    readonly originThreadId: ThreadId;
     readonly title: string;
     readonly machineName: string;
     readonly paused: boolean;
@@ -150,7 +195,7 @@ interface HeartbeatSignalBundle {
 
 function buildDeterministicHeartbeatFindings(
   signals: HeartbeatSignalBundle,
-  exclusions: ExclusionLookup,
+  lookupFor: (originThreadId?: ThreadId) => ExclusionLookup,
 ): readonly HeartbeatCandidateFinding[] {
   const findings: HeartbeatCandidateFinding[] = [];
   const push = (
@@ -159,7 +204,9 @@ function buildDeterministicHeartbeatFindings(
     stableKey: string,
     title: string,
     detail: string,
+    originThreadId?: ThreadId,
   ) => {
+    const exclusions = lookupFor(originThreadId);
     const safeTitle = sanitizeSignalText(title, exclusions, 140);
     const safeDetail = sanitizeSignalText(detail, exclusions, 400);
     if (!safeTitle || !safeDetail) return;
@@ -180,6 +227,7 @@ function buildDeterministicHeartbeatFindings(
         `task-failed:${task.id}`,
         `Task failed: ${task.title}`,
         task.resultSnippet ?? `Worker ${task.workerName ?? task.id.slice(0, 8)} failed.`,
+        task.originThreadId,
       );
     } else if (task.status === "waiting") {
       push(
@@ -188,6 +236,7 @@ function buildDeterministicHeartbeatFindings(
         `task-waiting:${task.id}:${task.pendingAttention ?? "approval"}`,
         `Task needs ${task.pendingAttention ?? "approval"}: ${task.title}`,
         `Worker ${task.workerName ?? task.id.slice(0, 8)} is waiting for your decision.`,
+        task.originThreadId,
       );
     }
   }
@@ -200,6 +249,7 @@ function buildDeterministicHeartbeatFindings(
         `goal-reminder:${goal.id}`,
         `Overdue reminder: ${goal.title}`,
         `Goal reminder for "${goal.title}" is due.`,
+        goal.reminderOriginThreadId,
       );
     }
     if (goal.hasAlert || goal.progress === "behind" || goal.progress === "atRisk") {
@@ -209,6 +259,7 @@ function buildDeterministicHeartbeatFindings(
         `goal-status:${goal.id}:${goal.progress ?? "alert"}`,
         `Goal ${goal.progress === "atRisk" ? "at risk" : "behind"}: ${goal.title}`,
         `${goal.stalledTasks} stalled, ${goal.failedTasks} failed, ${goal.waitingTasks} waiting task(s).`,
+        goal.watchOriginThreadId,
       );
     }
   }
@@ -221,6 +272,7 @@ function buildDeterministicHeartbeatFindings(
         `routine-failed:${routine.id}:${routine.latestRunAt ?? ""}`,
         `Routine failed: ${routine.title}`,
         `Scheduled routine on ${routine.machineName} failed to dispatch.`,
+        routine.originThreadId,
       );
     }
   }
@@ -253,8 +305,10 @@ export const make = Effect.gen(function* () {
 
   const gatherSignals = Effect.fnUntraced(function* (
     binding: Binding,
-    exclusions: ExclusionLookup,
+    exclusionsStore: MemoryExclusionsStore,
+    lookupFor: (originThreadId?: ThreadId) => ExclusionLookup,
   ): Effect.fn.Return<HeartbeatSignalBundle> {
+    void exclusionsStore;
     const [workspace, pinState, storedRoutines, reportModes, ledger] = yield* Effect.tryPromise({
       try: () =>
         Promise.all([
@@ -279,29 +333,63 @@ export const make = Effect.gen(function* () {
     const archivedChats = new Set<ThreadId>(
       (workspace?.chats ?? []).filter((c) => c.archived).map((c) => c.threadId),
     );
+    const mainExclusions = lookupFor(binding.threadId);
+
+    const isGoalExcludedIn = (
+      goal: NonNullable<typeof workspace>["goals"][number],
+      originThreadId?: ThreadId,
+    ): boolean => {
+      const handles = goalExclusionHandles(goal);
+      const scopes = new Set<ThreadId>([binding.threadId]);
+      if (originThreadId) scopes.add(originThreadId);
+      if (goal.source?.kind === "message") scopes.add(goal.source.threadId);
+      for (const tid of scopes) {
+        const lookup = lookupFor(tid);
+        if (isAnyHandleExcluded(lookup, handles)) return true;
+        if (isTextExcluded(goal.title, lookup)) return true;
+        if (goal.detail && isTextExcluded(goal.detail, lookup)) return true;
+      }
+      return false;
+    };
 
     const goals: HeartbeatSignalBundle["goals"][number][] = [];
     if (workspace) {
       for (const goal of workspace.goals) {
         if (goal.completed) continue;
-        const safeTitle = sanitizeSignalText(goal.title, exclusions, 120);
+        if (isGoalExcludedIn(goal)) continue;
+        const safeTitle = sanitizeSignalText(goal.title, mainExclusions, 120);
         if (!safeTitle) continue;
-        const dueReminder =
+        const reminderOrigin =
           goal.followUp?.state === "due" &&
           !deletedThreads.has(goal.followUp.threadId) &&
-          !archivedChats.has(goal.followUp.threadId);
+          !archivedChats.has(goal.followUp.threadId) &&
+          !isGoalExcludedIn(goal, goal.followUp.threadId)
+            ? goal.followUp.threadId
+            : undefined;
+        const dueReminder = reminderOrigin !== undefined;
         const watch = workspace.tracking?.watches.find(
           (w) =>
             w.goalId === goal.id &&
             !w.paused &&
             !deletedThreads.has(w.threadId) &&
-            !archivedChats.has(w.threadId),
+            !archivedChats.has(w.threadId) &&
+            !isGoalExcludedIn(goal, w.threadId),
         );
-        const latestCheck = workspace.tracking?.checks.find((c) => c.goalId === goal.id);
+        const latestCheck = workspace.tracking?.checks.find(
+          (c) =>
+            c.goalId === goal.id &&
+            (!watch || c.threadId === watch.threadId) &&
+            !deletedThreads.has(c.threadId) &&
+            !archivedChats.has(c.threadId) &&
+            !isGoalExcludedIn(goal, c.threadId),
+        );
+        const watchOrigin = watch?.threadId ?? latestCheck?.threadId;
         goals.push({
           id: goal.id,
           title: safeTitle,
           dueReminder,
+          ...(reminderOrigin ? { reminderOriginThreadId: reminderOrigin } : {}),
+          ...(watchOrigin ? { watchOriginThreadId: watchOrigin } : {}),
           ...(latestCheck ? { progress: latestCheck.progress } : {}),
           stalledTasks: latestCheck?.stalled ?? 0,
           failedTasks: latestCheck?.failed ?? 0,
@@ -325,14 +413,42 @@ export const make = Effect.gen(function* () {
         ) {
           continue;
         }
-        const safeTitle = sanitizeSignalText(summarizeTaskTitle(row.text), exclusions, 120);
+        let routineId: string | undefined;
+        if (row.routine === true) {
+          if (reportModes === null) continue;
+          const bindingEntry = (reportModes.taskBindings ?? []).find((b) => b.taskId === row.id);
+          routineId =
+            bindingEntry?.routineId ??
+            storedRoutines?.routines.find(
+              (item) =>
+                item.threadId === row.assistant &&
+                (item.activeTaskId === row.id || item.runs.some((run) => run.taskId === row.id)),
+            )?.id;
+          const liveEntry = routineId
+            ? reportModes.routines.find((r) => r.threadId === row.assistant && r.id === routineId)
+            : undefined;
+          const effectiveMode =
+            liveEntry?.reportMode ?? bindingEntry?.reportMode ?? "notify_changes";
+          if (effectiveMode === "silent") continue;
+        }
+        const originLookup = lookupFor(row.assistant);
+        const taskHandles = [`task:${row.id}`, ...(routineId ? [`routine:${routineId}`] : [])];
+        if (isAnyHandleExcluded(originLookup, taskHandles)) continue;
+        if (isTextExcluded(row.text, originLookup)) continue;
+        const safeTitle = sanitizeSignalText(summarizeTaskTitle(row.text), originLookup, 120);
         if (!safeTitle) continue;
+        if (row.result && isTextExcluded(row.result, originLookup)) continue;
         const safeSnippet = row.result
-          ? (sanitizeSignalText(row.result, exclusions, 240) ?? undefined)
+          ? (sanitizeSignalText(row.result, originLookup, 240) ?? undefined)
           : undefined;
+        const safeWorkerName =
+          row.workerName && !isTextExcluded(row.workerName, originLookup)
+            ? (sanitizeSignalText(row.workerName, originLookup, 80) ?? undefined)
+            : undefined;
         tasks.push({
           id: row.id,
-          ...(row.workerName ? { workerName: row.workerName } : {}),
+          originThreadId: row.assistant,
+          ...(safeWorkerName ? { workerName: safeWorkerName } : {}),
           title: safeTitle,
           status: row.status,
           ...(row.pendingAttention ? { pendingAttention: row.pendingAttention } : {}),
@@ -343,17 +459,22 @@ export const make = Effect.gen(function* () {
     }
 
     const routines: HeartbeatSignalBundle["routines"][number][] = [];
-    if (storedRoutines) {
+    if (storedRoutines && reportModes !== null) {
       for (const routine of storedRoutines.routines) {
         if (deletedThreads.has(routine.threadId) || archivedChats.has(routine.threadId)) continue;
-        const safeTitle = sanitizeSignalText(summarizeTaskTitle(routine.text), exclusions, 120);
-        if (!safeTitle) continue;
-        const latestRun = routine.runs[0];
-        const reportEntry = reportModes?.routines.find(
+        const reportEntry = reportModes.routines.find(
           (r) => r.threadId === routine.threadId && r.id === routine.id,
         );
+        if (reportEntry?.reportMode === "silent") continue;
+        const originLookup = lookupFor(routine.threadId);
+        if (isAnyHandleExcluded(originLookup, [`routine:${routine.id}`])) continue;
+        if (isTextExcluded(routine.text, originLookup)) continue;
+        const safeTitle = sanitizeSignalText(summarizeTaskTitle(routine.text), originLookup, 120);
+        if (!safeTitle) continue;
+        const latestRun = routine.runs[0];
         routines.push({
           id: routine.id,
+          originThreadId: routine.threadId,
           title: safeTitle,
           machineName: routine.machineName,
           paused: routine.paused,
@@ -534,7 +655,17 @@ export const make = Effect.gen(function* () {
         usedModel: false,
       };
     }
-    const exclusions = buildExclusionLookup(exclusionsStore);
+    const lookupCache = new Map<string, ExclusionLookup>();
+    const lookupFor = (originThreadId?: ThreadId): ExclusionLookup => {
+      const target = originThreadId ?? binding.threadId;
+      let cached = lookupCache.get(target);
+      if (!cached) {
+        cached = buildExclusionLookup(exclusionsStore, target);
+        lookupCache.set(target, cached);
+      }
+      return cached;
+    };
+    const exclusions = lookupFor(binding.threadId);
 
     const heartbeatFile = yield* Effect.tryPromise({
       try: () =>
@@ -594,7 +725,7 @@ export const make = Effect.gen(function* () {
       }
     }
 
-    const signals = yield* gatherSignals(binding, exclusions);
+    const signals = yield* gatherSignals(binding, exclusionsStore, lookupFor);
     const tools = buildReadOnlyTools(binding, signals, exclusions);
     const llmRun = yield* runner.runToolLoop({
       bindingId: binding.id,
@@ -625,6 +756,29 @@ export const make = Effect.gen(function* () {
       manual: options.manual,
     });
 
+    // Abort immediately on pause or cancellation without running deterministic fallback,
+    // persisting actionable findings, or calling proactive outreach!
+    const pausedAfterLlm = yield* Effect.tryPromise({
+      try: () => readMemoryPaused(stateDir, binding.id),
+      catch: () => true,
+    }).pipe(Effect.orElseSucceed(() => true));
+    if (
+      pausedAfterLlm ||
+      (!llmRun.ok && (llmRun.reason === "paused" || llmRun.reason === "cancelled"))
+    ) {
+      return {
+        status: "paused",
+        reason:
+          !llmRun.ok && llmRun.reason === "cancelled" && !pausedAfterLlm
+            ? "Heartbeat run was cancelled."
+            : "Memory is paused.",
+        freshFindings: [],
+        totalEvaluatedFindings: 0,
+        state: prevState,
+        usedModel: false,
+      };
+    }
+
     let evaluatedFindings: HeartbeatCandidateFinding[];
     let rawSummary: string | null = null;
     const usedModel = llmRun.ok;
@@ -651,7 +805,7 @@ export const make = Effect.gen(function* () {
     } else {
       // Deterministic zero-LLM fallback for obvious failed/waiting tasks, overdue reminders,
       // stalled/at-risk goals, and unacknowledged routine failures.
-      evaluatedFindings = [...buildDeterministicHeartbeatFindings(signals, exclusions)];
+      evaluatedFindings = [...buildDeterministicHeartbeatFindings(signals, lookupFor)];
     }
 
     const { fresh, nextRecent } = filterFreshHeartbeatFindings({
@@ -659,6 +813,7 @@ export const make = Effect.gen(function* () {
       recent: prevState.recentFindings,
       nowIso,
       nowMs,
+      markNotified: Option.isNone(proactiveOpt),
     });
 
     const nextStatus: HeartbeatStatus = fresh.length > 0 ? "actionable" : "quiet";
@@ -677,7 +832,7 @@ export const make = Effect.gen(function* () {
       DateTime.makeUnsafe(nowMs + parsed.intervalMs),
     ) as IsoDateTime;
 
-    const nextState: StoredHeartbeatState = {
+    let finalState: StoredHeartbeatState = {
       version: 1,
       bindingId: binding.id,
       lastRunAt: nowIso,
@@ -690,19 +845,35 @@ export const make = Effect.gen(function* () {
     };
 
     yield* Effect.tryPromise({
-      try: () => store.write(binding.id, nextState),
+      try: () => store.write(binding.id, finalState),
       catch: () => undefined,
     }).pipe(Effect.ignore);
     yield* notifyChanged;
 
     if (fresh.length > 0 && Option.isSome(proactiveOpt)) {
-      yield* proactiveOpt.value
-        .evaluateAndDeliver({
+      const outreachRes = yield* Effect.result(
+        proactiveOpt.value.evaluateAndDeliver({
           source: "heartbeat",
           heartbeatFindings: fresh,
           manual: options.manual,
-        })
-        .pipe(Effect.ignore);
+        }),
+      );
+      if (Result.isSuccess(outreachRes) && outreachRes.success.delivered) {
+        const deliveredSet = new Set(
+          outreachRes.success.deliveredFingerprints ?? fresh.map((item) => item.fingerprint),
+        );
+        finalState = {
+          ...finalState,
+          recentFindings: finalState.recentFindings.map((entry) =>
+            deliveredSet.has(entry.fingerprint) ? { ...entry, lastNotifiedAt: nowIso } : entry,
+          ),
+        };
+        yield* Effect.tryPromise({
+          try: () => store.write(binding.id, finalState),
+          catch: () => undefined,
+        }).pipe(Effect.ignore);
+        yield* notifyChanged;
+      }
     }
 
     return {
@@ -710,7 +881,7 @@ export const make = Effect.gen(function* () {
       reason: safeSummary,
       freshFindings: fresh,
       totalEvaluatedFindings: evaluatedFindings.length,
-      state: nextState,
+      state: finalState,
       usedModel,
     };
   });
@@ -751,6 +922,11 @@ export const make = Effect.gen(function* () {
       });
     }
     const conversation = yield* assistant.resolvePersonalConversation(threadId);
+    if (threadId !== conversation.binding.threadId) {
+      return yield* new OrchestrationDispatchCommandError({
+        message: "Heartbeat checks can only be run from the main assistant chat.",
+      });
+    }
     if (conversation.archived) {
       return yield* new OrchestrationDispatchCommandError({
         message: "Restore this conversation before running a heartbeat check.",

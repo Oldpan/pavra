@@ -397,6 +397,10 @@ export function buildRoutineSaveChange(
   routineId: string,
   form: WorkComposeForm,
   editingRoutine?: PavraRoutine | null,
+  options?: {
+    readonly museSupported?: boolean;
+    readonly proactiveOutreachSupported?: boolean;
+  },
 ): Extract<PavraRoutineChange, { action: "save" }> | null {
   if (form.repeat === "once") return null;
   const schedule: PavraRoutineSchedule = {
@@ -411,9 +415,13 @@ export function buildRoutineSaveChange(
   ) {
     return null;
   }
-  const includeGoalId = form.goalId !== null || editingRoutine?.goalId !== undefined;
+  const museSupported = options?.museSupported ?? true;
+  const proactiveOutreachSupported = options?.proactiveOutreachSupported ?? true;
+  const includeGoalId =
+    museSupported && (form.goalId !== null || editingRoutine?.goalId !== undefined);
   const includeReportMode =
-    form.reportMode !== "notify_changes" || editingRoutine?.reportMode !== undefined;
+    proactiveOutreachSupported &&
+    (form.reportMode !== "notify_changes" || editingRoutine?.reportMode !== undefined);
   return {
     action: "save",
     id: routineId,

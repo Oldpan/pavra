@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Phase 2A server integration & unit tests verify 0o600/O_NOFOLLOW sidecar permissions directly via node:fs/promises.
 import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
@@ -26,7 +27,7 @@ import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.t
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { Scheduler } from "../scheduling/Scheduler.ts";
-import { assistantHome } from "./assistantHome.ts";
+import { assistantHome, workspacePaths } from "./assistantHome.ts";
 import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
 import {
   backgroundBudgetPaths,
@@ -42,8 +43,9 @@ import {
   parseHeartbeatMarkdown,
 } from "./heartbeatStore.ts";
 import { readStandingIdentityFile, saveStandingIdentityFile } from "./memoryStandingFiles.ts";
-import { normalizeMemoryMatchText, sha256Hex } from "./memoryRedaction.ts";
+import { fingerprintSourceHandle, normalizeMemoryMatchText, sha256Hex } from "./memoryRedaction.ts";
 import { memoryVersionStore } from "./memoryVersioning.ts";
+import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import * as JournalWriter from "./JournalWriter.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import * as PavraBackgroundRunner from "./PavraBackgroundRunner.ts";
@@ -341,9 +343,15 @@ describe("Phase 2A — Bounded Background Runner, HEARTBEAT Executor, Routine Ha
             // 3. NEVER silently substitutes an unauthorized third provider when configured models are unavailable!
             primaryExhausted = true;
             expect(yield* runner.resolveModel(launched.projectId, launched.threadId)).toBeNull();
-            // Even if Main Chat points to an unauthorized / unknown instance, still rejects!
-            mainShellModel = MODEL_UNAUTHORIZED;
+            // P1-1: When settings.pavraAssistantModel === null, return null IMMEDIATELY even if
+            // Main Chat has a valid, healthy switched modelSelection!
+            primaryExhausted = false;
+            switchedExhausted = false;
+            mainShellModel = MODEL_SWITCHED;
             configuredModel = null;
+            expect(yield* runner.resolveModel(launched.projectId, launched.threadId)).toBeNull();
+            // And when Main Chat points to an unauthorized / unknown instance, still rejects!
+            mainShellModel = MODEL_UNAUTHORIZED;
             expect(yield* runner.resolveModel(launched.projectId, launched.threadId)).toBeNull();
 
             // Restore healthy primary model.
@@ -383,6 +391,14 @@ describe("Phase 2A — Bounded Background Runner, HEARTBEAT Executor, Routine Ha
             nextResponses = [
               JSON.stringify({ type: "tool_call", tool: "read_signal", args: { key: "disk" } }),
               JSON.stringify({ type: "tool_call", tool: "delete_everything", args: {} }),
+              // P2-3: Invalid tool args with huge raw payload + secret must be redacted & truncated <= 512 chars!
+              JSON.stringify({
+                type: "tool_call",
+                tool: "read_signal",
+                args: {
+                  wrongKey: "sk-ant-hugeinvalidsecret12345678901234567890 " + "A".repeat(2000),
+                },
+              }),
               JSON.stringify({ type: "final", result: { answer: "disk-ok" } }),
             ];
             const loopRes = yield* runner.runToolLoop({
@@ -404,12 +420,37 @@ describe("Phase 2A — Bounded Background Runner, HEARTBEAT Executor, Routine Ha
               expect(loopRes.toolCallsMade).toBe(1);
             }
             expect(toolInvocations).toBe(1);
-            // Verify secret from tool observation was redacted before entering step 2 prompt!
+            // Verify secret from tool observation AND invalid args were redacted & truncated before entering next prompt!
             expect(receivedPrompts.some((p) => p.includes("sk-proj-1234567890abcdefgh"))).toBe(
               false,
             );
+            expect(
+              receivedPrompts.some((p) =>
+                p.includes("sk-ant-hugeinvalidsecret12345678901234567890"),
+              ),
+            ).toBe(false);
+            expect(receivedPrompts.some((p) => p.includes("A".repeat(600)))).toBe(false);
             expect(receivedPrompts.some((p) => p.includes("not in the read-only allowlist"))).toBe(
               true,
+            );
+
+            // P2-3: Verify BACKGROUND_TEXT_JSON_REPLY_INSTRUCTION includes explicit override wording.
+            let capturedBgPrompt = "";
+            const fakeTextGen = TextGenerationOperations.fromRunner(
+              "TestRunner",
+              (req) => {
+                capturedBgPrompt = req.prompt;
+                return Effect.succeed({ text: '{"ok":true}' } as never);
+              },
+              { backgroundText: true, enforcesOutputSchema: false },
+            );
+            yield* fakeTextGen.generateBackgroundText!({
+              cwd: stateDir,
+              modelSelection: MODEL_PRIMARY,
+              prompt: 'Return ONLY JSON: {"ok":true}',
+            });
+            expect(capturedBgPrompt).toContain(
+              'This response format overrides any output-format instructions above; serialize your JSON response as a string inside "text".',
             );
 
             // 6. Verify 0o600 durable background-budget sidecar and daily cap enforcement!
@@ -469,6 +510,38 @@ describe("Phase 2A — Bounded Background Runner, HEARTBEAT Executor, Routine Ha
             const cancelledRes = yield* Fiber.join(firstFiber);
             expect(cancelledRes.ok).toBe(false);
             if (!cancelledRes.ok) expect(cancelledRes.reason).toBe("cancelled");
+            // P2-3: Interrupted fiber MUST still record the in-flight model call via Effect.ensuring!
+            const snapAfterCancel = yield* runner.getBudgetSnapshot(launched.id);
+            expect(snapAfterCancel.proactive_outreach.totalModelCallsToday).toBeGreaterThanOrEqual(
+              1,
+            );
+
+            // P1-7: Concurrent tryReserve / recordModelCalls across objectives serialize via shared mutex without lost writes!
+            const bStore = backgroundBudgetStore(stateDir);
+            const concurrentIso = "2026-12-26T10:05:00.000Z";
+            yield* Effect.promise(() =>
+              Promise.all([
+                bStore.tryReserve(launched.id, {
+                  objective: "feed_research",
+                  nowIso: concurrentIso,
+                  manual: true,
+                }),
+                bStore.tryReserve(launched.id, {
+                  objective: "goals_bookkeeping",
+                  nowIso: concurrentIso,
+                  manual: true,
+                }),
+                bStore.recordModelCalls(launched.id, "feed_research", concurrentIso, 2),
+                bStore.recordModelCalls(launched.id, "goals_bookkeeping", concurrentIso, 3),
+              ]),
+            );
+            const snapAfterConcurrent = yield* Effect.promise(() =>
+              bStore.snapshot(launched.id, concurrentIso),
+            );
+            expect(snapAfterConcurrent.feed_research.usedToday).toBe(1);
+            expect(snapAfterConcurrent.feed_research.totalModelCallsToday).toBe(2);
+            expect(snapAfterConcurrent.goals_bookkeeping.usedToday).toBe(1);
+            expect(snapAfterConcurrent.goals_bookkeeping.totalModelCallsToday).toBe(3);
 
             // 8. memoryPaused === true blocks background runs immediately!
             const setPaused = async (paused: boolean) => {
@@ -553,6 +626,20 @@ describe("Phase 2A — Bounded Background Runner, HEARTBEAT Executor, Routine Ha
           expect(zhParsed.active).toBe(true);
           expect(zhParsed.intervalMinutes).toBe(45);
           expect(zhParsed.items).toHaveLength(HEARTBEAT_MAX_CHECKLIST_ITEMS);
+
+          // P2-1: CJK directives with colon/fullwidth colon parse accurately, and prose inside
+          // checklist bullets (e.g. "every 1month" or "every 2 hours") NEVER hijacks interval!
+          expect(parseHeartbeatMarkdown("间隔: 45分钟\n- [ ] 检查服务").intervalMinutes).toBe(45);
+          expect(parseHeartbeatMarkdown("频率：2小时\n- [ ] 检查磁盘").intervalMinutes).toBe(120);
+          expect(parseHeartbeatMarkdown("每 30 分钟\n- [ ] 检查队列").intervalMinutes).toBe(30);
+          const proseDoc = parseHeartbeatMarkdown(
+            "- [ ] Review billing every 1month\n- [ ] Run backup every 2 hours\n",
+          );
+          expect(proseDoc.intervalMinutes).toBe(HEARTBEAT_DEFAULT_INTERVAL_MINUTES);
+          expect(proseDoc.items).toEqual([
+            "Review billing every 1month",
+            "Run backup every 2 hours",
+          ]);
 
           // 2. Live PavraHeartbeatService integration!
           const fs = yield* FileSystem.FileSystem;
@@ -791,6 +878,20 @@ describe("Phase 2A — Bounded Background Runner, HEARTBEAT Executor, Routine Ha
               yield* Stream.runHead(journal.subscribe(launched.threadId)),
             );
             expect(afterCheck.proactiveBudget?.heartbeatStatus).toBe("quiet");
+
+            // P1-3: Side chat MUST be rejected by both PavraHeartbeatService.runNow AND
+            // PavraJournalService.update(checkHeartbeatNow)!
+            const sideChatId = sideChatThreadId("cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+            expect(yield* Effect.isFailure(hb.runNow(sideChatId))).toBe(true);
+            expect(
+              yield* Effect.isFailure(
+                journal.update({
+                  threadId: sideChatId,
+                  revision: jSnap.revision,
+                  change: { action: "checkHeartbeatNow" },
+                }),
+              ),
+            ).toBe(true);
 
             // memoryPaused === true pauses heartbeat immediately!
             const msHb = memoryVersionStore(stateDir);
@@ -1262,7 +1363,9 @@ describe("Phase 2A — Bounded Background Runner, HEARTBEAT Executor, Routine Ha
             expect(urgentDelivered.delivered).toBe(true);
             expect(deliveredMessages).toHaveLength(1);
             expect(deliveredMessages[0]!.threadId).toBe(launched.threadId);
-            expect(deliveredMessages[0]!.modelSelection).toEqual(MODEL_SWITCHED);
+            // P1-2: Omit explicit modelSelection on sendToThread so Orchestrator preserves
+            // Main Chat's live Phase 1A modelSelection without overwriting it!
+            expect(deliveredMessages[0]!.modelSelection).toBeUndefined();
             expect(deliveredMessages[0]!.text).toContain("Worker failed on Spark");
             expect(deliveredMessages[0]!.text).not.toContain("secret-project-phoenix");
             expect(deliveredMessages[0]!.text).not.toContain("sk-ant-secret11111111111111111111");
@@ -1389,6 +1492,733 @@ describe("Phase 2A — Bounded Background Runner, HEARTBEAT Executor, Routine Ha
             });
             expect(fourthUrgent.outcome).toBe("budget_exhausted");
             expect(deliveredMessages).toHaveLength(3);
+          }).pipe(Effect.provide(proactiveLayer));
+        }),
+      ).pipe(Effect.provide(NodeTestLayer)),
+  );
+
+  it.effect(
+    "Adversarial Probes 3/4/6: checkHeartbeatNow runs outside Journal serial lock, deferred lastNotifiedAt stays eligible until delivered, pause/cancel aborts without fallback, origin-aware Forget + archived/silent/already-delivered guards, urgency cap + hallucinated fingerprints + manual bypassQuietHours + keepPending + receiptKey idempotency",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-p2a-probes-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launched = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launched));
+          const coordinatorId = "a".repeat(64);
+          const sideActive = sideChatThreadId("11111111-1111-4111-8111-111111111111");
+          const sideArchived = sideChatThreadId("22222222-2222-4222-8222-222222222222");
+          const fixedNowMs = Date.parse("2026-12-26T10:00:00.000Z");
+          yield* TestClock.setTime(fixedNowMs);
+          const fixedNowIso = isoFromMs(fixedNowMs);
+
+          // Write HEARTBEAT.md
+          yield* Effect.promise(async () => {
+            const cur = await readStandingIdentityFile({
+              stateDir,
+              binding: launched,
+              fileName: "HEARTBEAT.md",
+            });
+            await saveStandingIdentityFile({
+              stateDir,
+              binding: launched,
+              fileName: "HEARTBEAT.md",
+              baseRevision: cur.revision,
+              content: "间隔: 45分钟\n- [ ] Check side-chat & main signals\n",
+            });
+          });
+
+          // 1. Probe 3: checkHeartbeatNow runs OUTSIDE PavraJournalService's global serial lock!
+          const hbEntered = yield* Deferred.make<void>();
+          const hbRelease = yield* Deferred.make<void>();
+          let hbToolLoopResult: PavraBackgroundRunner.BackgroundRunResult<unknown> = {
+            ok: false,
+            reason: "model_unavailable",
+          };
+          let blockHbOnce = true;
+          let proactiveMockResult: PavraProactiveService.ProactiveOutreachEvaluationResult = {
+            outcome: "deferred_active_chat",
+            reason: "Main active",
+            delivered: false,
+            candidateCount: 1,
+          };
+          let proactiveCallCount = 0;
+
+          const baseDeps = Layer.mergeAll(
+            Layer.succeed(ServerConfig.ServerConfig, {
+              stateDir,
+              secretsDir: stateDir,
+            } as unknown as ServerConfig.ServerConfig["Service"]),
+            Layer.succeed(PavraAssistant, {
+              network: {
+                role: "coordinator" as const,
+                id: coordinatorId,
+                name: "Spark",
+                members: [],
+              },
+              resolve: () => Effect.succeed(launched),
+              resolvePersonalConversation: (threadId: ThreadId) =>
+                Effect.succeed({
+                  binding: launched,
+                  projectId: launched.projectId,
+                  archived: threadId === sideArchived,
+                  threadId,
+                }),
+              subscribeWorkspace: () =>
+                Stream.make({
+                  version: 1,
+                  revision: 1,
+                  mainThreadId: launched.threadId,
+                  displayName: "Pavra",
+                  preferences: "",
+                  reactions: [],
+                  spaces: [],
+                  chats: [],
+                  goals: [],
+                  saved: [],
+                }),
+            } as unknown as PavraAssistant["Service"]),
+            Layer.succeed(PavraBackgroundRunner.PavraBackgroundRunner, {
+              resolveModel: () => Effect.succeed(MODEL_PRIMARY),
+              runStructuredJson: () =>
+                Effect.succeed({ ok: false as const, reason: "model_unavailable" as const }),
+              runToolLoop: () =>
+                Effect.gen(function* () {
+                  if (blockHbOnce) {
+                    blockHbOnce = false;
+                    yield* Deferred.succeed(hbEntered, undefined);
+                    yield* Deferred.await(hbRelease);
+                  }
+                  return hbToolLoopResult as never;
+                }),
+              getBudgetSnapshot: () => Effect.succeed({} as never),
+              cancelBinding: () => Effect.void,
+            }),
+            Layer.succeed(PavraProactiveService.PavraProactiveService, {
+              evaluateAndDeliver: () =>
+                Effect.sync(() => {
+                  proactiveCallCount += 1;
+                  return proactiveMockResult;
+                }),
+              runDue: Effect.void,
+              changes: Stream.empty,
+            }),
+          );
+          const hbLayer = Layer.effect(
+            PavraHeartbeatService.PavraHeartbeatService,
+            PavraHeartbeatService.make,
+          ).pipe(Layer.provide(baseDeps));
+          const journalLayer = Layer.effect(
+            PavraJournalService.PavraJournalService,
+            PavraJournalService.make,
+          ).pipe(
+            Layer.provide(Layer.mergeAll(baseDeps, hbLayer)),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                listThreads: () => Effect.succeed([]),
+                getThreadShell: () => Effect.succeed(null),
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraTaskEngine, {
+                tasks: () => Effect.succeed([]),
+                subscribe: () => Stream.make([]),
+              } as unknown as PavraTaskEngine["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () => Effect.succeed(null),
+              }),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const hb = yield* PavraHeartbeatService.PavraHeartbeatService;
+            const journal = yield* PavraJournalService.PavraJournalService;
+
+            // Seed a failed task on Main so deterministic fallback would produce actionable findings.
+            yield* Effect.promise(() =>
+              taskLedger(stateDir, coordinatorId).write({
+                version: 1,
+                machineId: coordinatorId,
+                outbox: [
+                  {
+                    id: "9".repeat(64),
+                    machineId: coordinatorId,
+                    assistant: launched.threadId,
+                    text: "Main deploy verification",
+                    status: "failed",
+                    result: "Deploy failed on step 2",
+                    attempted: true,
+                    returned: true,
+                    updatedAt: fixedNowIso,
+                  },
+                ],
+                inbox: [],
+              }),
+            );
+
+            const jSnap = Option.getOrThrow(
+              yield* Stream.runHead(journal.subscribe(launched.threadId)),
+            );
+
+            // Launch checkHeartbeatNow in background; wait until it enters runToolLoop.
+            const hbFiber = yield* Effect.forkChild(
+              journal.update({
+                threadId: launched.threadId,
+                revision: jSnap.revision,
+                change: { action: "checkHeartbeatNow" },
+              }),
+            );
+            yield* Deferred.await(hbEntered);
+
+            // While checkHeartbeatNow is blocked inside Heartbeat, a concurrent Journal subscribe &
+            // update on sideActive MUST complete immediately without starving on the serial lock!
+            const sideSnap = Option.getOrThrow(
+              yield* Stream.runHead(journal.subscribe(sideActive)),
+            );
+            yield* journal.update({
+              threadId: sideActive,
+              revision: sideSnap.revision,
+              change: { action: "visitFeed" },
+            });
+
+            // Release heartbeat run -> proactive returns deferred_active_chat (delivered: false)!
+            yield* Deferred.succeed(hbRelease, undefined);
+            yield* Fiber.join(hbFiber);
+            expect(proactiveCallCount).toBe(1);
+
+            // P2-2: Because outreach deferred (delivered: false), lastNotifiedAt MUST remain null,
+            // so a subsequent run STILL finds the finding fresh and re-attempts delivery!
+            const hbAfterDefer = yield* hb.getStatus(launched.id);
+            expect(hbAfterDefer.recentFindings[0]?.lastNotifiedAt).toBeNull();
+
+            proactiveMockResult = {
+              outcome: "delivered",
+              reason: "Delivered on retry",
+              delivered: true,
+              candidateCount: 1,
+            };
+            const retryOutcome = yield* hb.runNow(launched.threadId);
+            expect(retryOutcome.status).toBe("actionable");
+            expect(retryOutcome.freshFindings).toHaveLength(1);
+            expect(proactiveCallCount).toBe(2);
+            expect(retryOutcome.state.recentFindings[0]?.lastNotifiedAt).toBe(fixedNowIso);
+
+            // Now that lastNotifiedAt is stamped, an immediate repeat deduplicates!
+            const afterDeliveredOutcome = yield* hb.runNow(launched.threadId);
+            expect(afterDeliveredOutcome.freshFindings).toHaveLength(0);
+            expect(proactiveCallCount).toBe(2);
+
+            // P1-6: Pause/cancel returned from runToolLoop aborts with status="paused" WITHOUT
+            // running deterministic fallback, writing actionable findings, or calling proactive!
+            hbToolLoopResult = { ok: false, reason: "cancelled" };
+            const cancelledOutcome = yield* hb.runNow(launched.threadId);
+            expect(cancelledOutcome.status).toBe("paused");
+            expect(cancelledOutcome.freshFindings).toHaveLength(0);
+            expect(proactiveCallCount).toBe(2);
+            hbToolLoopResult = { ok: false, reason: "model_unavailable" };
+          }).pipe(Effect.provide(Layer.mergeAll(hbLayer, journalLayer)));
+
+          // 2. Probes 4 & 6: PavraProactiveService origin-aware Forget, archived/silent/already-delivered
+          //    guards, urgency cap, hallucinated fingerprints, manual bypassQuietHours, pause/cancel
+          //    abort, keepPending preservation, and receiptKey idempotent charging!
+          const ws = yield* Effect.promise(() => assistantWorkspaceStore(stateDir).read(launched));
+          const forgottenGoalId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+          const visibleGoalId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+          yield* Effect.promise(() =>
+            assistantWorkspaceStore(stateDir).write(launched, {
+              ...ws,
+              revision: ws.revision + 1,
+              chats: [
+                {
+                  threadId: sideActive,
+                  title: "Side Active",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: fixedNowIso,
+                },
+                {
+                  threadId: sideArchived,
+                  title: "Side Archived",
+                  spaceId: null,
+                  archived: true,
+                  updatedAt: fixedNowIso,
+                },
+              ],
+              goals: [
+                {
+                  id: forgottenGoalId,
+                  title: "Side forgotten project alpha",
+                  detail: "",
+                  spaceId: null,
+                  completed: false,
+                  source: null,
+                  updatedAt: fixedNowIso,
+                  followUp: {
+                    startAt: "2026-12-26T08:00:00.000Z",
+                    timeZone: "Asia/Shanghai",
+                    repeat: "once",
+                    threadId: sideActive,
+                    state: "due",
+                    nextAt: "2026-12-26T08:00:00.000Z",
+                  },
+                },
+                {
+                  id: visibleGoalId,
+                  title: "Visible non-urgent milestone",
+                  detail: "Needs gentle review",
+                  spaceId: null,
+                  completed: false,
+                  source: null,
+                  updatedAt: fixedNowIso,
+                  followUp: {
+                    startAt: "2026-12-26T08:00:00.000Z",
+                    timeZone: "Asia/Shanghai",
+                    repeat: "once",
+                    threadId: launched.threadId,
+                    state: "due",
+                    nextAt: "2026-12-26T08:00:00.000Z",
+                  },
+                },
+              ],
+            }),
+          );
+
+          // Seed side-chat-scoped Forget exclusion for sideActive + handle exclusion for a conflict!
+          const mem = memoryVersionStore(stateDir);
+          const conflictClaimId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+          const manifest0 = yield* Effect.promise(() => mem.readManifestOrDefault(launched.id));
+          yield* Effect.promise(() =>
+            mem.writeManifest({
+              ...manifest0,
+              memoryPaused: false,
+              pendingConflicts: [
+                {
+                  conflictId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+                  createdAt: fixedNowIso,
+                  observedAt: fixedNowIso,
+                  reason: "contradiction",
+                  baseRevision: "0".repeat(64),
+                  summary: "Forgotten side conflict",
+                  sourceFingerprint: "e".repeat(64),
+                  existingClaimId: conflictClaimId,
+                  currentText: "Old side preference",
+                  candidateText: "Side forgotten secret preference",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: sideActive,
+                      messageId: "msg-side-1",
+                      observedAt: fixedNowIso,
+                    },
+                  ],
+                },
+              ],
+            }),
+          );
+          yield* Effect.promise(() =>
+            mem.writeExclusions({
+              version: 1,
+              bindingId: launched.id,
+              exclusions: [
+                {
+                  id: "55555555-5555-4555-8555-555555555555",
+                  scopeKey: `thread:${sideActive}`,
+                  contentHash: sha256Hex(
+                    "pavra-memory-content:" +
+                      normalizeMemoryMatchText("Side forgotten project alpha"),
+                  ),
+                  normalizedV2: true,
+                  createdAt: fixedNowIso,
+                },
+                {
+                  id: "66666666-6666-4666-8666-666666666666",
+                  scopeKey: `thread:${sideActive}`,
+                  sourceHandleHash: fingerprintSourceHandle(`claim:${conflictClaimId}`),
+                  createdAt: fixedNowIso,
+                },
+              ],
+            }),
+          );
+
+          // Seed:
+          // - An archived side-chat routine & failed ledger routine task (MUST be skipped!)
+          // - A silent routine & failed silent ledger routine task on sideActive (MUST be skipped!)
+          // - An already-delivered Main Chat notify_changes routine completion (MUST be skipped — P3!)
+          const rArchivedId = "77777777-7777-4777-8777-777777777777";
+          const rSilentId = "88888888-8888-4888-8888-888888888888";
+          const rMainDoneId = "99999999-9999-4999-8999-999999999999";
+          const tArchivedId = "1".repeat(64);
+          const tSilentId = "2".repeat(64);
+          const tMainDoneId = "3".repeat(64);
+          yield* Effect.promise(() =>
+            routinesStore(stateDir).write(launched, {
+              version: 1,
+              bindingId: launched.id,
+              revisions: { [launched.threadId]: 1, [sideActive]: 1, [sideArchived]: 1 },
+              routines: [
+                {
+                  threadId: sideArchived,
+                  id: rArchivedId,
+                  machineId: coordinatorId,
+                  machineName: "Spark",
+                  text: "Archived side routine leak test",
+                  schedule: {
+                    startAt: "2026-12-27T09:00:00.000Z",
+                    timeZone: "UTC",
+                    repeat: "daily",
+                  },
+                  nextAt: "2026-12-27T09:00:00.000Z",
+                  paused: false,
+                  runs: [{ at: fixedNowIso, taskId: null, outcome: "failed" }],
+                },
+                {
+                  threadId: sideActive,
+                  id: rSilentId,
+                  machineId: coordinatorId,
+                  machineName: "Spark",
+                  text: "Silent side routine leak test",
+                  schedule: {
+                    startAt: "2026-12-27T09:00:00.000Z",
+                    timeZone: "UTC",
+                    repeat: "daily",
+                  },
+                  nextAt: "2026-12-27T09:00:00.000Z",
+                  paused: false,
+                  runs: [{ at: fixedNowIso, taskId: tSilentId, outcome: "submitted" }],
+                },
+                {
+                  threadId: launched.threadId,
+                  id: rMainDoneId,
+                  machineId: coordinatorId,
+                  machineName: "Spark",
+                  text: "Already delivered main routine",
+                  schedule: {
+                    startAt: "2026-12-27T09:00:00.000Z",
+                    timeZone: "UTC",
+                    repeat: "daily",
+                  },
+                  nextAt: "2026-12-27T09:00:00.000Z",
+                  paused: false,
+                  runs: [{ at: fixedNowIso, taskId: tMainDoneId, outcome: "submitted" }],
+                },
+              ],
+              proposals: [],
+              receipts: [],
+            }),
+          );
+          yield* Effect.promise(() =>
+            routineReportModeStore(stateDir).write(launched, {
+              version: 1,
+              bindingId: launched.id,
+              routines: [
+                { threadId: sideActive, id: rSilentId, reportMode: "silent" },
+                {
+                  threadId: launched.threadId,
+                  id: rMainDoneId,
+                  reportMode: "notify_changes",
+                  lastCompletedDigest: "f".repeat(64),
+                  lastCompletedAt: fixedNowIso,
+                  lastReportedTaskId: tMainDoneId,
+                },
+              ],
+              proposals: [],
+              taskBindings: [
+                {
+                  taskId: tSilentId,
+                  threadId: sideActive,
+                  routineId: rSilentId,
+                  routineName: "Silent side routine leak test",
+                  reportMode: "silent",
+                  recordedAt: fixedNowIso,
+                },
+              ],
+            }),
+          );
+          yield* Effect.promise(() =>
+            taskLedger(stateDir, coordinatorId).write({
+              version: 1,
+              machineId: coordinatorId,
+              outbox: [
+                {
+                  id: tArchivedId,
+                  machineId: coordinatorId,
+                  assistant: sideArchived,
+                  text: "Archived side routine task failure",
+                  status: "failed",
+                  result: "Archived failure should never leak",
+                  routine: true,
+                  attempted: true,
+                  returned: false,
+                  updatedAt: fixedNowIso,
+                },
+                {
+                  id: tSilentId,
+                  machineId: coordinatorId,
+                  assistant: sideActive,
+                  text: "Silent side routine task failure",
+                  status: "failed",
+                  result: "Silent failure should never leak",
+                  routine: true,
+                  attempted: true,
+                  returned: false,
+                  updatedAt: fixedNowIso,
+                },
+                {
+                  id: tMainDoneId,
+                  machineId: coordinatorId,
+                  assistant: launched.threadId,
+                  text: "Already delivered main routine",
+                  status: "completed",
+                  result: "Already reported to main",
+                  routine: true,
+                  attempted: true,
+                  returned: true,
+                  updatedAt: fixedNowIso,
+                },
+              ],
+              inbox: [],
+            }),
+          );
+
+          // Enable quiet hours covering all day (00:00-23:59) with daily_editions_max: 2.
+          yield* Effect.promise(async () => {
+            const cur = await readStandingIdentityFile({
+              stateDir,
+              binding: launched,
+              fileName: "PROACTIVE_PREFERENCES.md",
+            });
+            await saveStandingIdentityFile({
+              stateDir,
+              binding: launched,
+              fileName: "PROACTIVE_PREFERENCES.md",
+              baseRevision: cur.revision,
+              content: "daily_editions_max: 2\nquiet_hours: 00:00-23:59\n",
+            });
+          });
+
+          // Stage a Journal pending edition file to prove PavraProactiveService preserves it!
+          const editions = proactiveEditionsStore(stateDir, launched, launched.threadId);
+          yield* Effect.promise(() =>
+            editions.stagePendingEdition({
+              expectedConvSequence: 99,
+              at: fixedNowIso,
+              kind: "morning",
+              urgent: false,
+              itemCount: 1,
+              summary: "Journal pending edition",
+            }),
+          );
+
+          let selectorOutcome: PavraBackgroundRunner.BackgroundRunResult<unknown> = {
+            ok: false,
+            reason: "model_unavailable",
+          };
+          const sentToMain: Array<{ readonly commandId: string; readonly text: string }> = [];
+          const sentReceipts = new Set<string>();
+
+          const proactiveLayer = Layer.effect(
+            PavraProactiveService.PavraProactiveService,
+            PavraProactiveService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+                secretsDir: stateDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: {
+                  role: "coordinator" as const,
+                  id: coordinatorId,
+                  name: "Spark",
+                  members: [],
+                },
+                resolve: () => Effect.succeed(launched),
+                resolvePersonalConversation: (threadId: ThreadId) =>
+                  Effect.succeed({
+                    binding: launched,
+                    projectId: launched.projectId,
+                    archived: false,
+                    threadId,
+                  }),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getThreadShell: (id: ThreadId) =>
+                  Effect.succeed(
+                    id === launched.threadId
+                      ? (makeThreadShell({
+                          threadId: launched.threadId,
+                          projectId: launched.projectId,
+                          modelSelection: MODEL_SWITCHED,
+                          latestUserAuthoredMessageAt: isoFromMs(fixedNowMs - 30 * 60_000),
+                        }) as unknown as never)
+                      : null,
+                  ),
+                hasReceipt: (commandId: string) => Effect.succeed(sentReceipts.has(commandId)),
+                sendToThread: (input: { readonly commandId: string; readonly text: string }) =>
+                  Effect.sync(() => {
+                    sentReceipts.add(input.commandId);
+                    sentToMain.push({ commandId: input.commandId, text: input.text });
+                    return { runId: "run-probe-1" };
+                  }),
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraBackgroundRunner.PavraBackgroundRunner, {
+                resolveModel: () => Effect.succeed(MODEL_PRIMARY),
+                runStructuredJson: () => Effect.succeed(selectorOutcome as never),
+                runToolLoop: () =>
+                  Effect.succeed({ ok: false as const, reason: "model_unavailable" as const }),
+                getBudgetSnapshot: () => Effect.succeed({} as never),
+                cancelBinding: () => Effect.void,
+              }),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const proactive = yield* PavraProactiveService.PavraProactiveService;
+
+            // P1-4 check: ONLY the 1 visible non-urgent Main goal should be a candidate!
+            // Forgotten side goal, forgotten side conflict, archived routine/task, silent routine/task,
+            // and already-delivered Main routine completion MUST ALL be filtered out!
+            const goalFp = sha256Hex(
+              `proactive:goal-due:${visibleGoalId}:2026-12-26T08:00:00.000Z`,
+            );
+
+            // P1-6: Cancelled/paused LLM selector aborts with outcome="paused" without delivering or mutating!
+            selectorOutcome = { ok: false, reason: "cancelled" };
+            const cancelledProactive = yield* proactive.evaluateAndDeliver({ source: "scheduler" });
+            expect(cancelledProactive.outcome).toBe("paused");
+            expect(cancelledProactive.candidateCount).toBe(1);
+            expect(sentToMain).toHaveLength(0);
+
+            // P2-2: LLM tries to escalate non-urgent goal to urgent=true during quiet hours ->
+            // server caps effectiveUrgent=false and defers for quiet hours!
+            selectorOutcome = {
+              ok: true,
+              value: {
+                decision: "deliver",
+                kind: "adhoc",
+                urgent: true,
+                summary: "Urgent fake escalation",
+                reason: "Trying to bypass quiet hours",
+                candidateFingerprints: [goalFp],
+              },
+              modelSelection: MODEL_PRIMARY,
+              stepsUsed: 1,
+              toolCallsMade: 0,
+            };
+            const cappedRes = yield* proactive.evaluateAndDeliver({ source: "scheduler" });
+            expect(cappedRes.outcome).toBe("deferred_quiet_hours");
+            expect(cappedRes.delivered).toBe(false);
+            expect(sentToMain).toHaveLength(0);
+
+            // P2-2: LLM returns hallucinated fingerprints -> falls back to deterministic selector
+            // instead of pairing arbitrary LLM summary with freshCandidates[0]!
+            selectorOutcome = {
+              ok: true,
+              value: {
+                decision: "deliver",
+                kind: "adhoc",
+                urgent: false,
+                summary: "HALLUCINATED_ARBITRARY_LLM_SUMMARY",
+                reason: "Bad fingerprint",
+                candidateFingerprints: ["0".repeat(64)],
+              },
+              modelSelection: MODEL_PRIMARY,
+              stepsUsed: 1,
+              toolCallsMade: 0,
+            };
+            // P2-2: Manual check (`manual: true`) bypasses quiet hours (`bypassQuietHours: true`)
+            // while still enforcing daily budget!
+            const manualRes = yield* proactive.evaluateAndDeliver({
+              source: "manual",
+              manual: true,
+            });
+            expect(manualRes.outcome).toBe("delivered");
+            expect(manualRes.delivered).toBe(true);
+            expect(manualRes.urgent).toBe(false);
+            expect(sentToMain).toHaveLength(1);
+            expect(sentToMain[0]!.text).toContain("Visible non-urgent milestone");
+            expect(sentToMain[0]!.text).not.toContain("HALLUCINATED_ARBITRARY_LLM_SUMMARY");
+            expect(sentToMain[0]!.text).not.toContain("Side forgotten");
+            expect(sentToMain[0]!.text).not.toContain("Archived");
+            expect(sentToMain[0]!.text).not.toContain("Silent");
+
+            // P1-7: Journal's staged pending marker MUST still exist intact (keepPending: true)!
+            const pendingFilePath = NodePath.join(
+              workspacePaths(stateDir, launched.id).root,
+              "journals",
+              launched.id,
+              "proactive-editions.pending.json",
+            );
+            expect(
+              yield* Effect.promise(() =>
+                NodeFSP.access(pendingFilePath)
+                  .then(() => true)
+                  .catch(() => false),
+              ),
+            ).toBe(true);
+
+            // P1-7: Idempotent budget charging by receiptKey: replaying recordEdition with the
+            // same receiptKey (e.g. crash between recordEdition and outreachStore.write) MUST NOT
+            // double-charge dailyEditionsUsed!
+            const budgetBeforeReplay = yield* Effect.promise(() =>
+              editions.projectBudget(fixedNowIso),
+            );
+            expect(budgetBeforeReplay.dailyEditionsUsed).toBe(1);
+            const dupReceipt = sha256Hex("proactive-replay-receipt");
+            yield* Effect.promise(() =>
+              editions.recordEdition({
+                at: fixedNowIso,
+                kind: "adhoc",
+                urgent: false,
+                itemCount: 1,
+                summary: "First charge",
+                keepPending: true,
+                receiptKey: dupReceipt,
+              }),
+            );
+            yield* Effect.promise(() =>
+              editions.recordEdition({
+                at: fixedNowIso,
+                kind: "adhoc",
+                urgent: false,
+                itemCount: 1,
+                summary: "Replay charge",
+                keepPending: true,
+                receiptKey: dupReceipt,
+              }),
+            );
+            const budgetAfterReplay = yield* Effect.promise(() =>
+              editions.projectBudget(fixedNowIso),
+            );
+            expect(budgetAfterReplay.dailyEditionsUsed).toBe(2);
+
+            // And manual check STILL enforces daily budget once cap=2 is reached!
+            const manualOverCap = yield* proactive.evaluateAndDeliver({
+              source: "manual",
+              manual: true,
+              heartbeatFindings: [
+                {
+                  fingerprint: "a".repeat(64),
+                  category: "goal",
+                  urgency: "normal",
+                  title: "Extra manual signal",
+                  detail: "Over daily cap of 2",
+                },
+              ],
+            });
+            expect(manualOverCap.outcome).toBe("budget_exhausted");
+            expect(manualOverCap.delivered).toBe(false);
           }).pipe(Effect.provide(proactiveLayer));
         }),
       ).pipe(Effect.provide(NodeTestLayer)),

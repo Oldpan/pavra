@@ -102,11 +102,13 @@ export interface HeartbeatCandidateFinding {
   readonly detail: string;
 }
 
-const INTERVAL_DIRECTIVE_RE =
-  /(?:interval|cadence|频率|间隔)\s*[:：=]?\s*(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|分钟|分|小时|时)\b|(?:every|每隔|每)\s*(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|分钟|分|小时|时)/iu;
+const INTERVAL_UNIT_PATTERN =
+  "(?:minutes|minute|mins|min|hours|hour|hrs|hr|m|h)(?![a-zA-Z])|分钟|小时|分|时";
 
-const DIRECTIVE_ONLY_LINE_RE =
-  /^(?:[-*]\s*)?(?:(?:interval|cadence|频率|间隔)\s*[:：=]?\s*\d+\s*(?:m|min|mins|minute|minutes|h|hr|hrs|hour|hours|分钟|分|小时|时)|(?:every|每隔|每)\s*\d+\s*(?:m|min|mins|minute|minutes|h|hr|hrs|hour|hours|分钟|分|小时|时))[\s.。;；]*$/iu;
+const INTERVAL_DIRECTIVE_LINE_RE = new RegExp(
+  `^(?:[-*+]\\s*)?(?:(?:interval|cadence|频率|间隔)\\s*[:：=]?\\s*(\\d+)\\s*(${INTERVAL_UNIT_PATTERN})|(?:every|每隔|每)\\s*(\\d+)\\s*(${INTERVAL_UNIT_PATTERN}))[\\s.。;；]*$`,
+  "iu",
+);
 
 function unitToMinutes(value: number, rawUnit: string): number {
   const unit = rawUnit.toLowerCase();
@@ -141,25 +143,29 @@ export function parseHeartbeatMarkdown(markdown: string): ParsedHeartbeatDocumen
   }
 
   let intervalMinutes = HEARTBEAT_DEFAULT_INTERVAL_MINUTES;
-  const intervalMatch = INTERVAL_DIRECTIVE_RE.exec(trimmedDoc);
-  if (intervalMatch) {
-    const rawNum = intervalMatch[1] ?? intervalMatch[3];
-    const rawUnit = intervalMatch[2] ?? intervalMatch[4];
-    const parsed = Number(rawNum);
-    if (Number.isFinite(parsed) && parsed > 0 && rawUnit) {
-      intervalMinutes = unitToMinutes(parsed, rawUnit);
-    }
-  }
+  let intervalFound = false;
 
   const items: string[] = [];
   const seen = new Set<string>();
   const lines = trimmedDoc.split(/\r\n?|\n/u);
   for (const rawLine of lines) {
-    if (items.length >= HEARTBEAT_MAX_CHECKLIST_ITEMS) break;
     const line = rawLine.trim();
     if (!line) continue;
     if (line.startsWith("#") || line.startsWith("<!--") || line.startsWith(">")) continue;
-    if (DIRECTIVE_ONLY_LINE_RE.test(line)) continue;
+    const directiveMatch = INTERVAL_DIRECTIVE_LINE_RE.exec(line);
+    if (directiveMatch) {
+      if (!intervalFound) {
+        const rawNum = directiveMatch[1] ?? directiveMatch[3];
+        const rawUnit = directiveMatch[2] ?? directiveMatch[4];
+        const parsed = Number(rawNum);
+        if (Number.isFinite(parsed) && parsed > 0 && rawUnit) {
+          intervalMinutes = unitToMinutes(parsed, rawUnit);
+          intervalFound = true;
+        }
+      }
+      continue;
+    }
+    if (items.length >= HEARTBEAT_MAX_CHECKLIST_ITEMS) continue;
     // Skip completed markdown checkboxes (`- [x] ...` / `* [X] ...`).
     if (/^[-*+]\s*\[[xX]\]\s+/u.test(line)) continue;
 
@@ -217,6 +223,7 @@ export function filterFreshHeartbeatFindings(input: {
   readonly recent: readonly StoredHeartbeatFinding[];
   readonly nowIso: IsoDateTime;
   readonly nowMs: number;
+  readonly markNotified?: boolean;
 }): {
   readonly fresh: readonly HeartbeatCandidateFinding[];
   readonly nextRecent: readonly StoredHeartbeatFinding[];
@@ -225,6 +232,7 @@ export function filterFreshHeartbeatFindings(input: {
   for (const row of input.recent) {
     byFingerprint.set(row.fingerprint, row);
   }
+  const stampNotified = input.markNotified !== false;
 
   const fresh: HeartbeatCandidateFinding[] = [];
   const seenInBatch = new Set<string>();
@@ -245,7 +253,7 @@ export function filterFreshHeartbeatFindings(input: {
       candidate.urgency === "urgent"
         ? HEARTBEAT_URGENT_DEDUPE_TTL_MS
         : HEARTBEAT_NORMAL_DEDUPE_TTL_MS;
-    const lastRefIso = existing?.lastNotifiedAt ?? existing?.lastSeenAt ?? null;
+    const lastRefIso = existing?.lastNotifiedAt ?? null;
     const lastRefMs = lastRefIso ? Date.parse(lastRefIso) : Number.NaN;
     const withinDedupeTtl =
       existing !== undefined && Number.isFinite(lastRefMs) && input.nowMs - lastRefMs < ttlMs;
@@ -266,7 +274,8 @@ export function filterFreshHeartbeatFindings(input: {
       detail: safeDetail,
       firstSeenAt: existing?.firstSeenAt ?? input.nowIso,
       lastSeenAt: input.nowIso,
-      lastNotifiedAt: !withinDedupeTtl ? input.nowIso : (existing?.lastNotifiedAt ?? null),
+      lastNotifiedAt:
+        !withinDedupeTtl && stampNotified ? input.nowIso : (existing?.lastNotifiedAt ?? null),
     });
   }
 

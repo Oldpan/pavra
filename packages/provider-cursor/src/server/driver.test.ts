@@ -489,4 +489,21 @@ it.layer(layerTest)("CursorDriver", (it) => {
       });
     }),
   );
+
+  it.effect(
+    "P1-2: exposes lazy assistantDigest, familyReply, and backgroundText text-generation hooks",
+    () =>
+      Effect.gen(function* () {
+        const instance = yield* CursorDriver.create({
+          instanceId: ProviderInstanceId.make("cursor-textgen-hooks"),
+          displayName: "Cursor TextGen",
+          enabled: true,
+          environment: [{ name: "CURSOR_API_KEY", value: "test-key", sensitive: true }],
+          config: CursorDriver.defaultConfig(),
+        });
+        expect(typeof instance.textGeneration.generateAssistantDigest).toBe("function");
+        expect(typeof instance.textGeneration.generateFamilyReply).toBe("function");
+        expect(typeof instance.textGeneration.generateBackgroundText).toBe("function");
+      }),
+  );
 });

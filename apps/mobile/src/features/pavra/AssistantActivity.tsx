@@ -812,22 +812,29 @@ export function AssistantActivitySheet({
                         </Text>
                         {journalSnapshot.proactiveBudget.recentOutreachChanges
                           .slice(0, 3)
-                          .map((entry) => (
-                            <View
-                              key={`${entry.at}:${entry.summary}`}
-                              className="flex-row items-baseline justify-between gap-2"
-                            >
-                              <Text
-                                numberOfLines={1}
-                                className="min-w-0 flex-1 text-xs text-foreground"
+                          .map((entry, idx, arr) => {
+                            const baseKey = `${entry.at}:${entry.summary}`;
+                            let occurrence = 0;
+                            for (let i = 0; i < idx; i += 1) {
+                              if (`${arr[i]?.at}:${arr[i]?.summary}` === baseKey) occurrence += 1;
+                            }
+                            return (
+                              <View
+                                key={occurrence === 0 ? baseKey : `${baseKey}#${occurrence}`}
+                                className="flex-row items-baseline justify-between gap-2"
                               >
-                                {entry.summary}
-                              </Text>
-                              <Text className="shrink-0 text-2xs text-foreground-muted tabular-nums">
-                                {format(entry.at)}
-                              </Text>
-                            </View>
-                          ))}
+                                <Text
+                                  numberOfLines={1}
+                                  className="min-w-0 flex-1 text-xs text-foreground"
+                                >
+                                  {entry.summary}
+                                </Text>
+                                <Text className="shrink-0 text-2xs text-foreground-muted tabular-nums">
+                                  {format(entry.at)}
+                                </Text>
+                              </View>
+                            );
+                          })}
                       </View>
                     ) : null}
                     <View className="flex-row flex-wrap items-center justify-between gap-2 pt-0.5">

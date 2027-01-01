@@ -33,6 +33,7 @@ import {
 } from "./assistantHome.ts";
 import { nextRepeatAt, validInstant, validSchedule } from "./goalTracking.ts";
 import { redactMemorySecrets, sha256Hex } from "./memoryRedaction.ts";
+import { withBindingRoutineReportLock } from "./memoryWriteCoordinator.ts";
 
 export const MAX_STORED_ROUTINES = 256;
 export const MAX_STORED_PROPOSALS = 128;
@@ -476,36 +477,124 @@ export function normalizeRoutineReplyDigest(rawText: string): {
   };
 }
 
+function mergeLiveReportModes(
+  live: StoredRoutineReportModes,
+  desired: StoredRoutineReportModes,
+  options?: {
+    readonly liveRoutineKeys?: ReadonlySet<string>;
+    readonly removedThreadIds?: readonly ThreadId[];
+  },
+): StoredRoutineReportModes {
+  const retiredSet = options?.removedThreadIds?.length
+    ? new Set<ThreadId>(options.removedThreadIds)
+    : null;
+  const liveByKey = new Map<string, RoutineReportModeEntry>(
+    live.routines.map((r) => [`${r.threadId}\0${r.id}`, r] as const),
+  );
+  const mergedRoutines: RoutineReportModeEntry[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const entry of desired.routines) {
+    if (retiredSet?.has(entry.threadId)) continue;
+    const key = `${entry.threadId}\0${entry.id}`;
+    seenKeys.add(key);
+    const liveEntry = liveByKey.get(key);
+    const liveAt = liveEntry?.lastCompletedAt ? Date.parse(liveEntry.lastCompletedAt) : Number.NaN;
+    const desiredAt = entry.lastCompletedAt ? Date.parse(entry.lastCompletedAt) : Number.NaN;
+    const useLiveDigest =
+      liveEntry?.lastCompletedDigest !== undefined &&
+      (entry.lastCompletedDigest === undefined ||
+        (Number.isFinite(liveAt) && (!Number.isFinite(desiredAt) || liveAt >= desiredAt)));
+    const digestSource = useLiveDigest ? liveEntry : entry;
+    mergedRoutines.push({
+      threadId: entry.threadId,
+      id: entry.id,
+      reportMode: entry.reportMode,
+      ...(digestSource.lastCompletedDigest !== undefined
+        ? { lastCompletedDigest: digestSource.lastCompletedDigest }
+        : {}),
+      ...(digestSource.lastCompletedAt !== undefined
+        ? { lastCompletedAt: digestSource.lastCompletedAt }
+        : {}),
+      ...(digestSource.lastReportedTaskId !== undefined
+        ? { lastReportedTaskId: digestSource.lastReportedTaskId }
+        : {}),
+    });
+  }
+
+  // Preserve digest fields written concurrently by PavraTaskEngine for live routines whose
+  // reportMode is the default ("notify_changes") and therefore omitted from `desired.routines`.
+  for (const liveEntry of live.routines) {
+    if (retiredSet?.has(liveEntry.threadId)) continue;
+    const key = `${liveEntry.threadId}\0${liveEntry.id}`;
+    if (seenKeys.has(key)) continue;
+    if (options?.liveRoutineKeys && !options.liveRoutineKeys.has(key)) continue;
+    if (liveEntry.lastCompletedDigest === undefined) continue;
+    seenKeys.add(key);
+    mergedRoutines.push({
+      threadId: liveEntry.threadId,
+      id: liveEntry.id,
+      reportMode: "notify_changes",
+      lastCompletedDigest: liveEntry.lastCompletedDigest,
+      ...(liveEntry.lastCompletedAt !== undefined
+        ? { lastCompletedAt: liveEntry.lastCompletedAt }
+        : {}),
+      ...(liveEntry.lastReportedTaskId !== undefined
+        ? { lastReportedTaskId: liveEntry.lastReportedTaskId }
+        : {}),
+    });
+  }
+
+  // Merge live taskBindings with desired taskBindings (live takes precedence on newest order),
+  // pruning only explicitly retired threads.
+  const mergedBindings: RoutineTaskBinding[] = [];
+  const seenTasks = new Set<string>();
+  for (const item of [...(live.taskBindings ?? []), ...(desired.taskBindings ?? [])]) {
+    if (retiredSet?.has(item.threadId)) continue;
+    if (seenTasks.has(item.taskId)) continue;
+    seenTasks.add(item.taskId);
+    mergedBindings.push(item);
+    if (mergedBindings.length >= MAX_STORED_ROUTINE_TASK_BINDINGS) break;
+  }
+
+  return {
+    version: 1,
+    bindingId: desired.bindingId,
+    routines: mergedRoutines.slice(0, MAX_STORED_ROUTINES),
+    proposals: desired.proposals
+      .filter((p) => !retiredSet?.has(p.threadId))
+      .slice(0, MAX_STORED_PROPOSALS),
+    taskBindings: mergedBindings,
+  };
+}
+
 export function routineReportModeStore(stateDir: string) {
-  async function clearPending(binding: Pick<Binding, "id">): Promise<void> {
+  async function clearPendingUnlocked(binding: Pick<Binding, "id">): Promise<void> {
     const paths = routinesPaths(stateDir, binding.id);
     await NodeFSP.rm(paths.reportModePendingFile, { force: true }).catch(() => {});
   }
 
-  async function stagePending(
+  async function readCurrentFileUnlocked(
     binding: Pick<Binding, "id">,
-    input: {
-      readonly expectedRevisions: Readonly<Record<ThreadId, number>>;
-      readonly removedThreadIds?: readonly ThreadId[];
-      readonly reportModes: StoredRoutineReportModes;
-    },
-  ): Promise<void> {
-    if (input.reportModes.bindingId !== binding.id) throw invalidFile();
-    const raw = encodePendingRoutineReportModes({
-      version: 1,
-      bindingId: binding.id,
-      expectedRevisions: input.expectedRevisions,
-      ...(input.removedThreadIds?.length ? { removedThreadIds: input.removedThreadIds } : {}),
-      reportModes: input.reportModes,
-    });
-    if (utf8Encoder.encode(raw).length > 256 * 1024) throw invalidFile();
+  ): Promise<StoredRoutineReportModes> {
     const paths = routinesPaths(stateDir, binding.id);
-    await ensureLocalDirectory(paths.root, true);
-    await ensureLocalDirectory(paths.directory, true);
-    await replacePrivateFile(paths.reportModePendingFile, raw, { syncDir: true });
+    try {
+      await ensureLocalDirectory(paths.root);
+      await ensureLocalDirectory(paths.directory);
+      const raw = await readPrivateFile(paths.reportModeFile, {
+        maxBytes: 256 * 1024,
+        privateMode: true,
+      });
+      const parsed = decodeRoutineReportModes(raw);
+      if (parsed.bindingId !== binding.id) throw invalidFile();
+      return parsed;
+    } catch (cause) {
+      if (isMissingFileError(cause)) return defaultRoutineReportModes(binding.id);
+      throw invalidFile();
+    }
   }
 
-  async function write(
+  async function writeUnlocked(
     binding: Pick<Binding, "id">,
     data: StoredRoutineReportModes,
   ): Promise<void> {
@@ -518,7 +607,7 @@ export function routineReportModeStore(stateDir: string) {
     await replacePrivateFile(paths.reportModeFile, raw, { syncDir: true });
   }
 
-  async function read(
+  async function readUnlocked(
     binding: Pick<Binding, "id">,
     stored?: StoredRoutines,
   ): Promise<StoredRoutineReportModes> {
@@ -540,12 +629,12 @@ export function routineReportModeStore(stateDir: string) {
         try {
           pending = decodePendingRoutineReportModes(pendingRaw);
         } catch {
-          await clearPending(binding);
+          await clearPendingUnlocked(binding);
           pending = undefined as never;
         }
         if (pending) {
           if (pending.bindingId !== binding.id) {
-            await clearPending(binding);
+            await clearPendingUnlocked(binding);
           } else {
             const revisionsMet = Object.entries(pending.expectedRevisions).every(
               ([tid, rev]) => (stored.revisions[tid as ThreadId] ?? 0) >= rev,
@@ -558,50 +647,104 @@ export function routineReportModeStore(stateDir: string) {
                   !stored.proposals.some((p) => p.threadId === tid),
               );
             if (revisionsMet && removalsMet) {
-              await write(binding, pending.reportModes);
-              await clearPending(binding);
-              return pending.reportModes;
+              const live = await readCurrentFileUnlocked(binding);
+              const liveRoutineKeys = new Set(stored.routines.map((r) => `${r.threadId}\0${r.id}`));
+              const merged = mergeLiveReportModes(live, pending.reportModes, {
+                liveRoutineKeys,
+                ...(pending.removedThreadIds?.length
+                  ? { removedThreadIds: pending.removedThreadIds }
+                  : {}),
+              });
+              await writeUnlocked(binding, merged);
+              await clearPendingUnlocked(binding);
+              return merged;
             }
-            await clearPending(binding);
+            await clearPendingUnlocked(binding);
           }
         }
       }
     }
-    try {
-      await ensureLocalDirectory(paths.root);
-      await ensureLocalDirectory(paths.directory);
-      const raw = await readPrivateFile(paths.reportModeFile, {
-        maxBytes: 256 * 1024,
-        privateMode: true,
-      });
-      const parsed = decodeRoutineReportModes(raw);
-      if (parsed.bindingId !== binding.id) throw invalidFile();
-      return parsed;
-    } catch (cause) {
-      if (isMissingFileError(cause)) return defaultRoutineReportModes(binding.id);
-      throw invalidFile();
-    }
+    return readCurrentFileUnlocked(binding);
   }
 
-  async function recordTaskBinding(
+  function clearPending(binding: Pick<Binding, "id">): Promise<void> {
+    return withBindingRoutineReportLock(stateDir, binding.id, () => clearPendingUnlocked(binding));
+  }
+
+  function stagePending(
+    binding: Pick<Binding, "id">,
+    input: {
+      readonly expectedRevisions: Readonly<Record<ThreadId, number>>;
+      readonly removedThreadIds?: readonly ThreadId[];
+      readonly reportModes: StoredRoutineReportModes;
+    },
+  ): Promise<void> {
+    return withBindingRoutineReportLock(stateDir, binding.id, async () => {
+      if (input.reportModes.bindingId !== binding.id) throw invalidFile();
+      const raw = encodePendingRoutineReportModes({
+        version: 1,
+        bindingId: binding.id,
+        expectedRevisions: input.expectedRevisions,
+        ...(input.removedThreadIds?.length ? { removedThreadIds: input.removedThreadIds } : {}),
+        reportModes: input.reportModes,
+      });
+      if (utf8Encoder.encode(raw).length > 256 * 1024) throw invalidFile();
+      const paths = routinesPaths(stateDir, binding.id);
+      await ensureLocalDirectory(paths.root, true);
+      await ensureLocalDirectory(paths.directory, true);
+      await replacePrivateFile(paths.reportModePendingFile, raw, { syncDir: true });
+    });
+  }
+
+  function write(binding: Pick<Binding, "id">, data: StoredRoutineReportModes): Promise<void> {
+    return withBindingRoutineReportLock(stateDir, binding.id, () => writeUnlocked(binding, data));
+  }
+
+  function commitMerged(
+    binding: Pick<Binding, "id">,
+    desired: StoredRoutineReportModes,
+    options?: {
+      readonly liveRoutineKeys?: ReadonlySet<string>;
+      readonly removedThreadIds?: readonly ThreadId[];
+    },
+  ): Promise<StoredRoutineReportModes> {
+    return withBindingRoutineReportLock(stateDir, binding.id, async () => {
+      const live = await readCurrentFileUnlocked(binding);
+      const merged = mergeLiveReportModes(live, desired, options);
+      await writeUnlocked(binding, merged);
+      await clearPendingUnlocked(binding);
+      return merged;
+    });
+  }
+
+  function read(
+    binding: Pick<Binding, "id">,
+    stored?: StoredRoutines,
+  ): Promise<StoredRoutineReportModes> {
+    return withBindingRoutineReportLock(stateDir, binding.id, () => readUnlocked(binding, stored));
+  }
+
+  function recordTaskBinding(
     binding: Pick<Binding, "id">,
     entry: RoutineTaskBinding,
   ): Promise<void> {
-    const current = await read(binding);
-    const safeName =
-      redactMemorySecrets(entry.routineName.replace(/\s+/gu, " ").trim())
-        .text.slice(0, 140)
-        .trim() || "Scheduled routine";
-    const normalized: RoutineTaskBinding = { ...entry, routineName: safeName };
-    const existing = current.taskBindings ?? [];
-    const nextBindings = [
-      normalized,
-      ...existing.filter((item) => item.taskId !== normalized.taskId),
-    ].slice(0, MAX_STORED_ROUTINE_TASK_BINDINGS);
-    await write(binding, { ...current, taskBindings: nextBindings });
+    return withBindingRoutineReportLock(stateDir, binding.id, async () => {
+      const current = await readCurrentFileUnlocked(binding);
+      const safeName =
+        redactMemorySecrets(entry.routineName.replace(/\s+/gu, " ").trim())
+          .text.slice(0, 140)
+          .trim() || "Scheduled routine";
+      const normalized: RoutineTaskBinding = { ...entry, routineName: safeName };
+      const existing = current.taskBindings ?? [];
+      const nextBindings = [
+        normalized,
+        ...existing.filter((item) => item.taskId !== normalized.taskId),
+      ].slice(0, MAX_STORED_ROUTINE_TASK_BINDINGS);
+      await writeUnlocked(binding, { ...current, taskBindings: nextBindings });
+    });
   }
 
-  async function recordCompletedDigest(
+  function recordCompletedDigest(
     binding: Pick<Binding, "id">,
     input: {
       readonly threadId: ThreadId;
@@ -612,57 +755,62 @@ export function routineReportModeStore(stateDir: string) {
       readonly reportedTaskId?: string;
     },
   ): Promise<void> {
-    const current = await read(binding);
-    const existing = current.routines.find(
-      (r) => r.threadId === input.threadId && r.id === input.routineId,
-    );
-    const nextEntry: RoutineReportModeEntry = {
-      threadId: input.threadId,
-      id: input.routineId,
-      reportMode: existing?.reportMode ?? input.reportMode,
-      lastCompletedDigest: input.digest,
-      lastCompletedAt: input.completedAt,
-      ...(input.reportedTaskId !== undefined
-        ? { lastReportedTaskId: input.reportedTaskId }
-        : existing?.lastReportedTaskId !== undefined
-          ? { lastReportedTaskId: existing.lastReportedTaskId }
-          : {}),
-    };
-    const nextRoutines = [
-      nextEntry,
-      ...current.routines.filter(
-        (r) => !(r.threadId === input.threadId && r.id === input.routineId),
-      ),
-    ].slice(0, MAX_STORED_ROUTINES);
-    await write(binding, { ...current, routines: nextRoutines });
+    return withBindingRoutineReportLock(stateDir, binding.id, async () => {
+      const current = await readCurrentFileUnlocked(binding);
+      const existing = current.routines.find(
+        (r) => r.threadId === input.threadId && r.id === input.routineId,
+      );
+      const nextEntry: RoutineReportModeEntry = {
+        threadId: input.threadId,
+        id: input.routineId,
+        reportMode: existing?.reportMode ?? input.reportMode,
+        lastCompletedDigest: input.digest,
+        lastCompletedAt: input.completedAt,
+        ...(input.reportedTaskId !== undefined
+          ? { lastReportedTaskId: input.reportedTaskId }
+          : existing?.lastReportedTaskId !== undefined
+            ? { lastReportedTaskId: existing.lastReportedTaskId }
+            : {}),
+      };
+      const nextRoutines = [
+        nextEntry,
+        ...current.routines.filter(
+          (r) => !(r.threadId === input.threadId && r.id === input.routineId),
+        ),
+      ].slice(0, MAX_STORED_ROUTINES);
+      await writeUnlocked(binding, { ...current, routines: nextRoutines });
+    });
   }
 
-  async function pruneRetiredThreads(
+  function pruneRetiredThreads(
     binding: Pick<Binding, "id">,
     retired: ReadonlySet<ThreadId>,
   ): Promise<void> {
-    if (retired.size === 0) return;
-    const current = await read(binding);
-    const nextRoutines = current.routines.filter((r) => !retired.has(r.threadId));
-    const nextProposals = current.proposals.filter((p) => !retired.has(p.threadId));
-    const nextBindings = (current.taskBindings ?? []).filter((b) => !retired.has(b.threadId));
-    if (
-      nextRoutines.length !== current.routines.length ||
-      nextProposals.length !== current.proposals.length ||
-      nextBindings.length !== (current.taskBindings ?? []).length
-    ) {
-      await write(binding, {
-        ...current,
-        routines: nextRoutines,
-        proposals: nextProposals,
-        taskBindings: nextBindings,
-      });
-    }
+    if (retired.size === 0) return Promise.resolve();
+    return withBindingRoutineReportLock(stateDir, binding.id, async () => {
+      const current = await readCurrentFileUnlocked(binding);
+      const nextRoutines = current.routines.filter((r) => !retired.has(r.threadId));
+      const nextProposals = current.proposals.filter((p) => !retired.has(p.threadId));
+      const nextBindings = (current.taskBindings ?? []).filter((b) => !retired.has(b.threadId));
+      if (
+        nextRoutines.length !== current.routines.length ||
+        nextProposals.length !== current.proposals.length ||
+        nextBindings.length !== (current.taskBindings ?? []).length
+      ) {
+        await writeUnlocked(binding, {
+          ...current,
+          routines: nextRoutines,
+          proposals: nextProposals,
+          taskBindings: nextBindings,
+        });
+      }
+    });
   }
 
   return {
     read,
     write,
+    commitMerged,
     stagePending,
     clearPending,
     recordTaskBinding,

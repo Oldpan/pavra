@@ -80,7 +80,14 @@ import {
 } from "./nativeTasks.ts";
 import { parseNetwork, type PavraNetwork } from "./network.ts";
 import { markPendingDispatch, routineDispatchRequestId } from "./routinesLogic.ts";
-import { routinesStore } from "./routinesStore.ts";
+import {
+  normalizeRoutineReplyDigest,
+  routineReportModeStore,
+  routinesPaths,
+  routinesStore,
+} from "./routinesStore.ts";
+import { normalizeMemoryMatchText } from "./memoryRedaction.ts";
+import { memoryVersionStore } from "./memoryVersioning.ts";
 import { PAVRA_OUTPUT_DIR_NAME, encodeBase64, sha256Hex } from "./taskDelivery.ts";
 import {
   MAX_CANCELLED_REQUEST_KEYS_PER_WORKER,
@@ -16123,6 +16130,331 @@ it.effect(
             m.text.includes("Infra Ops"),
         );
         expect(mainHubMsg).toBeDefined();
+      }),
+    ),
+);
+
+it.effect(
+  "Phase 2A Probes 4 & 5: routine origin-aware Forget/redaction in waiting & hub titleOverride, fail-closed exclusions & report-mode reads, archived-chat digest deferral + unarchive retry, lastReportedTaskId retry, and P3 follow-up handoff guard",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const projId = ProjectId.make("proj-phase2a-p5");
+        const macSecretHex = "99".repeat(32);
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          projects: [projId],
+          members: [{ name: "Mac", secretHex: macSecretHex }],
+        });
+        const macMember = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecretHex,
+          projects: [projId],
+          coordinatorDigest: sha256Hex(new TextEncoder().encode(macMember.token)),
+        });
+        const wsRoot = yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-p2a-p5-"))),
+          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          supervisorBinding: null,
+          projects: [
+            { id: projId, title: "Ops", workspaceRoot: wsRoot, deletedAt: null, archivedAt: null },
+          ],
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [
+            { id: projId, title: "Ops", workspaceRoot: wsRoot, deletedAt: null, archivedAt: null },
+          ],
+          peerSender: (_peer, body) => member.engine.receive(body),
+        });
+        const personal = coordinator.personalBinding!;
+        const sideChat = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}cccccccc-cccc-4ccc-8ccc-cccccccccccc`,
+        );
+        const sideEntry = coordinator.registerSideChat(
+          sideChat,
+          ProjectId.make(`pavra-home-side-${personal.id}-cccccccc`),
+          { title: "Secret Ops" },
+        );
+
+        // Seed side-chat-scoped Forget exclusion for "Project Phoenix".
+        const coordStateDir = coordinator.serverConfig.stateDir;
+        const memStore = memoryVersionStore(coordStateDir);
+        yield* Effect.promise(() =>
+          memStore.writeExclusions({
+            version: 1,
+            bindingId: personal.id,
+            exclusions: [
+              {
+                id: "12121212-1212-4121-8121-121212121212",
+                scopeKey: `thread:${sideChat}`,
+                contentHash: sha256Hex(
+                  new TextEncoder().encode(
+                    "pavra-memory-content:" + normalizeMemoryMatchText("Project Phoenix audit"),
+                  ),
+                ),
+                normalizedV2: true,
+                createdAt: "2026-12-26T08:00:00.000Z",
+              },
+              {
+                id: "13131313-1313-4131-8131-131313131313",
+                scopeKey: `thread:${sideChat}`,
+                contentHash: sha256Hex(
+                  new TextEncoder().encode(
+                    "pavra-memory-content:" +
+                      normalizeMemoryMatchText("Project Phoenix status leaked"),
+                  ),
+                ),
+                normalizedV2: true,
+                createdAt: "2026-12-26T08:00:00.000Z",
+              },
+            ],
+          }),
+        );
+
+        // 1. P1-4: Side-chat routine waiting alert + completion hub notice MUST apply secret
+        //    redaction + origin-aware Forget exclusions to waitingMessage AND hub notice.title!
+        const rForget = "66666666-6666-4666-8666-666666666666";
+        const created1 = decodeJson(
+          (yield* coordinator.engine.run(sideChat, {
+            action: "notify",
+            machineId: macMember.id,
+            projectId: projId,
+            requestId: "p2a-p5-forget-1",
+            text: "Project Phoenix audit",
+            routine: true,
+            routineMeta: {
+              routineId: rForget,
+              routineName: "Project Phoenix audit",
+              reportMode: "always",
+            },
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        const workerThread1 = ThreadId.make("pavra-worker-" + created1.taskId);
+        const workerKey1 = taskKey("direct-start", created1.taskId);
+        // Transition to waiting with forgotten + secret result.
+        const wt1 = member.threads.get(workerThread1)!;
+        wt1.runs[0] = { ...wt1.runs[0]!, status: "waiting" };
+        wt1.pendingRuntimeRequest = {
+          id: RuntimeRequestId.make("req-p5-wait-1"),
+          kind: "command",
+          createdAt: DateTime.makeUnsafe("2026-12-26T08:00:00.000Z"),
+          userOnly: false,
+        };
+        member.setRunStatus(
+          workerThread1,
+          workerKey1,
+          "waiting",
+          "Project Phoenix status leaked\nToken sk-ant-waitsecret12345678901234567890",
+        );
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+
+        const waitingMsg = coordinator.sentMessages.find(
+          (m) => m.threadId === sideChat && m.text.includes("waiting for approval"),
+        );
+        expect(waitingMsg).toBeDefined();
+        expect(waitingMsg!.text).toContain('Scheduled routine "Scheduled routine"');
+        expect(waitingMsg!.text).not.toContain("Project Phoenix");
+        expect(waitingMsg!.text).not.toContain("sk-ant-waitsecret12345678901234567890");
+
+        // Now complete task1 -> completion message & Main Chat hub notice MUST NOT leak "Project Phoenix"!
+        wt1.pendingRuntimeRequest = null;
+        member.setRunStatus(
+          workerThread1,
+          workerKey1,
+          "completed",
+          "Project Phoenix status leaked\nHealthy summary line",
+        );
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+
+        const mainHubAfterForget = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId && m.text.includes(created1.taskId),
+        );
+        expect(mainHubAfterForget.length).toBeGreaterThanOrEqual(1);
+        for (const msg of mainHubAfterForget) {
+          expect(msg.text).not.toContain("Project Phoenix");
+          expect(msg.text).not.toContain("sk-ant-waitsecret12345678901234567890");
+        }
+
+        // 2. P1-5: Archived originating side chat defers WITHOUT writing lastCompletedDigest or
+        //    hub notices; after unarchiving, next tick delivers the changed routine report!
+        const rArch = "77777777-7777-4777-8777-777777777777";
+        const createdArch = decodeJson(
+          (yield* coordinator.engine.run(sideChat, {
+            action: "notify",
+            machineId: macMember.id,
+            projectId: projId,
+            requestId: "p2a-p5-arch-1",
+            text: "Cluster disk check",
+            routine: true,
+            routineMeta: {
+              routineId: rArch,
+              routineName: "Cluster disk check",
+              reportMode: "notify_changes",
+            },
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        sideEntry.archived = true;
+        const workerThreadArch = ThreadId.make("pavra-worker-" + createdArch.taskId);
+        member.setRunStatus(
+          workerThreadArch,
+          taskKey("direct-start", createdArch.taskId),
+          "completed",
+          "Disk changed to 88%",
+        );
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+
+        // While archived: NO side delivery, NO Main hub delivery, and NO digest written yet!
+        expect(
+          coordinator.sentMessages.some(
+            (m) => m.messageId === MessageId.make("pavra-message-result-" + createdArch.taskId),
+          ),
+        ).toBe(false);
+        const rmAfterArch = yield* Effect.promise(() =>
+          routineReportModeStore(coordStateDir).read(personal),
+        );
+        expect(
+          rmAfterArch.routines.find((r) => r.id === rArch)?.lastCompletedDigest,
+        ).toBeUndefined();
+
+        // Unarchive -> next tick delivers BOTH side report AND Main Chat hub briefing, and persists digest!
+        sideEntry.archived = false;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.some(
+            (m) =>
+              m.threadId === sideChat &&
+              m.messageId === MessageId.make("pavra-message-result-" + createdArch.taskId),
+          ),
+        ).toBe(true);
+        const rmAfterUnarch = yield* Effect.promise(() =>
+          routineReportModeStore(coordStateDir).read(personal),
+        );
+        expect(rmAfterUnarch.routines.find((r) => r.id === rArch)?.lastReportedTaskId).toBe(
+          createdArch.taskId,
+        );
+
+        // 3. P1-4 Fail closed when report-mode.json OR exclusions.json is corrupt: routine
+        //    delivery defers instead of leaking!
+        const rCorrupt = "88888888-8888-4888-8888-888888888888";
+        const createdCorrupt = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: macMember.id,
+            projectId: projId,
+            requestId: "p2a-p5-corrupt-1",
+            text: "Fail-closed check",
+            routine: true,
+            routineMeta: {
+              routineId: rCorrupt,
+              routineName: "Fail-closed check",
+              reportMode: "always",
+            },
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        const rmFilePath = routinesPaths(coordStateDir, personal.id).reportModeFile;
+        const savedRmRaw = yield* Effect.promise(() => NodeFSP.readFile(rmFilePath, "utf8"));
+        yield* Effect.promise(() => NodeFSP.writeFile(rmFilePath, "{corrupt json"));
+        member.setRunStatus(
+          ThreadId.make("pavra-worker-" + createdCorrupt.taskId),
+          taskKey("direct-start", createdCorrupt.taskId),
+          "completed",
+          "Should defer while corrupt",
+        );
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.some(
+            (m) => m.messageId === MessageId.make("pavra-message-result-" + createdCorrupt.taskId),
+          ),
+        ).toBe(false);
+        // Restore report-mode.json, corrupt exclusions.json -> STILL fails closed!
+        yield* Effect.promise(() => NodeFSP.writeFile(rmFilePath, savedRmRaw));
+        const exclFilePath = NodePath.join(
+          coordStateDir,
+          "pavra",
+          "memory-state",
+          personal.id,
+          "exclusions.json",
+        );
+        const savedExclRaw = yield* Effect.promise(() => NodeFSP.readFile(exclFilePath, "utf8"));
+        yield* Effect.promise(() => NodeFSP.writeFile(exclFilePath, "{corrupt exclusions"));
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.some(
+            (m) => m.messageId === MessageId.make("pavra-message-result-" + createdCorrupt.taskId),
+          ),
+        ).toBe(false);
+        // Restore exclusions.json -> deferred completion now delivers cleanly!
+        yield* Effect.promise(() => NodeFSP.writeFile(exclFilePath, savedExclRaw));
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.some(
+            (m) => m.messageId === MessageId.make("pavra-message-result-" + createdCorrupt.taskId),
+          ),
+        ).toBe(true);
+
+        // 4. P1-5: Pre-existing lastReportedTaskId === row.id while !row.returned (simulating crash
+        //    after recordCompletedDigest before putOutbox returned:true) MUST STILL deliver!
+        const rRetryId = "98989898-9898-4898-8898-989898989898";
+        const createdRetry = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: macMember.id,
+            projectId: projId,
+            requestId: "p2a-p5-retry-digest-1",
+            text: "Crash-safe digest retry",
+            routine: true,
+            routineMeta: {
+              routineId: rRetryId,
+              routineName: "Crash-safe digest retry",
+              reportMode: "notify_changes",
+            },
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        const replyText = "Changed sensor reading 77C";
+        const { digest: preDigest } = normalizeRoutineReplyDigest(replyText);
+        yield* Effect.promise(() =>
+          routineReportModeStore(coordStateDir).recordCompletedDigest(personal, {
+            threadId: personal.threadId,
+            routineId: rRetryId,
+            reportMode: "notify_changes",
+            digest: preDigest,
+            completedAt: "2026-12-26T09:00:00.000Z",
+            reportedTaskId: createdRetry.taskId,
+          }),
+        );
+        member.setRunStatus(
+          ThreadId.make("pavra-worker-" + createdRetry.taskId),
+          taskKey("direct-start", createdRetry.taskId),
+          "completed",
+          replyText,
+        );
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.some(
+            (m) => m.messageId === MessageId.make("pavra-message-result-" + createdRetry.taskId),
+          ),
+        ).toBe(true);
       }),
     ),
 );

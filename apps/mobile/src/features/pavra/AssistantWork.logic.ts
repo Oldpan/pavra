@@ -548,6 +548,10 @@ export function resolveDispatchRequestId(
 export function buildSaveRoutineChange(
   form: WorkFormState,
   evaluation: WorkFormEvaluation,
+  options?: {
+    readonly museSupported?: boolean;
+    readonly proactiveOutreachSupported?: boolean;
+  },
 ): Extract<PavraRoutineChange, { readonly action: "save" }> | null {
   if (
     !evaluation.valid ||
@@ -559,9 +563,13 @@ export function buildSaveRoutineChange(
   }
   const startAt = normalizeIsoUtcMs(evaluation.schedule.startAt);
   if (!startAt) return null;
-  const includeGoalId = form.goalId !== null || evaluation.liveRoutine?.goalId !== undefined;
+  const museSupported = options?.museSupported ?? true;
+  const proactiveOutreachSupported = options?.proactiveOutreachSupported ?? true;
+  const includeGoalId =
+    museSupported && (form.goalId !== null || evaluation.liveRoutine?.goalId !== undefined);
   const includeReportMode =
-    form.reportMode !== "notify_changes" || evaluation.liveRoutine?.reportMode !== undefined;
+    proactiveOutreachSupported &&
+    (form.reportMode !== "notify_changes" || evaluation.liveRoutine?.reportMode !== undefined);
   return {
     action: "save",
     id: form.editingRoutineId ?? form.draftRoutineId,

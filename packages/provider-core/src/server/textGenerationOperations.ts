@@ -45,7 +45,7 @@ const TRANSCRIPTION_JSON_REPLY_INSTRUCTION =
 const FAMILY_REPLY_JSON_REPLY_INSTRUCTION =
   'Return only a JSON object with a single "reply" string containing your plain-text response. Do not include Markdown fences, extra keys, or tool requests.';
 const BACKGROUND_TEXT_JSON_REPLY_INSTRUCTION =
-  'Return only a JSON object with a single "text" string containing your response payload. Do not include Markdown fences, extra keys, or tool requests.';
+  'Return only a JSON object with a single "text" string containing your response payload. This response format overrides any output-format instructions above; serialize your JSON response as a string inside "text". Do not include Markdown fences, extra keys, or tool requests.';
 
 export type Operation = keyof ProviderTextGeneration;
 export type StandardOperation = Exclude<

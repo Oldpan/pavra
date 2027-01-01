@@ -142,9 +142,11 @@ export function RoutineRunOutcomeBadge({
 function RoutineRulesNotice({
   recurring,
   reportMode,
+  proactiveOutreachSupported = false,
 }: {
   readonly recurring: boolean;
   readonly reportMode?: PavraRoutineReportMode | undefined;
+  readonly proactiveOutreachSupported?: boolean;
 }) {
   const wcopy = pavraWorkCopy(useMessages());
   return (
@@ -158,7 +160,9 @@ function RoutineRulesNotice({
       <p className="ps-5.5 wrap-anywhere">{wcopy.scope}</p>
       <p className="ps-5.5 wrap-anywhere">
         {recurring
-          ? `${routineReportModeHint(reportMode, wcopy)} ${wcopy.pauseAnyTime}`
+          ? proactiveOutreachSupported
+            ? `${routineReportModeHint(reportMode, wcopy)} ${wcopy.pauseAnyTime}`
+            : wcopy.silent
           : wcopy.private}
       </p>
     </div>
@@ -217,6 +221,7 @@ function RoutineTimeFields({
 export function RoutineManagementListView({
   snapshot,
   goals = [],
+  proactiveOutreachSupported = false,
   machines,
   overviewReady,
   routinesLoading,
@@ -239,6 +244,7 @@ export function RoutineManagementListView({
 }: {
   readonly snapshot: PavraRoutinesSnapshot | null;
   readonly goals?: readonly AssistantGoal[];
+  readonly proactiveOutreachSupported?: boolean;
   readonly machines: readonly PavraWorkMachine[];
   readonly overviewReady: boolean;
   readonly routinesLoading: boolean;
@@ -452,9 +458,11 @@ export function RoutineManagementListView({
                             {nextSchedule.timeZone}
                           </span>
                         )}
-                        <Badge size="sm" variant="outline">
-                          {routineReportModeLabel(routine.reportMode, wcopy)}
-                        </Badge>
+                        {proactiveOutreachSupported && (
+                          <Badge size="sm" variant="outline">
+                            {routineReportModeLabel(routine.reportMode, wcopy)}
+                          </Badge>
+                        )}
                         {routineAutonomyLabel(routine.autonomy, wcopy) && (
                           <Badge size="sm" variant="secondary">
                             {routineAutonomyLabel(routine.autonomy, wcopy)}
@@ -584,6 +592,7 @@ export function RoutineManagementListView({
 export function RoutineProposalReviewView({
   proposal,
   goals = [],
+  proactiveOutreachSupported = false,
   proposalIndex,
   proposalCount,
   evaluation,
@@ -597,6 +606,7 @@ export function RoutineProposalReviewView({
 }: {
   readonly proposal: PavraRoutineProposal;
   readonly goals?: readonly AssistantGoal[];
+  readonly proactiveOutreachSupported?: boolean;
   readonly proposalIndex: number;
   readonly proposalCount: number;
   readonly evaluation: RoutineProposalEvaluation;
@@ -749,12 +759,14 @@ export function RoutineProposalReviewView({
               </dd>
             </div>
           )}
-          <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-            <dt className="shrink-0 text-muted-foreground">{wcopy.reportModeLabel}</dt>
-            <dd className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere">
-              {routineReportModeLabel(proposal.reportMode, wcopy)}
-            </dd>
-          </div>
+          {proactiveOutreachSupported && (
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <dt className="shrink-0 text-muted-foreground">{wcopy.reportModeLabel}</dt>
+              <dd className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere">
+                {routineReportModeLabel(proposal.reportMode, wcopy)}
+              </dd>
+            </div>
+          )}
           {proposal.goalId && goals.find((goal) => goal.id === proposal.goalId) && (
             <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
               <dt className="shrink-0 text-muted-foreground">{wcopy.linkedGoalLabel}</dt>
@@ -783,7 +795,11 @@ export function RoutineProposalReviewView({
         </div>
       </div>
 
-      <RoutineRulesNotice recurring reportMode={proposal.reportMode} />
+      <RoutineRulesNotice
+        recurring
+        proactiveOutreachSupported={proactiveOutreachSupported}
+        reportMode={proposal.reportMode}
+      />
 
       {actionError && (
         <p role="alert" className="text-xs text-destructive-foreground">
@@ -899,12 +915,14 @@ export function RoutineDetailView({
               {formattedNext.timeZone}
             </dd>
           </div>
-          <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-            <dt className="shrink-0 text-muted-foreground">{wcopy.reportModeLabel}</dt>
-            <dd className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere">
-              {routineReportModeLabel(routine.reportMode, wcopy)}
-            </dd>
-          </div>
+          {session.proactiveOutreachSupported === true && (
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <dt className="shrink-0 text-muted-foreground">{wcopy.reportModeLabel}</dt>
+              <dd className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere">
+                {routineReportModeLabel(routine.reportMode, wcopy)}
+              </dd>
+            </div>
+          )}
           {routine.goalId && goals.find((goal) => goal.id === routine.goalId) && (
             <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
               <dt className="shrink-0 text-muted-foreground">{wcopy.linkedGoalLabel}</dt>
@@ -934,7 +952,9 @@ export function RoutineDetailView({
       </div>
 
       <p className="text-xs leading-relaxed text-muted-foreground">
-        {routineReportModeHint(routine.reportMode, wcopy)}
+        {session.proactiveOutreachSupported === true
+          ? routineReportModeHint(routine.reportMode, wcopy)
+          : wcopy.silent}
       </p>
 
       {confirmStopBase !== null ? (
@@ -1051,6 +1071,8 @@ export function RoutineDetailView({
 export function RoutineComposeStepView({
   form,
   goals = [],
+  museSupported = false,
+  proactiveOutreachSupported = false,
   isEditing,
   machines,
   overviewLoading,
@@ -1070,6 +1092,8 @@ export function RoutineComposeStepView({
 }: {
   readonly form: WorkComposeForm;
   readonly goals?: readonly AssistantGoal[];
+  readonly museSupported?: boolean;
+  readonly proactiveOutreachSupported?: boolean;
   readonly isEditing: boolean;
   readonly machines: readonly PavraWorkMachine[];
   readonly overviewLoading: boolean;
@@ -1292,30 +1316,36 @@ export function RoutineComposeStepView({
             {wcopy.tz}: {form.schedule.timeZone}
           </p>
 
-          <div className="grid min-w-0 grid-cols-1 gap-1.5 border-t border-border/60 pt-2.5">
-            <span className="text-xs font-medium text-muted-foreground">
-              {wcopy.reportModeLabel}
-            </span>
-            <div role="group" aria-label={wcopy.reportModeLabel} className="flex flex-wrap gap-1.5">
-              {PAVRA_ROUTINE_REPORT_MODES.map((mode) => (
-                <Button
-                  key={mode}
-                  size="xs"
-                  variant={form.reportMode === mode ? "outline" : "ghost-muted"}
-                  aria-pressed={form.reportMode === mode}
-                  disabled={busy || archived}
-                  onClick={() => onChange({ ...form, reportMode: mode })}
-                >
-                  {routineReportModeLabel(mode, wcopy)}
-                </Button>
-              ))}
+          {proactiveOutreachSupported && (
+            <div className="grid min-w-0 grid-cols-1 gap-1.5 border-t border-border/60 pt-2.5">
+              <span className="text-xs font-medium text-muted-foreground">
+                {wcopy.reportModeLabel}
+              </span>
+              <div
+                role="group"
+                aria-label={wcopy.reportModeLabel}
+                className="flex flex-wrap gap-1.5"
+              >
+                {PAVRA_ROUTINE_REPORT_MODES.map((mode) => (
+                  <Button
+                    key={mode}
+                    size="xs"
+                    variant={form.reportMode === mode ? "outline" : "ghost-muted"}
+                    aria-pressed={form.reportMode === mode}
+                    disabled={busy || archived}
+                    onClick={() => onChange({ ...form, reportMode: mode })}
+                  >
+                    {routineReportModeLabel(mode, wcopy)}
+                  </Button>
+                ))}
+              </div>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {routineReportModeHint(form.reportMode, wcopy)}
+              </p>
             </div>
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              {routineReportModeHint(form.reportMode, wcopy)}
-            </p>
-          </div>
+          )}
 
-          {goals.length > 0 && (
+          {museSupported && goals.length > 0 && (
             <div className="grid min-w-0 grid-cols-1 gap-1.5 border-t border-border/60 pt-2.5">
               <span className="text-xs font-medium text-muted-foreground">
                 {wcopy.linkedGoalLabel}
@@ -1366,6 +1396,8 @@ export function RoutineComposeStepView({
 export function RoutineReviewStepView({
   form,
   goals = [],
+  museSupported = false,
+  proactiveOutreachSupported = false,
   validation,
   archived,
   conflict,
@@ -1378,6 +1410,8 @@ export function RoutineReviewStepView({
 }: {
   readonly form: WorkComposeForm;
   readonly goals?: readonly AssistantGoal[];
+  readonly museSupported?: boolean;
+  readonly proactiveOutreachSupported?: boolean;
   readonly validation: WorkFormValidation;
   readonly archived: boolean;
   readonly conflict: boolean;
@@ -1499,7 +1533,7 @@ export function RoutineReviewStepView({
               </dd>
             </div>
           )}
-          {recurring && (
+          {recurring && proactiveOutreachSupported && (
             <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
               <dt className="shrink-0 text-muted-foreground">{wcopy.reportModeLabel}</dt>
               <dd className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere">
@@ -1507,14 +1541,20 @@ export function RoutineReviewStepView({
               </dd>
             </div>
           )}
-          {recurring && form.goalId && goals.find((goal) => goal.id === form.goalId) && (
-            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <dt className="shrink-0 text-muted-foreground">{wcopy.linkedGoalLabel}</dt>
-              <dd dir="auto" className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere">
-                {goals.find((goal) => goal.id === form.goalId)?.title}
-              </dd>
-            </div>
-          )}
+          {recurring &&
+            museSupported &&
+            form.goalId &&
+            goals.find((goal) => goal.id === form.goalId) && (
+              <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <dt className="shrink-0 text-muted-foreground">{wcopy.linkedGoalLabel}</dt>
+                <dd
+                  dir="auto"
+                  className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere"
+                >
+                  {goals.find((goal) => goal.id === form.goalId)?.title}
+                </dd>
+              </div>
+            )}
         </dl>
 
         <div className="flex min-w-0 flex-col gap-1.5">
@@ -1529,6 +1569,7 @@ export function RoutineReviewStepView({
 
       <RoutineRulesNotice
         recurring={recurring}
+        proactiveOutreachSupported={proactiveOutreachSupported}
         {...(recurring ? { reportMode: form.reportMode } : {})}
       />
 

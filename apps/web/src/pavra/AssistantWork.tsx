@@ -384,6 +384,7 @@ function WorkDialogBody({
               key={activeProposal.id}
               proposal={activeProposal}
               goals={session.workspace.goals}
+              proactiveOutreachSupported={session.proactiveOutreachSupported === true}
               proposalIndex={activeProposalIndex}
               proposalCount={proposals.length}
               itemsCount={snapshot?.items.length ?? 0}
@@ -577,6 +578,7 @@ function WorkDialogBody({
               <RoutineManagementListView
                 snapshot={snapshot}
                 goals={session.workspace.goals}
+                proactiveOutreachSupported={session.proactiveOutreachSupported === true}
                 machines={machines}
                 overviewReady={overviewReady}
                 routinesLoading={routinesLoading}
@@ -615,6 +617,7 @@ function WorkDialogBody({
 function ProposalReviewPane({
   proposal,
   goals,
+  proactiveOutreachSupported,
   proposalIndex,
   proposalCount,
   itemsCount,
@@ -634,6 +637,7 @@ function ProposalReviewPane({
 }: {
   readonly proposal: PavraRoutineProposal;
   readonly goals: AssistantSession["workspace"]["goals"];
+  readonly proactiveOutreachSupported: boolean;
   readonly proposalIndex: number;
   readonly proposalCount: number;
   readonly itemsCount: number;
@@ -687,6 +691,7 @@ function ProposalReviewPane({
         <RoutineProposalReviewView
           proposal={proposal}
           goals={goals}
+          proactiveOutreachSupported={proactiveOutreachSupported}
           proposalIndex={proposalIndex}
           proposalCount={proposalCount}
           evaluation={evaluation}
@@ -864,7 +869,10 @@ function ComposePane({
       return;
     }
     if (!isScheduleInFuture(form.schedule.startAt, Date.now())) return;
-    const change = buildRoutineSaveChange(routineId, form, liveRoutine ?? editingRoutine);
+    const change = buildRoutineSaveChange(routineId, form, liveRoutine ?? editingRoutine, {
+      museSupported: session.museSupported === true,
+      proactiveOutreachSupported: session.proactiveOutreachSupported === true,
+    });
     if (!change) return;
     await onSaveRoutine(change);
   };
@@ -876,6 +884,8 @@ function ComposePane({
           <RoutineComposeStepView
             form={form}
             goals={session.workspace.goals}
+            museSupported={session.museSupported === true}
+            proactiveOutreachSupported={session.proactiveOutreachSupported === true}
             isEditing={isEditing}
             machines={machines}
             overviewLoading={overviewLoading}
@@ -898,6 +908,8 @@ function ComposePane({
             timestampFormat={timestampFormat}
             form={form}
             goals={session.workspace.goals}
+            museSupported={session.museSupported === true}
+            proactiveOutreachSupported={session.proactiveOutreachSupported === true}
             validation={validation}
             archived={archived}
             conflict={conflict || routineRemoved}

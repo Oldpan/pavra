@@ -369,7 +369,10 @@ function AssistantWorkSheetBody({
     }
 
     if (!snapshot) return;
-    const change = buildSaveRoutineChange(view.form, liveEval);
+    const change = buildSaveRoutineChange(view.form, liveEval, {
+      museSupported: session.museSupported === true,
+      proactiveOutreachSupported: session.proactiveOutreachSupported === true,
+    });
     if (!change) return;
 
     inFlight.current = true;
@@ -475,7 +478,10 @@ function AssistantWorkSheetBody({
     ) {
       return;
     }
-    if (action === "runNow" && (archived || activeRoutine.paused)) {
+    if (
+      action === "runNow" &&
+      (archived || activeRoutine.paused || session.museSupported !== true)
+    ) {
       return;
     }
     if (
@@ -580,6 +586,7 @@ function AssistantWorkSheetBody({
               routines={routines}
               proposals={proposals}
               goals={session.workspace.goals}
+              proactiveOutreachSupported={session.proactiveOutreachSupported === true}
               machines={machines}
               overviewLoaded={overviewLoaded}
               routinesLoading={routinesLoading}
@@ -618,6 +625,8 @@ function AssistantWorkSheetBody({
           <WorkComposeView
             form={view.form}
             goals={session.workspace.goals}
+            museSupported={session.museSupported === true}
+            proactiveOutreachSupported={session.proactiveOutreachSupported === true}
             evaluation={formEvaluation}
             machines={machines}
             overviewLoading={overviewLoading}
@@ -673,6 +682,8 @@ function AssistantWorkSheetBody({
           <WorkConfirmView
             form={view.form}
             goals={session.workspace.goals}
+            museSupported={session.museSupported === true}
+            proactiveOutreachSupported={session.proactiveOutreachSupported === true}
             evaluation={formEvaluation}
             busy={busyConfirm}
             submitError={submitError}
@@ -716,6 +727,7 @@ function AssistantWorkSheetBody({
               proposal={activeProposal}
               allProposals={proposals}
               goals={session.workspace.goals}
+              proactiveOutreachSupported={session.proactiveOutreachSupported === true}
               evaluation={proposalEvaluation}
               busyDecision={busyDecision}
               submitError={submitError}
@@ -764,6 +776,7 @@ function AssistantWorkSheetBody({
           <RoutineDetailView
             routine={activeRoutine}
             goals={session.workspace.goals}
+            proactiveOutreachSupported={session.proactiveOutreachSupported === true}
             machines={machines}
             overviewLoaded={overviewLoaded}
             archived={archived}

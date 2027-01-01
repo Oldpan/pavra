@@ -307,7 +307,7 @@ export function AssistantGoalDetailDialog({
     action: "runNow" | "pause" | "resume",
   ) => {
     if (!routinesSnapshot || !canUpdateRoutine || archived) return;
-    if (action === "runNow" && routine.paused) return;
+    if (action === "runNow" && (routine.paused || session.museSupported !== true)) return;
     await runMutation(async () => {
       const outcome = await updateRoutineCommand({
         environmentId: session.threadRef.environmentId,
@@ -1006,17 +1006,20 @@ export function AssistantGoalDetailDialog({
                       </span>
                     )}
                   </div>
-                  {canUpdateRoutine && !archived && !goal.completed && (
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      disabled={busy}
-                      onClick={openAddLinkedRoutine}
-                    >
-                      <PlusIcon aria-hidden />
-                      {wcopy.addRecurringTask}
-                    </Button>
-                  )}
+                  {canUpdateRoutine &&
+                    !archived &&
+                    !goal.completed &&
+                    session.museSupported === true && (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={busy}
+                        onClick={openAddLinkedRoutine}
+                      >
+                        <PlusIcon aria-hidden />
+                        {wcopy.addRecurringTask}
+                      </Button>
+                    )}
                 </div>
 
                 {linkedRoutines.length === 0 ? (
@@ -1067,9 +1070,11 @@ export function AssistantGoalDetailDialog({
                                     {nextSchedule.repeatLabel} · {nextSchedule.formattedTime}
                                   </span>
                                 )}
-                                <Badge size="sm" variant="outline">
-                                  {routineReportModeLabel(routine.reportMode, wcopy)}
-                                </Badge>
+                                {session.proactiveOutreachSupported === true && (
+                                  <Badge size="sm" variant="outline">
+                                    {routineReportModeLabel(routine.reportMode, wcopy)}
+                                  </Badge>
+                                )}
                                 {autonomyLabel && (
                                   <Badge size="sm" variant="secondary">
                                     {autonomyLabel}
@@ -1096,7 +1101,7 @@ export function AssistantGoalDetailDialog({
 
                           {canUpdateRoutine && !archived && (
                             <div className="flex flex-wrap items-center gap-1.5 ps-1">
-                              {!routine.paused && (
+                              {session.museSupported === true && !routine.paused && (
                                 <Button
                                   size="xs"
                                   variant="outline"

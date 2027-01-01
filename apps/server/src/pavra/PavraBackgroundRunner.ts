@@ -126,6 +126,7 @@ const MIN_TIMEOUT_MS = 5_000;
 const DEFAULT_LOOP_MAX_STEPS = 4;
 const HARD_MAX_STEPS = 6;
 const MAX_TOOL_OUTPUT_CHARS = 4_000;
+const MAX_TRANSCRIPT_ARGS_CHARS = 512;
 const MAX_TRANSCRIPT_CHARS = 24_000;
 const PER_TOOL_TIMEOUT_MS = 10_000;
 
@@ -160,6 +161,18 @@ function sanitizeObservation(raw: string): string {
   return `${redacted.slice(0, MAX_TOOL_OUTPUT_CHARS - 1).trimEnd()}…`;
 }
 
+function sanitizeTranscriptArgs(raw: unknown): string {
+  let serialized: string;
+  try {
+    serialized = encodeJson(raw ?? {});
+  } catch {
+    serialized = "{}";
+  }
+  const redacted = redactMemorySecrets(serialized).text.trim();
+  if (redacted.length <= MAX_TRANSCRIPT_ARGS_CHARS) return redacted;
+  return `${redacted.slice(0, MAX_TRANSCRIPT_ARGS_CHARS - 1).trimEnd()}…`;
+}
+
 function buildToolLoopPrompt(input: {
   readonly systemInstructions: string;
   readonly initialContext: string;
@@ -167,7 +180,7 @@ function buildToolLoopPrompt(input: {
   readonly transcript: readonly {
     readonly step: number;
     readonly tool: string;
-    readonly args: unknown;
+    readonly argsSummary: string;
     readonly observation: string;
   }[];
   readonly stepIndex: number;
@@ -183,7 +196,7 @@ function buildToolLoopPrompt(input: {
     const blocks: string[] = [];
     let used = 0;
     for (const entry of input.transcript) {
-      const block = `Step ${entry.step} tool=${entry.tool} args=${encodeJson(entry.args)}\nResult:\n${entry.observation}`;
+      const block = `Step ${entry.step} tool=${entry.tool} args=${entry.argsSummary}\nResult:\n${entry.observation}`;
       if (used + block.length > MAX_TRANSCRIPT_CHARS) break;
       blocks.push(block);
       used += block.length;
@@ -284,15 +297,15 @@ export const make = Effect.gen(function* () {
     }).pipe(Effect.orElseSucceed(() => true));
   });
 
-  // Resolves ONLY the Personal Assistant's validated configured account:
-  // prefers Main Chat's live valid modelSelection (Phase 1A switched model),
-  // falling back to settings.pavraAssistantModel. Never substitutes an unauthorized account.
+  // Requires an explicit settings.pavraAssistantModel before checking Main Chat's live switched
+  // modelSelection (Phase 1A), falling back to settings.pavraAssistantModel; never uses unapproved accounts.
   const resolveValidated = Effect.fnUntraced(function* (
     projectId: ProjectId,
     mainThreadId?: ThreadId,
   ) {
     const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => null));
-    if (!settings) return null;
+    if (!settings || settings.pavraAssistantModel === null) return null;
+    const configuredAssistantModel = settings.pavraAssistantModel;
     const { managedPolicy } = settingsService;
     const providerList = yield* providers.getProviders;
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
@@ -311,10 +324,8 @@ export const make = Effect.gen(function* () {
         candidates.push(shell.modelSelection);
       }
     }
-    if (settings.pavraAssistantModel) {
-      if (!candidates.some((entry) => modelSelectionsEqual(entry, settings.pavraAssistantModel!))) {
-        candidates.push(settings.pavraAssistantModel);
-      }
+    if (!candidates.some((entry) => modelSelectionsEqual(entry, configuredAssistantModel))) {
+      candidates.push(configuredAssistantModel);
     }
 
     for (const candidate of candidates) {
@@ -359,6 +370,7 @@ export const make = Effect.gen(function* () {
     readonly prompt: string;
     readonly expectedEpoch: number;
     readonly remainingMs: number;
+    readonly onProviderCall?: () => void;
   }): Effect.fn.Return<
     | { readonly ok: true; readonly text: string; readonly modelSelection: ModelSelection }
     | { readonly ok: false; readonly reason: BackgroundRunFailureReason; readonly detail?: string }
@@ -400,6 +412,7 @@ export const make = Effect.gen(function* () {
           const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-bg-" });
           let rawText: string;
           if (typeof current.instance.textGeneration.generateBackgroundText === "function") {
+            input.onProviderCall?.();
             const generated = yield* current.instance.textGeneration.generateBackgroundText({
               cwd,
               modelSelection: current.resolved.selection,
@@ -407,6 +420,7 @@ export const make = Effect.gen(function* () {
             });
             rawText = generated.text;
           } else if (typeof current.instance.textGeneration.generateFamilyReply === "function") {
+            input.onProviderCall?.();
             const generated = yield* current.instance.textGeneration.generateFamilyReply({
               cwd,
               modelSelection: current.resolved.selection,
@@ -490,6 +504,16 @@ export const make = Effect.gen(function* () {
           }
 
           const timeoutMs = clampTimeoutMs(input.timeoutMs, DEFAULT_SINGLE_TIMEOUT_MS);
+          let modelCalls = 0;
+          const recordCalls = Effect.suspend(() =>
+            modelCalls > 0
+              ? Effect.tryPromise({
+                  try: () =>
+                    budget.recordModelCalls(input.bindingId, input.objective, nowIso, modelCalls),
+                  catch: () => undefined,
+                }).pipe(Effect.ignore)
+              : Effect.void,
+          );
           const modelCall = yield* invokeIsolatedModel({
             bindingId: input.bindingId,
             projectId: input.projectId,
@@ -497,11 +521,10 @@ export const make = Effect.gen(function* () {
             prompt: redactMemorySecrets(input.prompt).text,
             expectedEpoch: startEpoch,
             remainingMs: timeoutMs,
-          });
-          yield* Effect.tryPromise({
-            try: () => budget.recordModelCalls(input.bindingId, input.objective, nowIso, 1),
-            catch: () => undefined,
-          }).pipe(Effect.ignore);
+            onProviderCall: () => {
+              modelCalls += 1;
+            },
+          }).pipe(Effect.ensuring(recordCalls));
           if (!modelCall.ok) {
             return modelCall;
           }
@@ -589,13 +612,23 @@ export const make = Effect.gen(function* () {
           const transcript: Array<{
             readonly step: number;
             readonly tool: string;
-            readonly args: unknown;
+            readonly argsSummary: string;
             readonly observation: string;
           }> = [];
           let modelCalls = 0;
           let toolCallsMade = 0;
 
-          try {
+          const recordLoopCalls = Effect.suspend(() =>
+            modelCalls > 0
+              ? Effect.tryPromise({
+                  try: () =>
+                    budget.recordModelCalls(input.bindingId, input.objective, nowIso, modelCalls),
+                  catch: () => undefined,
+                }).pipe(Effect.ignore)
+              : Effect.void,
+          );
+
+          return yield* Effect.gen(function* (): Effect.fn.Return<BackgroundRunResult<A>> {
             for (let step = 0; step < maxSteps; step += 1) {
               if (epochOf(input.bindingId) !== startEpoch) {
                 return { ok: false, reason: "cancelled" };
@@ -616,7 +649,6 @@ export const make = Effect.gen(function* () {
                 stepIndex: step,
                 maxSteps,
               });
-              modelCalls += 1;
               const modelCall = yield* invokeIsolatedModel({
                 bindingId: input.bindingId,
                 projectId: input.projectId,
@@ -624,6 +656,9 @@ export const make = Effect.gen(function* () {
                 prompt,
                 expectedEpoch: startEpoch,
                 remainingMs,
+                onProviderCall: () => {
+                  modelCalls += 1;
+                },
               });
               if (!modelCall.ok) {
                 return modelCall;
@@ -687,7 +722,7 @@ export const make = Effect.gen(function* () {
                 transcript.push({
                   step: step + 1,
                   tool: envelope.tool,
-                  args: {},
+                  argsSummary: "{}",
                   observation: `Tool "${envelope.tool}" is not in the read-only allowlist. Choose an allowed tool or return final JSON.`,
                 });
                 continue;
@@ -698,7 +733,7 @@ export const make = Effect.gen(function* () {
                 transcript.push({
                   step: step + 1,
                   tool: tool.name,
-                  args: envelope.args ?? {},
+                  argsSummary: sanitizeTranscriptArgs(envelope.args ?? {}),
                   observation: `Invalid arguments for "${tool.name}".`,
                 });
                 continue;
@@ -726,7 +761,7 @@ export const make = Effect.gen(function* () {
               transcript.push({
                 step: step + 1,
                 tool: tool.name,
-                args: argsDecoded.value,
+                argsSummary: sanitizeTranscriptArgs(argsDecoded.value),
                 observation,
               });
             }
@@ -736,15 +771,7 @@ export const make = Effect.gen(function* () {
               reason: "invalid_output",
               detail: "Reached maximum tool loop steps without a final response.",
             };
-          } finally {
-            if (modelCalls > 0) {
-              yield* Effect.tryPromise({
-                try: () =>
-                  budget.recordModelCalls(input.bindingId, input.objective, nowIso, modelCalls),
-                catch: () => undefined,
-              }).pipe(Effect.ignore);
-            }
-          }
+          }).pipe(Effect.ensuring(recordLoopCalls));
         }),
       ),
     );

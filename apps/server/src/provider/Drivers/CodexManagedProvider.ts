@@ -380,7 +380,30 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
           }),
       ),
     );
+  const {
+    generateAssistantDigest: nativeGenerateAssistantDigest,
+    generateFamilyReply: nativeGenerateFamilyReply,
+    generateBackgroundText: nativeGenerateBackgroundText,
+  } = nativeGeneration;
   const textGeneration: ProviderInstance["textGeneration"] = {
+    ...(nativeGenerateAssistantDigest
+      ? {
+          generateAssistantDigest: (value) =>
+            protect("generateAssistantDigest", nativeGenerateAssistantDigest(value)),
+        }
+      : {}),
+    ...(nativeGenerateFamilyReply
+      ? {
+          generateFamilyReply: (value) =>
+            protect("generateFamilyReply", nativeGenerateFamilyReply(value)),
+        }
+      : {}),
+    ...(nativeGenerateBackgroundText
+      ? {
+          generateBackgroundText: (value) =>
+            protect("generateBackgroundText", nativeGenerateBackgroundText(value)),
+        }
+      : {}),
     generateCommitMessage: (value) =>
       protect("generateCommitMessage", nativeGeneration.generateCommitMessage(value)),
     generatePrContent: (value) =>

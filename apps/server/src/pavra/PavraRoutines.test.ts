@@ -41,6 +41,7 @@ import { PavraTaskEngine } from "./PavraTaskEngine.ts";
 import { routineDispatchRequestId } from "./routinesLogic.ts";
 import {
   routineAutonomyStore,
+  routineReportModeStore,
   routinesPaths,
   routinesStore,
   type StoredRoutines,
@@ -2609,6 +2610,134 @@ describe("PavraRoutines service", () => {
         expect(diskAutonomyAfterPrune.proposals.some((p) => p.threadId === SIDE_THREAD)).toBe(
           false,
         );
+      }),
+  );
+
+  it.effect(
+    "P1-7: PavraRoutines.commitStore merges live taskBindings and digest fields inside shared mutex instead of overwriting with stale snapshot",
+    () =>
+      Effect.gen(function* () {
+        const stateDir = yield* Effect.promise(makeTempStateDir);
+        const h = makeHarness({ stateDir });
+        yield* TestClock.setTime(Date.parse("2026-12-10T00:00:00.000Z"));
+        const service = yield* h.buildRoutines();
+        const schedule: PavraRoutineSchedule = {
+          repeat: "daily",
+          timeZone: "UTC",
+          startAt: "2026-12-10T01:00:00.000Z",
+        };
+        const snap1 = yield* service.update({
+          threadId: MAIN_THREAD,
+          revision: 0,
+          change: {
+            action: "save",
+            id: ROUTINE_1,
+            machineId: MAC_ID,
+            text: "Routine 1 health check",
+            schedule,
+            reportMode: "notify_changes",
+            confirmed: true,
+          },
+        });
+        const snap2 = yield* service.update({
+          threadId: MAIN_THREAD,
+          revision: snap1.revision,
+          change: {
+            action: "save",
+            id: ROUTINE_2,
+            machineId: MAC_ID,
+            text: "Routine 2 backup check",
+            schedule,
+            reportMode: "always",
+            confirmed: true,
+          },
+        });
+
+        // Simulate PavraTaskEngine recording a taskBinding + completed digest for ROUTINE_1 and
+        // ROUTINE_2 concurrently before PavraRoutines commits a reportMode edit on ROUTINE_2.
+        const rmStore = routineReportModeStore(stateDir);
+        const digest1 = "1".repeat(64);
+        const digest2 = "2".repeat(64);
+        const task1 = "a".repeat(64);
+        const task2 = "b".repeat(64);
+        yield* Effect.promise(() =>
+          Promise.all([
+            rmStore.recordTaskBinding(
+              { id: BINDING_ID },
+              {
+                taskId: task1,
+                threadId: MAIN_THREAD,
+                routineId: ROUTINE_1,
+                routineName: "Routine 1 health check",
+                reportMode: "notify_changes",
+                recordedAt: "2026-12-10T00:10:00.000Z",
+              },
+            ),
+            rmStore.recordTaskBinding(
+              { id: BINDING_ID },
+              {
+                taskId: task2,
+                threadId: MAIN_THREAD,
+                routineId: ROUTINE_2,
+                routineName: "Routine 2 backup check",
+                reportMode: "always",
+                recordedAt: "2026-12-10T00:11:00.000Z",
+              },
+            ),
+            rmStore.recordCompletedDigest(
+              { id: BINDING_ID },
+              {
+                threadId: MAIN_THREAD,
+                routineId: ROUTINE_1,
+                reportMode: "notify_changes",
+                digest: digest1,
+                completedAt: "2026-12-10T00:12:00.000Z",
+                reportedTaskId: task1,
+              },
+            ),
+            rmStore.recordCompletedDigest(
+              { id: BINDING_ID },
+              {
+                threadId: MAIN_THREAD,
+                routineId: ROUTINE_2,
+                reportMode: "always",
+                digest: digest2,
+                completedAt: "2026-12-10T00:13:00.000Z",
+                reportedTaskId: task2,
+              },
+            ),
+          ]),
+        );
+
+        // Now PavraRoutines updates ROUTINE_2's reportMode -> commitStore MUST preserve BOTH
+        // live taskBindings AND live digest fields for ROUTINE_1 and ROUTINE_2!
+        const snap3 = yield* service.update({
+          threadId: MAIN_THREAD,
+          revision: snap2.revision,
+          change: {
+            action: "save",
+            id: ROUTINE_2,
+            machineId: MAC_ID,
+            text: "Routine 2 backup check updated",
+            schedule,
+            reportMode: "failures_only",
+            confirmed: true,
+          },
+        });
+        expect(snap3.items.find((r) => r.id === ROUTINE_2)?.reportMode).toBe("failures_only");
+
+        const liveOnDisk = yield* Effect.promise(() => rmStore.read({ id: BINDING_ID }));
+        expect(liveOnDisk.taskBindings?.map((b) => b.taskId).sort()).toEqual([task1, task2]);
+        expect(liveOnDisk.routines.find((r) => r.id === ROUTINE_1)).toMatchObject({
+          reportMode: "notify_changes",
+          lastCompletedDigest: digest1,
+          lastReportedTaskId: task1,
+        });
+        expect(liveOnDisk.routines.find((r) => r.id === ROUTINE_2)).toMatchObject({
+          reportMode: "failures_only",
+          lastCompletedDigest: digest2,
+          lastReportedTaskId: task2,
+        });
       }),
   );
 });

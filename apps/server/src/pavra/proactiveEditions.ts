@@ -22,6 +22,7 @@ import {
   type StoredEditorialProvenance,
 } from "./feedTasteStore.ts";
 import { conversationFile } from "./journalStore.ts";
+import { withBindingProactiveEditionsLock } from "./memoryWriteCoordinator.ts";
 import { taskKey } from "./taskLedger.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
@@ -36,6 +37,9 @@ const EditionRecordSchema = Schema.Struct({
   kind: Schema.Literals(["morning", "midday", "evening", "adhoc"]),
   urgent: Schema.Boolean,
   itemCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  receiptKey: Schema.optionalKey(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128)),
+  ),
 });
 
 const PendingEditionRecordSchema = Schema.Struct({
@@ -235,11 +239,11 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
     }
   };
 
-  const clearPendingEdition = async (): Promise<void> => {
+  const clearPendingEditionUnlocked = async (): Promise<void> => {
     await NodeFSP.rm(pendingPath, { force: true }).catch(() => {});
   };
 
-  const readRaw = async (): Promise<StoredProactiveEditions> => {
+  const readRawUnlocked = async (): Promise<StoredProactiveEditions> => {
     try {
       await ensureDirs(false);
       const raw = await readPrivateFile(filePath, { maxBytes: MAX_BYTES, privateMode: true });
@@ -253,7 +257,7 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
     }
   };
 
-  const write = async (next: StoredProactiveEditions): Promise<void> => {
+  const writeUnlocked = async (next: StoredProactiveEditions): Promise<void> => {
     if (next.bindingId !== binding.id) throw invalid();
     const raw = encode(next);
     if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw invalid();
@@ -261,7 +265,7 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
     await replacePrivateFile(filePath, raw, { syncDir: true });
   };
 
-  const read = async (convSequence?: number): Promise<StoredProactiveEditions> => {
+  const readUnlocked = async (convSequence?: number): Promise<StoredProactiveEditions> => {
     // Reconcile any staged pending edition from an interrupted publication commit.
     // NEVER discard the pending marker on transient read/write errors — only clear it after
     // successful promotion OR authoritative proof that the commit never happened!
@@ -281,12 +285,12 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
         try {
           pending = decodePending(pendingRaw);
         } catch {
-          await clearPendingEdition();
-          return readRaw();
+          await clearPendingEditionUnlocked();
+          return readRawUnlocked();
         }
         if (pending.bindingId !== binding.id) {
-          await clearPendingEdition();
-          return readRaw();
+          await clearPendingEditionUnlocked();
+          return readRawUnlocked();
         }
         if (convSequence >= pending.expectedConvSequence) {
           const addedFeedIds = pending.addedFeedIds ?? [];
@@ -308,16 +312,18 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
               ...liveConv.ignored,
             ]);
             if (!stagedIds.some((id) => liveIds.has(id))) {
-              await clearPendingEdition();
-              return readRaw();
+              await clearPendingEditionUnlocked();
+              return readRawUnlocked();
             }
           }
-          const current = await readRaw();
+          const current = await readRawUnlocked();
           const alreadyRecorded = current.editions.some(
             (e) =>
-              e.at === pending.entry.at &&
-              e.kind === pending.entry.kind &&
-              e.itemCount === pending.entry.itemCount,
+              (pending.entry.receiptKey !== undefined &&
+                e.receiptKey === pending.entry.receiptKey) ||
+              (e.at === pending.entry.at &&
+                e.kind === pending.entry.kind &&
+                e.itemCount === pending.entry.itemCount),
           );
           let nextLedger = current;
           if (!alreadyRecorded) {
@@ -331,7 +337,7 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
                   )
                 : current.changes,
             };
-            await write(nextLedger);
+            await writeUnlocked(nextLedger);
           }
           // Also recover staged edition kinds & editorial provenance into feed-taste sidecar
           // BEFORE clearing the pending marker so a crash between conversation save and taste write
@@ -366,7 +372,7 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
               updatedAt: pending.entry.at,
             });
           }
-          await clearPendingEdition();
+          await clearPendingEditionUnlocked();
           return nextLedger;
         }
         // Leave pending marker intact when observed by an older conversation sequence so a
@@ -374,13 +380,19 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
         // in-flight publication's crash-recovery provenance!
       }
     }
-    return readRaw();
+    return readRawUnlocked();
   };
+
+  const read = (convSequence?: number): Promise<StoredProactiveEditions> =>
+    withBindingProactiveEditionsLock(stateDir, binding.id, () => readUnlocked(convSequence));
+
+  const clearPendingEdition = (): Promise<void> =>
+    withBindingProactiveEditionsLock(stateDir, binding.id, () => clearPendingEditionUnlocked());
 
   return {
     read,
     clearPendingEdition,
-    async stagePendingEdition(input: {
+    stagePendingEdition(input: {
       readonly expectedConvSequence: number;
       readonly at: string;
       readonly kind: "morning" | "midday" | "evening" | "adhoc";
@@ -391,38 +403,42 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
       readonly addedIdeaIds?: readonly string[];
       readonly editorialLinks?: readonly StoredEditorialProvenance[];
     }): Promise<void> {
-      const raw = encodePending({
-        version: 1,
-        bindingId: binding.id,
-        expectedConvSequence: input.expectedConvSequence,
-        entry: {
-          at: input.at,
-          kind: input.kind,
-          urgent: input.urgent,
-          itemCount: Math.max(0, input.itemCount),
-        },
-        ...(input.summary ? { summary: input.summary.slice(0, 200) } : {}),
-        ...(input.addedFeedIds && input.addedFeedIds.length > 0
-          ? { addedFeedIds: input.addedFeedIds.slice(0, 32) }
-          : {}),
-        ...(input.addedIdeaIds && input.addedIdeaIds.length > 0
-          ? { addedIdeaIds: input.addedIdeaIds.slice(0, 32) }
-          : {}),
-        ...(input.editorialLinks && input.editorialLinks.length > 0
-          ? { editorialLinks: input.editorialLinks.slice(0, 32) }
-          : {}),
+      return withBindingProactiveEditionsLock(stateDir, binding.id, async () => {
+        const raw = encodePending({
+          version: 1,
+          bindingId: binding.id,
+          expectedConvSequence: input.expectedConvSequence,
+          entry: {
+            at: input.at,
+            kind: input.kind,
+            urgent: input.urgent,
+            itemCount: Math.max(0, input.itemCount),
+          },
+          ...(input.summary ? { summary: input.summary.slice(0, 200) } : {}),
+          ...(input.addedFeedIds && input.addedFeedIds.length > 0
+            ? { addedFeedIds: input.addedFeedIds.slice(0, 32) }
+            : {}),
+          ...(input.addedIdeaIds && input.addedIdeaIds.length > 0
+            ? { addedIdeaIds: input.addedIdeaIds.slice(0, 32) }
+            : {}),
+          ...(input.editorialLinks && input.editorialLinks.length > 0
+            ? { editorialLinks: input.editorialLinks.slice(0, 32) }
+            : {}),
+        });
+        await ensureDirs(true);
+        await replacePrivateFile(pendingPath, raw, { syncDir: true });
       });
-      await ensureDirs(true);
-      await replacePrivateFile(pendingPath, raw, { syncDir: true });
     },
-    async remove(): Promise<void> {
-      for (const p of [filePath, pendingPath]) {
-        try {
-          await NodeFSP.unlink(p);
-        } catch (cause) {
-          if (!isMissingFileError(cause)) throw cause;
+    remove(): Promise<void> {
+      return withBindingProactiveEditionsLock(stateDir, binding.id, async () => {
+        for (const p of [filePath, pendingPath]) {
+          try {
+            await NodeFSP.unlink(p);
+          } catch (cause) {
+            if (!isMissingFileError(cause)) throw cause;
+          }
         }
-      }
+      });
     },
     async loadPolicy(): Promise<ParsedProactivePolicy> {
       const file = await readStandingIdentityFile({
@@ -432,10 +448,12 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
       }).catch(() => null);
       return parseProactivePreferencesMarkdown(file?.content ?? "");
     },
-    async canEmitEdition(input: {
+    canEmitEdition(input: {
       readonly nowIso: string;
       readonly urgent: boolean;
       readonly manual: boolean;
+      readonly bypassQuietHours?: boolean | undefined;
+      readonly receiptKey?: string | undefined;
       readonly convSequence?: number | undefined;
       readonly fallbackQuietFrom?: number | undefined;
       readonly fallbackQuietUntil?: number | undefined;
@@ -444,91 +462,117 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
       readonly reason?: string;
       readonly policy: ParsedProactivePolicy;
     }> {
-      const [ledger, policy] = await Promise.all([read(input.convSequence), this.loadPolicy()]);
-      if (input.manual) return { allowed: true, policy };
-      const parts = localPartsForIso(input.nowIso);
-      const minuteOfDay = parts ? parts.hour * 60 + parts.minute : 12 * 60;
-      const qFrom = policy.quietFromMinute ?? input.fallbackQuietFrom ?? null;
-      const qUntil = policy.quietUntilMinute ?? input.fallbackQuietUntil ?? null;
-      if (
-        !input.urgent &&
-        qFrom !== null &&
-        qUntil !== null &&
-        isMinuteInQuietWindow(minuteOfDay, qFrom, qUntil)
-      ) {
-        return { allowed: false, reason: "quiet_hours", policy };
-      }
-      if (policy.dailyEditionsMax === 0) {
-        return { allowed: false, reason: "daily_budget_exhausted", policy };
-      }
-      const todaySlug = localEditionDateSlug(input.nowIso);
-      const todayCount = ledger.editions.filter(
-        (e) => localEditionDateSlug(e.at) === todaySlug,
-      ).length;
-      const cap = input.urgent ? policy.urgentEditionsMax : policy.dailyEditionsMax;
-      if (todayCount >= cap) {
-        return { allowed: false, reason: "daily_budget_exhausted", policy };
-      }
-      return { allowed: true, policy };
+      return withBindingProactiveEditionsLock(stateDir, binding.id, async () => {
+        const [ledger, policy] = await Promise.all([
+          readUnlocked(input.convSequence),
+          this.loadPolicy(),
+        ]);
+        if (input.manual) return { allowed: true, policy };
+        if (input.receiptKey && ledger.editions.some((e) => e.receiptKey === input.receiptKey)) {
+          return { allowed: true, policy };
+        }
+        const parts = localPartsForIso(input.nowIso);
+        const minuteOfDay = parts ? parts.hour * 60 + parts.minute : 12 * 60;
+        const qFrom = policy.quietFromMinute ?? input.fallbackQuietFrom ?? null;
+        const qUntil = policy.quietUntilMinute ?? input.fallbackQuietUntil ?? null;
+        if (
+          !input.urgent &&
+          !input.bypassQuietHours &&
+          qFrom !== null &&
+          qUntil !== null &&
+          isMinuteInQuietWindow(minuteOfDay, qFrom, qUntil)
+        ) {
+          return { allowed: false, reason: "quiet_hours", policy };
+        }
+        if (policy.dailyEditionsMax === 0) {
+          return { allowed: false, reason: "daily_budget_exhausted", policy };
+        }
+        const todaySlug = localEditionDateSlug(input.nowIso);
+        const todayCount = ledger.editions.filter(
+          (e) => localEditionDateSlug(e.at) === todaySlug,
+        ).length;
+        const cap = input.urgent ? policy.urgentEditionsMax : policy.dailyEditionsMax;
+        if (todayCount >= cap) {
+          return { allowed: false, reason: "daily_budget_exhausted", policy };
+        }
+        return { allowed: true, policy };
+      });
     },
-    async recordDecisionChange(at: string, summary: string): Promise<void> {
+    recordDecisionChange(at: string, summary: string): Promise<void> {
       const clean = summary.replace(/\s+/gu, " ").trim().slice(0, 200);
-      if (!clean) return;
-      const ledger = await readRaw();
-      const next: StoredProactiveEditions = {
-        ...ledger,
-        changes: [{ at, summary: clean }, ...ledger.changes].slice(0, 64),
-      };
-      await write(next);
+      if (!clean) return Promise.resolve();
+      return withBindingProactiveEditionsLock(stateDir, binding.id, async () => {
+        const ledger = await readRawUnlocked();
+        const next: StoredProactiveEditions = {
+          ...ledger,
+          changes: [{ at, summary: clean }, ...ledger.changes].slice(0, 64),
+        };
+        await writeUnlocked(next);
+      });
     },
-    async recordEdition(input: {
+    recordEdition(input: {
       readonly at: string;
       readonly kind: "morning" | "midday" | "evening" | "adhoc";
       readonly urgent: boolean;
       readonly itemCount: number;
       readonly summary?: string;
       readonly keepPending?: boolean;
+      readonly receiptKey?: string;
     }): Promise<void> {
-      const ledger = await readRaw();
-      const next: StoredProactiveEditions = {
-        ...ledger,
-        editions: [
-          {
-            at: input.at,
-            kind: input.kind,
-            urgent: input.urgent,
-            itemCount: Math.max(0, input.itemCount),
-          },
-          ...ledger.editions,
-        ].slice(0, 64),
-        changes: input.summary
-          ? [{ at: input.at, summary: input.summary.slice(0, 200) }, ...ledger.changes].slice(0, 64)
-          : ledger.changes,
-      };
-      await write(next);
-      if (!input.keepPending) {
-        await clearPendingEdition();
-      }
+      return withBindingProactiveEditionsLock(stateDir, binding.id, async () => {
+        const ledger = await readRawUnlocked();
+        if (input.receiptKey && ledger.editions.some((e) => e.receiptKey === input.receiptKey)) {
+          if (!input.keepPending) {
+            await clearPendingEditionUnlocked();
+          }
+          return;
+        }
+        const next: StoredProactiveEditions = {
+          ...ledger,
+          editions: [
+            {
+              at: input.at,
+              kind: input.kind,
+              urgent: input.urgent,
+              itemCount: Math.max(0, input.itemCount),
+              ...(input.receiptKey ? { receiptKey: input.receiptKey } : {}),
+            },
+            ...ledger.editions,
+          ].slice(0, 64),
+          changes: input.summary
+            ? [{ at: input.at, summary: input.summary.slice(0, 200) }, ...ledger.changes].slice(
+                0,
+                64,
+              )
+            : ledger.changes,
+        };
+        await writeUnlocked(next);
+        if (!input.keepPending) {
+          await clearPendingEditionUnlocked();
+        }
+      });
     },
-    async projectBudget(nowIso: string, convSequence?: number): Promise<PavraProactiveBudget> {
-      const [ledger, policy] = await Promise.all([
-        read(convSequence).catch(() => initial),
-        this.loadPolicy(),
-      ]);
-      const todaySlug = localEditionDateSlug(nowIso);
-      const todayCount = ledger.editions.filter(
-        (e) => localEditionDateSlug(e.at) === todaySlug,
-      ).length;
-      return {
-        dailyEditionsUsed: todayCount,
-        dailyEditionsMax: policy.dailyEditionsMax,
-        urgentEditionsMax: policy.urgentEditionsMax,
-        ...(policy.quietHoursLabel ? { quietHoursLabel: policy.quietHoursLabel } : {}),
-        lastEditionAt: ledger.editions[0]?.at ?? null,
-        ...(ledger.changes.length > 0
-          ? { recentOutreachChanges: ledger.changes.slice(0, 10) }
-          : {}),
-      };
+    projectBudget(nowIso: string, convSequence?: number): Promise<PavraProactiveBudget> {
+      return withBindingProactiveEditionsLock(stateDir, binding.id, async () => {
+        const [ledger, policy] = await Promise.all([
+          readUnlocked(convSequence).catch(() => initial),
+          this.loadPolicy(),
+        ]);
+        const todaySlug = localEditionDateSlug(nowIso);
+        const todayCount = ledger.editions.filter(
+          (e) => localEditionDateSlug(e.at) === todaySlug,
+        ).length;
+        return {
+          dailyEditionsUsed: todayCount,
+          dailyEditionsMax: policy.dailyEditionsMax,
+          urgentEditionsMax: policy.urgentEditionsMax,
+          ...(policy.quietHoursLabel ? { quietHoursLabel: policy.quietHoursLabel } : {}),
+          lastEditionAt: ledger.editions[0]?.at ?? null,
+          ...(ledger.changes.length > 0
+            ? { recentOutreachChanges: ledger.changes.slice(0, 10) }
+            : {}),
+        };
+      });
     },
   };
 }

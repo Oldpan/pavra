@@ -38,6 +38,7 @@ import { Keyboard, Pressable, View } from "react-native";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
 import { Menu } from "../../components/ui/Menu";
 import { Sheet } from "../../components/ui/Sheet";
 import { SheetScrollView } from "../../components/ui/SheetScrollView";
@@ -293,10 +294,10 @@ export function AssistantGoalDetailSheet({
     action: "runNow" | "pause" | "resume",
   ) => {
     if (inFlight.current || !routinesSnapshot || !canUpdateRoutine || archived) return;
-    if (action === "runNow" && routine.paused) return;
+    if (action === "runNow" && (routine.paused || session.museSupported !== true)) return;
     inFlight.current = true;
     setBusyKey(`routine:${routine.id}:${action}`);
-    await updateRoutineCommand({
+    const outcome = await updateRoutineCommand({
       environmentId: session.threadRef.environmentId,
       input: {
         threadId: session.threadRef.threadId,
@@ -305,7 +306,12 @@ export function AssistantGoalDetailSheet({
       },
     }).catch(() => null);
     inFlight.current = false;
-    if (mounted.current) setBusyKey(null);
+    if (mounted.current) {
+      setBusyKey(null);
+      if (outcome?._tag !== "Success") {
+        Dialog.alert(workCopy.error);
+      }
+    }
   };
 
   const nextScheduleInfo = watch
@@ -925,7 +931,10 @@ export function AssistantGoalDetailSheet({
                 title={workCopy.linkedRoutinesTitle}
                 count={linkedRoutines.length}
               />
-              {canUpdateRoutine && !archived && !goal.completed ? (
+              {canUpdateRoutine &&
+              !archived &&
+              !goal.completed &&
+              session.museSupported === true ? (
                 <Button
                   size="compact"
                   tone="secondary"
@@ -983,11 +992,13 @@ export function AssistantGoalDetailSheet({
                             ? workCopy.paused
                             : `${scheduleInfo.repeatLabel} · ${scheduleInfo.formattedTime}`}
                         </Text>
-                        <View className="rounded-full bg-subtle px-2 py-0.5">
-                          <Text className="font-t3-medium text-2xs text-foreground-secondary">
-                            {routineReportModeLabel(routine.reportMode, workCopy)}
-                          </Text>
-                        </View>
+                        {session.proactiveOutreachSupported === true ? (
+                          <View className="rounded-full bg-subtle px-2 py-0.5">
+                            <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                              {routineReportModeLabel(routine.reportMode, workCopy)}
+                            </Text>
+                          </View>
+                        ) : null}
                         {autonomyLabel ? (
                           <View className="rounded-full bg-subtle px-2 py-0.5">
                             <Text className="font-t3-medium text-2xs text-foreground-secondary">
@@ -1007,7 +1018,7 @@ export function AssistantGoalDetailSheet({
                     </Pressable>
                     {canUpdateRoutine && !archived ? (
                       <View className="flex-row flex-wrap items-center gap-2">
-                        {!routine.paused ? (
+                        {session.museSupported === true && !routine.paused ? (
                           <Button
                             size="compact"
                             tone="secondary"

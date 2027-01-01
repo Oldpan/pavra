@@ -403,6 +403,54 @@ describe("machine validation, form rules, and dispatch idempotency", () => {
       reportMode: "notify_changes",
       confirmed: true,
     });
+
+    // P1-8: v2.18.1 host (proactiveOutreachSupported: false) omits reportMode on the wire;
+    // v2.16.0 host (museSupported: false, proactiveOutreachSupported: false) omits both goalId and reportMode!
+    expect(
+      buildRoutineSaveChange(
+        ROUTINE_ID_1,
+        {
+          machineId: MACHINE_A,
+          text: "Check local Spark health",
+          repeat: "daily",
+          schedule: { startAt: FUTURE_ISO, timeZone: "Asia/Shanghai", repeat: "daily" },
+          goalId: GOAL_ID,
+          reportMode: "failures_only",
+        },
+        null,
+        { museSupported: true, proactiveOutreachSupported: false },
+      ),
+    ).toEqual({
+      action: "save",
+      id: ROUTINE_ID_1,
+      machineId: MACHINE_A,
+      text: "Check local Spark health",
+      schedule: { startAt: FUTURE_ISO, timeZone: "Asia/Shanghai", repeat: "daily" },
+      goalId: GOAL_ID,
+      confirmed: true,
+    });
+    expect(
+      buildRoutineSaveChange(
+        ROUTINE_ID_1,
+        {
+          machineId: MACHINE_A,
+          text: "Check local Spark health",
+          repeat: "daily",
+          schedule: { startAt: FUTURE_ISO, timeZone: "Asia/Shanghai", repeat: "daily" },
+          goalId: GOAL_ID,
+          reportMode: "failures_only",
+        },
+        makeRoutine({ goalId: GOAL_ID, reportMode: "silent" }),
+        { museSupported: false, proactiveOutreachSupported: false },
+      ),
+    ).toEqual({
+      action: "save",
+      id: ROUTINE_ID_1,
+      machineId: MACHINE_A,
+      text: "Check local Spark health",
+      schedule: { startAt: FUTURE_ISO, timeZone: "Asia/Shanghai", repeat: "daily" },
+      confirmed: true,
+    });
   });
 });
 

@@ -200,8 +200,20 @@ export const make = Effect.gen(function* () {
     Effect.uninterruptible(files(() => autonomyStore.write(binding, next)));
   const readReportModes = (binding: Pick<Binding, "id">, stored?: StoredRoutines) =>
     files(() => reportModeStore.read(binding, stored));
-  const writeReportModes = (binding: Pick<Binding, "id">, next: StoredRoutineReportModes) =>
-    Effect.uninterruptible(files(() => reportModeStore.write(binding, next)));
+  const commitMergedReportModes = (
+    binding: Pick<Binding, "id">,
+    desired: StoredRoutineReportModes,
+    next: StoredRoutines,
+    removedThreadIds?: readonly ThreadId[],
+  ) =>
+    Effect.uninterruptible(
+      files(() =>
+        reportModeStore.commitMerged(binding, desired, {
+          liveRoutineKeys: new Set(next.routines.map((r) => `${r.threadId}\0${r.id}`)),
+          ...(removedThreadIds?.length ? { removedThreadIds } : {}),
+        }),
+      ),
+    );
   const writeGoalLinks = (binding: Pick<Binding, "id">, next: StoredRoutineGoalLinks) =>
     Effect.uninterruptible(files(() => goalLinks.write(binding, next)));
   const writeStoreOnly = (binding: Pick<Binding, "id">, next: StoredRoutines) =>
@@ -328,9 +340,12 @@ export const make = Effect.gen(function* () {
         }
         let effectiveReportModes: StoredRoutineReportModes;
         if (reportModesOverride !== undefined) {
-          yield* writeReportModes(binding, reportModesOverride);
-          yield* files(() => reportModeStore.clearPending(binding)).pipe(Effect.ignore);
-          effectiveReportModes = reportModesOverride;
+          effectiveReportModes = yield* commitMergedReportModes(
+            binding,
+            reportModesOverride,
+            next,
+            removedThreadIds,
+          );
         } else {
           effectiveReportModes = yield* readReportModes(binding, next);
         }

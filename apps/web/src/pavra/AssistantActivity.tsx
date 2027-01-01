@@ -669,25 +669,32 @@ function ActivityDialogView({
                         <ul className="m-0 flex list-none flex-col gap-1 p-0">
                           {journalSnapshot.proactiveBudget.recentOutreachChanges
                             .slice(0, 3)
-                            .map((entry) => (
-                              <li
-                                key={`${entry.at}:${entry.summary}`}
-                                className="flex items-baseline justify-between gap-2 text-xs text-muted-foreground"
-                              >
-                                <span
-                                  dir="auto"
-                                  className="min-w-0 flex-1 truncate text-foreground"
+                            .map((entry, idx, arr) => {
+                              const baseKey = `${entry.at}:${entry.summary}`;
+                              let occurrence = 0;
+                              for (let i = 0; i < idx; i += 1) {
+                                if (`${arr[i]?.at}:${arr[i]?.summary}` === baseKey) occurrence += 1;
+                              }
+                              return (
+                                <li
+                                  key={occurrence === 0 ? baseKey : `${baseKey}#${occurrence}`}
+                                  className="flex items-baseline justify-between gap-2 text-xs text-muted-foreground"
                                 >
-                                  {entry.summary}
-                                </span>
-                                <TimelineRowTimestamp
-                                  alwaysVisible
-                                  className="me-0 shrink-0 text-2xs"
-                                  createdAt={entry.at}
-                                  timestampFormat={timestampFormat}
-                                />
-                              </li>
-                            ))}
+                                  <span
+                                    dir="auto"
+                                    className="min-w-0 flex-1 truncate text-foreground"
+                                  >
+                                    {entry.summary}
+                                  </span>
+                                  <TimelineRowTimestamp
+                                    alwaysVisible
+                                    className="me-0 shrink-0 text-2xs"
+                                    createdAt={entry.at}
+                                    timestampFormat={timestampFormat}
+                                  />
+                                </li>
+                              );
+                            })}
                         </ul>
                       </div>
                     )}

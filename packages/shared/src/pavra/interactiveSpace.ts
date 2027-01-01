@@ -705,6 +705,16 @@ export interface ParsedHtmlInspectableSegments {
   readonly comments: readonly string[];
 }
 
+function collectDirectTextContent(parent: Parse5ParentNode): string {
+  let out = "";
+  for (const node of parent.childNodes ?? []) {
+    if (parse5.defaultTreeAdapter.isTextNode(node)) {
+      out += node.value;
+    }
+  }
+  return out;
+}
+
 function collectRawTextContent(root: Parse5ParentNode): string {
   const parts: string[] = [];
   const stack: Array<Parse5ParentNode | Parse5ChildNode> = [root];
@@ -824,10 +834,11 @@ export function extractParsedHtmlInspectableSegments(html: string): ParsedHtmlIn
           if (rawCode) codeBlocks.add(rawCode);
           continue;
         }
-        // Foreign-namespace `<script>` / `<style>` (SVG / MathML) stays in normal foreign-content
-        // parsing mode and can contain arbitrary descendant elements, attributes, comments, and
-        // `<template>.content`. Capture its raw text once at the outermost foreign code container
-        // AND ALWAYS walk its full subtree!
+        // Always capture direct text nodes at every nesting level (O(N) total) to match browser
+        // SVG/MathML `ChildTextContent()` semantics, capture the full raw text superset once at
+        // the outermost foreign code container, and continue walking the full subtree.
+        const directCode = collectDirectTextContent(child).trim();
+        if (directCode) codeBlocks.add(directCode);
         if (foreignCodeDepth === 0) {
           const rawCode = collectRawTextContent(child).trim();
           if (rawCode) codeBlocks.add(rawCode);

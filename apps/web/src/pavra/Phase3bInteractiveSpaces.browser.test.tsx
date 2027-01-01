@@ -1313,4 +1313,131 @@ describe("Phase 3B Web UI: Interactive Live Spaces, Sandboxed Iframe Bridge & Sp
     expect(r4PatchCalls[0]).toEqual({ normalOk: true, hasButton: true });
     await r4Screen.unmount();
   });
+
+  it("Round 5 sign-off verification in real Chromium: foreign-namespace <svg><script>/<svg><style> ChildTextContent() parity across <g>NOISE</g> splits, CDATA, entities, quote/comment parity flips, and <svg><style>x3000 O(N) safety", async () => {
+    const parser = new DOMParser();
+
+    const codeBlockCases: ReadonlyArray<{
+      readonly name: string;
+      readonly html: string;
+      readonly expectedCodeBlock: string;
+    }> = [
+      {
+        name: "svg style EN exclusion split by <g>NOISE</g>",
+        html: `<svg><style>#out::after { content: "CSS:Project<g>NOISE</g> Apollo"; }</style></svg>`,
+        expectedCodeBlock: `#out::after { content: "CSS:Project Apollo"; }`,
+      },
+      {
+        name: "svg style secret split by <g>NOISE</g>",
+        html: `<svg><style>#a::after{content:"sk<g>NOISE</g>-ant-secret1234567890"}</style></svg>`,
+        expectedCodeBlock: `#a::after{content:"sk-ant-secret1234567890"}`,
+      },
+      {
+        name: "svg style CJK exclusion split by <g>NOISE</g>",
+        html: `<svg><style>#a::after{content:"秘密<g>NOISE</g>项目代号"}</style></svg>`,
+        expectedCodeBlock: `#a::after{content:"秘密项目代号"}`,
+      },
+      {
+        name: "svg script secret split by <g>NOISE</g>",
+        html: `<svg><script>const s="sk<g>NOISE</g>-ant-secret1234567890";</script></svg>`,
+        expectedCodeBlock: `const s="sk-ant-secret1234567890";`,
+      },
+      {
+        name: "svg script CDATA secret split by <g>NOISE</g>",
+        html: `<svg><script><![CDATA[const s="sk]]><g>NOISE</g><![CDATA[-ant-secret1234567890";]]></script></svg>`,
+        expectedCodeBlock: `const s="sk-ant-secret1234567890";`,
+      },
+      {
+        name: "svg script entity secret split by <g>NOISE</g>",
+        html: `<svg><script>const s="&#115;k<g>NOISE</g>&#45;ant-secret1234567890";</script></svg>`,
+        expectedCodeBlock: `const s="sk-ant-secret1234567890";`,
+      },
+      {
+        name: 'nested svg style -> <g>"</g> quote parity flip before <script>',
+        html: '<svg><style><g>"</g><script>window.pavraSpace.patchState({ secret: "sk\\-ant-secret1234567890", excl: "Project\\nApollo" });</script></style></svg>',
+        expectedCodeBlock:
+          'window.pavraSpace.patchState({ secret: "sk\\-ant-secret1234567890", excl: "Project\\nApollo" });',
+      },
+      {
+        name: "nested svg style -> <g>/*</g> comment parity flip before <script>",
+        html: '<svg><style><g>/*</g><script>window.pavraSpace.patchState({ secret: "sk\\-ant-secret1234567890", excl: "Project\\nApollo" });</script></style></svg>',
+        expectedCodeBlock:
+          'window.pavraSpace.patchState({ secret: "sk\\-ant-secret1234567890", excl: "Project\\nApollo" });',
+      },
+      {
+        name: 'svg script with leading <g>"</g> quote parity flip child',
+        html: '<svg><script><g>"</g>window.pavraSpace.patchState({ secret: "sk\\-ant-secret1234567890", excl: "Project\\nApollo" });</script></svg>',
+        expectedCodeBlock:
+          'window.pavraSpace.patchState({ secret: "sk\\-ant-secret1234567890", excl: "Project\\nApollo" });',
+      },
+    ];
+
+    for (const c of codeBlockCases) {
+      const rawSegments = extractParsedHtmlInspectableSegments(c.html);
+      expect(rawSegments.codeBlocks, `${c.name} (raw)`).toContain(c.expectedCodeBlock);
+
+      const sanitized = sanitizeInteractiveSpaceHtml(c.html);
+      expect(sanitized.length, `${c.name} (sanitized)`).toBeGreaterThan(0);
+      const sanitizedSegments = extractParsedHtmlInspectableSegments(sanitized);
+      expect(sanitizedSegments.codeBlocks, `${c.name} (sanitized)`).toContain(c.expectedCodeBlock);
+    }
+
+    // Confirm real Chromium executes SVG <script> using direct ChildTextContent() semantics
+    // (skipping child <g>NOISE</g> and sibling <g>"</g> / <g>/*</g> inside nested <svg><style>).
+    const r5PatchCalls: Array<Record<string, unknown>> = [];
+    const svgChildTextProbeHtml = `
+      <svg>
+        <style>
+          <g>"</g>
+          <g>/*</g>
+          <script><g>"</g>window.__SVG_A__ = "hello<g>NOISE</g> world";</script>
+        </style>
+        <script>
+          window.pavraSpace.patchState({
+            svgA: window.__SVG_A__,
+            directSplit: "alpha<g>NOISE</g>-beta"
+          });
+        </script>
+      </svg>
+    `;
+    const r5Screen = await render(
+      <InteractiveSpaceFrame
+        title="Round 5 SVG ChildTextContent Probe"
+        html={svgChildTextProbeHtml}
+        state={{}}
+        context={makeHostContext()}
+        onPatchState={async (patch) => {
+          r5PatchCalls.push(patch);
+          return patch;
+        }}
+      />,
+    );
+    await vi.waitFor(
+      () => {
+        expect(r5PatchCalls.length).toBeGreaterThanOrEqual(1);
+      },
+      { timeout: 5_000 },
+    );
+    expect(r5PatchCalls[0]).toEqual({
+      svgA: "hello world",
+      directSplit: "alpha-beta",
+    });
+    await r5Screen.unmount();
+
+    // Deeply nested `<svg><style>×3000` runs in O(N) with zero RangeError in Chromium!
+    const deepSvgStyle = `<svg>${"<style>".repeat(3000)}<script>const s="sk<g>NOISE</g>-ant-secret1234567890";</script>${"</style>".repeat(3000)}</svg>`;
+    const deepSegments = extractParsedHtmlInspectableSegments(deepSvgStyle);
+    expect(deepSegments.codeBlocks).toContain(`const s="sk-ant-secret1234567890";`);
+    expect(sanitizeInteractiveSpaceHtml(deepSvgStyle)).toBe("");
+
+    const deepDoc = buildSandboxedSpaceDocument({
+      html: deepSvgStyle,
+      bridgeToken: "tok-r5-deep-svg-style",
+      initialContext: makeHostContext(),
+      platform: "web",
+    });
+    const parsedDeepDoc = parser.parseFromString(deepDoc, "text/html");
+    expect(parsedDeepDoc.body.children.length).toBe(0);
+    expect(parsedDeepDoc.querySelectorAll("meta[http-equiv]").length).toBe(1);
+  });
 });

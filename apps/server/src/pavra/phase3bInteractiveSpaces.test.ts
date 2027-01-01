@@ -3923,5 +3923,114 @@ describe("Phase 3B Interactive Live Spaces", () => {
         expect(normalDoc.match(/<meta\b[^>]*http-equiv/giu)?.length).toBe(1);
       });
     });
+
+    describe("11. Round 5 Sign-Off surgical fix (foreign-namespace ChildTextContent semantics)", () => {
+      it("P1: matches browser ChildTextContent() for foreign-namespace <svg><script>/<svg><style> at every nesting level across <g>NOISE</g> splits, CDATA, entities, quote/comment parity flips, and <svg><style>x3000 in O(N)", () => {
+        const lookup = {
+          contentHashes: new Set([
+            fingerprintMemoryContent("Project Apollo"),
+            fingerprintMemoryContent("秘密项目代号"),
+          ]),
+          sourceHandleHashes: new Set<string>(),
+        };
+
+        const cases: ReadonlyArray<{
+          readonly name: string;
+          readonly html: string;
+          readonly reason: "secret" | "excluded";
+        }> = [
+          {
+            name: "svg style EN exclusion split by <g>NOISE</g>",
+            html: `<svg><style>#out::after { content: "CSS:Project<g>NOISE</g> Apollo"; }</style></svg>`,
+            reason: "excluded",
+          },
+          {
+            name: "svg style secret split by <g>NOISE</g>",
+            html: `<svg><style>#a::after{content:"sk<g>NOISE</g>-ant-secret1234567890"}</style></svg>`,
+            reason: "secret",
+          },
+          {
+            name: "svg style CJK exclusion split by <g>NOISE</g>",
+            html: `<svg><style>#a::after{content:"秘密<g>NOISE</g>项目代号"}</style></svg>`,
+            reason: "excluded",
+          },
+          {
+            name: "svg script secret split by <g>NOISE</g>",
+            html: `<svg><script>const s="sk<g>NOISE</g>-ant-secret1234567890";</script></svg>`,
+            reason: "secret",
+          },
+          {
+            name: "svg script CDATA secret split by <g>NOISE</g>",
+            html: `<svg><script><![CDATA[const s="sk]]><g>NOISE</g><![CDATA[-ant-secret1234567890";]]></script></svg>`,
+            reason: "secret",
+          },
+          {
+            name: "svg script HTML entity secret split by <g>NOISE</g>",
+            html: `<svg><script>const s="&#115;k<g>NOISE</g>&#45;ant-secret1234567890";</script></svg>`,
+            reason: "secret",
+          },
+          {
+            name: 'nested svg style -> <g>"</g> quote parity flip before <script>',
+            html: '<svg><style><g>"</g><script>window.pavraSpace.patchState({ secret: "sk\\-ant-secret1234567890", excl: "Project\\nApollo" });</script></style></svg>',
+            reason: "secret",
+          },
+          {
+            name: "nested svg style -> <g>/*</g> comment parity flip before <script>",
+            html: '<svg><style><g>/*</g><script>window.pavraSpace.patchState({ secret: "sk\\-ant-secret1234567890", excl: "Project\\nApollo" });</script></style></svg>',
+            reason: "secret",
+          },
+          {
+            name: 'svg script with leading <g>"</g> quote parity flip child',
+            html: '<svg><script><g>"</g>window.pavraSpace.patchState({ secret: "sk\\-ant-secret1234567890", excl: "Project\\nApollo" });</script></svg>',
+            reason: "secret",
+          },
+          {
+            name: 'nested svg style -> <g>"</g> exclusion-only parity flip before <script>',
+            html: '<svg><style><g>"</g><script>window.pavraSpace.patchState({ excl: "Project\\nApollo" });</script></style></svg>',
+            reason: "excluded",
+          },
+          {
+            name: "nested svg style -> <g>/*</g> exclusion-only parity flip before <script>",
+            html: '<svg><style><g>/*</g><script>window.pavraSpace.patchState({ excl: "Project\\nApollo" });</script></style></svg>',
+            reason: "excluded",
+          },
+          {
+            name: 'svg script with leading <g>"</g> exclusion-only parity flip child',
+            html: '<svg><script><g>"</g>window.pavraSpace.patchState({ excl: "Project\\nApollo" });</script></svg>',
+            reason: "excluded",
+          },
+          {
+            name: "svg script with leading <g>/*</g> exclusion-only parity flip child",
+            html: '<svg><script><g>/*</g>window.pavraSpace.patchState({ excl: "Project\\nApollo" });</script></svg>',
+            reason: "excluded",
+          },
+        ];
+
+        for (const c of cases) {
+          expect(htmlMatchesSecretOrExclusion(c.html, lookup), `${c.name} (raw)`).toEqual({
+            matched: true,
+            reason: c.reason,
+          });
+          const sanitized = sanitizeInteractiveSpaceHtml(c.html);
+          expect(sanitized.length, `${c.name} (sanitized non-empty)`).toBeGreaterThan(0);
+          expect(htmlMatchesSecretOrExclusion(sanitized, lookup), `${c.name} (sanitized)`).toEqual({
+            matched: true,
+            reason: c.reason,
+          });
+        }
+
+        // Deeply nested `<svg><style>×3000` stays strictly O(N) with zero RangeError!
+        const deepSvgStyle = `<svg>${"<style>".repeat(3000)}<script>const s="sk<g>NOISE</g>-ant-secret1234567890";</script>${"</style>".repeat(3000)}</svg>`;
+        const deepSegments = extractParsedHtmlInspectableSegments(deepSvgStyle);
+        expect(
+          deepSegments.codeBlocks.some((block) => block.includes("sk-ant-secret1234567890")),
+        ).toBe(true);
+        expect(htmlMatchesSecretOrExclusion(deepSvgStyle, lookup)).toEqual({
+          matched: true,
+          reason: "secret",
+        });
+        expect(sanitizeInteractiveSpaceHtml(deepSvgStyle)).toBe("");
+      });
+    });
   });
 });

@@ -1,0 +1,672 @@
+import { RegistryContext } from "@effect/atom-react";
+import {
+  EnvironmentRegistry,
+  EnvironmentSupervisor,
+  PrimaryConnectionTarget,
+  type EnvironmentPresentation,
+} from "@t3tools/client-runtime/connection";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type { AssistantSession, AssistantSpace } from "@t3tools/client-runtime/pavra/workspace";
+import {
+  AuthAccessReadScope,
+  AuthAccessWriteScope,
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthProvidersManageScope,
+  type AuthEnvironmentScope,
+  type AuthSessionState,
+} from "@t3tools/contracts/auth";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraSpacePage } from "@t3tools/contracts/pavraJournal";
+import type {
+  PavraSpaceAppSnapshot,
+  PavraSpaceAppUpdate,
+  PavraSpaceHostContext,
+  PavraSpaceProposal,
+  PavraSpaceProposalsSnapshot,
+} from "@t3tools/contracts/pavraSpace";
+import type { PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
+import { ToastProvider } from "~/components/ui/toast";
+import { environmentCatalog } from "~/connection/catalog";
+import { connectionAtomRuntime } from "~/connection/runtime";
+import "~/index.css";
+import { environmentPresentations } from "~/state/presentation";
+import { projectEnvironment } from "~/state/projects";
+import { environmentSession } from "~/state/session";
+import { render } from "../../test/render";
+import { AssistantSpacePageBoundary } from "./AssistantSpacePage";
+import { InteractiveSpaceFrame } from "./InteractiveSpaceFrame";
+import { SpaceProposalBanner, SpaceProposalCard } from "./SpaceProposalCards";
+
+const ENV_ID = EnvironmentId.make("env-phase3b");
+const MAIN_THREAD = ThreadId.make("pavra-assistant-main");
+const EDITOR_THREAD = ThreadId.make("pavra-side-11111111-1111-4111-8111-111111111111");
+const SPACE_ID = "22222222-2222-4222-8222-222222222222";
+const GOAL_ID = "33333333-3333-4333-8333-333333333333";
+const PROPOSAL_ID = "a".repeat(64);
+const ISO = "2026-12-26T10:00:00.000Z";
+
+const FULL_SCOPES: readonly AuthEnvironmentScope[] = [
+  AuthAccessReadScope,
+  AuthAccessWriteScope,
+  AuthProvidersManageScope,
+  AuthOrchestrationReadScope,
+  AuthOrchestrationOperateScope,
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
+];
+
+function makeWorkspace(): PavraWorkspace {
+  return {
+    version: 1,
+    revision: 2,
+    mainThreadId: MAIN_THREAD,
+    goalTracking: true,
+    displayName: "Pavra",
+    preferences: "",
+    reactions: [],
+    spaces: [{ id: SPACE_ID, title: "Habit Studio", projectId: null, updatedAt: ISO }],
+    chats: [],
+    saved: [],
+    goals: [
+      {
+        id: GOAL_ID,
+        title: "Ship Phase 3B",
+        detail: "Complete Interactive Live Spaces",
+        spaceId: SPACE_ID,
+        completed: false,
+        source: null,
+        updatedAt: ISO,
+      },
+    ],
+    activity: { threadId: MAIN_THREAD, links: [], proposals: [], events: [] },
+    tracking: { threadId: MAIN_THREAD, watches: [], checks: [] },
+  };
+}
+
+function makeHostContext(): PavraSpaceHostContext {
+  return {
+    space: { id: SPACE_ID, title: "Habit Studio", kind: "interactive", version: 1 },
+    goals: [{ id: GOAL_ID, title: "Ship Phase 3B", completed: false, progress: "onTrack" }],
+    tasks: [],
+  };
+}
+
+function makeSpace(): AssistantSpace {
+  return {
+    id: SPACE_ID,
+    title: "Habit Studio",
+    projectId: null,
+    updatedAt: ISO,
+  };
+}
+
+function makeSession(overrides?: Partial<AssistantSession>): AssistantSession {
+  return {
+    threadRef: scopeThreadRef(ENV_ID, MAIN_THREAD),
+    workspace: makeWorkspace(),
+    tasksSupported: true,
+    routinesSupported: true,
+    journalSupported: true,
+    proactiveSupported: true,
+    proactiveOutreachSupported: true,
+    executableIdeasSupported: true,
+    goalBookkeepingSupported: true,
+    interactiveSpacesSupported: true,
+    museSupported: true,
+    openWork: () => {},
+    save: async () => true,
+    edit: () => {},
+    openSpace: () => {},
+    openChat: () => {},
+    openSource: () => {},
+    discuss: () => {},
+    draft: () => {},
+    ...overrides,
+  };
+}
+
+function makeRegistry(input: {
+  readonly interactiveSpacesSupported?: boolean;
+  readonly spacePage?: PavraSpacePage;
+  readonly spaceApp?: PavraSpaceAppSnapshot;
+  readonly proposals?: PavraSpaceProposalsSnapshot;
+  readonly onUpdateSpaceApp?: (req: PavraSpaceAppUpdate) => PavraSpaceAppSnapshot;
+  readonly onBuildProposal?: (proposalId: string) => void;
+  readonly onDismissProposal?: (proposalId: string) => void;
+}) {
+  const target = new PrimaryConnectionTarget({
+    environmentId: ENV_ID,
+    label: "Spark",
+    httpBaseUrl: "https://example.test",
+    wsBaseUrl: "wss://example.test",
+  });
+  const serverConfig = {
+    pavraAssistant: true,
+    pavraWorkspace: true,
+    pavraJournal: true,
+    pavraMemory: true,
+    pavraProactive: true,
+    pavraProactiveOutreach: true,
+    pavraExecutableIdeas: true,
+    pavraGoalBookkeeping: true,
+    ...(input.interactiveSpacesSupported === false ? {} : { pavraInteractiveSpaces: true }),
+    pavraMuse: true,
+    pavraMachine: {
+      role: "coordinator",
+      id: "a".repeat(64),
+      name: "Spark",
+      supervisorThreadId: ThreadId.make("pavra-supervisor-spark"),
+    },
+  } as unknown as ServerConfig;
+
+  const rpcSession = {
+    client: {
+      [WS_METHODS.pavraUpdateSpaceApp]: (req: PavraSpaceAppUpdate) =>
+        Effect.sync(() => {
+          if (input.onUpdateSpaceApp) return input.onUpdateSpaceApp(req);
+          return (
+            input.spaceApp ?? {
+              spaceId: req.spaceId,
+              mode: "markdown" as const,
+              revision: "rev-2",
+              editorThreadId: EDITOR_THREAD,
+              editorArchived: false,
+              linkedGoalIds: [],
+              proposal: null,
+              versions: [],
+              state: {},
+              context: makeHostContext(),
+            }
+          );
+        }),
+      [WS_METHODS.pavraGetSpaceContext]: () => Effect.succeed(makeHostContext()),
+      [WS_METHODS.pavraBuildSpaceProposal]: (req: { readonly proposalId: string }) =>
+        Effect.sync(() => {
+          input.onBuildProposal?.(req.proposalId);
+          return {
+            proposalId: req.proposalId,
+            requestId: "req-1",
+            originThreadId: MAIN_THREAD,
+            title: "Habit Studio",
+            description: "Interactive habit tracker",
+            kind: "interactive" as const,
+            planPrompt: "Build tracker",
+            status: "ready" as const,
+            spaceId: SPACE_ID,
+            editorThreadId: EDITOR_THREAD,
+            createdAt: ISO,
+            updatedAt: ISO,
+          };
+        }),
+      [WS_METHODS.pavraDismissSpaceProposal]: (req: { readonly proposalId: string }) =>
+        Effect.sync(() => {
+          input.onDismissProposal?.(req.proposalId);
+          return {
+            proposalId: req.proposalId,
+            requestId: "req-1",
+            originThreadId: MAIN_THREAD,
+            title: "Habit Studio",
+            description: "Interactive habit tracker",
+            kind: "interactive" as const,
+            planPrompt: "Build tracker",
+            status: "dismissed" as const,
+            createdAt: ISO,
+            updatedAt: ISO,
+          };
+        }),
+    },
+  };
+
+  const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (_envId, effect) =>
+    SubscriptionRef.make(Option.some(rpcSession)).pipe(
+      Effect.flatMap((sessionRef) =>
+        Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, {
+          target,
+          session: sessionRef,
+        } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"]),
+      ),
+    );
+  const envRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
+    run,
+  } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+
+  const sessionState = {
+    authenticated: true,
+    auth: { policy: "desktop-managed-local" },
+    sessionMethod: "bearer-session-token",
+    permissions: FULL_SCOPES,
+  } as unknown as AuthSessionState;
+  const httpClient = HttpClient.make((request) =>
+    Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(sessionState))),
+  );
+  const runtimeContext = Context.make(EnvironmentRegistry.EnvironmentRegistry, envRegistry).pipe(
+    Context.add(HttpClient.HttpClient, httpClient),
+  );
+  const preparedConnection = {
+    environmentId: ENV_ID,
+    target,
+    httpBaseUrl: "https://example.test",
+    wsBaseUrl: "wss://example.test",
+    authMode: "none" as const,
+  };
+  const presentations = new Map<EnvironmentId, EnvironmentPresentation>([
+    [
+      ENV_ID,
+      {
+        entry: { target, profile: Option.none(), enabled: true },
+        connection: { phase: "connected", error: null, traceId: null },
+        serverConfig,
+        refusedRouteIds: [],
+      },
+    ],
+  ]);
+
+  const threadRef = scopeThreadRef(ENV_ID, MAIN_THREAD);
+  const seed = <A,>(atom: Atom.Atom<A>, value: A, skipInitialRun = false) =>
+    skipInitialRun
+      ? Atom.initialValue(atom, value, { skipInitialRun: true })
+      : Atom.initialValue(atom, value);
+
+  return AtomRegistry.make({
+    initialValues: [
+      seed(connectionAtomRuntime, AsyncResult.success(runtimeContext as never), true),
+      seed(
+        environmentCatalog.catalogAtom,
+        AsyncResult.success({ isReady: true, entries: new Map() }),
+        true,
+      ),
+      seed(
+        environmentSession.preparedConnectionAtom(ENV_ID),
+        AsyncResult.success(Option.some(preparedConnection as never)),
+        true,
+      ),
+      seed(
+        environmentSession.transportSessionAtom(ENV_ID),
+        AsyncResult.success(Option.some(rpcSession as never)),
+        true,
+      ),
+      seed(environmentSession.sessionStateAtom(ENV_ID), AsyncResult.success(sessionState), true),
+      seed(environmentPresentations.presentationsAtom, presentations),
+      ...(input.spacePage
+        ? [
+            seed(
+              projectEnvironment.pavraSpacePageAtom(threadRef, SPACE_ID),
+              AsyncResult.success(input.spacePage),
+              true,
+            ),
+          ]
+        : []),
+      ...(input.spaceApp
+        ? [
+            seed(
+              projectEnvironment.pavraSpaceAppAtom(threadRef, SPACE_ID),
+              AsyncResult.success(input.spaceApp),
+              true,
+            ),
+          ]
+        : []),
+      ...(input.proposals
+        ? [
+            seed(
+              projectEnvironment.pavraSpaceProposalsAtom(threadRef),
+              AsyncResult.success(input.proposals),
+              true,
+            ),
+          ]
+        : []),
+    ],
+  });
+}
+
+describe("Phase 3B Web UI: Interactive Live Spaces, Sandboxed Iframe Bridge & Space Proposal Cards (EN + ZH)", () => {
+  it("renders Space Proposal Cards across proposed/building/ready/failed states in EN and ZH and wires actions", async () => {
+    const onBuild = vi.fn();
+    const onDismiss = vi.fn();
+    const onOpenSpace = vi.fn();
+    const onOpenEditor = vi.fn();
+
+    const proposedItem: PavraSpaceProposal = {
+      proposalId: PROPOSAL_ID,
+      requestId: "req-1",
+      originThreadId: MAIN_THREAD,
+      title: "Hydration Dashboard",
+      description: "Track daily cups with live goal sync.",
+      kind: "interactive",
+      planPrompt: "Build hydration tracker",
+      status: "proposed",
+      createdAt: ISO,
+      updatedAt: ISO,
+    };
+
+    const enScreen = await render(
+      <SpaceProposalCard
+        proposal={proposedItem}
+        onBuild={onBuild}
+        onDismiss={onDismiss}
+        onOpenSpace={onOpenSpace}
+        onOpenEditor={onOpenEditor}
+      />,
+    );
+    await expect.element(page.getByText("Hydration Dashboard")).toBeVisible();
+    await expect.element(page.getByText("Interactive", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Build Space" }).click();
+    expect(onBuild).toHaveBeenCalledWith(PROPOSAL_ID);
+    await page.getByRole("button", { name: "Dismiss" }).click();
+    expect(onDismiss).toHaveBeenCalledWith(PROPOSAL_ID);
+    await enScreen.unmount();
+
+    const zhScreen = await render(
+      <SpaceProposalCard
+        proposal={proposedItem}
+        onBuild={onBuild}
+        onDismiss={onDismiss}
+        onOpenSpace={onOpenSpace}
+      />,
+      { locale: "zh" },
+    );
+    await expect.element(page.getByText("交互式", { exact: true })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "构建空间" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "忽略" })).toBeVisible();
+    await zhScreen.unmount();
+
+    const readyItem: PavraSpaceProposal = {
+      ...proposedItem,
+      status: "ready",
+      spaceId: SPACE_ID,
+      editorThreadId: EDITOR_THREAD,
+    };
+    const readyScreen = await render(
+      <SpaceProposalCard
+        proposal={readyItem}
+        onBuild={onBuild}
+        onDismiss={onDismiss}
+        onOpenSpace={onOpenSpace}
+        onOpenEditor={onOpenEditor}
+      />,
+      { locale: "zh" },
+    );
+    await expect.element(page.getByText("就绪", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "打开空间" }).click();
+    expect(onOpenSpace).toHaveBeenCalledWith(SPACE_ID);
+    await page.getByRole("button", { name: "打开空间对话" }).click();
+    expect(onOpenEditor).toHaveBeenCalledWith(EDITOR_THREAD);
+    await readyScreen.unmount();
+
+    const failedItem: PavraSpaceProposal = {
+      ...proposedItem,
+      status: "failed",
+      error: "Model timeout",
+    };
+    const failedScreen = await render(
+      <SpaceProposalCard
+        proposal={failedItem}
+        onBuild={onBuild}
+        onDismiss={onDismiss}
+        onOpenSpace={onOpenSpace}
+      />,
+      { locale: "zh" },
+    );
+    await expect.element(page.getByText("构建失败", { exact: true })).toBeVisible();
+    await expect.element(page.getByRole("alert")).toHaveTextContent("Model timeout");
+    await expect.element(page.getByRole("button", { name: "重试" })).toBeVisible();
+    await failedScreen.unmount();
+  });
+
+  it("enforces strict iframe sandbox='allow-scripts' (NO allow-same-origin), strict CSP, live pavra-space-v1 bridge calls, and rejects forged bridge tokens", async () => {
+    const setStateCalls: Record<string, unknown>[] = [];
+    const patchStateCalls: Record<string, unknown>[] = [];
+    const editCalls: Array<{ readonly hint: string; readonly details?: string }> = [];
+
+    const appHtml = `
+      <div id="status">booting</div>
+      <script>
+        (async () => {
+          const ctx = await window.pavraSpace.getContext();
+          const st = await window.pavraSpace.getState();
+          const patched = await window.pavraSpace.patchState({
+            count: (st.count || 0) + 1,
+            seenGoal: ctx.goals[0].title,
+          });
+          await window.pavraSpace.requestEdit("Add dark chart", "Include 7-day trend");
+          document.getElementById("status").textContent = "ok:" + patched.count;
+        })();
+      </script>
+    `;
+
+    const screen = await render(
+      <InteractiveSpaceFrame
+        title="Habit Studio"
+        html={appHtml}
+        state={{ count: 1 }}
+        context={makeHostContext()}
+        onSetState={async (next) => {
+          setStateCalls.push(next);
+          return next;
+        }}
+        onPatchState={async (patch) => {
+          patchStateCalls.push(patch);
+          return { count: 2, ...patch };
+        }}
+        onGetContext={async () => makeHostContext()}
+        onRequestEdit={(hint, details) => {
+          editCalls.push({ hint, ...(details ? { details } : {}) });
+        }}
+      />,
+    );
+
+    const iframe = screen.container.querySelector("iframe");
+    expect(iframe).not.toBeNull();
+    // Strict sandbox: ONLY allow-scripts, NEVER allow-same-origin / allow-top-navigation / allow-popups!
+    expect(iframe?.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(iframe?.getAttribute("sandbox")).not.toContain("allow-same-origin");
+    expect(iframe?.getAttribute("sandbox")).not.toContain("allow-top-navigation");
+    expect(iframe?.getAttribute("sandbox")).not.toContain("allow-popups");
+    expect(iframe?.getAttribute("referrerpolicy")).toBe("no-referrer");
+
+    const srcDoc = iframe?.getAttribute("srcdoc") ?? "";
+    expect(srcDoc).toContain("default-src 'none'");
+    expect(srcDoc).toContain("connect-src 'none'");
+    const headOpen = srcDoc.indexOf("<head>");
+    const cspIdx = srcDoc.indexOf('http-equiv="Content-Security-Policy"');
+    expect(cspIdx).toBeGreaterThan(headOpen);
+
+    // Wait for the real Chromium sandboxed iframe to run the bridge calls!
+    await vi.waitFor(
+      () => {
+        expect(patchStateCalls.length).toBeGreaterThanOrEqual(1);
+        expect(editCalls.length).toBeGreaterThanOrEqual(1);
+      },
+      { timeout: 5_000 },
+    );
+
+    expect(patchStateCalls[0]).toEqual({ count: 2, seenGoal: "Ship Phase 3B" });
+    expect(editCalls[0]).toEqual({ hint: "Add dark chart", details: "Include 7-day trend" });
+
+    // Forged postMessage from wrong token / outside iframe MUST be ignored!
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        data: {
+          protocol: "pavra-space-v1",
+          bridgeToken: "forged-token",
+          direction: "toHost",
+          requestId: "forged-1",
+          kind: "setState",
+          payload: { hacked: true },
+        },
+      }),
+    );
+    expect(setStateCalls).toEqual([]);
+
+    await screen.unmount();
+  });
+
+  it("renders Interactive Space page with viewport switcher, read-only proposal preview, Publish app, Switch to Markdown, and hides SpaceProposalBanner when capability is absent", async () => {
+    const updateCalls: PavraSpaceAppUpdate[] = [];
+    const spacePage: PavraSpacePage = {
+      spaceId: SPACE_ID,
+      revision: "page-rev-1",
+      editorThreadId: EDITOR_THREAD,
+      editorArchived: false,
+      proposal: null,
+      versions: [
+        { version: 1, content: "# Habit Studio\n- [ ] Run", updatedAt: ISO, restoredFrom: null },
+      ],
+    };
+    const spaceApp: PavraSpaceAppSnapshot = {
+      spaceId: SPACE_ID,
+      mode: "interactive",
+      revision: "app-rev-1",
+      editorThreadId: EDITOR_THREAD,
+      editorArchived: false,
+      linkedGoalIds: [GOAL_ID],
+      proposal: {
+        messageId: "msg-prop-1",
+        html: "<main>Proposed v2 App</main>",
+        summary: "Adds streak chart",
+        updatedAt: ISO,
+      },
+      versions: [
+        {
+          version: 1,
+          html: "<main>Live v1 App</main>",
+          summary: "Initial interactive tracker",
+          updatedAt: ISO,
+          restoredFrom: null,
+        },
+      ],
+      state: { streak: 3 },
+      context: makeHostContext(),
+    };
+
+    const registry = makeRegistry({
+      interactiveSpacesSupported: true,
+      spacePage,
+      spaceApp,
+      onUpdateSpaceApp: (req) => {
+        updateCalls.push(req);
+        if (req.change.action === "publishApp") {
+          return {
+            ...spaceApp,
+            revision: "app-rev-2",
+            proposal: null,
+            versions: [
+              {
+                version: 2,
+                html: req.change.html,
+                ...(req.change.summary ? { summary: req.change.summary } : {}),
+                updatedAt: ISO,
+                restoredFrom: null,
+              },
+              ...spaceApp.versions,
+            ],
+          };
+        }
+        return {
+          ...spaceApp,
+          mode: "markdown",
+          revision: "app-rev-3",
+          proposal: null,
+          versions: [],
+        };
+      },
+    });
+
+    const screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <ToastProvider>
+          <AssistantSpacePageBoundary
+            session={makeSession({ interactiveSpacesSupported: true })}
+            space={makeSpace()}
+            viewingPage
+            onOpenPage={() => {}}
+            onClosePage={() => {}}
+            overviewBeforeCard={null}
+            overviewAfterCard={null}
+          />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    // Interactive badge + Read-only proposal preview + live iframe (both strict sandbox="allow-scripts")
+    await expect.element(page.getByText("Interactive", { exact: true })).toBeVisible();
+    await expect
+      .element(page.getByRole("region", { name: "Interactive app proposal" }))
+      .toBeVisible();
+    await expect.element(page.getByText("Read-only preview", { exact: true })).toBeVisible();
+    const iframes = screen.container.querySelectorAll("iframe");
+    expect(iframes.length).toBe(2);
+    for (const frame of iframes) {
+      expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
+    }
+
+    // Viewport switcher toggles Mobile preview container (max-w-[390px])
+    const mobileBtn = page.getByRole("button", { name: "Mobile", exact: true });
+    await expect.element(mobileBtn).toBeVisible();
+    await mobileBtn.click();
+    await expect.element(mobileBtn).toHaveAttribute("aria-pressed", "true");
+    expect(screen.container.querySelector(".max-w-\\[390px\\]")).not.toBeNull();
+
+    // Publish app triggers pavraUpdateSpaceApp({ action: "publishApp" })
+    await page.getByRole("button", { name: "Publish app" }).click();
+    await vi.waitFor(() => {
+      expect(updateCalls.some((c) => c.change.action === "publishApp")).toBe(true);
+    });
+
+    // Switch to Markdown confirmation triggers pavraUpdateSpaceApp({ action: "clearApp" })
+    await page.getByRole("button", { name: "Switch to Markdown" }).click();
+    const confirmButtons = page.getByRole("button", { name: "Switch to Markdown" });
+    await confirmButtons.last().click();
+    await vi.waitFor(() => {
+      expect(updateCalls.some((c) => c.change.action === "clearApp")).toBe(true);
+    });
+    await screen.unmount();
+
+    // Legacy v2.18.1 / unsupported host: SpaceProposalBanner renders NOTHING!
+    const legacyRegistry = makeRegistry({
+      interactiveSpacesSupported: false,
+      proposals: {
+        threadId: MAIN_THREAD,
+        revision: "prop-rev-1",
+        proposals: [
+          {
+            proposalId: PROPOSAL_ID,
+            requestId: "req-legacy",
+            originThreadId: MAIN_THREAD,
+            title: "Should Stay Hidden",
+            description: "Never shown on v2.18.1 hosts",
+            kind: "interactive",
+            planPrompt: "plan",
+            status: "proposed",
+            createdAt: ISO,
+            updatedAt: ISO,
+          },
+        ],
+      },
+    });
+    const legacyScreen = await render(
+      <RegistryContext.Provider value={legacyRegistry}>
+        <ToastProvider>
+          <SpaceProposalBanner session={makeSession({ interactiveSpacesSupported: false })} />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+    expect(legacyScreen.container.textContent?.trim()).toBe("");
+    await legacyScreen.unmount();
+  });
+});

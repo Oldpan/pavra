@@ -51,9 +51,15 @@ const routineReportLock = createKeyedMutex();
 const ideaExecutionsLock = createKeyedMutex();
 const goalBookkeepingLock = createKeyedMutex();
 const feedTasteLock = createKeyedMutex();
+const spaceAppsLock = createKeyedMutex();
+const spaceStateLock = createKeyedMutex();
+const spaceProposalsLock = createKeyedMutex();
 
 const goalBookkeepingChangeListeners = new Map<string, Set<() => void>>();
 const feedTasteChangeListeners = new Map<string, Set<() => void>>();
+const spaceAppsChangeListeners = new Map<string, Set<() => void>>();
+const spaceStateChangeListeners = new Map<string, Set<() => void>>();
+const spaceProposalsChangeListeners = new Map<string, Set<() => void>>();
 type SideChatRetiredListener = (bindingId: string, threadId: ThreadId) => void;
 const sideChatRetiredListeners = new Map<string, Set<SideChatRetiredListener>>();
 
@@ -334,6 +340,66 @@ export function onFeedTasteStoreChanged(stateDir: string, listener: () => void):
 
 export function emitFeedTasteStoreChanged(stateDir: string): void {
   emitStateDirListeners(feedTasteChangeListeners, stateDir);
+}
+
+/**
+ * Shared per-binding FIFO write lock for space-apps/<bindingId>.json mutations across
+ * PavraSpaceService, PavraJournalService, PavraAssistant, and memoryForget.
+ */
+export function withBindingSpaceAppsLock<A>(
+  stateDir: string,
+  bindingId: string,
+  fn: () => Promise<A>,
+): Promise<A> {
+  return spaceAppsLock.withLock(bindingKey(stateDir, bindingId), fn);
+}
+
+/**
+ * Shared per-binding FIFO write lock for space-state/<bindingId>/<spaceId>.json mutations across
+ * PavraSpaceService, PavraAssistant, and memoryForget.
+ */
+export function withBindingSpaceStateLock<A>(
+  stateDir: string,
+  bindingId: string,
+  fn: () => Promise<A>,
+): Promise<A> {
+  return spaceStateLock.withLock(bindingKey(stateDir, bindingId), fn);
+}
+
+/**
+ * Shared per-binding FIFO write lock for space-proposals/<bindingId>.json mutations across
+ * PavraSpaceService, PavraAssistant, and memoryForget.
+ */
+export function withBindingSpaceProposalsLock<A>(
+  stateDir: string,
+  bindingId: string,
+  fn: () => Promise<A>,
+): Promise<A> {
+  return spaceProposalsLock.withLock(bindingKey(stateDir, bindingId), fn);
+}
+
+export function onSpaceAppsStoreChanged(stateDir: string, listener: () => void): () => void {
+  return subscribeStateDirListeners(spaceAppsChangeListeners, stateDir, listener);
+}
+
+export function emitSpaceAppsStoreChanged(stateDir: string): void {
+  emitStateDirListeners(spaceAppsChangeListeners, stateDir);
+}
+
+export function onSpaceStateStoreChanged(stateDir: string, listener: () => void): () => void {
+  return subscribeStateDirListeners(spaceStateChangeListeners, stateDir, listener);
+}
+
+export function emitSpaceStateStoreChanged(stateDir: string): void {
+  emitStateDirListeners(spaceStateChangeListeners, stateDir);
+}
+
+export function onSpaceProposalsStoreChanged(stateDir: string, listener: () => void): () => void {
+  return subscribeStateDirListeners(spaceProposalsChangeListeners, stateDir, listener);
+}
+
+export function emitSpaceProposalsStoreChanged(stateDir: string): void {
+  emitStateDirListeners(spaceProposalsChangeListeners, stateDir);
 }
 
 /**

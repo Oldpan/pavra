@@ -54,6 +54,8 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.pavraSubscribeJournal]: AuthOrchestrationReadScope,
   [WS_METHODS.pavraSubscribeRoutines]: AuthOrchestrationReadScope,
   [WS_METHODS.pavraSubscribeSpacePage]: AuthOrchestrationReadScope,
+  [WS_METHODS.pavraSubscribeSpaceApp]: AuthOrchestrationReadScope,
+  [WS_METHODS.pavraSubscribeSpaceProposals]: AuthOrchestrationReadScope,
   [WS_METHODS.pavraSubscribeMemory]: AuthProvidersManageScope,
   [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript]: AuthOrchestrationReadScope,

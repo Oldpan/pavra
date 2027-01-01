@@ -74,6 +74,8 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof WS_METHODS.pavraSubscribeJournal
   | typeof WS_METHODS.pavraSubscribeRoutines
   | typeof WS_METHODS.pavraSubscribeSpacePage
+  | typeof WS_METHODS.pavraSubscribeSpaceApp
+  | typeof WS_METHODS.pavraSubscribeSpaceProposals
   | typeof WS_METHODS.pavraSubscribeMemory
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion

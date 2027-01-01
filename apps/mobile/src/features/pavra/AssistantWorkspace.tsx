@@ -91,6 +91,7 @@ import { AssistantPages } from "./AssistantPages";
 import { AssistantQuickSearchSheet } from "./AssistantQuickSearchSheet";
 import { PavraTaskSheet } from "./PavraTaskProgressCard";
 import { PersonalChatSearchBar } from "./PersonalChatSearchBar";
+import { SpaceProposalBanner } from "./SpaceProposalBanner";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
 interface Props {
@@ -187,7 +188,10 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     canFamilyChatCommand &&
     canFamilyChatSubscribe;
   const [tab, setTab] = useState<AssistantTab>("chat");
-  const [drawer, setDrawer] = useState<{ spaceId: string | null } | null>(null);
+  const [drawer, setDrawer] = useState<{
+    readonly spaceId: string | null;
+    readonly pageOpen?: boolean;
+  } | null>(null);
   const [editor, edit] = useState<WorkspaceEditor | null>(null);
   const [selectedTask, setSelectedTask] = useState<{
     readonly id: string;
@@ -631,6 +635,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         proactiveOutreachSupported: hostCaps.proactiveOutreach,
         executableIdeasSupported: hostCaps.executableIdeas,
         goalBookkeepingSupported: hostCaps.goalBookkeeping,
+        interactiveSpacesSupported: hostCaps.interactiveSpaces,
         memorySupported: hostCaps.memory,
         museSupported,
         tasksSupported,
@@ -654,11 +659,11 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         save,
         openChat,
         edit,
-        openSpace: (spaceId) => {
+        openSpace: (spaceId, options) => {
           setQuickSearchOpen(false);
           setSelectedGoalId(null);
           setActivitySheet(null);
-          setDrawer({ spaceId });
+          setDrawer({ spaceId, pageOpen: options?.openPage === true });
         },
         draft(text) {
           if (!insert(text)) {
@@ -837,6 +842,9 @@ function PersonalWorkspace({ header, children, screen }: Props) {
               }}
             />
           ) : null}
+          {session?.interactiveSpacesSupported && focused && !keyboard && tab === "chat" ? (
+            <SpaceProposalBanner session={session} />
+          ) : null}
           {!session && state._tag !== "Initial" ? (
             <View className="flex-row items-center gap-2 px-4 py-1">
               <Text accessibilityRole="alert" className="flex-1 text-sm text-foreground-secondary">
@@ -956,6 +964,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
           <AssistantDrawer
             session={session}
             initialSpaceId={drawer.spaceId}
+            initialPageOpen={drawer.pageOpen === true}
             visible={
               !editor &&
               !quickSearchOpen &&

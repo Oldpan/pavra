@@ -51,6 +51,7 @@ import { ThreadBackgroundWorkScreen } from "../features/thread/ThreadBackgroundW
 import {
   PavraGoalDetailScreen,
   PavraIdeasDetailScreen,
+  PavraSpaceProposalsDetailScreen,
 } from "../features/pavra/PavraAssistantInsightsCard.tsx";
 import { PavraTaskDetailScreen } from "../features/pavra/PavraTaskProgressCard.tsx";
 import { NativeChildWorkSheet } from "../features/thread/NativeChildWorkSheet.tsx";
@@ -303,6 +304,11 @@ export function detailScreens(m: MessageResolver) {
         name="PavraGoalDetail"
         component={PavraGoalDetailScreen}
         options={{ title: pavraProactiveCopy(m).goalAiBriefingTitle }}
+      />
+      <DetailStack.Screen
+        name="PavraSpaceProposalsDetail"
+        component={PavraSpaceProposalsDetailScreen}
+        options={{ title: pavraProactiveCopy(m).spaceProposalsTitle }}
       />
       <DetailStack.Screen
         name="Workflows"

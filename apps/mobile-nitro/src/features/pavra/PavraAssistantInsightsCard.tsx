@@ -2,12 +2,14 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   isPavraExecutableIdeasSupported,
   isPavraGoalBookkeepingSupported,
+  isPavraInteractiveSpacesSupported,
   isPavraMemorySupported,
 } from "@t3tools/client-runtime/pavra/capabilities";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { isPavraAgentThread } from "@t3tools/contracts/pavraAssistant";
 import type { PavraJournalItem } from "@t3tools/contracts/pavraJournal";
+import type { PavraSpaceProposal } from "@t3tools/contracts/pavraSpace";
 import type {
   PavraGoalBookkeepingEntry,
   PavraGoalSuggestion,
@@ -60,7 +62,14 @@ function InsightsGate({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   const bookkeepingSupported =
     isPavraGoalBookkeepingSupported(config) && config?.pavraWorkspace === true;
   const memorySupported = memoryAllowed && isPavraMemorySupported(config);
-  if (!focused || (!ideasSupported && !bookkeepingSupported && !memorySupported)) return null;
+  const interactiveSpacesSupported =
+    isPavraInteractiveSpacesSupported(config) && config?.pavraJournal === true;
+  if (
+    !focused ||
+    (!ideasSupported && !bookkeepingSupported && !memorySupported && !interactiveSpacesSupported)
+  ) {
+    return null;
+  }
   return (
     <InsightsBody
       key={JSON.stringify([threadRef.environmentId, threadRef.threadId])}
@@ -68,6 +77,7 @@ function InsightsGate({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
       ideasSupported={ideasSupported}
       bookkeepingSupported={bookkeepingSupported}
       memorySupported={memorySupported}
+      interactiveSpacesSupported={interactiveSpacesSupported}
     />
   );
 }
@@ -77,27 +87,30 @@ function InsightsBody({
   ideasSupported,
   bookkeepingSupported,
   memorySupported,
+  interactiveSpacesSupported,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly ideasSupported: boolean;
   readonly bookkeepingSupported: boolean;
   readonly memorySupported: boolean;
+  readonly interactiveSpacesSupported: boolean;
 }) {
   const theme = useTheme();
   const messages = useMessages();
   const copy = pavraProactiveCopy(messages);
   const mcopy = pavraMemoryCopy(messages);
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
-  const { journalAtom, workspaceAtom, bookkeepingAtom, memoryAtom } =
+  const { journalAtom, workspaceAtom, bookkeepingAtom, memoryAtom, spaceProposalsAtom } =
     selectInsightsSubscriptionAtoms(
       threadRef,
-      { ideasSupported, bookkeepingSupported, memorySupported },
+      { ideasSupported, bookkeepingSupported, memorySupported, interactiveSpacesSupported },
       projectEnvironment,
     );
   const journalRes = useAtomValue(journalAtom);
   const workspaceRes = useAtomValue(workspaceAtom);
   const bookkeepingRes = useAtomValue(bookkeepingAtom);
   const memoryRes = useAtomValue(memoryAtom);
+  const spaceProposalsRes = useAtomValue(spaceProposalsAtom);
 
   const ideaItems = ideasSupported && journalRes._tag === "Success" ? journalRes.value.ideas : [];
   const researchedFeed =
@@ -148,10 +161,16 @@ function InsightsBody({
     }
   }
 
+  const activeSpaceProposals =
+    interactiveSpacesSupported && spaceProposalsRes._tag === "Success"
+      ? spaceProposalsRes.value.proposals.filter((p) => p.status !== "dismissed")
+      : [];
+
   const showIdeasRow = ideasSupported && (ideaItems.length > 0 || researchedFeed.length > 0);
   const showGoalsRow = bookkeepingSupported && primaryGoal !== undefined;
+  const showSpacesRow = interactiveSpacesSupported && activeSpaceProposals.length > 0;
   const showMemoryRow = memorySummaryParts.length > 0;
-  if (!showIdeasRow && !showGoalsRow && !showMemoryRow) return null;
+  if (!showIdeasRow && !showGoalsRow && !showSpacesRow && !showMemoryRow) return null;
 
   return (
     <View
@@ -234,7 +253,45 @@ function InsightsBody({
           <Icon name="chevron.right" size={11} color={theme.iconMuted} />
         </Pressable>
       ) : null}
-      {(showIdeasRow || showGoalsRow) && showMemoryRow ? (
+      {(showIdeasRow || showGoalsRow) && showSpacesRow ? (
+        <View layout={{ height: 1 }} style={{ background: theme.borderSubtle }} />
+      ) : null}
+      {showSpacesRow ? (
+        <Pressable
+          onPress={() => {
+            dismissKeyboard();
+            navigation.push("PavraSpaceProposalsDetail", {
+              environmentId: threadRef.environmentId,
+              threadId: threadRef.threadId,
+            });
+          }}
+          layout={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            paddingLeft: 12,
+            paddingRight: 12,
+            paddingTop: 10,
+            paddingBottom: 10,
+          }}
+        >
+          <Icon name="sparkles" size={14} color={theme.primaryText} />
+          <Text
+            fontSize={13}
+            fontWeight="medium"
+            color={theme.foreground}
+            numberOfLines={1}
+            layout={{ flex: 1, minWidth: 0 }}
+          >
+            {copy.spaceProposalsTitle}
+          </Text>
+          <Text fontSize={12} fontWeight="medium" color={theme.primaryText} numberOfLines={1}>
+            {String(activeSpaceProposals.length)}
+          </Text>
+          <Icon name="chevron.right" size={11} color={theme.iconMuted} />
+        </Pressable>
+      ) : null}
+      {(showIdeasRow || showGoalsRow || showSpacesRow) && showMemoryRow ? (
         <View layout={{ height: 1 }} style={{ background: theme.borderSubtle }} />
       ) : null}
       {showMemoryRow ? (
@@ -797,6 +854,204 @@ function PavraGoalDetailContent(props: DetailRoutes["PavraGoalDetail"]) {
               </GroupedSection>
             ) : null}
           </>
+        )}
+      </ScrollPage>
+    </View>
+  );
+}
+
+export function PavraSpaceProposalsDetailScreen() {
+  const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
+  const params = useRoute().params as DetailRoutes["PavraSpaceProposalsDetail"];
+  const config = useAtomValue(serverEnvironment.configValueAtom(params.environmentId));
+  const supported = isPavraInteractiveSpacesSupported(config) && config?.pavraJournal === true;
+  const focused = useIsFocused();
+  useEffect(() => {
+    if (!supported && focused) navigation.goBack();
+  }, [supported, focused, navigation]);
+  if (!supported || !focused) return null;
+  return (
+    <PavraSpaceProposalsDetailContent
+      key={JSON.stringify([params.environmentId, params.threadId])}
+      {...params}
+    />
+  );
+}
+
+function PavraSpaceProposalsDetailContent(props: DetailRoutes["PavraSpaceProposalsDetail"]) {
+  const theme = useTheme();
+  const copy = pavraProactiveCopy(useMessages());
+  const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
+  const proposalsRes = useAtomValue(projectEnvironment.pavraSpaceProposalsAtom(props));
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [localErrors, setLocalErrors] = useState<Readonly<Record<string, string>>>({});
+
+  const proposals =
+    proposalsRes._tag === "Success"
+      ? proposalsRes.value.proposals.filter((p) => p.status !== "dismissed")
+      : [];
+
+  const handleBuild = async (proposal: PavraSpaceProposal) => {
+    if (busyIds.has(proposal.proposalId)) return;
+    setBusyIds((prev) => new Set(prev).add(proposal.proposalId));
+    setLocalErrors((prev) => {
+      const next = { ...prev };
+      delete next[proposal.proposalId];
+      return next;
+    });
+    const outcome = await runAtomCommand(
+      appAtomRegistry,
+      projectEnvironment.pavraBuildSpaceProposal,
+      {
+        environmentId: props.environmentId,
+        input: { threadId: props.threadId, proposalId: proposal.proposalId },
+      },
+      { reportFailure: false },
+    );
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      next.delete(proposal.proposalId);
+      return next;
+    });
+    if (outcome._tag === "Failure") {
+      setLocalErrors((prev) => ({
+        ...prev,
+        [proposal.proposalId]: copy.spaceProposalBuildError,
+      }));
+    }
+  };
+
+  const handleDismiss = async (proposal: PavraSpaceProposal) => {
+    if (busyIds.has(proposal.proposalId)) return;
+    setBusyIds((prev) => new Set(prev).add(proposal.proposalId));
+    const outcome = await runAtomCommand(
+      appAtomRegistry,
+      projectEnvironment.pavraDismissSpaceProposal,
+      {
+        environmentId: props.environmentId,
+        input: { threadId: props.threadId, proposalId: proposal.proposalId },
+      },
+      { reportFailure: false },
+    );
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      next.delete(proposal.proposalId);
+      return next;
+    });
+    if (outcome._tag === "Failure") {
+      setLocalErrors((prev) => ({
+        ...prev,
+        [proposal.proposalId]: copy.spaceProposalBuildError,
+      }));
+    }
+  };
+
+  return (
+    <View layout={{ flex: 1 }} style={{ background: theme.sheet }}>
+      <ScrollPage
+        gap={16}
+        paddingTop={16}
+        paddingBottom={28}
+        paddingHorizontal={20}
+        background={theme.sheet}
+      >
+        {proposals.length === 0 ? (
+          <Text key="empty" fontSize={14} color={theme.secondary}>
+            {copy.spaceProposalsTitle}
+          </Text>
+        ) : (
+          <GroupedSection key="proposals" title={copy.spaceProposalsTitle}>
+            {proposals.map((proposal) => {
+              const isBuilding = busyIds.has(proposal.proposalId) || proposal.status === "building";
+              const isReady = proposal.status === "ready" && proposal.spaceId !== undefined;
+              const isFailed =
+                proposal.status === "failed" || Boolean(localErrors[proposal.proposalId]);
+              const isInteractive = proposal.kind === "interactive";
+              const statusLabel = isBuilding
+                ? copy.spaceProposalBuilding
+                : isReady
+                  ? copy.spaceProposalReady
+                  : isFailed
+                    ? copy.spaceProposalFailed
+                    : copy.spaceProposalProposed;
+              return (
+                <View key={proposal.proposalId} layout={{ padding: 14, gap: 8 }}>
+                  <View
+                    layout={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: 6,
+                    }}
+                  >
+                    <Text fontSize={11} fontWeight="bold" color={theme.primaryText}>
+                      {isInteractive ? copy.spaceModeInteractive : copy.spaceModeMarkdown}
+                    </Text>
+                    <Text fontSize={11} color={theme.secondary}>
+                      {statusLabel}
+                    </Text>
+                  </View>
+                  <Text
+                    fontSize={15}
+                    fontWeight="semibold"
+                    color={theme.foreground}
+                    numberOfLines={0}
+                  >
+                    {proposal.title}
+                  </Text>
+                  <Text fontSize={13} lineHeight={19} color={theme.secondary} numberOfLines={0}>
+                    {proposal.description}
+                  </Text>
+                  {isFailed ? (
+                    <Text fontSize={12} color={theme.danger} numberOfLines={0}>
+                      {localErrors[proposal.proposalId] ??
+                        proposal.error ??
+                        copy.spaceProposalBuildError}
+                    </Text>
+                  ) : null}
+                  <View layout={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                    {isBuilding ? (
+                      <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                        <ActivityIndicator layout={{ width: 16, height: 16 }} />
+                        <Text fontSize={13} color={theme.secondary}>
+                          {copy.spaceProposalBuilding}
+                        </Text>
+                      </View>
+                    ) : isReady && proposal.editorThreadId ? (
+                      <Button
+                        label={copy.spaceProposalOpen}
+                        tone="primary"
+                        compact
+                        onPress={() => {
+                          navigation.replace("Thread", {
+                            environmentId: props.environmentId,
+                            threadId: proposal.editorThreadId!,
+                            title: proposal.title,
+                            subtitle: "",
+                          });
+                        }}
+                      />
+                    ) : (
+                      <>
+                        <Button
+                          label={isFailed ? copy.spaceProposalRetry : copy.spaceProposalBuild}
+                          tone={isFailed ? "secondary" : "primary"}
+                          compact
+                          onPress={() => void handleBuild(proposal)}
+                        />
+                        <Button
+                          label={copy.spaceProposalDismiss}
+                          tone="secondary"
+                          compact
+                          onPress={() => void handleDismiss(proposal)}
+                        />
+                      </>
+                    )}
+                  </View>
+                </View>
+              );
+            })}
+          </GroupedSection>
         )}
       </ScrollPage>
     </View>

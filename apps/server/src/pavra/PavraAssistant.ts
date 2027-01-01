@@ -132,6 +132,9 @@ import { buildExclusionLookup, memoryVersionStore } from "./memoryVersioning.ts"
 import { emitSideChatRetired } from "./memoryWriteCoordinator.ts";
 import { readNetwork, type PavraNetwork } from "./network.ts";
 import { proactiveEditionsStore } from "./proactiveEditions.ts";
+import { spaceAppsStore } from "./spaceAppsStore.ts";
+import { spaceProposalsStore } from "./spaceProposalsStore.ts";
+import { spaceStateStore } from "./spaceStateStore.ts";
 import { taskHandoffStore } from "./taskHandoffStore.ts";
 import { taskHubStore } from "./taskHubStore.ts";
 
@@ -153,6 +156,7 @@ export class PavraAssistant extends Context.Service<
       | "pavraProactiveOutreach"
       | "pavraExecutableIdeas"
       | "pavraGoalBookkeeping"
+      | "pavraInteractiveSpaces"
       | "pavraMuse"
       | "pavraAssistantModelSettings"
       | "pavraPersonalProviderSwitch"
@@ -794,6 +798,12 @@ export const make = Effect.gen(function* () {
       ).pipe(Effect.asVoid, Effect.result),
       files(() =>
         chatHubStore(config.stateDir).pruneRetiredOrigins(binding.id, new Set([targetThreadId])),
+      ).pipe(Effect.asVoid, Effect.result),
+      files(() =>
+        spaceProposalsStore(config.stateDir).pruneRetiredOrigins(
+          binding.id,
+          new Set([targetThreadId]),
+        ),
       ).pipe(Effect.asVoid, Effect.result),
       files(() =>
         routineReportModeStore(config.stateDir).pruneRetiredThreads(
@@ -2044,7 +2054,18 @@ export const make = Effect.gen(function* () {
           }
           if (change.action === "removeSpace") {
             const removed = current.spaces.find((entry) => entry.id === change.id);
-            if (removed) yield* files(pageFile(config.stateDir, binding, removed).remove);
+            if (removed) {
+              yield* files(pageFile(config.stateDir, binding, removed).remove);
+              yield* files(() =>
+                spaceAppsStore(config.stateDir).removeSpace(binding.id, removed.id),
+              ).pipe(Effect.ignore);
+              yield* files(() =>
+                spaceStateStore(config.stateDir).removeSpaceState(binding.id, removed.id),
+              ).pipe(Effect.ignore);
+              yield* files(() =>
+                spaceProposalsStore(config.stateDir).removeBySpaceId(binding.id, removed.id),
+              ).pipe(Effect.ignore);
+            }
           }
           yield* publishWorkspace(binding, outcome.next);
         }),
@@ -2824,6 +2845,7 @@ export const make = Effect.gen(function* () {
             pavraProactiveOutreach: true as const,
             pavraExecutableIdeas: true as const,
             pavraGoalBookkeeping: true as const,
+            pavraInteractiveSpaces: true as const,
             pavraMuse: true as const,
             pavraAssistantModelSettings: { projectId: personalProjectId },
             pavraPersonalProviderSwitch: true as const,

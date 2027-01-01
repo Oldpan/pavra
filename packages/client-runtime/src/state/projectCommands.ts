@@ -45,6 +45,7 @@ import { applyWorkspaceFrame } from "@t3tools/shared/pavra/workspaceFrames";
 import {
   isPavraExecutableIdeasSupported,
   isPavraGoalBookkeepingSupported,
+  isPavraInteractiveSpacesSupported,
 } from "../pavra/capabilities.ts";
 import { recordObservedMemoryRevision, resetObservedMemoryRevisions } from "../pavra/memory.ts";
 
@@ -263,6 +264,16 @@ export function createProjectEnvironmentAtoms<R, E>(
   const pavraSpacePage = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
     label: "environment-data:pavra:space-page",
     tag: WS_METHODS.pavraSubscribeSpacePage,
+    idleTtlMs: 0,
+  });
+  const pavraSpaceApp = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:pavra:space-app",
+    tag: WS_METHODS.pavraSubscribeSpaceApp,
+    idleTtlMs: 0,
+  });
+  const pavraSpaceProposals = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:pavra:space-proposals",
+    tag: WS_METHODS.pavraSubscribeSpaceProposals,
     idleTtlMs: 0,
   });
   const pavraTasks = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
@@ -612,6 +623,71 @@ export function createProjectEnvironmentAtoms<R, E>(
       tag: WS_METHODS.pavraUpdateSpacePage,
       scheduler: projectScheduler,
       concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+    }),
+    pavraSpaceAppAtom: ({ environmentId, threadId }: ScopedThreadRef, spaceId: string) =>
+      pavraSpaceApp({ environmentId, input: { threadId, spaceId } }),
+    pavraUpdateSpaceApp: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:update-space-app",
+      tag: WS_METHODS.pavraUpdateSpaceApp,
+      scheduler: projectScheduler,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) => `${environmentId}:pavra-space-app:${input.spaceId}`,
+      },
+      execute: (input, registry, environmentId) =>
+        requireCapability(
+          registry,
+          environmentId,
+          (config) => isPavraInteractiveSpacesSupported(config),
+          "Interactive Spaces capability is unavailable.",
+        ).pipe(Effect.andThen(() => requestGuarded(WS_METHODS.pavraUpdateSpaceApp, input))),
+    }),
+    pavraGetSpaceContext: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:get-space-context",
+      tag: WS_METHODS.pavraGetSpaceContext,
+      execute: (input, registry, environmentId) =>
+        requireCapability(
+          registry,
+          environmentId,
+          (config) => isPavraInteractiveSpacesSupported(config),
+          "Interactive Spaces capability is unavailable.",
+        ).pipe(Effect.andThen(() => requestGuarded(WS_METHODS.pavraGetSpaceContext, input))),
+    }),
+    pavraSpaceProposalsAtom: ({ environmentId, threadId }: ScopedThreadRef) =>
+      pavraSpaceProposals({ environmentId, input: { threadId } }),
+    pavraBuildSpaceProposal: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:build-space-proposal",
+      tag: WS_METHODS.pavraBuildSpaceProposal,
+      scheduler: projectScheduler,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) =>
+          `${environmentId}:pavra-space-proposal:${input.proposalId}`,
+      },
+      execute: (input, registry, environmentId) =>
+        requireCapability(
+          registry,
+          environmentId,
+          (config) => isPavraInteractiveSpacesSupported(config),
+          "Interactive Spaces capability is unavailable.",
+        ).pipe(Effect.andThen(() => requestGuarded(WS_METHODS.pavraBuildSpaceProposal, input))),
+    }),
+    pavraDismissSpaceProposal: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:dismiss-space-proposal",
+      tag: WS_METHODS.pavraDismissSpaceProposal,
+      scheduler: projectScheduler,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) =>
+          `${environmentId}:pavra-space-proposal:${input.proposalId}`,
+      },
+      execute: (input, registry, environmentId) =>
+        requireCapability(
+          registry,
+          environmentId,
+          (config) => isPavraInteractiveSpacesSupported(config),
+          "Interactive Spaces capability is unavailable.",
+        ).pipe(Effect.andThen(() => requestGuarded(WS_METHODS.pavraDismissSpaceProposal, input))),
     }),
     pavraTasksAtom: ({ environmentId, threadId }: ScopedThreadRef) =>
       pavraTasks({ environmentId, input: { threadId } }),

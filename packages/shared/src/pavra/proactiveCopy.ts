@@ -365,6 +365,35 @@ export function pavraProactiveCopy(resolve: M) {
     goalBookkeepingSummary: resolve(
       msg("Periodic AI progress briefings and actionable next-step suggestions."),
     ),
+
+    // Phase 3B Interactive Live Spaces & Space Proposal Cards
+    spaceModeMarkdown: resolve(msg("Markdown")),
+    spaceModeInteractive: resolve(msg("Interactive")),
+    spaceInteractiveTitle: resolve(msg("Interactive space")),
+    spaceAppProposalTitle: resolve(msg("Interactive app proposal")),
+    spaceAppPreviewLabel: resolve(msg("Read-only preview")),
+    spacePublishApp: resolve(msg("Publish app")),
+    spaceSwitchToMarkdown: resolve(msg("Switch to Markdown")),
+    spaceSwitchToMarkdownHint: resolve(
+      msg(
+        "Return this Space to its plain Markdown page? Your previous interactive versions will be cleared.",
+      ),
+    ),
+    spaceAppVersionsTitle: resolve(msg("App version history")),
+    spaceAppRestoreHint: resolve(msg("Restore this interactive app version as the live Space?")),
+    spaceEditInChat: resolve(msg("Edit in Space chat")),
+    spaceProposalsTitle: resolve(msg("Space proposals")),
+    spaceProposalBuild: resolve(msg("Build Space")),
+    spaceProposalBuilding: resolve(msg("Building…")),
+    spaceProposalReady: resolve(msg("Ready")),
+    spaceProposalFailed: resolve(msg("Build failed")),
+    spaceProposalProposed: resolve(msg("Proposed")),
+    spaceProposalRetry: resolve(msg("Retry")),
+    spaceProposalDismiss: resolve(msg("Dismiss")),
+    spaceProposalOpen: resolve(msg("Open Space")),
+    spaceProposalOpenChat: resolve(msg("Open Space chat")),
+    spaceProposalBuildError: resolve(msg("Could not build this Space right now.")),
+    spaceRequestEditPrefix: resolve(msg("Please update this interactive Space")),
   };
 }
 export type PavraProactiveCopy = ReturnType<typeof pavraProactiveCopy>;

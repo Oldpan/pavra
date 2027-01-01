@@ -21,7 +21,14 @@ import {
   type PavraSpacePage,
   type PavraSpacePageChange,
 } from "@t3tools/contracts/pavraJournal";
+import type {
+  PavraSpaceAppChange,
+  PavraSpaceAppSnapshot,
+  PavraSpaceHostContext,
+} from "@t3tools/contracts/pavraSpace";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
@@ -34,6 +41,7 @@ import {
   FileTextIcon,
   HistoryIcon,
   InfoIcon,
+  LayoutGridIcon,
   MessageCircleIcon,
   MonitorIcon,
   PencilIcon,
@@ -42,6 +50,7 @@ import {
 } from "lucide-react";
 import { useId, useRef, useState, type ReactNode } from "react";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
+import { InteractiveSpaceFrame } from "./InteractiveSpaceFrame";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { CheckboxMark } from "~/components/ui/checkbox";
@@ -331,6 +340,8 @@ interface RestoreConfirmState {
   readonly baseRevision: string;
 }
 
+const IDLE_SPACE_APP_ATOM = Atom.make(AsyncResult.initial<PavraSpaceAppSnapshot, never>());
+
 function AuthorizedSpacePageBoundary({
   session,
   space,
@@ -356,13 +367,88 @@ function AuthorizedSpacePageBoundary({
     reportFailure: false,
   });
 
+  const interactiveEnabled = session.interactiveSpacesSupported === true;
+  const appAtom = interactiveEnabled
+    ? projectEnvironment.pavraSpaceAppAtom(session.threadRef, space.id)
+    : IDLE_SPACE_APP_ATOM;
+  const appProgress = useAtomValue(appAtom);
+  const updateSpaceApp = useAtomCommand(projectEnvironment.pavraUpdateSpaceApp, {
+    reportFailure: false,
+  });
+  const getSpaceContext = useAtomCommand(projectEnvironment.pavraGetSpaceContext, {
+    reportFailure: false,
+  });
+
   const [settled, setSettled] = useState<PendingSpacePageReturn | null>(null);
+  const [settledApp, setSettledApp] = useState<{
+    readonly fromRevision: string | null;
+    readonly app: PavraSpaceAppSnapshot;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const inFlightRef = useRef(false);
   const [actionFailed, setActionFailed] = useState(false);
 
   const subscriptionPage = progress._tag === "Success" ? progress.value : null;
   const activePage = resolveActiveSpacePage(subscriptionPage, settled, space.id);
+  const streamApp =
+    interactiveEnabled && appProgress._tag === "Success" && appProgress.value.spaceId === space.id
+      ? appProgress.value
+      : null;
+  const activeApp =
+    settledApp !== null &&
+    settledApp.app.spaceId === space.id &&
+    (streamApp === null || streamApp.revision === settledApp.fromRevision)
+      ? settledApp.app
+      : streamApp;
+
+  const submitAppChange = async (
+    change: PavraSpaceAppChange,
+    revision?: string,
+  ): Promise<PavraSpaceAppSnapshot | null> => {
+    if (!interactiveEnabled) return null;
+    const isStateMutation = change.action === "setState" || change.action === "patchState";
+    if (!isStateMutation) {
+      if (inFlightRef.current || busy) return null;
+      inFlightRef.current = true;
+      setBusy(true);
+      setActionFailed(false);
+    }
+    const previousRevision = streamApp?.revision ?? null;
+    const outcome = await updateSpaceApp({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        threadId: session.threadRef.threadId,
+        spaceId: space.id,
+        ...(revision !== undefined ? { revision } : {}),
+        change,
+      },
+    });
+    if (!isStateMutation) {
+      inFlightRef.current = false;
+      setBusy(false);
+    }
+    if (outcome._tag === "Success" && outcome.value.spaceId === space.id) {
+      setSettledApp({ fromRevision: previousRevision, app: outcome.value });
+      return outcome.value;
+    }
+    if (!isStateMutation) {
+      setActionFailed(true);
+    }
+    return null;
+  };
+
+  const fetchLiveContext = async (): Promise<PavraSpaceHostContext> => {
+    const outcome = await getSpaceContext({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        threadId: session.threadRef.threadId,
+        spaceId: space.id,
+      },
+    });
+    if (outcome._tag === "Success") return outcome.value;
+    if (activeApp) return activeApp.context;
+    throw new Error("Could not load space context.");
+  };
 
   const submitChange = async (
     revision: string,
@@ -411,6 +497,7 @@ function AuthorizedSpacePageBoundary({
         space={space}
         progressTag={progress._tag}
         page={activePage}
+        spaceApp={activeApp}
         busy={busy}
         actionFailed={actionFailed}
         timestampFormat={timestampFormat}
@@ -422,6 +509,8 @@ function AuthorizedSpacePageBoundary({
         onClearError={() => setActionFailed(false)}
         onOpenChat={(trigger) => void openSpaceChat(trigger)}
         onSubmitChange={submitChange}
+        onSubmitAppChange={submitAppChange}
+        onFetchSpaceContext={fetchLiveContext}
       />
     );
   }
@@ -432,6 +521,7 @@ function AuthorizedSpacePageBoundary({
       <SpacePageSummaryCard
         progressTag={progress._tag}
         page={activePage}
+        spaceApp={activeApp}
         busy={busy}
         actionFailed={actionFailed}
         timestampFormat={timestampFormat}
@@ -450,6 +540,7 @@ function AuthorizedSpacePageBoundary({
 function SpacePageSummaryCard({
   progressTag,
   page,
+  spaceApp,
   busy,
   actionFailed,
   timestampFormat,
@@ -459,6 +550,7 @@ function SpacePageSummaryCard({
 }: {
   readonly progressTag: "Initial" | "Success" | "Failure";
   readonly page: PavraSpacePage | null;
+  readonly spaceApp: PavraSpaceAppSnapshot | null;
   readonly busy: boolean;
   readonly actionFailed: boolean;
   readonly timestampFormat: TimestampFormat;
@@ -470,22 +562,29 @@ function SpacePageSummaryCard({
   const gt = useGT();
   const copy = pavraWorkspaceCopy(m);
   const jcopy = pavraJournalCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const current = page?.versions[0] ?? null;
+  const currentApp = spaceApp?.mode === "interactive" ? (spaceApp.versions[0] ?? null) : null;
+  const hasAppProposal = spaceApp?.proposal != null;
 
   return (
     <div className="mt-4 rounded-2xl border border-border/80 bg-muted/25 p-3">
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <div className="flex min-w-0 items-center gap-1.5">
-          <FileTextIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+          {currentApp ? (
+            <LayoutGridIcon aria-hidden className="size-4 shrink-0 text-primary" />
+          ) : (
+            <FileTextIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+          )}
           <span className="truncate text-xs font-semibold text-foreground">{jcopy.page}</span>
-          <Badge size="sm" variant="secondary">
-            {jcopy.privatePage}
+          <Badge size="sm" variant={currentApp ? "info" : "secondary"}>
+            {currentApp ? pcopy.spaceModeInteractive : jcopy.privatePage}
           </Badge>
         </div>
-        {page?.proposal && (
+        {(page?.proposal || hasAppProposal) && (
           <Badge size="sm" variant="info">
             <FileDiffIcon aria-hidden />
-            {jcopy.proposal}
+            {hasAppProposal ? pcopy.spaceAppProposalTitle : jcopy.proposal}
           </Badge>
         )}
       </div>
@@ -508,7 +607,24 @@ function SpacePageSummaryCard({
             className="mt-2 block w-full cursor-pointer rounded-xl px-1 py-1 text-start outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             onClick={onOpenPage}
           >
-            {current ? (
+            {currentApp ? (
+              <>
+                <div className="mb-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                  <span>
+                    {jcopy.version} {currentApp.version}
+                  </span>
+                  <span aria-hidden>·</span>
+                  <TimelineRowTimestamp
+                    alwaysVisible
+                    createdAt={currentApp.updatedAt}
+                    timestampFormat={timestampFormat}
+                  />
+                </div>
+                <p className="text-xs leading-relaxed text-foreground/90">
+                  {currentApp.summary ?? pcopy.spaceInteractiveTitle}
+                </p>
+              </>
+            ) : current ? (
               <>
                 <div className="mb-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                   <span>
@@ -538,7 +654,9 @@ function SpacePageSummaryCard({
 
           <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
             <Button size="xs" variant="outline" onClick={onOpenPage}>
-              {current || page.proposal ? jcopy.preview : jcopy.edit}
+              {currentApp || current || page.proposal || hasAppProposal
+                ? jcopy.preview
+                : jcopy.edit}
             </Button>
             <Button
               size="xs"
@@ -561,6 +679,7 @@ function SpacePageFullView({
   space,
   progressTag,
   page,
+  spaceApp,
   busy,
   actionFailed,
   timestampFormat,
@@ -569,11 +688,14 @@ function SpacePageFullView({
   onClearError,
   onOpenChat,
   onSubmitChange,
+  onSubmitAppChange,
+  onFetchSpaceContext,
 }: {
   readonly session: AssistantSession;
   readonly space: AssistantSpace;
   readonly progressTag: "Initial" | "Success" | "Failure";
   readonly page: PavraSpacePage | null;
+  readonly spaceApp: PavraSpaceAppSnapshot | null;
   readonly busy: boolean;
   readonly actionFailed: boolean;
   readonly timestampFormat: TimestampFormat;
@@ -585,6 +707,11 @@ function SpacePageFullView({
     revision: string,
     change: PavraSpacePageChange,
   ) => Promise<PavraSpacePage | null>;
+  readonly onSubmitAppChange: (
+    change: PavraSpaceAppChange,
+    revision?: string,
+  ) => Promise<PavraSpaceAppSnapshot | null>;
+  readonly onFetchSpaceContext: () => Promise<PavraSpaceHostContext>;
 }) {
   const m = useMessages();
   const gt = useGT();
@@ -596,6 +723,10 @@ function SpacePageFullView({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
   const [restoreConfirm, setRestoreConfirm] = useState<RestoreConfirmState | null>(null);
+  const [appHistoryOpen, setAppHistoryOpen] = useState(false);
+  const [selectedAppVersion, setSelectedAppVersion] = useState<number | null>(null);
+  const [restoreAppConfirm, setRestoreAppConfirm] = useState<RestoreConfirmState | null>(null);
+  const [switchToMarkdownConfirm, setSwitchToMarkdownConfirm] = useState(false);
   const [previewWidth, setPreviewWidth] = useState<"desktop" | "mobile">("desktop");
   const [exportingHtml, setExportingHtml] = useState(false);
   const hasMemoryPermission = useAtomValue(
@@ -655,18 +786,8 @@ function SpacePageFullView({
     session.openChat(targetThreadId);
   };
 
-  const handleEditSection = async (section: PageSection) => {
+  const openEditorWithPrefillPrompt = async (prompt: string) => {
     if (!page || busy) return;
-    const prompt = buildSpaceSectionEditPrompt({
-      spaceTitle: space.title,
-      section,
-      promptTemplate: {
-        withHeading: (spaceTitle, heading, snippet) =>
-          `${pcopy.editSectionPromptPrefix} (${spaceTitle} / ${heading}):\n${snippet ? `> ${snippet}\n\n` : "\n"}${pcopy.editSectionPromptAsk} `,
-        withoutHeading: (spaceTitle, snippet) =>
-          `${pcopy.editSectionPromptPrefix} (${spaceTitle}):\n${snippet ? `> ${snippet}\n\n` : "\n"}${pcopy.editSectionPromptAsk} `,
-      },
-    });
     let targetThreadId = page.editorThreadId && !page.editorArchived ? page.editorThreadId : null;
     if (!targetThreadId) {
       const opened = await onSubmitChange(page.revision, { action: "openEditor" });
@@ -691,10 +812,38 @@ function SpacePageFullView({
     applySectionDraft(targetThreadId, prompt, "replace");
   };
 
+  const handleEditSection = async (section: PageSection) => {
+    if (!page || busy) return;
+    const prompt = buildSpaceSectionEditPrompt({
+      spaceTitle: space.title,
+      section,
+      promptTemplate: {
+        withHeading: (spaceTitle, heading, snippet) =>
+          `${pcopy.editSectionPromptPrefix} (${spaceTitle} / ${heading}):\n${snippet ? `> ${snippet}\n\n` : "\n"}${pcopy.editSectionPromptAsk} `,
+        withoutHeading: (spaceTitle, snippet) =>
+          `${pcopy.editSectionPromptPrefix} (${spaceTitle}):\n${snippet ? `> ${snippet}\n\n` : "\n"}${pcopy.editSectionPromptAsk} `,
+      },
+    });
+    await openEditorWithPrefillPrompt(prompt);
+  };
+
+  const handleInteractiveRequestEdit = async (hint: string, details?: string) => {
+    const prompt = details
+      ? `${pcopy.spaceRequestEditPrefix} (${space.title}): ${hint}\n\n${details}`
+      : `${pcopy.spaceRequestEditPrefix} (${space.title}): ${hint}`;
+    await openEditorWithPrefillPrompt(prompt);
+  };
+
   const currentVersion = page?.versions[0] ?? null;
+  const currentAppVersion =
+    spaceApp?.mode === "interactive" ? (spaceApp.versions[0] ?? null) : null;
   const previewedVersion =
     page && selectedVersion !== null
       ? (page.versions.find((entry) => entry.version === selectedVersion) ?? null)
+      : null;
+  const previewedAppVersion =
+    spaceApp && selectedAppVersion !== null
+      ? (spaceApp.versions.find((entry) => entry.version === selectedAppVersion) ?? null)
       : null;
 
   const startEditing = (initialContent: string) => {
@@ -777,7 +926,7 @@ function SpacePageFullView({
         </Button>
         {page && (
           <div className="flex flex-wrap items-center gap-1.5">
-            {!editorState && currentVersion && (
+            {!editorState && (currentVersion || currentAppVersion) && (
               <div className="inline-flex rounded-lg border border-border/70 bg-muted/40 p-0.5">
                 <Button
                   size="icon-xs"
@@ -799,7 +948,7 @@ function SpacePageFullView({
                 </Button>
               </div>
             )}
-            {canExportHtml && currentVersion && !editorState && (
+            {canExportHtml && (currentVersion || currentAppVersion) && !editorState && (
               <Button
                 size="xs"
                 variant="outline"
@@ -817,9 +966,13 @@ function SpacePageFullView({
               onClick={(event) => onOpenChat(event.currentTarget)}
             >
               <MessageCircleIcon aria-hidden />
-              {page.editorArchived ? jcopy.archivedEditor : pcopy.spaceChangeSomething}
+              {page.editorArchived
+                ? jcopy.archivedEditor
+                : currentAppVersion
+                  ? pcopy.spaceEditInChat
+                  : pcopy.spaceChangeSomething}
             </Button>
-            {!editorState && (
+            {!editorState && !currentAppVersion && (
               <Button
                 size="xs"
                 variant="secondary"
@@ -854,6 +1007,94 @@ function SpacePageFullView({
             <p role="alert" className="text-sm text-destructive-foreground">
               {copy.saveError}
             </p>
+          )}
+
+          {spaceApp?.proposal && !editorState && (
+            <section
+              aria-label={pcopy.spaceAppProposalTitle}
+              className="rounded-2xl border border-info/35 bg-info/6 p-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-sm font-semibold text-foreground">
+                  <LayoutGridIcon aria-hidden className="size-4 text-info-foreground" />
+                  {pcopy.spaceAppProposalTitle}
+                  <Badge size="sm" variant="info">
+                    {pcopy.spaceAppPreviewLabel}
+                  </Badge>
+                </span>
+                <span className="text-xs text-muted-foreground">
+                  <TimelineRowTimestamp
+                    alwaysVisible
+                    createdAt={spaceApp.proposal.updatedAt}
+                    timestampFormat={timestampFormat}
+                  />
+                </span>
+              </div>
+              {spaceApp.proposal.summary && (
+                <p className="mt-1.5 text-xs text-muted-foreground">{spaceApp.proposal.summary}</p>
+              )}
+              <div className="mt-3">
+                <InteractiveSpaceFrame
+                  title={`${space.title} (${pcopy.spaceAppPreviewLabel})`}
+                  html={spaceApp.proposal.html}
+                  state={spaceApp.state}
+                  context={spaceApp.context}
+                  readOnly
+                />
+              </div>
+              <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                <Button
+                  size="xs"
+                  disabled={busy}
+                  onClick={() => {
+                    if (!spaceApp.proposal) return;
+                    void onSubmitAppChange(
+                      {
+                        action: "publishApp",
+                        html: spaceApp.proposal.html,
+                        ...(spaceApp.proposal.summary
+                          ? { summary: spaceApp.proposal.summary }
+                          : {}),
+                      },
+                      spaceApp.revision,
+                    );
+                  }}
+                >
+                  {pcopy.spacePublishApp}
+                </Button>
+                <Button
+                  size="xs"
+                  variant="ghost-muted"
+                  disabled={busy}
+                  onClick={() =>
+                    void onSubmitAppChange({ action: "dismissAppProposal" }, spaceApp.revision)
+                  }
+                >
+                  {jcopy.dismiss}
+                </Button>
+                {spaceApp.editorThreadId && (
+                  <Button
+                    size="xs"
+                    variant="ghost-muted"
+                    onClick={() => {
+                      if (spaceApp.editorThreadId && spaceApp.proposal) {
+                        session.openSource(
+                          {
+                            kind: "message",
+                            threadId: spaceApp.editorThreadId,
+                            messageId: spaceApp.proposal.messageId,
+                          },
+                          spaceApp.proposal.summary ?? space.title,
+                        );
+                      }
+                    }}
+                  >
+                    <InfoIcon aria-hidden />
+                    {copy.source}
+                  </Button>
+                )}
+              </div>
+            </section>
           )}
 
           {page.proposal && !editorState && (
@@ -1039,7 +1280,275 @@ function SpacePageFullView({
             </section>
           ) : (
             <>
-              {currentVersion ? (
+              {currentAppVersion && spaceApp ? (
+                <>
+                  <section
+                    aria-label={pcopy.spaceInteractiveTitle}
+                    className={cn(
+                      "rounded-2xl border border-border/80 bg-background p-4",
+                      previewWidth === "mobile" && "mx-auto w-full max-w-[390px]",
+                    )}
+                  >
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <Badge size="sm" variant="info">
+                          <LayoutGridIcon aria-hidden className="size-3" />
+                          {pcopy.spaceModeInteractive}
+                        </Badge>
+                        <span>
+                          {jcopy.version} {currentAppVersion.version}
+                        </span>
+                        <span aria-hidden>·</span>
+                        <TimelineRowTimestamp
+                          alwaysVisible
+                          createdAt={currentAppVersion.updatedAt}
+                          timestampFormat={timestampFormat}
+                        />
+                        {currentAppVersion.restoredFrom !== null && (
+                          <span>
+                            {gt`Restored from version ${{ version: currentAppVersion.restoredFrom }}`}
+                          </span>
+                        )}
+                      </div>
+                      <Button
+                        size="xs"
+                        variant="ghost-muted"
+                        disabled={busy}
+                        onClick={() => setSwitchToMarkdownConfirm(true)}
+                      >
+                        {pcopy.spaceSwitchToMarkdown}
+                      </Button>
+                    </div>
+                    <InteractiveSpaceFrame
+                      title={space.title}
+                      html={currentAppVersion.html}
+                      state={spaceApp.state}
+                      context={spaceApp.context}
+                      onGetContext={onFetchSpaceContext}
+                      onSetState={async (nextState) => {
+                        const res = await onSubmitAppChange({
+                          action: "setState",
+                          state: nextState,
+                        });
+                        if (!res) throw new Error("Could not save state.");
+                        return res.state;
+                      }}
+                      onPatchState={async (patch) => {
+                        const res = await onSubmitAppChange({ action: "patchState", patch });
+                        if (!res) throw new Error("Could not update state.");
+                        return res.state;
+                      }}
+                      onRequestEdit={(hint, details) =>
+                        void handleInteractiveRequestEdit(hint, details)
+                      }
+                    />
+                    {switchToMarkdownConfirm && (
+                      <Dialog
+                        open
+                        onOpenChange={(open) => {
+                          if (!open) setSwitchToMarkdownConfirm(false);
+                        }}
+                      >
+                        <DialogPopup className="sm:max-w-md">
+                          <DialogHeader>
+                            <DialogTitle>{pcopy.spaceSwitchToMarkdown}</DialogTitle>
+                            <DialogDescription>{pcopy.spaceSwitchToMarkdownHint}</DialogDescription>
+                          </DialogHeader>
+                          <DialogFooter>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={busy}
+                              onClick={() => setSwitchToMarkdownConfirm(false)}
+                            >
+                              {copy.cancel}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="destructive-outline"
+                              disabled={busy}
+                              onClick={async () => {
+                                const res = await onSubmitAppChange(
+                                  { action: "clearApp" },
+                                  spaceApp.revision,
+                                );
+                                if (res) setSwitchToMarkdownConfirm(false);
+                              }}
+                            >
+                              {pcopy.spaceSwitchToMarkdown}
+                            </Button>
+                          </DialogFooter>
+                        </DialogPopup>
+                      </Dialog>
+                    )}
+                  </section>
+
+                  {spaceApp.versions.length > 0 && (
+                    <section
+                      aria-label={pcopy.spaceAppVersionsTitle}
+                      className="rounded-2xl border border-border/70 bg-muted/20"
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={appHistoryOpen}
+                        className="flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-2xl px-3.5 py-2 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                        onClick={() => {
+                          setAppHistoryOpen(!appHistoryOpen);
+                          setRestoreAppConfirm(null);
+                        }}
+                      >
+                        <HistoryIcon
+                          aria-hidden
+                          className="size-4 shrink-0 text-muted-foreground"
+                        />
+                        <span className="min-w-0 flex-1 text-sm font-medium">
+                          {pcopy.spaceAppVersionsTitle}
+                        </span>
+                        <span className="text-xs tabular-nums text-muted-foreground">
+                          {spaceApp.versions.length}
+                        </span>
+                        <ChevronDownIcon
+                          aria-hidden
+                          className={cn(
+                            "size-4 shrink-0 text-muted-foreground transition-transform",
+                            !appHistoryOpen && "-rotate-90",
+                          )}
+                        />
+                      </button>
+
+                      {appHistoryOpen && (
+                        <div className="border-t border-border/60 p-3">
+                          <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                            {spaceApp.versions.map((entry, index) => {
+                              const selected = selectedAppVersion === entry.version;
+                              return (
+                                <li key={entry.version}>
+                                  <button
+                                    type="button"
+                                    aria-pressed={selected}
+                                    className={cn(
+                                      "flex min-h-10 w-full cursor-pointer flex-wrap items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-start text-xs outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                                      selected && "bg-background font-medium shadow-xs",
+                                    )}
+                                    onClick={() => {
+                                      setRestoreAppConfirm(null);
+                                      onClearError();
+                                      setSelectedAppVersion(selected ? null : entry.version);
+                                    }}
+                                  >
+                                    <span className="flex flex-wrap items-center gap-1.5">
+                                      <span className="font-medium text-foreground">
+                                        {jcopy.version} {entry.version}
+                                      </span>
+                                      {index === 0 && (
+                                        <Badge size="sm" variant="secondary">
+                                          {jcopy.current}
+                                        </Badge>
+                                      )}
+                                      {entry.summary && (
+                                        <span className="truncate text-muted-foreground">
+                                          {entry.summary}
+                                        </span>
+                                      )}
+                                    </span>
+                                    <span className="shrink-0 text-muted-foreground">
+                                      <TimelineRowTimestamp
+                                        alwaysVisible
+                                        createdAt={entry.updatedAt}
+                                        timestampFormat={timestampFormat}
+                                      />
+                                    </span>
+                                  </button>
+                                </li>
+                              );
+                            })}
+                          </ul>
+
+                          {previewedAppVersion && (
+                            <div className="mt-3 rounded-xl border border-border/80 bg-background p-3">
+                              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                                <span className="font-medium text-foreground">
+                                  {pcopy.spaceAppPreviewLabel} · {jcopy.version}{" "}
+                                  {previewedAppVersion.version}
+                                </span>
+                                <TimelineRowTimestamp
+                                  alwaysVisible
+                                  createdAt={previewedAppVersion.updatedAt}
+                                  timestampFormat={timestampFormat}
+                                />
+                              </div>
+                              <InteractiveSpaceFrame
+                                title={`${space.title} v${previewedAppVersion.version}`}
+                                html={previewedAppVersion.html}
+                                state={spaceApp.state}
+                                context={spaceApp.context}
+                                readOnly
+                              />
+                              {previewedAppVersion.version !== currentAppVersion.version && (
+                                <div className="mt-3 border-t border-border/60 pt-3">
+                                  {restoreAppConfirm?.version === previewedAppVersion.version ? (
+                                    <div className="flex flex-col gap-2.5 rounded-xl border border-warning/35 bg-warning/8 p-3">
+                                      <p className="text-xs leading-relaxed text-foreground">
+                                        {pcopy.spaceAppRestoreHint}
+                                      </p>
+                                      <div className="flex flex-wrap items-center justify-end gap-1.5">
+                                        <Button
+                                          size="xs"
+                                          variant="outline"
+                                          disabled={busy}
+                                          onClick={() => setRestoreAppConfirm(null)}
+                                        >
+                                          {copy.cancel}
+                                        </Button>
+                                        <Button
+                                          size="xs"
+                                          disabled={busy}
+                                          onClick={async () => {
+                                            const res = await onSubmitAppChange(
+                                              {
+                                                action: "restoreApp",
+                                                version: previewedAppVersion.version,
+                                              },
+                                              restoreAppConfirm.baseRevision,
+                                            );
+                                            if (res) {
+                                              setRestoreAppConfirm(null);
+                                              setSelectedAppVersion(null);
+                                              setAppHistoryOpen(false);
+                                            }
+                                          }}
+                                        >
+                                          <RotateCcwIcon aria-hidden />
+                                          {jcopy.restore}
+                                        </Button>
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <Button
+                                      size="xs"
+                                      variant="outline"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        setRestoreAppConfirm({
+                                          version: previewedAppVersion.version,
+                                          baseRevision: spaceApp.revision,
+                                        })
+                                      }
+                                    >
+                                      <RotateCcwIcon aria-hidden />
+                                      {jcopy.restore}
+                                    </Button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </section>
+                  )}
+                </>
+              ) : currentVersion ? (
                 <section
                   aria-label={jcopy.current}
                   className={cn(
@@ -1072,56 +1581,6 @@ function SpacePageFullView({
                     onToggleCheck={(rowIndex) => void toggleCurrentCheck(rowIndex)}
                     onEditSection={(section) => void handleEditSection(section)}
                   />
-                  {pendingSectionDraft && (
-                    <Dialog
-                      open
-                      onOpenChange={(open) => {
-                        if (!open) setPendingSectionDraft(null);
-                      }}
-                    >
-                      <DialogPopup className="sm:max-w-md">
-                        <DialogHeader>
-                          <DialogTitle>{pcopy.editSectionDraftTitle}</DialogTitle>
-                          <DialogDescription>{pcopy.editSectionDraftMessage}</DialogDescription>
-                        </DialogHeader>
-                        <DialogFooter>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => setPendingSectionDraft(null)}
-                          >
-                            {copy.cancel}
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="destructive-outline"
-                            onClick={() =>
-                              applySectionDraft(
-                                pendingSectionDraft.targetThreadId,
-                                pendingSectionDraft.nextPrompt,
-                                "replace",
-                              )
-                            }
-                          >
-                            {pcopy.replaceDraft}
-                          </Button>
-                          <Button
-                            size="sm"
-                            onClick={() =>
-                              applySectionDraft(
-                                pendingSectionDraft.targetThreadId,
-                                pendingSectionDraft.nextPrompt,
-                                "append",
-                                pendingSectionDraft.existingPrompt,
-                              )
-                            }
-                          >
-                            {pcopy.appendToDraft}
-                          </Button>
-                        </DialogFooter>
-                      </DialogPopup>
-                    </Dialog>
-                  )}
                 </section>
               ) : (
                 <div className="rounded-2xl border border-border/70 bg-muted/20 p-4">
@@ -1309,6 +1768,52 @@ function SpacePageFullView({
             </>
           )}
         </>
+      )}
+      {pendingSectionDraft && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setPendingSectionDraft(null);
+          }}
+        >
+          <DialogPopup className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>{pcopy.editSectionDraftTitle}</DialogTitle>
+              <DialogDescription>{pcopy.editSectionDraftMessage}</DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button size="sm" variant="outline" onClick={() => setPendingSectionDraft(null)}>
+                {copy.cancel}
+              </Button>
+              <Button
+                size="sm"
+                variant="destructive-outline"
+                onClick={() =>
+                  applySectionDraft(
+                    pendingSectionDraft.targetThreadId,
+                    pendingSectionDraft.nextPrompt,
+                    "replace",
+                  )
+                }
+              >
+                {pcopy.replaceDraft}
+              </Button>
+              <Button
+                size="sm"
+                onClick={() =>
+                  applySectionDraft(
+                    pendingSectionDraft.targetThreadId,
+                    pendingSectionDraft.nextPrompt,
+                    "append",
+                    pendingSectionDraft.existingPrompt,
+                  )
+                }
+              >
+                {pcopy.appendToDraft}
+              </Button>
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
       )}
     </div>
   );

@@ -30,6 +30,9 @@ import { goalBookkeepingStore } from "./goalBookkeepingStore.ts";
 import { pruneTrackingForGoalChange } from "./goalChecks.ts";
 import { goalMetaStore } from "./goalMetaStore.ts";
 import { ideaExecutionsStore } from "./ideaExecutionsStore.ts";
+import { spaceAppsStore } from "./spaceAppsStore.ts";
+import { spaceProposalsStore } from "./spaceProposalsStore.ts";
+import { spaceStateStore } from "./spaceStateStore.ts";
 import { conversationFile, sharedFile } from "./journalStore.ts";
 import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
 import { proactiveEditionsStore } from "./proactiveEditions.ts";
@@ -3846,6 +3849,15 @@ export async function executeForgetSweep(input: {
             .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
             .catch(() => {});
           await ideaExecutionsStore(stateDir)
+            .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
+            .catch(() => {});
+          await spaceAppsStore(stateDir)
+            .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
+            .catch(() => {});
+          await spaceStateStore(stateDir)
+            .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
+            .catch(() => {});
+          await spaceProposalsStore(stateDir)
             .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
             .catch(() => {});
 

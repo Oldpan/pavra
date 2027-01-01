@@ -7,6 +7,7 @@ import * as PavraChatService from "../../../pavra/PavraChatService.ts";
 import * as PavraDispatch from "../../../pavra/PavraDispatch.ts";
 import * as PavraMemoryService from "../../../pavra/PavraMemoryService.ts";
 import * as PavraPlanning from "../../../pavra/PavraPlanning.ts";
+import * as PavraSpaceService from "../../../pavra/PavraSpaceService.ts";
 import { normalizeWorkerName } from "../../../pavra/taskLedger.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -16,6 +17,7 @@ import {
   PAVRA_MEMORY_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
   PAVRA_ROUTINE_TOOL_NAME,
+  PAVRA_SPACE_TOOL_NAME,
   PAVRA_TASK_TOOL_NAME,
   pavraTaskAccessDenied,
 } from "../../pavraPolicy.ts";
@@ -222,6 +224,27 @@ const handlers = {
         ...(input.initialPrompt === undefined ? {} : { initialPrompt: input.initialPrompt }),
         ...(input.summary === undefined ? {} : { summary: input.summary }),
         ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
+      });
+    }),
+  ),
+  pavra_space: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const caller = yield* requirePavraCaller({
+        toolName: PAVRA_SPACE_TOOL_NAME,
+        allowed: isPavraPersonalThread,
+        roleLabel: "Pavra personal assistant chat",
+        threadDeniedMessage: "pavra_space is only available to Pavra personal assistant chats.",
+      });
+      const spaceMcp = yield* PavraSpaceService.PavraSpaceMcp;
+      return yield* spaceMcp.run(caller.id, {
+        action: input.action,
+        ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
+        ...(input.proposalId === undefined ? {} : { proposalId: input.proposalId }),
+        ...(input.title === undefined ? {} : { title: input.title }),
+        ...(input.description === undefined ? {} : { description: input.description }),
+        ...(input.kind === undefined ? {} : { kind: input.kind }),
+        ...(input.planPrompt === undefined ? {} : { planPrompt: input.planPrompt }),
+        ...(input.linkedGoalIds === undefined ? {} : { linkedGoalIds: input.linkedGoalIds }),
       });
     }),
   ),

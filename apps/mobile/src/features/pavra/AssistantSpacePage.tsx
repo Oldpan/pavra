@@ -22,6 +22,13 @@ import {
   type PavraSpacePage,
   type PavraSpacePageChange,
 } from "@t3tools/contracts/pavraJournal";
+import type {
+  PavraSpaceAppChange,
+  PavraSpaceAppSnapshot,
+  PavraSpaceHostContext,
+} from "@t3tools/contracts/pavraSpace";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
@@ -56,7 +63,10 @@ import {
   type RestoreVersionConfirmation,
   type SpacePageDraft,
 } from "./AssistantSpacePage.logic";
+import { InteractiveSpaceWebView } from "./InteractiveSpaceWebView";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
+
+const IDLE_SPACE_APP_ATOM = Atom.make(AsyncResult.initial<PavraSpaceAppSnapshot, never>());
 
 async function exportSpaceHtmlDocument(input: {
   readonly runMemoryCommand: (arg: {
@@ -398,6 +408,18 @@ function SpacePageDrawerCard({
   const state = useAtomValue(pageAtom);
   const retry = useAtomRefresh(pageAtom);
   const mutation = useSpacePageMutation(session, space.id);
+  const interactiveEnabled = session.interactiveSpacesSupported === true;
+  const appAtom = interactiveEnabled
+    ? projectEnvironment.pavraSpaceAppAtom(session.threadRef, space.id)
+    : IDLE_SPACE_APP_ATOM;
+  const appState = useAtomValue(appAtom);
+  const spaceApp =
+    interactiveEnabled && appState._tag === "Success" && appState.value.spaceId === space.id
+      ? appState.value
+      : null;
+  const currentApp = spaceApp?.mode === "interactive" ? (spaceApp.versions[0] ?? null) : null;
+  const hasAppProposal = spaceApp?.proposal != null;
+  const pCopy = pavraProactiveCopy(messages);
   const [openError, setOpenError] = useState(false);
 
   const page = resolveActiveSpacePage(
@@ -425,14 +447,20 @@ function SpacePageDrawerCard({
     <View className="mt-3 gap-2 border-t border-border-subtle px-2 pt-3">
       <View className="flex-row items-center justify-between gap-2 px-1">
         <View className="min-w-0 flex-1 flex-row items-center gap-2">
-          <SymbolView name="doc.text" size={16} tintColorClassName="accent-foreground-muted" />
+          <SymbolView
+            name={currentApp ? "square.grid.2x2" : "doc.text"}
+            size={16}
+            tintColorClassName={currentApp ? "accent-primary-text" : "accent-foreground-muted"}
+          />
           <Text numberOfLines={1} className="shrink font-t3-medium text-sm text-foreground-muted">
-            {jCopy.page}
+            {currentApp ? pCopy.spaceInteractiveTitle : jCopy.page}
           </Text>
         </View>
-        {page?.proposal ? (
+        {page?.proposal || hasAppProposal ? (
           <View className="rounded-full px-2 py-0.5" style={{ backgroundColor: theme.controlFill }}>
-            <Text className="text-xs font-t3-medium text-primary-text">{jCopy.proposal}</Text>
+            <Text className="text-xs font-t3-medium text-primary-text">
+              {hasAppProposal ? pCopy.spaceAppProposalTitle : jCopy.proposal}
+            </Text>
           </View>
         ) : null}
       </View>
@@ -462,7 +490,11 @@ function SpacePageDrawerCard({
             }}
             className="gap-1 active:opacity-60"
           >
-            {previewRows.length > 0 ? (
+            {currentApp ? (
+              <Text numberOfLines={2} className="text-sm text-foreground-secondary">
+                {currentApp.summary ?? pCopy.spaceInteractiveTitle}
+              </Text>
+            ) : previewRows.length > 0 ? (
               previewRows.map((row) => (
                 <Text
                   key={row.index}
@@ -570,6 +602,82 @@ function SpacePageSheetInner({
   const state = useAtomValue(pageAtom);
   const retry = useAtomRefresh(pageAtom);
   const mutation = useSpacePageMutation(session, space.id);
+  const interactiveEnabled = session.interactiveSpacesSupported === true;
+  const appAtom = interactiveEnabled
+    ? projectEnvironment.pavraSpaceAppAtom(session.threadRef, space.id)
+    : IDLE_SPACE_APP_ATOM;
+  const appState = useAtomValue(appAtom);
+  const updateSpaceApp = useAtomCommand(projectEnvironment.pavraUpdateSpaceApp, {
+    reportFailure: false,
+  });
+  const getSpaceContext = useAtomCommand(projectEnvironment.pavraGetSpaceContext, {
+    reportFailure: false,
+  });
+  const [settledApp, setSettledApp] = useState<{
+    readonly fromRevision: string | null;
+    readonly app: PavraSpaceAppSnapshot;
+  } | null>(null);
+  const [appBusy, setAppBusy] = useState(false);
+  const [previewAppVersion, setPreviewAppVersion] = useState<number | null>(null);
+  const streamApp =
+    interactiveEnabled && appState._tag === "Success" && appState.value.spaceId === space.id
+      ? appState.value
+      : null;
+  const spaceApp =
+    settledApp !== null &&
+    settledApp.app.spaceId === space.id &&
+    (streamApp === null || streamApp.revision === settledApp.fromRevision)
+      ? settledApp.app
+      : streamApp;
+  const currentApp = spaceApp?.mode === "interactive" ? (spaceApp.versions[0] ?? null) : null;
+
+  const submitAppChange = async (
+    change: PavraSpaceAppChange,
+    revision?: string,
+  ): Promise<PavraSpaceAppSnapshot | null> => {
+    if (!interactiveEnabled) return null;
+    const isStateMutation = change.action === "setState" || change.action === "patchState";
+    if (!isStateMutation) setAppBusy(true);
+    const previousRevision = streamApp?.revision ?? null;
+    const outcome = await updateSpaceApp({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        threadId: session.threadRef.threadId,
+        spaceId: space.id,
+        ...(revision !== undefined ? { revision } : {}),
+        change,
+      },
+    });
+    if (!isStateMutation) setAppBusy(false);
+    if (outcome._tag === "Success" && outcome.value.spaceId === space.id) {
+      setSettledApp({ fromRevision: previousRevision, app: outcome.value });
+      return outcome.value;
+    }
+    if (!isStateMutation) Dialog.alert(copy.saveError);
+    return null;
+  };
+
+  const fetchLiveContext = async (): Promise<PavraSpaceHostContext> => {
+    const outcome = await getSpaceContext({
+      environmentId: session.threadRef.environmentId,
+      input: { threadId: session.threadRef.threadId, spaceId: space.id },
+    });
+    if (outcome._tag === "Success") return outcome.value;
+    if (spaceApp) return spaceApp.context;
+    throw new Error("Could not load space context.");
+  };
+
+  const handleInteractiveRequestEdit = (hint: string, details?: string) => {
+    if (!page || mutation.busy) return;
+    const prompt = details
+      ? `${pCopy.spaceRequestEditPrefix} (${space.title}): ${hint}\n\n${details}`
+      : `${pCopy.spaceRequestEditPrefix} (${space.title}): ${hint}`;
+    if (page.editorThreadId && !page.editorArchived) {
+      deliverSectionEditPrompt(page.editorThreadId, prompt);
+      return;
+    }
+    void openEditorWithPrompt(prompt);
+  };
   const hasMemoryPermission = useAtomValue(
     projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
   );
@@ -764,9 +872,15 @@ function SpacePageSheetInner({
             className="rounded-full px-2.5 py-0.5"
             style={{ backgroundColor: theme.controlFill }}
           >
-            <Text className="text-xs text-foreground-secondary">{jCopy.privatePage}</Text>
+            <Text className="text-xs text-foreground-secondary">
+              {currentApp ? pCopy.spaceModeInteractive : jCopy.privatePage}
+            </Text>
           </View>
-          {current ? (
+          {currentApp ? (
+            <Text className="text-xs text-foreground-muted tabular-nums">
+              {jCopy.version} {currentApp.version}
+            </Text>
+          ) : current ? (
             <Text className="text-xs text-foreground-muted tabular-nums">
               {jCopy.version} {current.version}
             </Text>
@@ -816,13 +930,13 @@ function SpacePageSheetInner({
             ) : null}
 
             <View className="flex-row flex-wrap items-center gap-2">
-              {!draft ? (
+              {!draft && !currentApp ? (
                 <Button
                   size="compact"
                   tone="contrast"
                   icon="pencil"
                   label={jCopy.edit}
-                  disabled={mutation.busy}
+                  disabled={mutation.busy || appBusy}
                   onPress={() => startEdit(current?.content ?? "")}
                 />
               ) : null}
@@ -833,23 +947,44 @@ function SpacePageSheetInner({
                 label={
                   page.editorArchived
                     ? jCopy.archivedEditor
-                    : session.museSupported === true
-                      ? pCopy.spaceChangeSomething
-                      : jCopy.editor
+                    : currentApp
+                      ? pCopy.spaceEditInChat
+                      : session.museSupported === true
+                        ? pCopy.spaceChangeSomething
+                        : jCopy.editor
                 }
                 loading={mutation.busyKey === "openEditor"}
-                disabled={mutation.busy}
+                disabled={mutation.busy || appBusy}
                 onPress={() => void openEditor()}
               />
-              {canExportHtml && current && !draft ? (
+              {canExportHtml && (current || currentApp) && !draft ? (
                 <Button
                   size="compact"
                   tone="secondary"
                   icon="tray.and.arrow.down"
                   label={pCopy.spaceDownloadHtml}
                   loading={exportingHtml}
-                  disabled={mutation.busy || exportingHtml}
+                  disabled={mutation.busy || appBusy || exportingHtml}
                   onPress={() => void exportHtml()}
+                />
+              ) : null}
+              {currentApp && spaceApp && !draft ? (
+                <Button
+                  size="compact"
+                  tone="text"
+                  label={pCopy.spaceSwitchToMarkdown}
+                  disabled={mutation.busy || appBusy}
+                  onPress={() => {
+                    Dialog.alert(pCopy.spaceSwitchToMarkdown, pCopy.spaceSwitchToMarkdownHint, [
+                      { text: copy.cancel, style: "cancel" },
+                      {
+                        text: pCopy.spaceSwitchToMarkdown,
+                        style: "destructive",
+                        onPress: () =>
+                          void submitAppChange({ action: "clearApp" }, spaceApp.revision),
+                      },
+                    ]);
+                  }}
                 />
               ) : null}
             </View>
@@ -978,6 +1113,64 @@ function SpacePageSheetInner({
               </View>
             ) : (
               <>
+                {spaceApp?.proposal ? (
+                  <View
+                    className="gap-3 rounded-2xl border p-4"
+                    style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+                  >
+                    <View className="flex-row flex-wrap items-baseline justify-between gap-2">
+                      <Text accessibilityRole="header" className="font-t3-semibold text-base">
+                        {pCopy.spaceAppProposalTitle}
+                      </Text>
+                      <Text className="text-xs text-foreground-muted tabular-nums">
+                        {format(spaceApp.proposal.updatedAt)}
+                      </Text>
+                    </View>
+                    {spaceApp.proposal.summary ? (
+                      <Text className="text-xs text-foreground-secondary">
+                        {spaceApp.proposal.summary}
+                      </Text>
+                    ) : null}
+                    <InteractiveSpaceWebView
+                      title={`${space.title} (${pCopy.spaceAppPreviewLabel})`}
+                      html={spaceApp.proposal.html}
+                      state={spaceApp.state}
+                      context={spaceApp.context}
+                      readOnly
+                    />
+                    <View className="flex-row flex-wrap items-center gap-2">
+                      <Button
+                        size="compact"
+                        tone="contrast"
+                        label={pCopy.spacePublishApp}
+                        disabled={mutation.busy || appBusy}
+                        onPress={() => {
+                          if (!spaceApp.proposal) return;
+                          void submitAppChange(
+                            {
+                              action: "publishApp",
+                              html: spaceApp.proposal.html,
+                              ...(spaceApp.proposal.summary
+                                ? { summary: spaceApp.proposal.summary }
+                                : {}),
+                            },
+                            spaceApp.revision,
+                          );
+                        }}
+                      />
+                      <Button
+                        size="compact"
+                        tone="text"
+                        label={jCopy.dismiss}
+                        disabled={mutation.busy || appBusy}
+                        onPress={() =>
+                          void submitAppChange({ action: "dismissAppProposal" }, spaceApp.revision)
+                        }
+                      />
+                    </View>
+                  </View>
+                ) : null}
+
                 {page.proposal ? (
                   <View
                     className="gap-3 rounded-2xl border p-4"
@@ -1020,7 +1213,131 @@ function SpacePageSheetInner({
                   </View>
                 ) : null}
 
-                {current ? (
+                {currentApp && spaceApp ? (
+                  <>
+                    <View className="gap-2 border-t border-border-subtle pt-4">
+                      <View className="flex-row flex-wrap items-baseline justify-between gap-2">
+                        <Text className="text-xs font-t3-medium text-primary-text">
+                          {pCopy.spaceModeInteractive} · {jCopy.version} {currentApp.version}
+                        </Text>
+                        <Text className="text-xs text-foreground-muted tabular-nums">
+                          {format(currentApp.updatedAt)}
+                        </Text>
+                      </View>
+                      <InteractiveSpaceWebView
+                        title={space.title}
+                        html={currentApp.html}
+                        state={spaceApp.state}
+                        context={spaceApp.context}
+                        onGetContext={fetchLiveContext}
+                        onSetState={async (nextState) => {
+                          const res = await submitAppChange({
+                            action: "setState",
+                            state: nextState,
+                          });
+                          if (!res) throw new Error("Could not save state.");
+                          return res.state;
+                        }}
+                        onPatchState={async (patch) => {
+                          const res = await submitAppChange({ action: "patchState", patch });
+                          if (!res) throw new Error("Could not update state.");
+                          return res.state;
+                        }}
+                        onRequestEdit={handleInteractiveRequestEdit}
+                      />
+                    </View>
+
+                    {spaceApp.versions.length > 0 ? (
+                      <View className="gap-2 border-t border-border-subtle pt-4">
+                        <View className="flex-row items-center gap-2">
+                          <Text accessibilityRole="header" className="font-t3-semibold text-base">
+                            {pCopy.spaceAppVersionsTitle}
+                          </Text>
+                          <Text className="text-xs text-foreground-muted tabular-nums">
+                            {spaceApp.versions.length}
+                          </Text>
+                        </View>
+                        {spaceApp.versions.map((entry, index) => {
+                          const selected = previewAppVersion === entry.version;
+                          const isCurrent = index === 0;
+                          return (
+                            <View
+                              key={entry.version}
+                              className="gap-2 rounded-2xl border p-3"
+                              style={{
+                                backgroundColor: selected ? theme.controlFill : "transparent",
+                                borderColor: theme.controlBorder,
+                              }}
+                            >
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityState={{ expanded: selected }}
+                                onPress={() =>
+                                  setPreviewAppVersion(selected ? null : entry.version)
+                                }
+                                className="min-h-10 flex-row items-center justify-between gap-2 active:opacity-60"
+                              >
+                                <View className="min-w-0 flex-1 gap-0.5">
+                                  <View className="flex-row flex-wrap items-center gap-2">
+                                    <Text className="font-t3-medium text-sm">
+                                      {jCopy.version} {entry.version}
+                                    </Text>
+                                    {isCurrent ? (
+                                      <Text className="text-xs text-primary-text">
+                                        {jCopy.current}
+                                      </Text>
+                                    ) : null}
+                                  </View>
+                                  <Text className="text-xs text-foreground-muted tabular-nums">
+                                    {format(entry.updatedAt)}
+                                  </Text>
+                                </View>
+                                <SymbolView
+                                  name={selected ? "chevron.up" : "chevron.down"}
+                                  size={13}
+                                  tintColorClassName="accent-foreground-muted"
+                                />
+                              </Pressable>
+                              {selected ? (
+                                <View className="gap-3 border-t border-border-subtle pt-3">
+                                  <InteractiveSpaceWebView
+                                    title={`${space.title} v${entry.version}`}
+                                    html={entry.html}
+                                    state={spaceApp.state}
+                                    context={spaceApp.context}
+                                    readOnly
+                                  />
+                                  {!isCurrent ? (
+                                    <Button
+                                      size="compact"
+                                      tone="secondary"
+                                      icon="arrow.uturn.backward"
+                                      label={jCopy.restore}
+                                      disabled={mutation.busy || appBusy}
+                                      onPress={() => {
+                                        Dialog.alert(jCopy.restore, pCopy.spaceAppRestoreHint, [
+                                          { text: copy.cancel, style: "cancel" },
+                                          {
+                                            text: jCopy.restore,
+                                            onPress: () =>
+                                              void submitAppChange(
+                                                { action: "restoreApp", version: entry.version },
+                                                spaceApp.revision,
+                                              ),
+                                          },
+                                        ]);
+                                      }}
+                                    />
+                                  ) : null}
+                                </View>
+                              ) : null}
+                            </View>
+                          );
+                        })}
+                      </View>
+                    ) : null}
+                  </>
+                ) : current ? (
                   <View className="gap-2 border-t border-border-subtle pt-4">
                     <View className="flex-row flex-wrap items-baseline justify-between gap-2">
                       <Text className="text-xs font-t3-medium text-foreground-muted">

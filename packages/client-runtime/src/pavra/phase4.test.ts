@@ -7,6 +7,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   isPavraExecutableIdeasSupported,
   isPavraGoalBookkeepingSupported,
+  isPavraInteractiveSpacesSupported,
   isPavraMemorySupported,
   isPavraMuseSupported,
   isPavraProactiveOutreachSupported,
@@ -270,6 +271,7 @@ describe("Pavra Phase 4 client helpers", () => {
       proactiveOutreach: false,
       executableIdeas: false,
       goalBookkeeping: false,
+      interactiveSpaces: false,
       muse: true,
     });
 
@@ -470,6 +472,42 @@ describe("Pavra Phase 4 client helpers", () => {
     expect(pavraHostCapabilities(memberHost)).toMatchObject({
       executableIdeas: false,
       goalBookkeeping: false,
+      interactiveSpaces: false,
     });
+  });
+
+  it("negotiates Phase 3B pavraInteractiveSpaces cleanly across coordinator, v2.18.1, and member hosts", () => {
+    expect(isPavraInteractiveSpacesSupported(null)).toBe(false);
+    expect(isPavraInteractiveSpacesSupported(undefined)).toBe(false);
+    expect(isPavraInteractiveSpacesSupported({ pavraJournal: true, pavraWorkspace: true })).toBe(
+      false,
+    );
+
+    const coordinator = {
+      pavraAssistant: true,
+      pavraWorkspace: true,
+      pavraJournal: true,
+      pavraInteractiveSpaces: true,
+      pavraMachine: {
+        role: "coordinator",
+        id: "a".repeat(64),
+        name: "Spark",
+        supervisorThreadId: ThreadId.make("pavra-supervisor-spark"),
+      },
+    } as const;
+    expect(isPavraInteractiveSpacesSupported(coordinator)).toBe(true);
+    expect(pavraHostCapabilities(coordinator).interactiveSpaces).toBe(true);
+
+    const member = {
+      pavraInteractiveSpaces: true,
+      pavraMachine: {
+        role: "member",
+        id: "b".repeat(64),
+        name: "Mac",
+        supervisorThreadId: ThreadId.make("pavra-supervisor-mac"),
+      },
+    } as const;
+    expect(isPavraInteractiveSpacesSupported(member)).toBe(false);
+    expect(pavraHostCapabilities(member).interactiveSpaces).toBe(false);
   });
 });

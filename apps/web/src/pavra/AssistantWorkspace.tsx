@@ -89,6 +89,7 @@ import {
 import { AssistantQuickSearchDialog } from "./AssistantQuickSearchDialog";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "~/components/ui/menu";
 import { PavraTaskBody, PavraTaskDialog } from "./PavraTaskProgress";
+import { SpaceProposalBanner } from "./SpaceProposalCards";
 import "./assistant.css";
 
 interface Props {
@@ -603,6 +604,7 @@ function PersonalWorkspace({
         proactiveOutreachSupported: hostCaps.proactiveOutreach,
         executableIdeasSupported: hostCaps.executableIdeas,
         goalBookkeepingSupported: hostCaps.goalBookkeeping,
+        interactiveSpacesSupported: hostCaps.interactiveSpaces,
         memorySupported: hostCaps.memory,
         museSupported: hostCaps.muse,
         openQuickSearch: () => setQuickSearchOpen(true),
@@ -615,10 +617,10 @@ function PersonalWorkspace({
         save,
         edit,
         openChat,
-        openSpace: (spaceId) => {
+        openSpace: (spaceId, options) => {
           setActivityThread(null);
           setGoalDetail(null);
-          setDrawer({ spaceId, pageOpen: false });
+          setDrawer({ spaceId, pageOpen: options?.openPage === true });
         },
         draft(text) {
           flushSync(() => showTab("chat"));
@@ -1101,6 +1103,9 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {model.tab === "chat" && model.session.journalSupported && (
           <JournalNotice session={model.session} />
+        )}
+        {model.tab === "chat" && model.session.interactiveSpacesSupported && (
+          <SpaceProposalBanner session={model.session} />
         )}
         <div
           className={cn("relative flex min-h-0 min-w-0 flex-1", reading && "hidden")}

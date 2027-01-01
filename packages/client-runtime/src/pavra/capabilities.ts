@@ -11,6 +11,7 @@ export type PavraHostConfigSlice =
       | "pavraProactiveOutreach"
       | "pavraExecutableIdeas"
       | "pavraGoalBookkeeping"
+      | "pavraInteractiveSpaces"
       | "pavraMuse"
       | "pavraNode"
       | "pavraMachine"
@@ -44,6 +45,10 @@ export function isPavraGoalBookkeepingSupported(config: PavraHostConfigSlice): b
   return isPavraCoordinatorHost(config) && config?.pavraGoalBookkeeping === true;
 }
 
+export function isPavraInteractiveSpacesSupported(config: PavraHostConfigSlice): boolean {
+  return isPavraCoordinatorHost(config) && config?.pavraInteractiveSpaces === true;
+}
+
 export function isPavraMuseSupported(config: PavraHostConfigSlice): boolean {
   return isPavraCoordinatorHost(config) && config?.pavraMuse === true;
 }
@@ -59,6 +64,7 @@ export function pavraHostCapabilities(config: PavraHostConfigSlice) {
     proactiveOutreach: coordinator && config?.pavraProactiveOutreach === true,
     executableIdeas: coordinator && config?.pavraExecutableIdeas === true,
     goalBookkeeping: coordinator && config?.pavraGoalBookkeeping === true,
+    interactiveSpaces: coordinator && config?.pavraInteractiveSpaces === true,
     muse: coordinator && config?.pavraMuse === true,
   } as const;
 }

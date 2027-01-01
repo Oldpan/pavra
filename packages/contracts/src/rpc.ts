@@ -88,6 +88,16 @@ import {
   PavraSpacePageUpdate,
 } from "./pavraJournal.ts";
 import {
+  PavraBuildSpaceProposalInput,
+  PavraDismissSpaceProposalInput,
+  PavraGetSpaceContextInput,
+  PavraSpaceAppSnapshot,
+  PavraSpaceAppUpdate,
+  PavraSpaceHostContext,
+  PavraSpaceProposal,
+  PavraSpaceProposalsSnapshot,
+} from "./pavraSpace.ts";
+import {
   PavraMemoryCommandInput,
   PavraMemoryCommandResult,
   PavraMemorySnapshot,
@@ -634,6 +644,12 @@ export const WS_METHODS = {
   pavraMemoryCommand: "pavra.memoryCommand",
   pavraSubscribeSpacePage: "pavra.subscribeSpacePage",
   pavraUpdateSpacePage: "pavra.updateSpacePage",
+  pavraSubscribeSpaceApp: "pavra.subscribeSpaceApp",
+  pavraUpdateSpaceApp: "pavra.updateSpaceApp",
+  pavraGetSpaceContext: "pavra.getSpaceContext",
+  pavraSubscribeSpaceProposals: "pavra.subscribeSpaceProposals",
+  pavraBuildSpaceProposal: "pavra.buildSpaceProposal",
+  pavraDismissSpaceProposal: "pavra.dismissSpaceProposal",
   pavraSubscribeTasks: "pavra.subscribeTasks",
   pavraTaskDetails: "pavra.taskDetails",
   pavraWorkOverview: "pavra.workOverview",
@@ -2077,6 +2093,38 @@ const WsPavraUpdateSpacePageRpc = Rpc.make(WS_METHODS.pavraUpdateSpacePage, {
   success: PavraSpacePage,
   error: PavraError,
 });
+const WsPavraSubscribeSpaceAppRpc = Rpc.make(WS_METHODS.pavraSubscribeSpaceApp, {
+  payload: Schema.Struct({ threadId: ThreadId, spaceId: PavraSpacePage.fields.spaceId }),
+  success: PavraSpaceAppSnapshot,
+  error: PavraError,
+  stream: true,
+});
+const WsPavraUpdateSpaceAppRpc = Rpc.make(WS_METHODS.pavraUpdateSpaceApp, {
+  payload: PavraSpaceAppUpdate,
+  success: PavraSpaceAppSnapshot,
+  error: PavraError,
+});
+const WsPavraGetSpaceContextRpc = Rpc.make(WS_METHODS.pavraGetSpaceContext, {
+  payload: PavraGetSpaceContextInput,
+  success: PavraSpaceHostContext,
+  error: PavraError,
+});
+const WsPavraSubscribeSpaceProposalsRpc = Rpc.make(WS_METHODS.pavraSubscribeSpaceProposals, {
+  payload: Schema.Struct({ threadId: ThreadId }),
+  success: PavraSpaceProposalsSnapshot,
+  error: PavraError,
+  stream: true,
+});
+const WsPavraBuildSpaceProposalRpc = Rpc.make(WS_METHODS.pavraBuildSpaceProposal, {
+  payload: PavraBuildSpaceProposalInput,
+  success: PavraSpaceProposal,
+  error: PavraError,
+});
+const WsPavraDismissSpaceProposalRpc = Rpc.make(WS_METHODS.pavraDismissSpaceProposal, {
+  payload: PavraDismissSpaceProposalInput,
+  success: PavraSpaceProposal,
+  error: PavraError,
+});
 const WsPavraSubscribeTasksRpc = Rpc.make(WS_METHODS.pavraSubscribeTasks, {
   payload: Schema.Struct({ threadId: ThreadId }),
   success: Schema.Array(PavraTaskSummary),
@@ -3259,6 +3307,12 @@ export const WsRpcGroup = RpcGroup.make(
   WsPavraMemoryCommandRpc,
   WsPavraSubscribeSpacePageRpc,
   WsPavraUpdateSpacePageRpc,
+  WsPavraSubscribeSpaceAppRpc,
+  WsPavraUpdateSpaceAppRpc,
+  WsPavraGetSpaceContextRpc,
+  WsPavraSubscribeSpaceProposalsRpc,
+  WsPavraBuildSpaceProposalRpc,
+  WsPavraDismissSpaceProposalRpc,
   WsPavraSubscribeTasksRpc,
   WsPavraTaskDetailsRpc,
   WsPavraWorkOverviewRpc,

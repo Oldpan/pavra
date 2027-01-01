@@ -15,6 +15,7 @@ export const PAVRA_REMINDER_TOOL_NAME = "pavra_reminder";
 export const PAVRA_ROUTINE_TOOL_NAME = "pavra_routine";
 export const PAVRA_MEMORY_TOOL_NAME = "pavra_memory";
 export const PAVRA_CHAT_TOOL_NAME = "pavra_chat";
+export const PAVRA_SPACE_TOOL_NAME = "pavra_space";
 
 /**
  * Explicit allowlist of MCP tools exposed to Pavra Personal Assistant (and legacy supervisor)
@@ -29,6 +30,7 @@ export const PAVRA_AGENT_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   PAVRA_ROUTINE_TOOL_NAME,
   PAVRA_MEMORY_TOOL_NAME,
   PAVRA_CHAT_TOOL_NAME,
+  PAVRA_SPACE_TOOL_NAME,
   "send_to_user",
   "request_secret",
   "html_preview",

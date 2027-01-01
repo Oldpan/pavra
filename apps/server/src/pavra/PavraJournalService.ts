@@ -82,6 +82,7 @@ import {
 import { onFeedTasteStoreChanged } from "./memoryWriteCoordinator.ts";
 import { proactiveEditionsStore, proactiveOutreachStore } from "./proactiveEditions.ts";
 import { changePage, pageProposal, proposePage } from "./spacePage.ts";
+import { appProposal, spaceAppsStore } from "./spaceAppsStore.ts";
 import { makeSchedule } from "./journalSchedule.ts";
 
 type Failure = OrchestrationDispatchCommandError;
@@ -1317,9 +1318,8 @@ export const make = Effect.gen(function* () {
     const data = yield* pageState(threadId, spaceId);
     const { binding, workspace, space, editor, page } = data;
     if (!editor || editor.archived) return pageView(binding, workspace, space, page);
-    const response = (yield* recent(editor.threadId)).findLast(
-      ({ answer }) => pageProposal(answer) !== null,
-    )?.answer;
+    const exchanges = yield* recent(editor.threadId);
+    const response = exchanges.findLast(({ answer }) => pageProposal(answer) !== null)?.answer;
     const next = response ? proposePage(page, response) : page;
     if (next !== page) {
       const committed = yield* Effect.uninterruptible(
@@ -1328,6 +1328,17 @@ export const make = Effect.gen(function* () {
           .pipe(Effect.tap((ok) => (ok ? notify : Effect.void))),
       );
       if (!committed) return pageView(binding, workspace, space, page);
+    }
+    const appResponse = exchanges.findLast(({ answer }) => appProposal(answer) !== null)?.answer;
+    if (appResponse) {
+      yield* files(() =>
+        spaceAppsStore(stateDir).proposeApp(
+          binding.id,
+          space.id,
+          space.generation ?? 0,
+          appResponse,
+        ),
+      ).pipe(Effect.ignore);
     }
     return pageView(binding, workspace, space, next);
   });

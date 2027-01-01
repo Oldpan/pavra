@@ -77,6 +77,7 @@ import * as PavraJournalService from "../pavra/PavraJournalService.ts";
 import * as PavraMemoryService from "../pavra/PavraMemoryService.ts";
 import * as PavraProactiveService from "../pavra/PavraProactiveService.ts";
 import * as PavraRoutines from "../pavra/PavraRoutines.ts";
+import * as PavraSpaceService from "../pavra/PavraSpaceService.ts";
 import * as PavraWebResearch from "../pavra/pavraWebResearch.ts";
 import { PavraRoutineProposals } from "../pavra/PavraPlanning.ts";
 import * as PavraDeliveries from "../pavra/PavraDeliveries.ts";
@@ -464,9 +465,13 @@ export const layerProduction = Layer.mergeAll(
   Layer.mergeAll(
     PavraMemoryService.layer.pipe(
       Layer.provideMerge(
-        PavraJournalService.layer.pipe(
+        PavraSpaceService.layer.pipe(
           Layer.provideMerge(
-            PavraHeartbeatService.layer.pipe(Layer.provideMerge(PavraProactiveService.layer)),
+            PavraJournalService.layer.pipe(
+              Layer.provideMerge(
+                PavraHeartbeatService.layer.pipe(Layer.provideMerge(PavraProactiveService.layer)),
+              ),
+            ),
           ),
         ),
       ),

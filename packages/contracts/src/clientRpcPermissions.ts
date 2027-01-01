@@ -35,6 +35,10 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.pavraUpdateJournal]: AuthOrchestrationOperateScope,
   [WS_METHODS.pavraMemoryCommand]: AuthProvidersManageScope,
   [WS_METHODS.pavraUpdateSpacePage]: AuthOrchestrationOperateScope,
+  [WS_METHODS.pavraUpdateSpaceApp]: AuthOrchestrationOperateScope,
+  [WS_METHODS.pavraGetSpaceContext]: AuthOrchestrationReadScope,
+  [WS_METHODS.pavraBuildSpaceProposal]: AuthOrchestrationOperateScope,
+  [WS_METHODS.pavraDismissSpaceProposal]: AuthOrchestrationOperateScope,
   [WS_METHODS.pavraTaskDetails]: AuthOrchestrationReadScope,
   [WS_METHODS.pavraWorkOverview]: AuthOrchestrationReadScope,
   [WS_METHODS.pavraMachineNotes]: AuthOrchestrationOperateScope,
@@ -217,6 +221,12 @@ export function clientRpcRequiredScopes(
     method === WS_METHODS.pavraUpdateJournal ||
     method === WS_METHODS.pavraSubscribeSpacePage ||
     method === WS_METHODS.pavraUpdateSpacePage ||
+    method === WS_METHODS.pavraSubscribeSpaceApp ||
+    method === WS_METHODS.pavraUpdateSpaceApp ||
+    method === WS_METHODS.pavraGetSpaceContext ||
+    method === WS_METHODS.pavraSubscribeSpaceProposals ||
+    method === WS_METHODS.pavraBuildSpaceProposal ||
+    method === WS_METHODS.pavraDismissSpaceProposal ||
     method === WS_METHODS.pavraSubscribeTasks ||
     method === WS_METHODS.pavraTaskDetails ||
     method === WS_METHODS.pavraWorkOverview ||

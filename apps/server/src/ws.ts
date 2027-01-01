@@ -334,6 +334,7 @@ import * as PavraFamilyGateway from "./pavra/PavraFamilyGateway.ts";
 import * as PavraFamilyGatewayBridge from "./pavra/PavraFamilyGatewayBridge.ts";
 import * as PavraFleet from "./pavra/PavraFleet.ts";
 import { PavraGoalBookkeepingService } from "./pavra/PavraGoalBookkeepingService.ts";
+import { PavraSpaceService } from "./pavra/PavraSpaceService.ts";
 import { PavraJournalService } from "./pavra/PavraJournalService.ts";
 import { PavraMemoryService } from "./pavra/PavraMemoryService.ts";
 import { PavraRoutines } from "./pavra/PavraRoutines.ts";
@@ -1416,6 +1417,12 @@ const PAVRA_WS_RPC_TAGS = [
   WS_METHODS.pavraMemoryCommand,
   WS_METHODS.pavraSubscribeSpacePage,
   WS_METHODS.pavraUpdateSpacePage,
+  WS_METHODS.pavraSubscribeSpaceApp,
+  WS_METHODS.pavraUpdateSpaceApp,
+  WS_METHODS.pavraGetSpaceContext,
+  WS_METHODS.pavraSubscribeSpaceProposals,
+  WS_METHODS.pavraBuildSpaceProposal,
+  WS_METHODS.pavraDismissSpaceProposal,
   WS_METHODS.pavraSubscribeTasks,
   WS_METHODS.pavraTaskDetails,
   WS_METHODS.pavraWorkOverview,
@@ -3779,6 +3786,7 @@ export const makeLayerPavraWsRpc = (options?: { readonly isLocalSession?: boolea
       const pavraFleet = yield* PavraFleet.PavraFleet;
       const journal = yield* PavraJournalService;
       const pavraGoalBookkeepingOpt = yield* Effect.serviceOption(PavraGoalBookkeepingService);
+      const pavraSpaceOpt = yield* Effect.serviceOption(PavraSpaceService);
       const pavraMemory = yield* PavraMemoryService;
       const routines = yield* PavraRoutines;
       const deliveries = yield* PavraDeliveries;
@@ -3895,6 +3903,71 @@ export const makeLayerPavraWsRpc = (options?: { readonly isLocalSession?: boolea
           startup
             .enqueueCommand(journal.updatePage(input))
             .pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraSubscribeSpaceApp]: ({ threadId, spaceId }) =>
+          Option.isSome(pavraSpaceOpt)
+            ? Stream.unwrap(
+                startup.awaitCommandReady.pipe(
+                  Effect.as(pavraSpaceOpt.value.subscribeApp(threadId, spaceId)),
+                ),
+              ).pipe(Stream.mapError(taskDispatchError))
+            : Stream.fail(
+                new OrchestrationDispatchCommandError({
+                  message: "Interactive spaces are unavailable on this host.",
+                }),
+              ),
+        [WS_METHODS.pavraUpdateSpaceApp]: (input) =>
+          Option.isSome(pavraSpaceOpt)
+            ? startup
+                .enqueueCommand(pavraSpaceOpt.value.updateApp(input))
+                .pipe(Effect.mapError(taskDispatchError))
+            : Effect.fail(
+                new OrchestrationDispatchCommandError({
+                  message: "Interactive spaces are unavailable on this host.",
+                }),
+              ),
+        [WS_METHODS.pavraGetSpaceContext]: (input) =>
+          Option.isSome(pavraSpaceOpt)
+            ? startup.awaitCommandReady.pipe(
+                Effect.andThen(pavraSpaceOpt.value.getContext(input)),
+                Effect.mapError(taskDispatchError),
+              )
+            : Effect.fail(
+                new OrchestrationDispatchCommandError({
+                  message: "Interactive spaces are unavailable on this host.",
+                }),
+              ),
+        [WS_METHODS.pavraSubscribeSpaceProposals]: ({ threadId }) =>
+          Option.isSome(pavraSpaceOpt)
+            ? Stream.unwrap(
+                startup.awaitCommandReady.pipe(
+                  Effect.as(pavraSpaceOpt.value.subscribeProposals(threadId)),
+                ),
+              ).pipe(Stream.mapError(taskDispatchError))
+            : Stream.fail(
+                new OrchestrationDispatchCommandError({
+                  message: "Interactive spaces are unavailable on this host.",
+                }),
+              ),
+        [WS_METHODS.pavraBuildSpaceProposal]: (input) =>
+          Option.isSome(pavraSpaceOpt)
+            ? startup
+                .enqueueCommand(pavraSpaceOpt.value.buildProposal(input))
+                .pipe(Effect.mapError(taskDispatchError))
+            : Effect.fail(
+                new OrchestrationDispatchCommandError({
+                  message: "Interactive spaces are unavailable on this host.",
+                }),
+              ),
+        [WS_METHODS.pavraDismissSpaceProposal]: (input) =>
+          Option.isSome(pavraSpaceOpt)
+            ? startup
+                .enqueueCommand(pavraSpaceOpt.value.dismissProposal(input))
+                .pipe(Effect.mapError(taskDispatchError))
+            : Effect.fail(
+                new OrchestrationDispatchCommandError({
+                  message: "Interactive spaces are unavailable on this host.",
+                }),
+              ),
         [WS_METHODS.pavraSubscribeTasks]: ({ threadId }) =>
           Stream.unwrap(
             startup.awaitCommandReady.pipe(Effect.as(pavraTasks.subscribe(threadId))),

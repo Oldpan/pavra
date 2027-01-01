@@ -20,6 +20,7 @@
     "./pavra/results": "./src/pavra/results.ts",
     "./pavra/news": "./src/pavra/news.ts",
     "./pavra/spacePage": "./src/pavra/spacePage.ts",
+    "./pavra/interactiveSpace": "./src/pavra/interactiveSpace.ts",
     "./pavra/workspaceFrames": "./src/pavra/workspaceFrames.ts",
     "./pavra/taskProgressCopy": "./src/pavra/taskProgressCopy.ts",
     "./pavra/familyChatCopy": "./src/pavra/familyChatCopy.ts",

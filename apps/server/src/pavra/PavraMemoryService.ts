@@ -124,6 +124,12 @@ import {
 import { onSideChatRetired, withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraChatService } from "./PavraChatService.ts";
+import { PavraSpaceService } from "./PavraSpaceService.ts";
+import { spaceAppsStore } from "./spaceAppsStore.ts";
+import {
+  PAVRA_SPACE_STRICT_CSP,
+  sanitizeInteractiveSpaceHtml,
+} from "@t3tools/shared/pavra/interactiveSpace";
 import { PavraGoalBookkeepingService } from "./PavraGoalBookkeepingService.ts";
 import { PavraJournalService } from "./PavraJournalService.ts";
 
@@ -335,6 +341,7 @@ export const make = Effect.gen(function* () {
   const backgroundRunnerOpt = yield* Effect.serviceOption(PavraBackgroundRunner);
   const journalService = yield* Effect.serviceOption(PavraJournalService);
   const goalBookkeepingService = yield* Effect.serviceOption(PavraGoalBookkeepingService);
+  const spaceService = yield* Effect.serviceOption(PavraSpaceService);
   const chatService = yield* Effect.serviceOption(PavraChatService);
   const serviceScope = yield* Effect.scope;
   const store = memoryVersionStore(stateDir);
@@ -2558,6 +2565,9 @@ export const make = Effect.gen(function* () {
             if (Option.isSome(goalBookkeepingService)) {
               yield* goalBookkeepingService.value.notifyChanged;
             }
+            if (Option.isSome(spaceService)) {
+              yield* spaceService.value.notifyChanged;
+            }
             return {
               kind: "forgetReceipt" as const,
               receipt,
@@ -2866,6 +2876,20 @@ export const make = Effect.gen(function* () {
             const workspace = yield* files(() => assistantWorkspaceStore(stateDir).read(binding));
             const space = workspace.spaces.find((item) => item.id === input.spaceId);
             if (!space) return yield* failed("That space could not be found.");
+            const appRecord = yield* files(() =>
+              spaceAppsStore(stateDir).getSpace(binding.id, space.id, space.generation ?? 0),
+            ).pipe(Effect.orElseSucceed(() => null));
+            const latestApp = appRecord?.versions[0];
+            if (latestApp) {
+              const sanitized = sanitizeInteractiveSpaceHtml(latestApp.html);
+              const wrapped = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${PAVRA_SPACE_STRICT_CSP}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body>${sanitized}</body></html>`;
+              return {
+                kind: "spaceHtml" as const,
+                spaceId: space.id,
+                filename: safeHtmlFilename(space.title),
+                html: wrapped,
+              };
+            }
             const page = yield* files(() => pageFile(stateDir, binding, space).read());
             const latest = page.versions[0];
             const content = latest?.content ?? "";

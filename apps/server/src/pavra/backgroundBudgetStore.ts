@@ -23,6 +23,7 @@ export const PavraBackgroundObjectiveSchema = Schema.Literals([
   "ideas",
   "goals_bookkeeping",
   "reflective_dreaming",
+  "space_build",
 ]);
 export type PavraBackgroundObjective = typeof PavraBackgroundObjectiveSchema.Type;
 
@@ -40,6 +41,7 @@ export const DEFAULT_BACKGROUND_OBJECTIVE_POLICIES: Readonly<
   ideas: { dailyCap: 8, cooldownMs: 30 * 60_000 },
   goals_bookkeeping: { dailyCap: 12, cooldownMs: 30 * 60_000 },
   reflective_dreaming: { dailyCap: 4, cooldownMs: 60 * 60_000 },
+  space_build: { dailyCap: 12, cooldownMs: 0 },
 };
 
 const ObjectiveUsageSchema = Schema.Struct({
@@ -59,6 +61,7 @@ const StoredBackgroundBudgetSchema = Schema.Struct({
     ideas: Schema.optionalKey(ObjectiveUsageSchema),
     goals_bookkeeping: Schema.optionalKey(ObjectiveUsageSchema),
     reflective_dreaming: Schema.optionalKey(ObjectiveUsageSchema),
+    space_build: Schema.optionalKey(ObjectiveUsageSchema),
   }),
 });
 export type StoredBackgroundBudget = typeof StoredBackgroundBudgetSchema.Type;

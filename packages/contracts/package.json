@@ -58,6 +58,7 @@
     "./pavraJournal": "./src/pavraJournal.ts",
     "./pavraMemory": "./src/pavraMemory.ts",
     "./pavraRoutines": "./src/pavraRoutines.ts",
+    "./pavraSpace": "./src/pavraSpace.ts",
     "./pavraWork": "./src/pavraWork.ts",
     "./pavraWorkspace": "./src/pavraWorkspace.ts",
     "./peerLink": "./src/peerLink.ts",

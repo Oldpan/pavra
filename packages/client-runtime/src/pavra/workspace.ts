@@ -77,6 +77,7 @@ export interface AssistantSession {
   readonly proactiveOutreachSupported?: boolean;
   readonly executableIdeasSupported?: boolean;
   readonly goalBookkeepingSupported?: boolean;
+  readonly interactiveSpacesSupported?: boolean;
   readonly memorySupported?: boolean;
   readonly museSupported?: boolean;
   /** Open the separate work review. No work is sent from a draft. */
@@ -99,7 +100,7 @@ export interface AssistantSession {
   readonly workspace: PavraWorkspace;
   readonly save: (change: PavraWorkspaceChange) => Promise<boolean>;
   readonly edit: (editor: WorkspaceEditor) => void;
-  readonly openSpace: (spaceId: string) => void;
+  readonly openSpace: (spaceId: string, options?: { readonly openPage?: boolean }) => void;
   readonly openChat: (id: ThreadId) => void;
   readonly openSource: (source: PavraSource, query: string) => void;
   readonly discuss: (entry: AssistantActivity) => void;

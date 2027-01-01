@@ -147,6 +147,42 @@ it.effect(
               rpcCalls += 1;
               return undefined;
             }),
+          [WS_METHODS.pavraUpdateSpaceApp]: () =>
+            Effect.sync(() => {
+              rpcCalls += 1;
+              return {
+                spaceId: "00000000-0000-4000-8000-000000000002",
+                mode: "markdown",
+                revision: "rev-1",
+                proposal: null,
+                versions: [],
+                state: {},
+              };
+            }),
+          [WS_METHODS.pavraGetSpaceContext]: () =>
+            Effect.sync(() => {
+              rpcCalls += 1;
+              return {
+                space: {
+                  id: "00000000-0000-4000-8000-000000000002",
+                  title: "Space",
+                  kind: "markdown",
+                  version: 0,
+                },
+                goals: [],
+                tasks: [],
+              };
+            }),
+          [WS_METHODS.pavraBuildSpaceProposal]: () =>
+            Effect.sync(() => {
+              rpcCalls += 1;
+              return {};
+            }),
+          [WS_METHODS.pavraDismissSpaceProposal]: () =>
+            Effect.sync(() => {
+              rpcCalls += 1;
+              return {};
+            }),
         },
       } as unknown as RpcSession.RpcSession;
       const state: SupervisorConnectionState = {
@@ -229,6 +265,7 @@ it.effect(
         pavraJournal: true,
         pavraExecutableIdeas: true,
         pavraGoalBookkeeping: true,
+        pavraInteractiveSpaces: true,
         pavraMachine: {
           role: "member",
           id: "b".repeat(64),
@@ -240,6 +277,7 @@ it.effect(
         pavraJournal: true,
         pavraExecutableIdeas: true,
         pavraGoalBookkeeping: true,
+        pavraInteractiveSpaces: true,
         pavraMachine: {
           role: "coordinator",
           id: "a".repeat(64),
@@ -290,9 +328,42 @@ it.effect(
         })
         .pipe(Effect.exit);
       expect(Exit.isFailure(execExit)).toBe(true);
+
+      const spaceId = "00000000-0000-4000-8000-000000000002";
+      const appExit = yield* projects.pavraUpdateSpaceApp
+        .run(registry, {
+          environmentId: TARGET.environmentId,
+          input: { threadId: mainThread, spaceId, change: { action: "clearApp" } },
+        })
+        .pipe(Effect.exit);
+      expect(Exit.isFailure(appExit)).toBe(true);
+
+      const ctxExit = yield* projects.pavraGetSpaceContext
+        .run(registry, {
+          environmentId: TARGET.environmentId,
+          input: { threadId: mainThread, spaceId },
+        })
+        .pipe(Effect.exit);
+      expect(Exit.isFailure(ctxExit)).toBe(true);
+
+      const buildExit = yield* projects.pavraBuildSpaceProposal
+        .run(registry, {
+          environmentId: TARGET.environmentId,
+          input: { threadId: mainThread, proposalId: "c".repeat(64) },
+        })
+        .pipe(Effect.exit);
+      expect(Exit.isFailure(buildExit)).toBe(true);
+
+      const dismissExit = yield* projects.pavraDismissSpaceProposal
+        .run(registry, {
+          environmentId: TARGET.environmentId,
+          input: { threadId: mainThread, proposalId: "c".repeat(64) },
+        })
+        .pipe(Effect.exit);
+      expect(Exit.isFailure(dismissExit)).toBe(true);
       expect(rpcCalls).toBe(0);
 
-      // Coordinator host MUST permit all three RPCs!
+      // Coordinator host MUST permit all RPCs!
       registry.set(configAtom, coordinatorConfig);
       yield* projects.pavraStudyGoalNow.run(registry, {
         environmentId: TARGET.environmentId,
@@ -315,6 +386,22 @@ it.effect(
           change: { action: "executeIdea", itemId: "a".repeat(64) },
         },
       });
-      expect(rpcCalls).toBe(3);
+      yield* projects.pavraUpdateSpaceApp.run(registry, {
+        environmentId: TARGET.environmentId,
+        input: { threadId: mainThread, spaceId, change: { action: "clearApp" } },
+      });
+      yield* projects.pavraGetSpaceContext.run(registry, {
+        environmentId: TARGET.environmentId,
+        input: { threadId: mainThread, spaceId },
+      });
+      yield* projects.pavraBuildSpaceProposal.run(registry, {
+        environmentId: TARGET.environmentId,
+        input: { threadId: mainThread, proposalId: "c".repeat(64) },
+      });
+      yield* projects.pavraDismissSpaceProposal.run(registry, {
+        environmentId: TARGET.environmentId,
+        input: { threadId: mainThread, proposalId: "c".repeat(64) },
+      });
+      expect(rpcCalls).toBe(7);
     }),
 );

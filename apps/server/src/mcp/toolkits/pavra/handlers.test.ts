@@ -34,6 +34,7 @@ import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementSer
 import { assistantHome, sideChatHome, sideChatProjectId } from "../../../pavra/assistantHome.ts";
 import { assistantWorkspaceStore } from "../../../pavra/assistantWorkspace.ts";
 import * as PavraChatService from "../../../pavra/PavraChatService.ts";
+import * as PavraSpaceService from "../../../pavra/PavraSpaceService.ts";
 import * as PavraDispatch from "../../../pavra/PavraDispatch.ts";
 import * as PavraMemoryService from "../../../pavra/PavraMemoryService.ts";
 import * as PavraPlanning from "../../../pavra/PavraPlanning.ts";
@@ -54,6 +55,7 @@ import {
   PAVRA_MEMORY_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
   PAVRA_ROUTINE_TOOL_NAME,
+  PAVRA_SPACE_TOOL_NAME,
   PAVRA_TASK_TOOL_NAME,
   PAVRA_WORKER_ALLOWED_TOOLS,
 } from "../../pavraPolicy.ts";
@@ -484,6 +486,15 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         ),
         Layer.provide(
           Layer.succeed(
+            PavraSpaceService.PavraSpaceMcp,
+            PavraSpaceService.PavraSpaceMcp.of({
+              run: (callerThreadId, input) =>
+                Effect.succeed({ message: `space:${callerThreadId}:${input.action}` }),
+            }),
+          ),
+        ),
+        Layer.provide(
+          Layer.succeed(
             McpHttpServer.McpClientAuthenticator,
             McpHttpServer.McpClientAuthenticator.of({
               authenticate: (request) => {
@@ -780,6 +791,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         PAVRA_MEMORY_TOOL_NAME,
         PAVRA_REMINDER_TOOL_NAME,
         PAVRA_ROUTINE_TOOL_NAME,
+        PAVRA_SPACE_TOOL_NAME,
         PAVRA_TASK_TOOL_NAME,
         "tool_search",
       ]);
@@ -789,6 +801,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         PAVRA_MEMORY_TOOL_NAME,
         PAVRA_REMINDER_TOOL_NAME,
         PAVRA_ROUTINE_TOOL_NAME,
+        PAVRA_SPACE_TOOL_NAME,
         PAVRA_TASK_TOOL_NAME,
         "tool_call",
         "tool_search",
@@ -812,6 +825,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         PAVRA_MEMORY_TOOL_NAME,
         PAVRA_REMINDER_TOOL_NAME,
         PAVRA_ROUTINE_TOOL_NAME,
+        PAVRA_SPACE_TOOL_NAME,
         PAVRA_TASK_TOOL_NAME,
       ]);
       for (const match of personalPavraSearch.tools) {
@@ -1321,6 +1335,10 @@ it.effect(
           PavraChatService.PavraChatMcp,
           PavraChatService.PavraChatMcp.of({ run: () => Effect.die("unused") }),
         ),
+        Layer.succeed(
+          PavraSpaceService.PavraSpaceMcp,
+          PavraSpaceService.PavraSpaceMcp.of({ run: () => Effect.die("unused") }),
+        ),
         threadsLayerFor(baseShells),
       );
 
@@ -1457,6 +1475,12 @@ it.effect("rejects invalid callers and ambiguous plans before invoking planning 
         PavraChatService.PavraChatMcp,
         PavraChatService.PavraChatMcp.of({
           run: () => Effect.die("rejected calls must not reach chat hub"),
+        }),
+      ),
+      Layer.succeed(
+        PavraSpaceService.PavraSpaceMcp,
+        PavraSpaceService.PavraSpaceMcp.of({
+          run: () => Effect.die("rejected calls must not reach space"),
         }),
       ),
       threadsLayerFor(baseShells),

@@ -20,6 +20,7 @@ import * as PavraChatService from "../../../pavra/PavraChatService.ts";
 import * as PavraDispatch from "../../../pavra/PavraDispatch.ts";
 import * as PavraMemoryService from "../../../pavra/PavraMemoryService.ts";
 import * as PavraPlanning from "../../../pavra/PavraPlanning.ts";
+import * as PavraSpaceService from "../../../pavra/PavraSpaceService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import {
   PAVRA_CHAT_TOOL_NAME,
@@ -27,6 +28,7 @@ import {
   PAVRA_MEMORY_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
   PAVRA_ROUTINE_TOOL_NAME,
+  PAVRA_SPACE_TOOL_NAME,
   PAVRA_TASK_TOOL_NAME,
 } from "../../pavraPolicy.ts";
 
@@ -132,14 +134,13 @@ const planTool = {
 };
 
 const reviewGuidance =
-  "Changes need requestId and only create a pending proposal; never self-confirm. " +
-  "Schedules need future ISO startAt (offset/Z), IANA timeZone, and repeat; clarify ambiguous times. Machine work uses pavra_task.";
+  "Writes need requestId and only create a pending proposal. Schedules need future ISO startAt (offset/Z), IANA timeZone, repeat. Machine work: pavra_task.";
 
 const PavraGoalTool = Tool.make(PAVRA_GOAL_TOOL_NAME, {
   ...planTool,
   description:
-    "Shared personal goals (no private text). Actions: list, create (title, detail, parentId/spaceId, taskId, schedule), " +
-    "update, complete, reopen, linkTask/unlinkTask, track (goalId) or createTracked (title) with daily/weekly schedule and staleDays (1|3|7). " +
+    "Shared goals (no private text): list, create (title, detail, parentId/spaceId, taskId, schedule), " +
+    "update, complete, reopen, linkTask/unlinkTask, track (goalId) or createTracked (title, daily/weekly, staleDays 1|3|7). " +
     reviewGuidance,
   parameters: Schema.Struct({
     action: PavraGoalAction,
@@ -160,8 +161,7 @@ const PavraGoalTool = Tool.make(PAVRA_GOAL_TOOL_NAME, {
 const PavraReminderTool = Tool.make(PAVRA_REMINDER_TOOL_NAME, {
   ...planTool,
   description:
-    "Reminders stay in this chat and never start work. Use list (query, offset, 20 per page) or provide goalId for " +
-    "set (schedule required), pause, resume, cancel, snooze by one hour or acknowledge. For a new goal with a reminder use pavra_goal create. " +
+    "Chat-local reminders (never start work): list (query, offset), or goalId with set (schedule), pause, resume, cancel, snooze (1h), acknowledge. " +
     reviewGuidance,
   parameters: Schema.Struct({
     action: PavraReminderAction,
@@ -175,9 +175,7 @@ const PavraReminderTool = Tool.make(PAVRA_REMINDER_TOOL_NAME, {
 
 const PavraRoutineTool = Tool.make(PAVRA_ROUTINE_TOOL_NAME, {
   description:
-    "Propose recurring machine work for the user to authorize here. This never runs or confirms work. " +
-    "Use a machineId from pavra_task machines, stable requestId, minimal task text, optional projectId (omit for sandbox) and workerName, future startAt with offset or Z, IANA timeZone and daily or weekly repeat. " +
-    "Clarify ambiguous times. For a reminder use pavra_reminder. For a read-only progress check use pavra_goal track.",
+    "Propose recurring machine work for user authorization (never runs/confirms). Needs machineId, requestId, text, optional projectId/workerName/goalId/autonomy/reportMode, future ISO startAt, IANA timeZone, daily|weekly repeat.",
   parameters: Schema.Struct({
     requestId: PavraTaskIdField,
     machineId: PavraRoutineSpec.fields.machineId,
@@ -278,6 +276,36 @@ const PavraChatTool = Tool.make(PAVRA_CHAT_TOOL_NAME, {
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.pavraPersonalThreadsOnly);
 
+const PavraSpaceAction = Schema.Literals(["list", "propose", "status"]);
+const PavraSpaceKindField = Schema.Literals(["markdown", "interactive"]);
+
+const PavraSpaceTool = Tool.make(PAVRA_SPACE_TOOL_NAME, {
+  description:
+    "Spaces: list, propose (requestId, title, description, kind: markdown|interactive, planPrompt, linkedGoalIds?), status (proposalId|requestId). Pending proposals only; user builds.",
+  parameters: Schema.Struct({
+    action: PavraSpaceAction,
+    requestId: Schema.optional(Schema.String),
+    proposalId: Schema.optional(Schema.String),
+    title: Schema.optional(Schema.String),
+    description: Schema.optional(Schema.String),
+    kind: Schema.optional(PavraSpaceKindField),
+    planPrompt: Schema.optional(Schema.String),
+    linkedGoalIds: Schema.optional(Schema.Array(Schema.String)),
+  }),
+  success: Schema.Struct({ message: Schema.String }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    PavraSpaceService.PavraSpaceMcp,
+  ],
+})
+  .annotate(Tool.Title, "Pavra spaces")
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.pavraPersonalThreadsOnly);
+
 export const PavraToolkit = Toolkit.make(
   PavraTaskTool,
   PavraGoalTool,
@@ -285,4 +313,5 @@ export const PavraToolkit = Toolkit.make(
   PavraRoutineTool,
   PavraMemoryTool,
   PavraChatTool,
+  PavraSpaceTool,
 );

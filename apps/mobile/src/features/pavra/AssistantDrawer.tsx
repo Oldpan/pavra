@@ -98,12 +98,14 @@ export function AssistantDrawer({
   session,
   visible,
   initialSpaceId,
+  initialPageOpen = false,
   onClose,
   onSettings,
   onShareChat,
 }: CommonProps & {
   readonly visible: boolean;
   readonly initialSpaceId: string | null;
+  readonly initialPageOpen?: boolean;
   readonly onSettings: () => void;
   readonly onShareChat?: (threadId: ThreadId) => void;
 }) {
@@ -137,7 +139,7 @@ export function AssistantDrawer({
   const drawerWidth = Math.min(400, Math.round(windowWidth * 0.84));
   const [search, setSearch] = useState("");
   const [spaceId, selectSpace] = useState(initialSpaceId);
-  const [pageOpen, setPageOpen] = useState(false);
+  const [pageOpen, setPageOpen] = useState(initialPageOpen && initialSpaceId !== null);
   const [showArchived, showArchive] = useState(false);
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [limit, setLimit] = useState(24);

@@ -133,6 +133,7 @@ function makeMockBackgroundRunner(
         ideas: empty,
         proactive_outreach: empty,
         reflective_dreaming: empty,
+        space_build: empty,
       });
     },
     cancelBinding: () => Effect.void,

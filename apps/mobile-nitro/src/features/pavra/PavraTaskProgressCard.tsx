@@ -257,11 +257,13 @@ function PavraTaskPendingRequestCard({
   taskId,
   request,
   inline = false,
+  onRefreshDetails,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly taskId: string;
   readonly request: PavraTaskPendingRequest;
   readonly inline?: boolean;
+  readonly onRefreshDetails?: () => void;
 }) {
   const theme = useTheme();
   const copy = pavraTaskCopy(useMessages());
@@ -280,7 +282,11 @@ function PavraTaskPendingRequestCard({
 
   const refreshTaskState = () => {
     refreshTasks();
-    registry.refresh(projectEnvironment.pavraTaskDetailsAtom(threadRef, taskId));
+    if (onRefreshDetails) {
+      onRefreshDetails();
+    } else {
+      registry.refresh(projectEnvironment.pavraTaskDetailsAtom(threadRef, taskId));
+    }
   };
 
   const sendDecision = async (decision: PavraTaskRespondDecision) => {
@@ -869,6 +875,7 @@ function PavraTaskDetailContent(props: DetailRoutes["PavraTaskDetail"]) {
             threadRef={props}
             taskId={task.id}
             request={pendingRequest}
+            onRefreshDetails={retry}
           />
         ) : null}
         {originChatId ? (

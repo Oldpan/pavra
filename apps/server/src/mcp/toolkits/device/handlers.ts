@@ -623,7 +623,8 @@ const handlers = {
               .locateSession({ threadId: scope.thread.threadId, deviceId, hostId: inputHostId })
               .pipe(mapLocateErrors);
       const hostId = Option.isSome(open) ? open.value.hostId : inputHostId;
-      if (isPavraWorkerScope(scope)) {
+      const isWorker = isPavraWorkerScope(scope);
+      if (isWorker) {
         const ownedSessions =
           deviceId !== undefined
             ? Option.isSome(open)
@@ -644,28 +645,29 @@ const handlers = {
             reason: "No device is open in this thread to shut down.",
           });
         }
-        for (const owned of ownedSessions) {
-          const sharedWithOther =
-            currentState.sessions.some(
-              (session) =>
-                session.threadId !== scope.thread.threadId &&
-                session.hostId === owned.hostId &&
-                session.deviceId === owned.deviceId,
-            ) ||
-            (yield* devices.agentClaims({
-              threadId: scope.thread.threadId,
-              hostId: owned.hostId,
-              deviceId: owned.deviceId,
-            })).length > 0;
-          if (sharedWithOther) {
-            return yield* new DeviceToolUnavailableError({
-              reason:
-                "This device is also held by another session and cannot be closed or shut down by this worker.",
-            });
+        if (input.shutdown === true) {
+          for (const owned of ownedSessions) {
+            const sharedWithOther =
+              currentState.sessions.some(
+                (session) =>
+                  session.threadId !== scope.thread.threadId &&
+                  session.hostId === owned.hostId &&
+                  session.deviceId === owned.deviceId,
+              ) ||
+              (yield* devices.agentClaims({
+                threadId: scope.thread.threadId,
+                hostId: owned.hostId,
+                deviceId: owned.deviceId,
+              })).length > 0;
+            if (sharedWithOther) {
+              return yield* new DeviceToolUnavailableError({
+                reason:
+                  "This device is also held by another session and cannot be shut down by this worker.",
+              });
+            }
           }
         }
       }
-      const isWorker = isPavraWorkerScope(scope);
       yield* devices
         .close(
           {
@@ -674,16 +676,14 @@ const handlers = {
             ...(deviceId === undefined ? {} : { deviceId }),
             ...(input.shutdown === undefined ? {} : { shutdown: input.shutdown }),
           },
-          { forbidSharedShutdown: true, ...(isWorker ? { exclusiveOnly: true } : {}) },
+          { forbidSharedShutdown: true },
         )
         .pipe(
           Effect.mapError((error) =>
             error._tag === "DeviceOperationError" &&
-            (error.operation.startsWith("shutdown (another session") ||
-              error.operation.startsWith("exclusive close"))
+            error.operation.startsWith("shutdown (another session")
               ? new DeviceToolUnavailableError({
-                  reason:
-                    "Cannot close or shut down this device while another session has it open.",
+                  reason: "Cannot shut down this device while another session has it open.",
                 })
               : error,
           ),

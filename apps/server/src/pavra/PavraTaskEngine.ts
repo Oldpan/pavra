@@ -2305,9 +2305,7 @@ export const make = Effect.gen(function* () {
                 ? { requestedProviderInstanceId: req.providerInstanceId }
                 : {}),
               ...(req.model !== undefined ? { requestedModel: req.model } : {}),
-              ...(req.autonomy !== undefined && req.autonomy !== "approval-required"
-                ? { requestedAutonomy: req.autonomy }
-                : {}),
+              requestedAutonomy: req.autonomy ?? "approval-required",
               ...(validated.runtimeMode !== "approval-required"
                 ? { autonomy: validated.runtimeMode }
                 : {}),
@@ -2360,8 +2358,11 @@ export const make = Effect.gen(function* () {
             const current = (ledger.directWorkers ?? []).find((row) => row.id === staged.record.id);
             if (!current) return staged.record;
             const { autonomy: _oldAutonomy, ...rest } = current;
+            const frozenRequestedAutonomy =
+              current.requestedAutonomy ?? current.autonomy ?? "approval-required";
             return yield* putDirectWorker({
               ...rest,
+              requestedAutonomy: frozenRequestedAutonomy,
               ...(launchResult.runtimeMode !== "approval-required"
                 ? { autonomy: launchResult.runtimeMode }
                 : {}),
@@ -2881,8 +2882,11 @@ export const make = Effect.gen(function* () {
               staged.nextGeneration,
             );
             const effectiveAutonomy = sendOutcome.success.runtimeMode;
+            const frozenRequestedAutonomy =
+              current.requestedAutonomy ?? current.autonomy ?? "approval-required";
             const saved = yield* putDirectWorker({
               ...rest,
+              requestedAutonomy: frozenRequestedAutonomy,
               ...(effectiveAutonomy !== "approval-required" ? { autonomy: effectiveAutonomy } : {}),
               status: cancelledDuringSend ? "cancelling" : "working",
               activeRequestKey: staged.requestKey,
@@ -3007,6 +3011,8 @@ export const make = Effect.gen(function* () {
           return { record: live ?? current, needsAdvance: false as const };
         }
         const { pendingAttention: _oldAttention, autonomy: _oldAutonomy, ...rest } = live;
+        const frozenRequestedAutonomy =
+          live.requestedAutonomy ?? live.autonomy ?? "approval-required";
         const clampedAutonomy =
           responded.autonomy !== "approval-required" ? responded.autonomy : undefined;
         // Never short-circuit settlement here: if the turn already finished, keep status = "working"
@@ -3016,6 +3022,7 @@ export const make = Effect.gen(function* () {
           setTaskPendingRequest(req.id, undefined);
           const saved = yield* putDirectWorker({
             ...rest,
+            requestedAutonomy: frozenRequestedAutonomy,
             ...(clampedAutonomy !== undefined ? { autonomy: clampedAutonomy } : {}),
             status: "working",
           });
@@ -3027,6 +3034,7 @@ export const make = Effect.gen(function* () {
         setTaskPendingRequest(req.id, nextPending);
         const saved = yield* putDirectWorker({
           ...rest,
+          requestedAutonomy: frozenRequestedAutonomy,
           ...(clampedAutonomy !== undefined ? { autonomy: clampedAutonomy } : {}),
           status: nextStatus,
           ...(nextStatus === "waiting" && progress?.pendingAttention !== undefined
@@ -3927,9 +3935,8 @@ export const make = Effect.gen(function* () {
               returned: false,
               workerProjectId: requestedProjectId,
               ...(requestedWorkerName !== undefined ? { workerName: requestedWorkerName } : {}),
-              ...(requestedAutonomy !== undefined
-                ? { autonomy: requestedAutonomy, requestedAutonomy }
-                : {}),
+              requestedAutonomy: requestedAutonomy ?? "approval-required",
+              ...(requestedAutonomy !== undefined ? { autonomy: requestedAutonomy } : {}),
               ...(requestedRoutine ? { routine: true as const } : {}),
             });
             return asMessage(view(created, machineNames));
@@ -4262,7 +4269,7 @@ export const make = Effect.gen(function* () {
               ...(reply.pendingAttention !== undefined
                 ? { pendingAttention: reply.pendingAttention }
                 : {}),
-              ...(requestedAutonomy !== undefined ? { requestedAutonomy } : {}),
+              requestedAutonomy: requestedAutonomy ?? "approval-required",
               ...(reply.autonomy !== undefined && reply.autonomy !== "approval-required"
                 ? { autonomy: reply.autonomy }
                 : {}),
@@ -5063,9 +5070,8 @@ export const make = Effect.gen(function* () {
               returned: false,
               ...(requestedProjectId !== undefined ? { workerProjectId: requestedProjectId } : {}),
               ...(requestedWorkerName !== undefined ? { workerName: requestedWorkerName } : {}),
-              ...(requestedAutonomy !== undefined
-                ? { autonomy: requestedAutonomy, requestedAutonomy }
-                : {}),
+              requestedAutonomy: requestedAutonomy ?? "approval-required",
+              ...(requestedAutonomy !== undefined ? { autonomy: requestedAutonomy } : {}),
               ...(requestedRoutine ? { routine: true as const } : {}),
             });
             return asMessage(view(created, machineNames));
@@ -5710,8 +5716,11 @@ export const make = Effect.gen(function* () {
           const current = (ledger.directWorkers ?? []).find((row) => row.id === id);
           if (!current) return working;
           const { autonomy: _oldAutonomy, ...rest } = current;
+          const frozenRequestedAutonomy =
+            current.requestedAutonomy ?? current.autonomy ?? "approval-required";
           return yield* putDirectWorker({
             ...rest,
+            requestedAutonomy: frozenRequestedAutonomy,
             ...(launchResult.success.runtimeMode !== "approval-required"
               ? { autonomy: launchResult.success.runtimeMode }
               : {}),
@@ -6005,8 +6014,11 @@ export const make = Effect.gen(function* () {
                 (direct.activeRequestKey !== undefined &&
                   row.activeRequestKey !== direct.activeRequestKey)) &&
               (row.returned || terminal(row.status));
+            const frozenRequestedAutonomy =
+              row.requestedAutonomy ?? row.autonomy ?? "approval-required";
             updatedRow = yield* putOutbox({
               ...rest,
+              requestedAutonomy: frozenRequestedAutonomy,
               ...(keepSilentKey ? { silentReturnKey: row.silentReturnKey } : {}),
               status: direct.status,
               ...(nextAutonomy !== undefined ? { autonomy: nextAutonomy } : {}),
@@ -6335,8 +6347,11 @@ export const make = Effect.gen(function* () {
                 (adoptedNewerGeneration
                   ? (current.pendingSendMinGeneration ?? (currentGen ?? 0) + 1)
                   : currentGen);
+              const frozenRequestedAutonomy =
+                current.requestedAutonomy ?? current.autonomy ?? "approval-required";
               const saved = yield* putOutbox({
                 ...rest,
+                requestedAutonomy: frozenRequestedAutonomy,
                 ...(!adoptedNewerGeneration && current.pendingHubEventKey !== undefined
                   ? { pendingHubEventKey: current.pendingHubEventKey }
                   : {}),
@@ -6603,8 +6618,11 @@ export const make = Effect.gen(function* () {
             deliveries: _oldDeliveries,
             ...rest
           } = current;
+          const frozenRequestedAutonomy =
+            current.requestedAutonomy ?? current.autonomy ?? "approval-required";
           yield* putOutbox({
             ...rest,
+            requestedAutonomy: frozenRequestedAutonomy,
             status: reply.status,
             ...(nextAutonomy !== undefined ? { autonomy: nextAutonomy } : {}),
             ...(promoteToDirect
@@ -8378,8 +8396,11 @@ export const make = Effect.gen(function* () {
           deliveries: _oldDeliveries,
           ...rest
         } = current;
+        const frozenRequestedAutonomy =
+          current.requestedAutonomy ?? current.autonomy ?? "approval-required";
         yield* putOutbox({
           ...rest,
+          requestedAutonomy: frozenRequestedAutonomy,
           status: reply.status,
           ...(nextAutonomy !== undefined ? { autonomy: nextAutonomy } : {}),
           ...(nextAttention !== undefined ? { pendingAttention: nextAttention } : {}),

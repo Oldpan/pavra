@@ -14213,7 +14213,7 @@ it("sanitizes pending worker requests with secret redaction, userOnly filtering,
     'curl -H "Proxy-Authorization: Basic dXNlcjpwYXNz" https://api.example.com/v1',
     "curl -H 'Cookie: session=sess_secret_1; csrf=csrf_secret_2; sid=sid_secret_3' https://example.com",
     "Set-Cookie: auth_sid=set_cookie_secret_9; Path=/; HttpOnly",
-    'AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY STRIPE_API_KEY=live_stripe_999 MY_APP_TOKEN="quoted_tok_123" DB_PASSWD=hunter2_pass GCP_CREDENTIAL=cred_secret_1 SVC_AUTH=auth_secret_2 ./deploy.sh',
+    'AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY STRIPE_API_KEY=live_stripe_999 MY_APP_TOKEN="quoted_tok_123" DB_PASSWD=hunter2_pass DB_PASS=short_db_pass_7 PGPASS=pg_env_secret_8 REDIS_PASS_PRIMARY="redis_pass_9" GCP_CREDENTIAL=cred_secret_1 SVC_AUTH=auth_secret_2 ./deploy.sh',
     "curl -u admin:CurlBasicPass https://example.com && curl --user=admin:CurlUserPass2 https://example.com",
     "mysql -u root -pMySqlAttachedPass && psql --password=PgFlagPass && cli --password SpacedPass --token FlagTok123 --api-key FlagKey456 --secret FlagSec789",
   ].join("\n");
@@ -14239,6 +14239,9 @@ it("sanitizes pending worker requests with secret redaction, userOnly filtering,
     "live_stripe_999",
     "quoted_tok_123",
     "hunter2_pass",
+    "short_db_pass_7",
+    "pg_env_secret_8",
+    "redis_pass_9",
     "cred_secret_1",
     "auth_secret_2",
     "CurlBasicPass",
@@ -14258,12 +14261,18 @@ it("sanitizes pending worker requests with secret redaction, userOnly filtering,
     ...cmdTurnItem,
     reason: "Safe build command",
     prompt:
-      "git push -u origin main && mkdir -p /tmp/build && docker run -p 8080:80 app && PWD=/tmp ls",
+      "git push -u origin main && mkdir -p /tmp/build && docker run -p 8080:80 app && PWD=/tmp BYPASS=1 CACHE_BYPASS=true COMPASS=north PASSTHROUGH=1 GPU_PASSTHROUGH=on PGPASSFILE=/etc/pgpass ls",
   } as unknown as OrchestrationV2TurnItem);
   expect(benignCmd?.command).toContain("git push -u origin main");
   expect(benignCmd?.command).toContain("mkdir -p /tmp/build");
   expect(benignCmd?.command).toContain("docker run -p 8080:80 app");
-  expect(benignCmd?.command).toContain("PWD=/tmp ls");
+  expect(benignCmd?.command).toContain("PWD=/tmp");
+  expect(benignCmd?.command).toContain("BYPASS=1");
+  expect(benignCmd?.command).toContain("CACHE_BYPASS=true");
+  expect(benignCmd?.command).toContain("COMPASS=north");
+  expect(benignCmd?.command).toContain("PASSTHROUGH=1");
+  expect(benignCmd?.command).toContain("GPU_PASSTHROUGH=on");
+  expect(benignCmd?.command).toContain("PGPASSFILE=/etc/pgpass");
 
   // Autonomy clamping enforces managedPolicy.limits.maxRuntimeMode, provider capabilities, and FAILS CLOSED (null) when no supported mode fits <= cap.
   expect(clampWorkerAutonomy("full-access", "auto-accept-edits")).toBe("auto-accept-edits");
@@ -15268,6 +15277,252 @@ it.effect(
         expect(promotedDetails.status).toBe("waiting");
         expect(promotedDetails.pendingRequest?.requestId).toBe("req-promoted-immediate");
         void now;
+      }),
+    ),
+);
+
+it.effect(
+  "preserves original requestedAutonomy idempotency baseline after approve_for_task escalation on default-autonomy dispatches while rejecting mismatched explicit autonomy retries",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkSecret = "81".repeat(32);
+        const macSecret = "82".repeat(32);
+        const sparkProj = ProjectId.make("proj-spark-probe-b");
+        const macProj = ProjectId.make("proj-mac-probe-b");
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
+          projects: [macProj],
+          coordinatorDigest: "84".repeat(32),
+        });
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          secretHex: sparkSecret,
+          projects: [sparkProj],
+          coordinatorGrantsV2: true,
+          members: [{ name: "Mac", secretHex: macSecret }],
+        });
+        const now = DateTime.makeUnsafe("2026-12-26T00:00:00.000Z");
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          supervisorBinding: null,
+          projects: [{ id: macProj, title: "Mac Probe B", deletedAt: null, archivedAt: null }],
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [{ id: sparkProj, title: "Spark Probe B", deletedAt: null, archivedAt: null }],
+          peerSender: (_peer, body) => member.engine.receive(body),
+        });
+        const personal = coordinator.personalBinding!;
+
+        const attachPendingCommand = (
+          harness: typeof coordinator | typeof member,
+          taskId: string,
+          reqId: string,
+        ) => {
+          const workerThreadId = ThreadId.make("pavra-worker-" + taskId);
+          const workerThread = harness.threads.get(workerThreadId)!;
+          const activeNodeId = NodeId.make(`node-${reqId}`);
+          workerThread.runs[0] = { ...workerThread.runs[0]!, rootNodeId: activeNodeId };
+          workerThread.pendingRuntimeRequest = {
+            id: RuntimeRequestId.make(reqId),
+            kind: "command",
+            createdAt: now,
+            userOnly: false,
+          };
+          workerThread.runtimeRequests = [
+            {
+              id: RuntimeRequestId.make(reqId),
+              nodeId: activeNodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "command",
+              status: "pending",
+              responseCapability: { type: "message" as const },
+              createdAt: now,
+              resolvedAt: null,
+            } as unknown as OrchestrationV2RuntimeRequest,
+          ];
+        };
+
+        // 1. Coordinator-local default-autonomy dispatch -> approve_for_task escalates autonomy to "auto" ->
+        //    retrying the exact same default-autonomy dispatch MUST succeed idempotently!
+        const localDispatchInput = {
+          action: "dispatch" as const,
+          machineId: coordinatorNetwork.id,
+          projectId: sparkProj,
+          workerName: "probe-b-local",
+          requestId: "req-probe-b-local-1",
+          text: "Run local probe B task",
+        };
+        const localFirst = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, localDispatchInput)).message,
+        ) as { readonly taskId: string };
+        attachPendingCommand(coordinator, localFirst.taskId, "req-approve-local-1");
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.respondTaskRequest({
+          threadId: personal.threadId,
+          taskId: localFirst.taskId,
+          requestId: "req-approve-local-1",
+          decision: "approve_for_task",
+        });
+        const localAfterApprove = yield* coordinator.engine.details(
+          personal.threadId,
+          localFirst.taskId,
+        );
+        expect(localAfterApprove.autonomy).toBe("auto");
+
+        const localRetry = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, localDispatchInput)).message,
+        ) as { readonly taskId: string };
+        expect(localRetry.taskId).toBe(localFirst.taskId);
+
+        // 2. Remote member default-autonomy routine notify -> approve_for_task escalates autonomy to "auto" ->
+        //    (a) retrying with default autonomy (undefined) succeeds idempotently on BOTH coordinator outbox and member directWorkers,
+        //    (b) retrying with mismatched explicit autonomy ("auto") MUST still fail on BOTH coordinator outbox and member directWorkers!
+        const remoteRoutineInput = {
+          action: "notify" as const,
+          machineId: memberNetwork.id,
+          projectId: macProj,
+          workerName: "probe-b-remote",
+          requestId: "req-probe-b-remote-1",
+          text: "Run remote routine probe B",
+          routine: true as const,
+        };
+        const remoteFirst = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, remoteRoutineInput)).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        attachPendingCommand(member, remoteFirst.taskId, "req-approve-remote-1");
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.respondTaskRequest({
+          threadId: personal.threadId,
+          taskId: remoteFirst.taskId,
+          requestId: "req-approve-remote-1",
+          decision: "approve_for_task",
+        });
+        const remoteAfterApprove = yield* coordinator.engine.details(
+          personal.threadId,
+          remoteFirst.taskId,
+        );
+        expect(remoteAfterApprove.autonomy).toBe("auto");
+
+        // Coordinator idempotent retry with default autonomy succeeds:
+        const remoteRetryDefault = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, remoteRoutineInput)).message,
+        ) as { readonly taskId: string };
+        expect(remoteRetryDefault.taskId).toBe(remoteFirst.taskId);
+
+        // Coordinator retry with mismatched explicit autonomy ("auto") fails:
+        const remoteMismatch = yield* coordinator.engine
+          .run(personal.threadId, {
+            ...remoteRoutineInput,
+            autonomy: "auto",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(remoteMismatch)).toBe(true);
+        expect(Result.isFailure(remoteMismatch) ? remoteMismatch.failure.message : "").toContain(
+          "already in use",
+        );
+
+        // Member directDispatch peer RPC idempotent retry with default autonomy succeeds,
+        // while mismatched explicit autonomy ("auto") fails!
+        const peerRetryDefault = decodeJson(
+          yield* member.engine.receive(
+            encodeJson({
+              action: "directDispatch",
+              id: remoteFirst.taskId,
+              workerName: "probe-b-remote",
+              projectId: macProj,
+              text: "Run remote routine probe B",
+              routine: true,
+            }),
+          ),
+        ) as { readonly ok: boolean; readonly id?: string };
+        expect(peerRetryDefault.ok).toBe(true);
+        expect(peerRetryDefault.id).toBe(remoteFirst.taskId);
+
+        const peerMismatch = decodeJson(
+          yield* member.engine.receive(
+            encodeJson({
+              action: "directDispatch",
+              id: remoteFirst.taskId,
+              workerName: "probe-b-remote",
+              projectId: macProj,
+              text: "Run remote routine probe B",
+              routine: true,
+              autonomy: "auto",
+            }),
+          ),
+        ) as { readonly ok: boolean; readonly message?: string };
+        expect(peerMismatch.ok).toBe(false);
+        expect(peerMismatch.message ?? "").toContain("already been used");
+
+        // 3. Default-autonomy notify on coordinator -> simulate legacy pre-fix persisted records lacking
+        //    `requestedAutonomy` -> approve_for_task MUST freeze requestedAutonomy="approval-required"
+        //    BEFORE writing autonomy="auto", so idempotent notify retry STILL succeeds!
+        const localNotifyInput = {
+          action: "notify" as const,
+          machineId: coordinatorNetwork.id,
+          requestId: "req-probe-b-notify-1",
+          text: "Run default notify probe B",
+        };
+        const notifyFirst = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, localNotifyInput)).message,
+        ) as { readonly taskId: string };
+        // Strip requestedAutonomy from persisted ledger to verify freeze-on-respond for legacy records.
+        const ledgerPath = NodePath.join(coordinator.secretsDir, "pavra-tasks.json");
+        const rawLedger = JSON.parse(
+          yield* Effect.promise(() => NodeFSP.readFile(ledgerPath, "utf8")),
+        ) as {
+          outbox: Array<Record<string, unknown>>;
+          directWorkers: Array<Record<string, unknown>>;
+        };
+        for (const row of rawLedger.outbox) {
+          if (row.id === notifyFirst.taskId) delete row.requestedAutonomy;
+        }
+        for (const row of rawLedger.directWorkers) {
+          if (row.id === notifyFirst.taskId) delete row.requestedAutonomy;
+        }
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(ledgerPath, JSON.stringify(rawLedger, null, 2)),
+        );
+        attachPendingCommand(coordinator, notifyFirst.taskId, "req-approve-notify-1");
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.respondTaskRequest({
+          threadId: personal.threadId,
+          taskId: notifyFirst.taskId,
+          requestId: "req-approve-notify-1",
+          decision: "approve_for_task",
+        });
+        const notifyAfterApprove = yield* coordinator.engine.details(
+          personal.threadId,
+          notifyFirst.taskId,
+        );
+        expect(notifyAfterApprove.autonomy).toBe("auto");
+
+        const frozenLedger = JSON.parse(
+          yield* Effect.promise(() => NodeFSP.readFile(ledgerPath, "utf8")),
+        ) as {
+          outbox: Array<Record<string, unknown>>;
+          directWorkers: Array<Record<string, unknown>>;
+        };
+        expect(
+          frozenLedger.outbox.find((row) => row.id === notifyFirst.taskId)?.requestedAutonomy,
+        ).toBe("approval-required");
+        expect(
+          frozenLedger.directWorkers.find((row) => row.id === notifyFirst.taskId)
+            ?.requestedAutonomy,
+        ).toBe("approval-required");
+
+        const notifyRetry = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, localNotifyInput)).message,
+        ) as { readonly taskId: string };
+        expect(notifyRetry.taskId).toBe(notifyFirst.taskId);
       }),
     ),
 );

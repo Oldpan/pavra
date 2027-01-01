@@ -247,7 +247,6 @@ export class DeviceService extends Context.Service<
       input: DeviceCloseInput,
       options?: {
         readonly forbidSharedShutdown?: boolean | undefined;
-        readonly exclusiveOnly?: boolean | undefined;
       },
     ) => Effect.Effect<void, DeviceError>;
     readonly stopLocalHelpers: Effect.Effect<void>;
@@ -1282,8 +1281,8 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
 
   const close: DeviceService["Service"]["close"] = Effect.fn("DeviceService.close")(
     function* (input, options) {
-      const exclusiveOnly = options?.exclusiveOnly === true || isPavraWorkerThread(input.threadId);
-      const forbidSharedShutdown = options?.forbidSharedShutdown === true || exclusiveOnly;
+      const forbidSharedShutdown =
+        options?.forbidSharedShutdown === true || isPavraWorkerThread(input.threadId);
       // Open publishes under the same lock; an old close must not release a reopened claim.
       const closing = yield* lifecycleLock.withPermit(
         Effect.gen(function* () {
@@ -1302,23 +1301,16 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
               reason: "command_failed",
               cause: { hostId: input.hostId, deviceId: input.deviceId },
             });
-          const sharedWithOtherThread = state.sessions.some(
-            (session) =>
-              session.threadId !== input.threadId &&
-              closing.some(
-                (closed) =>
-                  closed.hostId === session.hostId && closed.deviceId === session.deviceId,
-              ),
+          const sharedWithOtherThread = closing.some((closed) =>
+            hasOtherThreadSessionOnDevice(
+              state,
+              input.threadId,
+              closed.hostId,
+              closed.deviceId,
+              closed.openedAs,
+            ),
           );
-          if (exclusiveOnly && sharedWithOtherThread) {
-            return yield* new DeviceOperationError({
-              operation:
-                "exclusive close (another session holds this device, so close was rejected)",
-              reason: "command_failed",
-              cause: { hostId: input.hostId, deviceId: input.deviceId },
-            });
-          }
-          if (input.shutdown && forbidSharedShutdown && sharedWithOtherThread) {
+          if (input.shutdown === true && forbidSharedShutdown && sharedWithOtherThread) {
             return yield* new DeviceOperationError({
               operation:
                 "shutdown (another session holds this device, so no shutdown was attempted)",

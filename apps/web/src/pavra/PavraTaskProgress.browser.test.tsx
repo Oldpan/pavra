@@ -1453,6 +1453,11 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
         workers: [],
       };
       const refreshDetailsAtom = projectEnvironment.pavraTaskDetailsAtom(sourceRef, approvalTask);
+      const stringKeyedDetailsAtom = projectEnvironment.pavraTaskDetailsAtom(
+        sourceRef,
+        approvalTask.id,
+      );
+      expect(refreshDetailsAtom).not.toBe(stringKeyedDetailsAtom);
       const dialogRegistry = makeSeeded([approvalTask], approvalHostConfig, [
         Atom.initialValue(
           refreshDetailsAtom,
@@ -1474,9 +1479,9 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
       ]);
       dialogRegistry.mount(refreshDetailsAtom);
       const originalRefresh = dialogRegistry.refresh.bind(dialogRegistry);
-      let refreshCount = 0;
+      const refreshedAtoms: Array<Atom.Atom<unknown>> = [];
       vi.spyOn(dialogRegistry, "refresh").mockImplementation((atom: Atom.Atom<unknown>) => {
-        refreshCount += 1;
+        refreshedAtoms.push(atom);
         return originalRefresh(atom);
       });
       try {
@@ -1499,11 +1504,14 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
           locale === "zh" ? "在对应机器上确认或处理。" : "Approve or answer on the machine.",
         );
         await dialog.getByRole("button", { name: approveOnceLabel }).click();
-        // Failed respond triggers task/details refresh and clears the stale approval card cleanly.
+        // Failed respond triggers task/details refresh on the exact mounted summary-keyed detailsAtom
+        // (not the unmounted string-keyed fallback atom) and clears the stale approval card cleanly.
         await expect
           .poll(() => dialog.getByRole("button", { name: approveOnceLabel }).elements().length)
           .toBe(0);
-        expect(refreshCount).toBeGreaterThan(0);
+        expect(refreshedAtoms).toContain(projectEnvironment.pavraTasksAtom(sourceRef));
+        expect(refreshedAtoms).toContain(refreshDetailsAtom);
+        expect(refreshedAtoms).not.toContain(stringKeyedDetailsAtom);
       } finally {
         failNextRespond = false;
         dialogRegistry.dispose();

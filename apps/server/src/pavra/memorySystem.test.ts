@@ -707,6 +707,20 @@ describe("Pavra Phase 3 Memory System", () => {
           expect(
             redactMemorySecrets("token=ghp_1234567890abcdef1234").redactedCount,
           ).toBeGreaterThan(0);
+          const envPassRedacted = redactMemorySecrets(
+            'DB_PASS=secret_db_1 PGPASS="secret_pg_2" export REDIS_PASS_V2=secret_redis_3 BYPASS=1 CACHE_BYPASS=true COMPASS=north PASSTHROUGH=1 GPU_PASSTHROUGH=on PGPASSFILE=/etc/pgpass PWD=/tmp',
+          );
+          expect(envPassRedacted.redactedCount).toBe(3);
+          expect(envPassRedacted.text).not.toContain("secret_db_1");
+          expect(envPassRedacted.text).not.toContain("secret_pg_2");
+          expect(envPassRedacted.text).not.toContain("secret_redis_3");
+          expect(envPassRedacted.text).toContain("BYPASS=1");
+          expect(envPassRedacted.text).toContain("CACHE_BYPASS=true");
+          expect(envPassRedacted.text).toContain("COMPASS=north");
+          expect(envPassRedacted.text).toContain("PASSTHROUGH=1");
+          expect(envPassRedacted.text).toContain("GPU_PASSTHROUGH=on");
+          expect(envPassRedacted.text).toContain("PGPASSFILE=/etc/pgpass");
+          expect(envPassRedacted.text).toContain("PWD=/tmp");
 
           const initial = yield* Effect.promise(() => store.readDiskMemory(binding));
           const v1 = yield* Effect.promise(() =>

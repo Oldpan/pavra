@@ -28,9 +28,9 @@ const INLINE_AUTH_HEADER_RE =
 // Unquoted inline Cookie / Set-Cookie lists (multi-cookie `;`-separated values).
 const INLINE_COOKIE_HEADER_RE =
   /(\b(?:set-)?cookie\s*:\s*)([^\s"'`&|;]+(?:\s*;\s*[^\s"'`&|;]+)*)/giu;
-// Shell/env assignments matching *_SECRET*, *_TOKEN*, *_PASSWORD*, *_PASSWD*, *_KEY*, *_CREDENTIAL*, *_AUTH*, *_PWD, etc.
+// Shell/env assignments matching *_SECRET*, *_TOKEN*, *_PASSWORD*, *_PASSWD*, *_PASS, PGPASS, *_KEY*, *_CREDENTIAL*, *_AUTH*, *_PWD, etc.
 const ENV_SECRET_ASSIGN_RE =
-  /(^|[\s;|&(])((?:export\s+)?(?:[A-Za-z_][A-Za-z0-9_]*_(?:secret|token|password|passwd|key|credential|auth|pwd)[A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*(?:secret|token|password|passwd|apikey|credential|auth)[A-Za-z0-9_]*)\s*=\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|`([^`\r\n]*)`|([^\s;|&)'"`]+))/giu;
+  /(^|[\s;|&(])((?:export\s+)?(?:[A-Za-z_][A-Za-z0-9_]*_(?:secret|token|password|passwd|key|credential|auth|pwd)[A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*(?:secret|token|password|passwd|apikey|credential|auth)[A-Za-z0-9_]*|(?:[A-Za-z_][A-Za-z0-9_]*_)?(?:(?:pg|db|mysql|redis|mongo|smtp|imap|ftp|sftp|ssh|ldap|proxy|root|admin|user|app|svc|vault|key|keystore|truststore|store|cert)?pass(?:word|wd)?)(?:_[A-Za-z0-9_]+)?)\s*=\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|`([^`\r\n]*)`|([^\s;|&)'"`]+))/giu;
 // CLI auth flags: -u user:pass, --user user:pass, --proxy-user user:pass (requires `:` to avoid false positives like `git push -u origin main`).
 const CLI_USER_PASS_FLAG_RE =
   /(^|[\s;|&(])((?:--(?:proxy-)?user(?:=|\s+)|-u\s*))(?:"([^"\r\n]*:[^"\r\n]*)"|'([^'\r\n]*:[^'\r\n]*)'|`([^`\r\n]*:[^`\r\n]*)`|([^\s;|&)'"`]*:[^\s;|&)'"`]*))/giu;

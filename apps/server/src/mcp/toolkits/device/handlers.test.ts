@@ -420,7 +420,8 @@ describe("device tool helpers", () => {
         expect(Result.isFailure(closeOther)).toBe(true);
         expect(closeCalls).toHaveLength(0);
 
-        // 6. If a normal dev thread later co-attaches onto the worker's device, the worker cannot shut it down or screenshot it!
+        // 6. If a normal dev thread later co-attaches onto the worker's device, the worker cannot shut it down or screenshot it,
+        //    but CAN release its own session cleanly via shutdown=false without affecting the dev thread's session!
         const devCoAttach = yield* callStandard(devScope, "device_open", {
           deviceId: freeDeviceId,
           hostId,
@@ -439,20 +440,44 @@ describe("device tool helpers", () => {
         });
         expect(Result.isFailure(sharedShot)).toBe(true);
 
-        // Once the other thread leaves, the worker owns freeDevice exclusively and can close/shut it down.
+        const detachShared = yield* callStandard(workerScope, "device_close", {
+          deviceId: freeDeviceId,
+          hostId,
+          shutdown: false,
+        });
+        expect(Result.isSuccess(detachShared)).toBe(true);
+        expect(closeCalls).toHaveLength(1);
+        expect(closeCalls[0]?.threadId).toBe(workerThreadId);
+        expect(closeCalls[0]?.deviceId).toBe(freeDeviceId);
+        expect(closeCalls[0]?.shutdown).toBe(false);
+        expect(
+          liveSessions.some((s) => s.threadId === workerThreadId && s.deviceId === freeDeviceId),
+        ).toBe(false);
+        expect(
+          liveSessions.some(
+            (s) => s.threadId === devScope.thread!.threadId && s.deviceId === freeDeviceId,
+          ),
+        ).toBe(true);
+
+        // Once the other thread leaves, the worker can reopen freeDevice exclusively and shut it down.
         const devIdx = liveSessions.findIndex(
           (s) => s.threadId === devScope.thread!.threadId && s.deviceId === freeDeviceId,
         );
         if (devIdx >= 0) liveSessions.splice(devIdx, 1);
+        const reopenExclusive = yield* callStandard(workerScope, "device_open", {
+          deviceId: freeDeviceId,
+          hostId,
+        });
+        expect(Result.isSuccess(reopenExclusive)).toBe(true);
         const exclusiveShutdown = yield* callStandard(workerScope, "device_close", {
           deviceId: freeDeviceId,
           hostId,
           shutdown: true,
         });
         expect(Result.isSuccess(exclusiveShutdown)).toBe(true);
-        expect(closeCalls).toHaveLength(1);
-        expect(closeCalls[0]?.deviceId).toBe(freeDeviceId);
-        expect(closeCalls[0]?.shutdown).toBe(true);
+        expect(closeCalls).toHaveLength(2);
+        expect(closeCalls[1]?.deviceId).toBe(freeDeviceId);
+        expect(closeCalls[1]?.shutdown).toBe(true);
 
         // 7. Normal dev thread still receives full holder identification on active device.
         const devResult = yield* callStandard(devScope, "device_open", {

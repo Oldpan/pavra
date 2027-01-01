@@ -1664,6 +1664,49 @@ describe("agent session release on close", () => {
         );
         expect((yield* service.state).sessions).toHaveLength(0);
         expect(requests.some((url) => url.endsWith("/shutdown"))).toBe(true);
+
+        // Pavra worker holding a device that a dev thread later co-attaches onto:
+        // - close({ shutdown: true }) MUST still be rejected (even without explicit options),
+        // - close({ shutdown: false }) MUST succeed and remove ONLY the worker's session!
+        requests.length = 0;
+        const workerSession = yield* service.open(
+          {
+            threadId: workerThread,
+            hostId: ownerSession.hostId,
+            deviceId: DeviceId.make("Pixel_API_35"),
+            platform: ownerSession.platform,
+          },
+          { exclusive: true },
+        );
+        yield* openClaim(service, secondThread, workerSession.deviceId);
+        expect((yield* service.state).sessions.map((s) => s.threadId)).toEqual([
+          workerThread,
+          secondThread,
+        ]);
+
+        const workerSharedShutdown = yield* Effect.exit(
+          service.close({
+            threadId: workerThread,
+            hostId: workerSession.hostId,
+            deviceId: workerSession.deviceId,
+            shutdown: true,
+          }),
+        );
+        expect(Exit.isFailure(workerSharedShutdown)).toBe(true);
+        expect(requests.some((url) => url.endsWith("/shutdown"))).toBe(false);
+        expect((yield* service.state).sessions.map((s) => s.threadId)).toEqual([
+          workerThread,
+          secondThread,
+        ]);
+
+        yield* service.close({
+          threadId: workerThread,
+          hostId: workerSession.hostId,
+          deviceId: workerSession.deviceId,
+          shutdown: false,
+        });
+        expect(requests.some((url) => url.endsWith("/shutdown"))).toBe(false);
+        expect((yield* service.state).sessions.map((s) => s.threadId)).toEqual([secondThread]);
       }),
   );
 });

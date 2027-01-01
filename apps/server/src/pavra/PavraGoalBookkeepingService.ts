@@ -685,7 +685,7 @@ export const make = Effect.gen(function* () {
           assistant: row.assistant,
           text: row.text,
           ...(row.result ? { result: row.result } : {}),
-          ...(row.workerName ? { workerName: row.workerName } : {}),
+          ...(safeWorkerName ? { workerName: safeWorkerName } : {}),
         });
         recordContributingSideThread(row.assistant);
       }

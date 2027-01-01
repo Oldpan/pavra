@@ -18,6 +18,7 @@ import {
   filterExcludedMemoryLines,
   fingerprintSourceHandle,
   stripSensitiveInput,
+  textMatchesExclusionLookup,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import { isTimestampInPausedRange, type PausedRange } from "./memoryVersioning.ts";
@@ -887,9 +888,8 @@ export function appendInstructionDigests(
   const exclusions = options?.exclusions;
   const isTextExcluded = (value: string) =>
     Boolean(
-      exclusions &&
       value &&
-      (filterExcludedMemoryLines(value, exclusions).removedCount > 0 ||
+      ((exclusions && textMatchesExclusionLookup(value, exclusions)) ||
         isSensitivePersonalClause(value)),
     );
   const remainingSlots = () =>
@@ -1084,7 +1084,7 @@ export function appendDigests(
   const skip = new Set(local.ignored);
   const exclusions = options?.exclusions;
   const isTextExcluded = (value: string) =>
-    Boolean(exclusions && value && filterExcludedMemoryLines(value, exclusions).removedCount > 0);
+    Boolean(exclusions && value && textMatchesExclusionLookup(value, exclusions));
   const remainingEditionSlots = () =>
     options?.maxTotalItems === undefined
       ? Number.POSITIVE_INFINITY

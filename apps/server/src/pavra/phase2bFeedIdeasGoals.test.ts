@@ -20,6 +20,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { Agent as UndiciAgent } from "undici";
 import * as ServerConfig from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
@@ -37,6 +38,7 @@ import {
   ideaExecutionsStore,
   STALE_IDEA_EXECUTION_IN_PROGRESS_MS,
 } from "./ideaExecutionsStore.ts";
+import { appendDigests, appendInstructionDigests, type Exchange } from "./journalDigest.ts";
 import { conversationFile, editorId, pageFile } from "./journalStore.ts";
 import * as JournalWriter from "./JournalWriter.ts";
 import { buildForgetPlan, executeForgetSweep } from "./memoryForget.ts";
@@ -80,7 +82,7 @@ import {
   type WebResearchFetchFn,
   type WebResearchPinnedFetchFn,
 } from "./pavraWebResearch.ts";
-import { taskKey } from "./taskLedger.ts";
+import { taskKey, taskLedger } from "./taskLedger.ts";
 
 const MODEL_SELECTION = createModelSelection(ProviderInstanceId.make("codex-test"), "gpt-5.4");
 const NOW_ISO = "2026-12-26T10:00:00.000Z" as IsoDateTime;
@@ -4772,5 +4774,1032 @@ describe("Phase 2B — SSRF-Safe Web Research, 2-Stage Feed & Taste Projection, 
           expect(JSON.stringify(res)).not.toContain("量子机密");
         }
       }),
+  );
+
+  it.effect(
+    "Round 3 Sign-Off (P1 Offline JournalWriter regenerateFeed in-place replacement & journalDigest token/CJK exclusion matching)",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r3-p1-offline-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launched = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launched));
+          const sideA = sideChatThreadId(NodeCrypto.randomUUID());
+
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const vStore = memoryVersionStore(stateDir);
+          const mainBriefFile = feedBriefFile(stateDir, launched, launched.threadId);
+          const mainConvFile = conversationFile(stateDir, launched, launched.threadId);
+          const mainTasteFile = feedTasteFile(stateDir, launched, launched.threadId);
+
+          // 1. Direct unit checks on appendDigests and appendInstructionDigests for token + CJK spans
+          const baseConv = yield* Effect.promise(() => mainConvFile.read());
+          const unitLookup = buildExclusionLookup(
+            {
+              version: 1,
+              bindingId: launched.id,
+              exclusions: [
+                makeExclusion({ scopeKey: `binding:${launched.id}`, text: "MidFlightToken888" }),
+                makeExclusion({ scopeKey: `binding:${launched.id}`, text: "量子机密" }),
+              ],
+            },
+            launched.threadId,
+          );
+          const cleanExchange: Exchange = {
+            request: {
+              threadId: launched.threadId,
+              messageId: "req-unit-1",
+              text: "Let's plan weekly systems tooling improvements.",
+              updatedAt: "2026-12-26T09:00:00.000Z",
+            },
+            answer: {
+              threadId: launched.threadId,
+              messageId: "ans-unit-1",
+              text: "We can review local runtime profiling and weekly build stability.",
+              updatedAt: "2026-12-26T09:00:05.000Z",
+            },
+          };
+          const unitDigested = appendDigests(
+            baseConv,
+            [cleanExchange],
+            new Map([
+              [
+                cleanExchange,
+                {
+                  index: 0,
+                  note: "Remember MidFlightToken888 rollout",
+                  headline: "Weekly MidFlightToken888 Engineering Update",
+                  update: "Details about MidFlightToken888 performance metrics.",
+                  idea: "跟踪量子机密研发节点",
+                  reason: "核对量子机密交付清单。",
+                },
+              ],
+            ]),
+            "2026-12-26T09:00:05.000Z",
+            NOW_ISO,
+            { editorialBoundary: true, exclusions: unitLookup },
+          );
+          expect(unitDigested.notes).toHaveLength(0);
+          expect(unitDigested.feed).toHaveLength(0);
+          expect(unitDigested.ideas).toHaveLength(0);
+
+          const unitInstr = appendInstructionDigests(
+            baseConv,
+            [
+              {
+                index: 0,
+                note: "",
+                headline: "Summary referencing MidFlightToken888 metrics",
+                update: "Clean update body.",
+                idea: "推进量子机密阶段评审",
+                reason: "核对关键进度。",
+              },
+              {
+                index: 1,
+                note: "",
+                headline: "Clean headline",
+                update: "Body mentioning 量子机密 details.",
+                idea: "Clean idea",
+                reason: "Mentions MidFlightToken888 in reason.",
+              },
+            ],
+            NOW_ISO,
+            { exclusions: unitLookup },
+          );
+          expect(unitInstr.feed).toHaveLength(0);
+          expect(unitInstr.ideas).toHaveLength(0);
+
+          // 2. End-to-end offline JournalWriter regenerateFeed updating existing feed/idea IDs in-place
+          const existingAnswerId = "ans-clean-inplace-1";
+          const existingFeedId = taskKey("brief", launched.threadId, existingAnswerId);
+          const existingIdeaId = taskKey("idea", launched.threadId, existingAnswerId);
+
+          yield* Effect.promise(async () => {
+            const ws = await wsStore.read(launched);
+            await wsStore.write(launched, {
+              ...ws,
+              revision: ws.revision + 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side Research A",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: NOW_ISO,
+                },
+              ],
+              // Clean side saved excerpt so sideA is a contributing side chat without triggering
+              // contributingSideInputs abort on MidFlightToken888 itself.
+              saved: [
+                {
+                  text: "Weekly compiler latency profiling target",
+                  source: {
+                    kind: "message",
+                    threadId: sideA,
+                    messageId: "m-side-clean-1",
+                  },
+                  updatedAt: NOW_ISO,
+                },
+              ],
+            });
+            await mainConvFile.write({
+              ...baseConv,
+              sequence: baseConv.sequence + 1,
+              processedAt: "2026-12-26T09:00:05.000Z",
+              feed: [
+                {
+                  id: existingFeedId,
+                  title: "Original Clean Brief Title",
+                  detail: "Original clean brief detail.",
+                  updatedAt: "2026-12-26T08:30:00.000Z",
+                  reason: "conversation",
+                  source: {
+                    kind: "message",
+                    threadId: launched.threadId,
+                    messageId: "pavra-edition:orig-1",
+                  },
+                },
+              ],
+              ideas: [
+                {
+                  id: existingIdeaId,
+                  title: "Original Clean Idea Title",
+                  detail: "Original clean idea detail.",
+                  updatedAt: "2026-12-26T08:30:00.000Z",
+                  reason: "followUp",
+                  source: {
+                    kind: "message",
+                    threadId: launched.threadId,
+                    messageId: "pavra-edition:orig-1",
+                  },
+                },
+              ],
+            });
+          });
+
+          const resetBrief = async () => {
+            await mainBriefFile.write({
+              version: 1,
+              bindingId: launched.id,
+              threadId: launched.threadId,
+              text: "Focus on compiler tooling and release quality.",
+              updatedAt: "2026-12-25T00:00:00.000Z" as IsoDateTime,
+              lastAttemptAt: null,
+              lastGeneratedAt: null,
+              lastResult: null,
+              cooldownUntil: null,
+              lastScheduledSlot: null,
+            });
+          };
+          yield* Effect.promise(resetBrief);
+
+          const clearAllExclusions = async () => {
+            await vStore.writeExclusions({ version: 1, bindingId: launched.id, exclusions: [] });
+            await NodeFSP.rm(memoryStatePaths(stateDir, launched.id).sideExclusionsFile, {
+              force: true,
+            });
+          };
+
+          let writerMode: "mid_side_token" | "mid_main_cjk" | "clean_update" = "mid_side_token";
+          let writerInvocations = 0;
+
+          const svcLayer = Layer.effect(
+            PavraJournalService.PavraJournalService,
+            PavraJournalService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(launched),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: launched,
+                    projectId: launched.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+                subscribeWorkspace: () =>
+                  Stream.fromEffect(Effect.promise(() => wsStore.read(launched))).pipe(
+                    Stream.map((ws) => ({
+                      version: 1 as const,
+                      revision: ws.revision,
+                      mainThreadId: launched.threadId,
+                      displayName: ws.displayName,
+                      preferences: ws.preferences,
+                      reactions: ws.reactions,
+                      spaces: ws.spaces,
+                      chats: ws.chats,
+                      saved: ws.saved,
+                      goals: ws.goals,
+                    })),
+                  ),
+                updateWorkspace: () => Effect.void,
+                commitPage: () => Effect.succeed(true),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraTaskEngine, {
+                subscribe: () => Stream.make([]),
+              } as unknown as PavraTaskEngine["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getTimelinePage: (tid: ThreadId) =>
+                  Effect.succeed({
+                    items:
+                      tid === launched.threadId
+                        ? [
+                            {
+                              visibility: "local",
+                              sourceThreadId: tid,
+                              item: {
+                                type: "user_message",
+                                threadId: tid,
+                                runId: "run-inplace-1",
+                                messageId: "req-clean-inplace-1",
+                                createdBy: "user",
+                                text: "Let's plan compiler benchmark automation for weekly releases.",
+                                updatedAt: DateTime.makeUnsafe("2026-12-26T09:00:00.000Z"),
+                              },
+                            },
+                            {
+                              visibility: "local",
+                              sourceThreadId: tid,
+                              item: {
+                                type: "assistant_message",
+                                threadId: tid,
+                                runId: "run-inplace-1",
+                                messageId: existingAnswerId,
+                                text: "We can run repeatable compiler benchmarks before each weekly release.",
+                                streaming: false,
+                                status: "completed",
+                                updatedAt: DateTime.makeUnsafe("2026-12-26T09:00:05.000Z"),
+                              },
+                            },
+                          ]
+                        : [],
+                    hasMore: false,
+                  }),
+                getShellSnapshot: () =>
+                  Effect.succeed({
+                    threads: [
+                      {
+                        id: launched.threadId,
+                        projectId: launched.projectId,
+                        latestRunId: "run-inplace-1",
+                        activeRunId: null,
+                        archivedAt: null,
+                        deletedAt: null,
+                        updatedAt: "2026-12-26T09:00:05.000Z",
+                        lastCompletedRunAt: "2026-12-26T09:00:05.000Z",
+                      },
+                    ],
+                    archivedThreads: [],
+                  }),
+                getThreadShell: () =>
+                  Effect.succeed({
+                    id: launched.threadId,
+                    projectId: launched.projectId,
+                    latestRunId: "run-inplace-1",
+                    activeRunId: null,
+                    archivedAt: null,
+                    deletedAt: null,
+                    updatedAt: "2026-12-26T09:00:05.000Z",
+                    lastCompletedRunAt: "2026-12-26T09:00:05.000Z",
+                  }),
+                hasReceipt: () => Effect.succeed(false),
+                sendToThread: () => Effect.void,
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () =>
+                  Effect.promise(async () => {
+                    writerInvocations += 1;
+                    if (writerMode === "mid_side_token") {
+                      await vStore.writeExclusions({
+                        version: 1,
+                        bindingId: launched.id,
+                        exclusions: [
+                          makeExclusion({
+                            scopeKey: `thread:${sideA}`,
+                            text: "MidFlightToken888",
+                          }),
+                        ],
+                      });
+                      return [
+                        {
+                          index: 0,
+                          note: "",
+                          headline: "Replaced MidFlightToken888 Compiler Brief",
+                          update: "Updated details referencing MidFlightToken888 benchmarks.",
+                          idea: "Review MidFlightToken888 rollout",
+                          reason: "Check MidFlightToken888 benchmark regressions.",
+                        },
+                      ];
+                    }
+                    if (writerMode === "mid_main_cjk") {
+                      await vStore.writeExclusions({
+                        version: 1,
+                        bindingId: launched.id,
+                        exclusions: [
+                          makeExclusion({
+                            scopeKey: `binding:${launched.id}`,
+                            text: "量子机密",
+                          }),
+                        ],
+                      });
+                      return [
+                        {
+                          index: 0,
+                          note: "",
+                          headline: "本周量子机密编译器进展",
+                          update: "关于量子机密性能评测的最新说明。",
+                          idea: "跟进量子机密验证清单",
+                          reason: "核对量子机密发布前指标。",
+                        },
+                      ];
+                    }
+                    return [
+                      {
+                        index: 0,
+                        note: "",
+                        headline: "Updated Clean Compiler Brief",
+                        update: "Refreshed clean weekly benchmark summary.",
+                        idea: "Run clean compiler regression suite",
+                        reason: "Confirm steady weekly release latency.",
+                      },
+                    ];
+                  }),
+              }),
+            ),
+            Layer.provide(
+              Layer.succeed(SecureRandom.SecureRandom, {
+                uuidV4: () => Effect.sync(() => NodeCrypto.randomUUID()),
+              } as unknown as SecureRandom.SecureRandom["Service"]),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const svc = yield* PavraJournalService.PavraJournalService;
+
+            // 2a. Mid-flight side-chat token exclusion (`MidFlightToken888`) during in-place offline regenerateFeed
+            writerMode = "mid_side_token";
+            const snap0 = Option.getOrThrow(
+              yield* Stream.runHead(svc.subscribe(launched.threadId)),
+            );
+            yield* svc.update({
+              threadId: launched.threadId,
+              revision: snap0.revision,
+              change: { action: "regenerateFeed" },
+            });
+            yield* svc.tick;
+            expect(writerInvocations).toBe(1);
+
+            const convAfterSideToken = yield* Effect.promise(() => mainConvFile.read());
+            const tasteAfterSideToken = yield* Effect.promise(() => mainTasteFile.read());
+            expect(JSON.stringify(convAfterSideToken)).not.toContain("MidFlightToken888");
+            expect(JSON.stringify(tasteAfterSideToken)).not.toContain("MidFlightToken888");
+            expect(convAfterSideToken.feed.find((f) => f.id === existingFeedId)?.title).toBe(
+              "Original Clean Brief Title",
+            );
+            expect(convAfterSideToken.ideas.find((i) => i.id === existingIdeaId)?.title).toBe(
+              "Original Clean Idea Title",
+            );
+
+            // 2b. Mid-flight main CJK exclusion (`量子机密`) during in-place offline regenerateFeed
+            yield* Effect.promise(async () => {
+              await clearAllExclusions();
+              await resetBrief();
+            });
+            writerMode = "mid_main_cjk";
+            const snap1 = Option.getOrThrow(
+              yield* Stream.runHead(svc.subscribe(launched.threadId)),
+            );
+            yield* svc.update({
+              threadId: launched.threadId,
+              revision: snap1.revision,
+              change: { action: "regenerateFeed" },
+            });
+            yield* svc.tick;
+            expect(writerInvocations).toBe(2);
+
+            const convAfterMainCjk = yield* Effect.promise(() => mainConvFile.read());
+            const tasteAfterMainCjk = yield* Effect.promise(() => mainTasteFile.read());
+            expect(JSON.stringify(convAfterMainCjk)).not.toContain("量子机密");
+            expect(JSON.stringify(tasteAfterMainCjk)).not.toContain("量子机密");
+            expect(convAfterMainCjk.feed.find((f) => f.id === existingFeedId)?.title).toBe(
+              "Original Clean Brief Title",
+            );
+            expect(convAfterMainCjk.ideas.find((i) => i.id === existingIdeaId)?.title).toBe(
+              "Original Clean Idea Title",
+            );
+
+            // 2c. Clean offline regenerateFeed DOES update those exact feed & idea IDs in-place
+            yield* Effect.promise(async () => {
+              await clearAllExclusions();
+              await resetBrief();
+            });
+            writerMode = "clean_update";
+            const snap2 = Option.getOrThrow(
+              yield* Stream.runHead(svc.subscribe(launched.threadId)),
+            );
+            yield* svc.update({
+              threadId: launched.threadId,
+              revision: snap2.revision,
+              change: { action: "regenerateFeed" },
+            });
+            yield* svc.tick;
+            expect(writerInvocations).toBe(3);
+
+            const convAfterClean = yield* Effect.promise(() => mainConvFile.read());
+            expect(convAfterClean.feed.find((f) => f.id === existingFeedId)?.title).toBe(
+              "Updated Clean Compiler Brief",
+            );
+            expect(convAfterClean.ideas.find((i) => i.id === existingIdeaId)?.title).toBe(
+              "Run clean compiler regression suite",
+            );
+          }).pipe(Effect.provide(svcLayer));
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Round 3 Sign-Off (P2 Mid-flight side-chat content-only Forget of contributing side goal / saved excerpt aborts paraphrased pulse:research & ideas without burning lastScheduledSlot)",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          // Set TestClock to 10:00 local time so scheduled waking slots are active in any timezone.
+          const wakingLocalMs = DateTime.toEpochMillis(
+            DateTime.setParts(
+              DateTime.makeZonedUnsafe(NOW_ISO, { timeZone: DateTime.zoneMakeLocal() }),
+              { hour: 10, minute: 0, second: 0, millisecond: 0 },
+            ),
+          );
+          yield* TestClock.setTime(wakingLocalMs);
+
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r3-p2-paraphrase-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launched = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launched));
+          const sideA = sideChatThreadId(NodeCrypto.randomUUID());
+
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const vStore = memoryVersionStore(stateDir);
+          const mainBriefFile = feedBriefFile(stateDir, launched, launched.threadId);
+          const mainTasteFile = feedTasteFile(stateDir, launched, launched.threadId);
+          const mainConvFile = conversationFile(stateDir, launched, launched.threadId);
+          const execStore = ideaExecutionsStore(stateDir);
+
+          const writeSideWorkspace = async (mode: "both" | "saved_only" | "goal_only") => {
+            const cur = await wsStore.read(launched);
+            await wsStore.write(launched, {
+              ...cur,
+              revision: cur.revision + 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side Strategy A",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: NOW_ISO,
+                },
+              ],
+              saved:
+                mode === "goal_only"
+                  ? []
+                  : [
+                      {
+                        text: "Prepare SecretSideProject888 migration rollout plan",
+                        source: {
+                          kind: "message",
+                          threadId: sideA,
+                          messageId: "m-side-saved-secret-888",
+                        },
+                        updatedAt: NOW_ISO,
+                      },
+                    ],
+              goals:
+                mode === "saved_only"
+                  ? []
+                  : [
+                      {
+                        id: NodeCrypto.randomUUID(),
+                        title: "Deliver SecretSideProject888 Milestone",
+                        detail: "Coordinate migration cutover notes.",
+                        spaceId: null,
+                        completed: false,
+                        source: {
+                          kind: "message",
+                          threadId: sideA,
+                          messageId: "m-side-goal-secret-888",
+                        },
+                        updatedAt: NOW_ISO,
+                      },
+                    ],
+            });
+          };
+
+          const resetState = async (mode: "both" | "saved_only" | "goal_only") => {
+            await vStore.writeExclusions({ version: 1, bindingId: launched.id, exclusions: [] });
+            await NodeFSP.rm(memoryStatePaths(stateDir, launched.id).sideExclusionsFile, {
+              force: true,
+            });
+            await writeSideWorkspace(mode);
+            await mainBriefFile.write({
+              version: 1,
+              bindingId: launched.id,
+              threadId: launched.threadId,
+              text: "Focus on engineering migration strategy.",
+              updatedAt: "2026-12-25T00:00:00.000Z" as IsoDateTime,
+              lastAttemptAt: null,
+              lastGeneratedAt: null,
+              lastResult: null,
+              cooldownUntil: null,
+              lastScheduledSlot: null,
+            });
+            await mainTasteFile.write(defaultFeedTaste(launched.id, launched.threadId));
+          };
+
+          const verifiedUrl = "https://docs.example.com/migration-playbook";
+          const seenPrompts: string[] = [];
+
+          const fakeRunner = {
+            runStructuredJson: (input: {
+              readonly prompt: string;
+              readonly objective: string;
+              readonly decodeOutput: (v: unknown) => Option.Option<unknown>;
+            }) =>
+              Effect.promise(async () => {
+                if (input.prompt.includes("pulse:pick")) {
+                  seenPrompts.push(input.prompt);
+                  const decoded = input.decodeOutput({
+                    beats: [
+                      {
+                        kind: "web",
+                        angle: "Migration rollout strategies",
+                        query: "engineering migration rollout strategies",
+                        readerLink: "goal",
+                      },
+                    ],
+                  });
+                  return {
+                    ok: true as const,
+                    value: Option.getOrThrow(decoded),
+                    modelSelection: MODEL_SELECTION,
+                    stepsUsed: 1,
+                    toolCallsMade: 0,
+                  };
+                }
+                if (input.prompt.includes("pulse:research")) {
+                  // Content-only Side-Chat Forget (`scopeKey: "thread:<sideA>"`, NO sourceHandleHash!)
+                  await vStore.writeExclusions({
+                    version: 1,
+                    bindingId: launched.id,
+                    exclusions: [
+                      makeExclusion({
+                        scopeKey: `thread:${sideA}`,
+                        text: "SecretSideProject888",
+                      }),
+                    ],
+                  });
+                  // Return COMPLETELY PARAPHRASED cards (no literal "SecretSideProject888" token!)
+                  const decoded = input.decodeOutput({
+                    items: [
+                      {
+                        title: "Phased Cutover Playbook for Weekly Rollouts",
+                        detail: "Checklist for staged service migrations and rollback readiness.",
+                        kicker: "Migration",
+                        emoji: "🧭",
+                        whyDidISeeThis: "Aligns with your active migration focus.",
+                        readerLink: "goal",
+                        stakeType: "decide",
+                        sourceUrls: [verifiedUrl],
+                      },
+                    ],
+                  });
+                  return {
+                    ok: true as const,
+                    value: Option.getOrThrow(decoded),
+                    modelSelection: MODEL_SELECTION,
+                    stepsUsed: 1,
+                    toolCallsMade: 0,
+                  };
+                }
+                // Scored Ideas discovery — also paraphrased without literal "SecretSideProject888"
+                seenPrompts.push(input.prompt);
+                const decoded = input.decodeOutput({
+                  ideas: [
+                    {
+                      title: "Draft Staged Cutover Verification Checklist",
+                      detail: "Outline pre-cutover validation steps and rollback gates.",
+                      domain: "work",
+                      lane: "exploit",
+                      scores: {
+                        relevance: 9,
+                        novelty: 7,
+                        feasibility: 9,
+                        value: 8.5,
+                        composite: 8.5,
+                      },
+                      actionPlan: {
+                        target: "goal",
+                        title: "Staged Cutover Checklist",
+                      },
+                    },
+                  ],
+                });
+                return {
+                  ok: true as const,
+                  value: Option.getOrThrow(decoded),
+                  modelSelection: MODEL_SELECTION,
+                  stepsUsed: 1,
+                  toolCallsMade: 0,
+                };
+              }),
+          } as unknown as PavraBackgroundRunner["Service"];
+
+          const fakeWebResearch = PavraWebResearch.of({
+            search: () =>
+              Effect.succeed([
+                {
+                  title: "Migration Playbook",
+                  url: verifiedUrl,
+                  snippet: "Public staged migration best practices.",
+                  publisher: "Docs Example",
+                },
+              ]),
+            fetchReadableArticle: () =>
+              Effect.succeed({
+                url: verifiedUrl,
+                title: "Migration Playbook",
+                text: "Detailed public staged migration checklist and verification practices.",
+                publisher: "Docs Example",
+              }),
+            verifyPublicUrl: (url) =>
+              Effect.succeed({
+                url: new URL(url),
+                addresses: [{ address: "93.184.216.34", family: 4 }],
+              }),
+          });
+
+          const svcLayer = Layer.effect(
+            PavraJournalService.PavraJournalService,
+            PavraJournalService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(launched),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: launched,
+                    projectId: launched.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+                subscribeWorkspace: () =>
+                  Stream.fromEffect(Effect.promise(() => wsStore.read(launched))).pipe(
+                    Stream.map((ws) => ({
+                      version: 1 as const,
+                      revision: ws.revision,
+                      mainThreadId: launched.threadId,
+                      displayName: ws.displayName,
+                      preferences: ws.preferences,
+                      reactions: ws.reactions,
+                      spaces: ws.spaces,
+                      chats: ws.chats,
+                      saved: ws.saved,
+                      goals: ws.goals,
+                    })),
+                  ),
+                updateWorkspace: () => Effect.void,
+                commitPage: () => Effect.succeed(true),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraTaskEngine, {
+                subscribe: () => Stream.make([]),
+              } as unknown as PavraTaskEngine["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getTimelinePage: () => Effect.succeed({ items: [], hasMore: false }),
+                getShellSnapshot: () =>
+                  Effect.succeed({
+                    threads: [
+                      {
+                        id: launched.threadId,
+                        projectId: launched.projectId,
+                        latestRunId: null,
+                        activeRunId: null,
+                        archivedAt: null,
+                        deletedAt: null,
+                      },
+                    ],
+                    archivedThreads: [],
+                  }),
+                getThreadShell: () =>
+                  Effect.succeed({
+                    id: launched.threadId,
+                    projectId: launched.projectId,
+                    latestRunId: null,
+                    activeRunId: null,
+                    archivedAt: null,
+                    deletedAt: null,
+                  }),
+                hasReceipt: () => Effect.succeed(false),
+                sendToThread: () => Effect.void,
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () => Effect.succeed(null),
+              }),
+            ),
+            Layer.provide(Layer.succeed(PavraBackgroundRunner, fakeRunner)),
+            Layer.provide(Layer.succeed(PavraWebResearch, fakeWebResearch)),
+            Layer.provide(
+              Layer.succeed(SecureRandom.SecureRandom, {
+                uuidV4: () => Effect.sync(() => NodeCrypto.randomUUID()),
+              } as unknown as SecureRandom.SecureRandom["Service"]),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const svc = yield* PavraJournalService.PavraJournalService;
+
+            // 1. Scheduled waking slot (non-manual) with contributing side goal + saved excerpt:
+            //    mid-flight content-only Forget aborts paraphrased cards AND does NOT burn lastScheduledSlot!
+            yield* Effect.promise(() => resetState("both"));
+            yield* svc.tick;
+            expect(seenPrompts.some((p) => p.includes("SecretSideProject888"))).toBe(true);
+            expect((yield* Effect.promise(() => mainConvFile.read())).feed).toHaveLength(0);
+            expect((yield* Effect.promise(() => mainConvFile.read())).ideas).toHaveLength(0);
+            expect(
+              (yield* Effect.promise(() => mainTasteFile.read())).feedEnrichment ?? [],
+            ).toHaveLength(0);
+            expect((yield* Effect.promise(() => execStore.read(launched.id))).entries).toHaveLength(
+              0,
+            );
+            expect(
+              (yield* Effect.promise(() => mainBriefFile.read())).lastScheduledSlot,
+            ).toBeNull();
+
+            // 2. Manual regenerateFeed with ONLY contributing side saved excerpt mentioning SecretSideProject888
+            seenPrompts.length = 0;
+            yield* Effect.promise(() => resetState("saved_only"));
+            const snapSaved = Option.getOrThrow(
+              yield* Stream.runHead(svc.subscribe(launched.threadId)),
+            );
+            yield* svc.update({
+              threadId: launched.threadId,
+              revision: snapSaved.revision,
+              change: { action: "regenerateFeed" },
+            });
+            yield* svc.tick;
+            expect(seenPrompts.some((p) => p.includes("SecretSideProject888"))).toBe(true);
+            expect((yield* Effect.promise(() => mainConvFile.read())).feed).toHaveLength(0);
+            expect((yield* Effect.promise(() => mainConvFile.read())).ideas).toHaveLength(0);
+            expect(
+              (yield* Effect.promise(() => mainTasteFile.read())).feedEnrichment ?? [],
+            ).toHaveLength(0);
+            expect((yield* Effect.promise(() => execStore.read(launched.id))).entries).toHaveLength(
+              0,
+            );
+
+            // 3. Manual regenerateFeed with ONLY contributing side goal mentioning SecretSideProject888
+            seenPrompts.length = 0;
+            yield* Effect.promise(() => resetState("goal_only"));
+            const snapGoal = Option.getOrThrow(
+              yield* Stream.runHead(svc.subscribe(launched.threadId)),
+            );
+            yield* svc.update({
+              threadId: launched.threadId,
+              revision: snapGoal.revision,
+              change: { action: "regenerateFeed" },
+            });
+            yield* svc.tick;
+            expect(seenPrompts.some((p) => p.includes("SecretSideProject888"))).toBe(true);
+            expect((yield* Effect.promise(() => mainConvFile.read())).feed).toHaveLength(0);
+            expect((yield* Effect.promise(() => mainConvFile.read())).ideas).toHaveLength(0);
+            expect(
+              (yield* Effect.promise(() => mainTasteFile.read())).feedEnrichment ?? [],
+            ).toHaveLength(0);
+            expect((yield* Effect.promise(() => execStore.read(launched.id))).entries).toHaveLength(
+              0,
+            );
+          }).pipe(Effect.provide(svcLayer));
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Round 3 Sign-Off (P3 Linked task with already-excluded omitted workerName does NOT falsely skip studyGoalNow post-LLM, while mid-flight Forget of an included workerName still skips)",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r3-p3-worker-" });
+          const secretsDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r3-p3-sec-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launched = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launched));
+
+          const coordId = taskKey("coord-r3-p3");
+          const remoteMachineId = taskKey("remote-r3-p3");
+          const goalMain = NodeCrypto.randomUUID();
+          const taskId = taskKey("linked-task-r3-p3");
+
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const vStore = memoryVersionStore(stateDir);
+          const bkStore = goalBookkeepingStore(stateDir);
+          const ledgerStore = taskLedger(secretsDir, coordId);
+
+          yield* Effect.promise(async () => {
+            const cur = await wsStore.read(launched);
+            await wsStore.write(launched, {
+              ...cur,
+              revision: cur.revision + 1,
+              goals: [
+                {
+                  id: goalMain,
+                  title: "Ship Compiler Regression Suite",
+                  detail: "Verify cross-machine test coverage.",
+                  spaceId: null,
+                  completed: false,
+                  source: null,
+                  updatedAt: NOW_ISO,
+                },
+              ],
+              planning: {
+                pending: [],
+                receipts: [],
+                links: [
+                  {
+                    goalId: goalMain,
+                    taskId,
+                    title: "Run compiler regression test suite",
+                    threadId: launched.threadId,
+                  },
+                ],
+                events: [],
+              },
+            });
+          });
+
+          const writeLinkedTask = async (workerName: string) => {
+            await ledgerStore.write({
+              version: 1,
+              machineId: coordId,
+              inbox: [],
+              outbox: [
+                {
+                  id: taskId,
+                  text: "Run compiler regression test suite",
+                  machineId: remoteMachineId,
+                  status: "completed",
+                  assistant: launched.threadId,
+                  attempted: true,
+                  returned: true,
+                  direct: true,
+                  workerName,
+                  result: "All 42 compiler regression tests passed cleanly.",
+                  updatedAt: NOW_ISO,
+                },
+              ],
+            });
+          };
+
+          let midFlightHook: (() => Promise<void>) | null = null;
+          const seenPrompts: string[] = [];
+
+          const svcLayer = Layer.effect(
+            PavraGoalBookkeepingService.PavraGoalBookkeepingService,
+            PavraGoalBookkeepingService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+                secretsDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: {
+                  role: "coordinator",
+                  id: coordId,
+                  name: "Spark",
+                  members: [],
+                  createdAt: NOW_ISO,
+                },
+                resolve: () => Effect.succeed(launched),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: launched,
+                    projectId: launched.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+                updateWorkspace: () => Effect.void,
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraBackgroundRunner, {
+                runStructuredJson: (input: {
+                  readonly prompt: string;
+                  readonly decodeOutput: (v: unknown) => Option.Option<unknown>;
+                }) =>
+                  Effect.promise(async () => {
+                    seenPrompts.push(input.prompt);
+                    if (midFlightHook) {
+                      const hook = midFlightHook;
+                      midFlightHook = null;
+                      await hook();
+                    }
+                    const decoded = input.decodeOutput({
+                      briefingSummary:
+                        "Compiler regression suite is green across all 42 verification tests.",
+                      updateSummary: "42 compiler regression tests passed cleanly.",
+                      suggestions: [],
+                    });
+                    return {
+                      ok: true as const,
+                      value: Option.getOrThrow(decoded),
+                      modelSelection: MODEL_SELECTION,
+                      stepsUsed: 1,
+                      toolCallsMade: 0,
+                    };
+                  }),
+              } as unknown as PavraBackgroundRunner["Service"]),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const svc = yield* PavraGoalBookkeepingService.PavraGoalBookkeepingService;
+
+            // 1. Pre-LLM excluded workerName is omitted from prompt and MUST NOT falsely skip post-LLM!
+            yield* Effect.promise(async () => {
+              await writeLinkedTask("ForgottenWorker777");
+              await vStore.writeExclusions({
+                version: 1,
+                bindingId: launched.id,
+                exclusions: [
+                  makeExclusion({
+                    scopeKey: `binding:${launched.id}`,
+                    text: "ForgottenWorker777",
+                  }),
+                ],
+              });
+            });
+
+            const entry = yield* svc.studyGoalNow(launched.threadId, goalMain);
+            expect(seenPrompts.at(-1)).toContain("Run compiler regression test suite");
+            expect(seenPrompts.at(-1)).not.toContain("ForgottenWorker777");
+            expect(entry.briefingSummary).toContain("42 verification tests");
+            const persisted = yield* Effect.promise(() => bkStore.read(launched.id));
+            expect(persisted.entries.some((e) => e.goalId === goalMain)).toBe(true);
+
+            // 2. Counter-check: an INCLUDED workerName forgotten mid-flight IS still caught post-LLM!
+            yield* Effect.promise(async () => {
+              await vStore.writeExclusions({ version: 1, bindingId: launched.id, exclusions: [] });
+              await writeLinkedTask("IncludedWorker888");
+            });
+            midFlightHook = async () => {
+              await vStore.writeExclusions({
+                version: 1,
+                bindingId: launched.id,
+                exclusions: [
+                  makeExclusion({
+                    scopeKey: `binding:${launched.id}`,
+                    text: "IncludedWorker888",
+                  }),
+                ],
+              });
+            };
+            const midForgetExit = yield* svc
+              .studyGoalNow(launched.threadId, goalMain)
+              .pipe(Effect.exit);
+            expect(seenPrompts.at(-1)).toContain("IncludedWorker888");
+            expect(Exit.isFailure(midForgetExit)).toBe(true);
+          }).pipe(Effect.provide(svcLayer));
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
   );
 });

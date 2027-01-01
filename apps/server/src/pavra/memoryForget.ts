@@ -57,10 +57,16 @@ import {
 import { lookupVerifiedChatRetrievalRef } from "./memoryRetrieval.ts";
 import {
   ensureSubdirChain,
+  filterOriginScopedMarkdownLines,
   isSafeLibrarySegment,
   isSafeTextNoteFilename,
+  lineMatchesProvenanceHandleExclusion,
+  parseAlignmentSynthesisProvenance,
   parseDailyEntryMeta,
+  parseLineOriginThreadId,
   rebuildAlignmentSynthesis,
+  rebuildPlaybooksIndex,
+  rebuildRelationshipIndex,
   sideChatDailyMemoryDir,
   STANDING_IDENTITY_FILES,
 } from "./memoryStandingFiles.ts";
@@ -68,6 +74,7 @@ import { routineGoalLinksStore } from "./routinesStore.ts";
 import {
   buildConflictExclusionFilter,
   buildExclusionLookup,
+  computeEffectiveClaimSalience,
   isClaimEffective,
   isClaimExcluded,
   isConflictExcluded,
@@ -149,7 +156,13 @@ export interface InternalForgetTarget extends PavraMemoryForgetTarget {
   readonly journalIdeaItemId?: string;
   readonly expectedNoteSummary?: string;
   readonly homeNoteFile?: string;
-  readonly homeNoteSubdir?: "notes" | "memory" | "dreams" | "standing" | "side_memory";
+  readonly homeNoteSubdir?:
+    | "notes"
+    | "memory"
+    | "dreams"
+    | "playbooks"
+    | "standing"
+    | "side_memory";
   readonly homeNoteRelPath?: string;
   readonly homeNoteThreadId?: ThreadId;
   readonly homeNoteLineIndex?: number;
@@ -481,7 +494,7 @@ export async function buildForgetPlan(input: {
       ? [null, null, { content: "", revision: sha256Hex("") }, { sequence: 0, shared: [] }]
       : await Promise.all([
           store.readManifestOrDefault(binding.id),
-          store.readClaims(binding.id),
+          store.readAllClaims(binding.id),
           store.readDiskMemory(binding),
           sharedFile(stateDir, binding).read(),
         ]);
@@ -654,7 +667,7 @@ export async function buildForgetPlan(input: {
       input.claimId ? [input.claimId.toLowerCase()] : [],
     );
     const matchedLiveEvidenceHandles = new Set<string>();
-    const liveClaimIdsLower = new Set<string>();
+    const liveClaimsByIdLower = new Map<string, (typeof claimsStore.claims)[number]>();
     const liveClaimEvidenceList: Array<{
       readonly idLower: string;
       readonly evidenceKeys: readonly string[];
@@ -662,7 +675,7 @@ export async function buildForgetPlan(input: {
     for (const claim of claimsStore.claims) {
       if (claim.status === "forgotten") continue;
       const idLower = claim.claimId.toLowerCase();
-      liveClaimIdsLower.add(idLower);
+      liveClaimsByIdLower.set(idLower, claim);
       const evidenceKeys = claim.evidenceHandles.map(canonicalEvidenceHandleKey);
       liveClaimEvidenceList.push({ idLower, evidenceKeys });
       const handleKeys = [...claimHandleVariants(claim.claimId), ...evidenceKeys];
@@ -902,11 +915,83 @@ export async function buildForgetPlan(input: {
     }
 
     // When a note/daily line is hit directly with NO explicit claim target (not Forget A),
-    // preview any linked MEMORY.md line (by hash OR explicit `claim:<id>` marker) and attach the
-    // rolled-off claim handle ONLY to that MEMORY.md target so deselecting it preserves MEMORY.md!
+    // preview any linked live claim or rolled-off claim-meta MEMORY.md line (by hash OR explicit
+    // `claim:<id>` marker) and attach the claim handle ONLY to that target so deselecting it
+    // preserves the claim and MEMORY.md!
+    const expandedLinkedClaimIdsLower = new Set<string>();
     const expandRolledOffNoteClaim = (idLower: string): boolean => {
       if (input.claimId !== undefined || matchedClaimIdsLower.size > 0) return false;
-      if (liveClaimIdsLower.has(idLower)) return false;
+      const liveClaim = liveClaimsByIdLower.get(idLower);
+      if (liveClaim) {
+        if (!expandedLinkedClaimIdsLower.has(idLower)) {
+          expandedLinkedClaimIdsLower.add(idLower);
+          const extraHandles = [
+            ...claimHandleVariants(liveClaim.claimId).filter(
+              (h) => h !== `claim:${liveClaim.claimId}`,
+            ),
+            ...liveClaim.evidenceHandles.map(canonicalEvidenceHandleKey),
+          ];
+          const quotedText = liveClaim.quote ? `${liveClaim.text} (${liveClaim.quote})` : undefined;
+          const claimHashes = new Set<string>();
+          for (const h of fingerprintMemoryContentCandidates(liveClaim.text)) claimHashes.add(h);
+          if (liveClaim.memoryLine) {
+            for (const h of fingerprintMemoryContentCandidates(liveClaim.memoryLine)) {
+              claimHashes.add(h);
+            }
+          }
+          if (liveClaim.quote) {
+            for (const h of fingerprintMemoryContentCandidates(liveClaim.quote)) {
+              claimHashes.add(h);
+            }
+          }
+          if (quotedText) {
+            for (const h of fingerprintMemoryContentCandidates(quotedText)) claimHashes.add(h);
+          }
+          const primaryClaimHash = fingerprintMemoryContent(liveClaim.text);
+          claimHashes.delete(primaryClaimHash);
+          push({
+            targetId: `claim:${liveClaim.claimId}`,
+            locationKind: "claim",
+            label: `Claim (${liveClaim.kind})`,
+            excerpt: liveClaim.text.slice(0, 400),
+            sourceHandle: `claim:${liveClaim.claimId}`,
+            contentHash: primaryClaimHash,
+            ...(claimHashes.size > 0 ? { extraContentHashes: Array.from(claimHashes) } : {}),
+            claimId: liveClaim.claimId,
+            expectedClaimHash: claimFingerprint(liveClaim.text, liveClaim.updatedAt),
+            extraSourceHandles: quotedText
+              ? [...extraHandles, `claim_quote:${liveClaim.claimId}`]
+              : extraHandles,
+          });
+          const liveHashes = new Set<string>([primaryClaimHash, ...claimHashes]);
+          for (let idx = 0; idx < memLineHashSets.length; idx += 1) {
+            const mHashes = memLineHashSets[idx]!;
+            const matchesLine =
+              memLineClaimIdsLower[idx]?.has(idLower) === true ||
+              mHashes.some((h) => liveHashes.has(h));
+            if (!matchesLine || previewedMemoryLineIndices.has(idx)) continue;
+            previewedMemoryLineIndices.add(idx);
+            const rawLine = memLines[idx]!;
+            const safeExcerpt = (redactedMemLines[idx] ?? "").trim() || "[REDACTED]";
+            const lineHandle = `memory:L${idx + 1}`;
+            const lineHash = mHashes[0] ?? fingerprintMemoryContent(rawLine.trim());
+            const extraHashes = mHashes.slice(1);
+            push({
+              targetId: `memory_line:${idx + 1}`,
+              locationKind: "memory_line",
+              label: `MEMORY.md:${idx + 1}`,
+              excerpt: safeExcerpt.slice(0, 400),
+              sourceHandle: lineHandle,
+              contentHash: lineHash,
+              ...(extraHashes.length > 0 ? { extraContentHashes: extraHashes } : {}),
+              extraSourceHandles: claimHandleVariants(liveClaim.claimId),
+              memoryLineIndex: idx,
+              expectedLineText: rawLine,
+            });
+          }
+        }
+        return false;
+      }
       const meta = claimMetaByIdLower.get(idLower);
       if (!meta) return false;
       let hasLinkedMemoryLine = false;
@@ -1011,7 +1096,7 @@ export async function buildForgetPlan(input: {
       }
     }
 
-    for (const subdir of ["notes", "memory", "dreams"] as const) {
+    for (const subdir of ["notes", "memory", "dreams", "playbooks"] as const) {
       try {
         const targetDir =
           subdir === "notes"
@@ -1024,6 +1109,19 @@ export async function buildForgetPlan(input: {
           const revKey = `${subdir}/${relPath}`;
           const lines = text.split(/\r\n?|\n/u);
           const redactedLines = redactMemorySecretsPreservingLines(text).text.split(/\r\n?|\n/u);
+          const normRel = relPath.replace(/\\/gu, "/");
+          const isEntityOrPlaybookFile =
+            normRel.toLowerCase() !== "index.md" &&
+            !normRel.toLowerCase().endsWith("/index.md") &&
+            ((subdir === "memory" &&
+              (normRel.startsWith("people/") || normRel.startsWith("groups/"))) ||
+              subdir === "playbooks");
+          const firstNonEmptyLine = lines.find((l) => l.trim().length > 0)?.trim() ?? "";
+          const entityTitleMatchesQuery =
+            isEntityOrPlaybookFile &&
+            effectiveQuery !== undefined &&
+            /^#\s+/u.test(firstNonEmptyLine) &&
+            matchesQuery(firstNonEmptyLine, effectiveQuery);
           for (let i = 0; i < lines.length; i += 1) {
             const rawLine = lines[i]!;
             const line = rawLine.trim();
@@ -1034,15 +1132,32 @@ export async function buildForgetPlan(input: {
             const safeLine = (redactedLines[i] ?? "").trim();
             const safeCleaned = safeLine.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
             const safeExcerpt = safeCleaned || safeLine || "[REDACTED]";
-            const meta = subdir === "memory" ? parseDailyEntryMeta(line) : {};
+            const meta =
+              subdir === "memory" || subdir === "dreams" || subdir === "playbooks"
+                ? parseDailyEntryMeta(line)
+                : {};
             const entryId = meta.entryId ?? sha256Hex(`${relPath}|${cleaned}`).slice(0, 16);
             const handleA =
               subdir === "notes"
                 ? `home_note:${relPath}:L${i + 1}`
                 : subdir === "memory"
                   ? `daily_note:${binding.threadId}:${relPath}:${entryId}`
-                  : `dream:${relPath}:L${i + 1}`;
-            const handleB = subdir === "notes" ? `home_note:${relPath}` : `${subdir}/${relPath}`;
+                  : subdir === "playbooks"
+                    ? `playbook:${relPath}:L${i + 1}`
+                    : `dream:${relPath}:L${i + 1}`;
+            const handleB =
+              subdir === "notes"
+                ? `home_note:${relPath}`
+                : subdir === "playbooks"
+                  ? `playbook:${relPath}`
+                  : `${subdir}/${relPath}`;
+            const handleRel =
+              subdir === "memory" &&
+              (relPath.startsWith("people/") || relPath.startsWith("groups/"))
+                ? `relationship:${relPath}`
+                : subdir === "dreams" && /^\d{4}-\d{2}-\d{2}\.md$/u.test(relPath)
+                  ? `dream_log:${relPath}`
+                  : undefined;
             const rawLineClaimIds = Array.from(
               new Set([
                 ...(meta.claimIds ?? (meta.claimId ? [meta.claimId] : [])),
@@ -1053,8 +1168,10 @@ export async function buildForgetPlan(input: {
               matchedClaimIdsLower.has(id.toLowerCase()),
             );
             const directHit =
+              entityTitleMatchesQuery ||
               effectiveHandles.has(handleA) ||
               effectiveHandles.has(handleB) ||
+              (handleRel !== undefined && effectiveHandles.has(handleRel)) ||
               (meta.handleKey !== undefined && effectiveHandles.has(meta.handleKey)) ||
               Boolean(
                 effectiveQuery &&
@@ -1103,7 +1220,7 @@ export async function buildForgetPlan(input: {
     // Allow a side chat to preview & forget structured claims strictly sourced ONLY from THIS
     // side chat (never exposing Main Chat or sibling side-chat claims, and never blocking side
     // Forget if main claims.json is missing or corrupted).
-    const sideClaimsStore = await store.readClaims(binding.id).catch(() => null);
+    const sideClaimsStore = await store.readAllClaims(binding.id).catch(() => null);
     if (sideClaimsStore) {
       for (const claim of sideClaimsStore.claims) {
         if (claim.status === "forgotten") continue;
@@ -1881,10 +1998,10 @@ export async function executeForgetSweep(input: {
             },
           };
       const claimsStore = isMainScope
-        ? await store.readClaims(binding.id)
+        ? await store.readAllClaims(binding.id)
         : claimTargets.length > 0
           ? await store
-              .readClaims(binding.id)
+              .readAllClaims(binding.id)
               .catch(() => ({ version: 1 as const, bindingId: binding.id, claims: [] }))
           : { version: 1 as const, bindingId: binding.id, claims: [] };
       const claimMetaEntries = isMainScope ? await store.readClaimMetaEntries(binding.id) : [];
@@ -2261,10 +2378,10 @@ export async function executeForgetSweep(input: {
               },
             };
         const claimsStore = isMainScope
-          ? await store.readClaims(binding.id)
+          ? await store.readAllClaims(binding.id)
           : claimTargets.length > 0
             ? await store
-                .readClaims(binding.id)
+                .readAllClaims(binding.id)
                 .catch(() => ({ version: 1 as const, bindingId: binding.id, claims: [] }))
             : { version: 1 as const, bindingId: binding.id, claims: [] };
         const claimMetaEntries = isMainScope ? await store.readClaimMetaEntries(binding.id) : [];
@@ -2313,7 +2430,13 @@ export async function executeForgetSweep(input: {
         const homeNoteFiles = new Map<
           string,
           {
-            readonly subdir: "notes" | "memory" | "dreams" | "standing" | "side_memory";
+            readonly subdir:
+              | "notes"
+              | "memory"
+              | "dreams"
+              | "playbooks"
+              | "standing"
+              | "side_memory";
             readonly relPath: string;
             readonly filePath: string;
             readonly text: string;
@@ -3012,26 +3135,56 @@ export async function executeForgetSweep(input: {
             }
           }
         }
+        const buildSalienceRankedSynthesisLines = async (
+          keptClaims: readonly (typeof claimsStore.claims)[number][],
+          effectiveNowMs: number,
+        ): Promise<readonly string[]> => {
+          const lifecycle = await store.readClaimLifecycle(binding.id).catch(() => new Map());
+          const ranked = keptClaims
+            .filter(
+              (c) =>
+                isClaimEffective(c, effectiveNowMs) &&
+                !isClaimExcluded(c, updatedExclLookup) &&
+                (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
+            )
+            .map((c) => ({
+              claim: c,
+              score: computeEffectiveClaimSalience(c, lifecycle.get(c.claimId), effectiveNowMs),
+            }))
+            .sort(
+              (a, b) =>
+                b.score - a.score || Date.parse(b.claim.updatedAt) - Date.parse(a.claim.updatedAt),
+            );
+          const seen = new Set<string>();
+          const out: string[] = [];
+          for (const { claim } of ranked) {
+            const bullet = formatCanonicalMemoryBullet(claim.text);
+            const key = normalizeMemoryBulletKey(bullet);
+            if (!key || seen.has(key)) continue;
+            seen.add(key);
+            out.push(bullet);
+            if (out.length >= 24) break;
+          }
+          return out;
+        };
+
         let removedClaims = 0;
+        let keptClaimsAfterForget = claimsStore.claims;
         if (storedPlan.scope === "main" && (claimIds.size > 0 || purgeMetaIds.size > 0)) {
           const kept = claimsStore.claims.filter((c) => !claimIds.has(c.claimId));
+          keptClaimsAfterForget = kept;
           removedClaims = claimsStore.claims.length - kept.length;
           if (removedClaims > 0 || purgeMetaIds.size > 0) {
+            const nowMs = Date.parse(nowIso);
+            const effectiveNowMs = Number.isFinite(nowMs)
+              ? nowMs
+              : DateTime.toEpochMillis(DateTime.nowUnsafe());
             await store.writeClaims(
               { ...claimsStore, claims: kept },
-              { purgeClaimMetaIds: purgeMetaIds },
+              { purgeClaimMetaIds: purgeMetaIds, nowMs: effectiveNowMs },
             );
             if (removedClaims > 0) {
-              const nowMs = Date.parse(nowIso);
-              const fallbackNowMs = DateTime.toEpochMillis(DateTime.nowUnsafe());
-              const durableLines = kept
-                .filter(
-                  (c) =>
-                    isClaimEffective(c, Number.isFinite(nowMs) ? nowMs : fallbackNowMs) &&
-                    (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
-                )
-                .slice(0, 24)
-                .map((c) => `- ${c.text}`);
+              const durableLines = await buildSalienceRankedSynthesisLines(kept, effectiveNowMs);
               await rebuildAlignmentSynthesis({
                 stateDir,
                 binding,
@@ -3044,7 +3197,7 @@ export async function executeForgetSweep(input: {
           // Scrub strictly-this-side claims and derived/historical files without touching main
           // `exclusions.json` or `manifest.exclusionEpoch`. Complete every physical scrub BEFORE
           // deleting claims so transient I/O errors retain claims for read-time hiding & retry.
-          const liveSideClaimsStore = await store.readClaims(binding.id).catch(() => null);
+          const liveSideClaimsStore = await store.readAllClaims(binding.id).catch(() => null);
           if (liveSideClaimsStore && liveSideClaimsStore.claims.length > 0) {
             const sideClaimsToRemove = liveSideClaimsStore.claims.filter((c) => {
               if (
@@ -3221,15 +3374,18 @@ export async function executeForgetSweep(input: {
                 }
                 if (dropIndices.size > 0) {
                   const preserved = removeSelectedLinesPreservingBytes(rawDream, dropIndices);
-                  const hasRemainingBody = preserved.content.split(/\r\n?|\n/u).some((l) => {
+                  const prunedDream = filterOriginScopedMarkdownLines(preserved.content, {
+                    pruneEmptySubheadings: true,
+                  }).content;
+                  const hasRemainingBody = prunedDream.split(/\r\n?|\n/u).some((l) => {
                     const t = l.trim();
-                    return t.length > 0 && !/^#\s+Dreaming\b/iu.test(t);
+                    return t.length > 0 && !/^#{1,4}\s+/u.test(t);
                   });
                   try {
-                    if (!preserved.content.trim() || !hasRemainingBody) {
+                    if (!prunedDream.trim() || !hasRemainingBody) {
                       await NodeFSP.rm(fullPath, { force: true });
                     } else {
-                      await replacePrivateFile(fullPath, preserved.content, { syncDir: true });
+                      await replacePrivateFile(fullPath, prunedDream, { syncDir: true });
                     }
                   } catch {
                     allSideScrubsSucceeded = false;
@@ -3392,20 +3548,190 @@ export async function executeForgetSweep(input: {
                 .catch(() => {});
             }
           }
+          // Also scrub derived dream, relationship (`memory/people/*`, `memory/groups/*`), and
+          // playbook (`playbooks/*`) lines carrying `origin:<thisSideThreadId>` that match the
+          // side chat's exclusions, rebuilding `INDEX.md` files cleanly!
+          const sideHomeDir = assistantHome(stateDir, "personal").directory(binding);
+          const sideDerivedDirs: readonly {
+            readonly relRoot: "dreams" | "memory/people" | "memory/groups" | "playbooks";
+            readonly dirPath: string;
+          }[] = [
+            { relRoot: "dreams", dirPath: NodePath.join(sideHomeDir, "dreams") },
+            {
+              relRoot: "memory/people",
+              dirPath: NodePath.join(sideHomeDir, "memory", "people"),
+            },
+            {
+              relRoot: "memory/groups",
+              dirPath: NodePath.join(sideHomeDir, "memory", "groups"),
+            },
+            { relRoot: "playbooks", dirPath: NodePath.join(sideHomeDir, "playbooks") },
+          ];
+          let sideTouchedPeople = false;
+          let sideTouchedGroups = false;
+          let sideTouchedPlaybooks = false;
+          for (const { relRoot, dirPath } of sideDerivedDirs) {
+            const walkedSideDerived = await walkPrivateMarkdownFiles(dirPath, 2).catch(() => []);
+            for (const { relPath, fullPath } of walkedSideDerived) {
+              if (relPath.toLowerCase() === "index.md") continue;
+              if (
+                relRoot === "dreams" &&
+                relPath.replace(/\\/gu, "/") === "alignment/derived/ALIGNMENT_SYNTHESIS.md"
+              ) {
+                continue;
+              }
+              const rawContent = await readPrivateFile(fullPath, { maxBytes: 128 * 1024 }).catch(
+                () => null,
+              );
+              if (!rawContent) continue;
+              const lines = rawContent.split(/\r\n?|\n/u);
+              const dropIdx = new Set<number>();
+              for (let idx = 0; idx < lines.length; idx += 1) {
+                const line = lines[idx]!;
+                if (parseLineOriginThreadId(line) !== storedPlan.threadId) continue;
+                const cleanedBody = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
+                if (
+                  lineMatchesProvenanceHandleExclusion(line, updatedExclLookup) ||
+                  filterExcludedMemoryLines(line, updatedExclLookup).removedCount > 0 ||
+                  textMatchesExclusionLookup(cleanedBody, updatedExclLookup)
+                ) {
+                  dropIdx.add(idx);
+                }
+              }
+              if (dropIdx.size === 0) continue;
+              const preserved = removeSelectedLinesPreservingBytes(rawContent, dropIdx);
+              const pruned =
+                relRoot === "dreams"
+                  ? filterOriginScopedMarkdownLines(preserved.content, {
+                      pruneEmptySubheadings: true,
+                    }).content
+                  : preserved.content;
+              const hasRemainingBody = pruned
+                .split(/\r\n?|\n/u)
+                .some((l) => l.trim().length > 0 && !/^#{1,4}\s+/u.test(l.trim()));
+              if (!pruned.trim() || !hasRemainingBody) {
+                await NodeFSP.rm(fullPath, { force: true }).catch(() => {});
+              } else {
+                await replacePrivateFile(fullPath, pruned, { syncDir: true }).catch(() => {});
+              }
+              if (relRoot === "memory/people") sideTouchedPeople = true;
+              else if (relRoot === "memory/groups") sideTouchedGroups = true;
+              else if (relRoot === "playbooks") sideTouchedPlaybooks = true;
+            }
+          }
+          if (sideTouchedPeople) {
+            await rebuildRelationshipIndex({ stateDir, binding, entityType: "person" }).catch(
+              () => {},
+            );
+          }
+          if (sideTouchedGroups) {
+            await rebuildRelationshipIndex({ stateDir, binding, entityType: "group" }).catch(
+              () => {},
+            );
+          }
+          if (sideTouchedPlaybooks) {
+            await rebuildPlaybooksIndex({ stateDir, binding }).catch(() => {});
+          }
         }
 
-        // 5. Remove lines from standing files, nested notes/memory/dreams, and side daily logs.
+        // 5. Remove lines from standing files, nested notes/memory/dreams/playbooks, and side daily logs.
         // Expand any selection touching a PEM private key delimiter to remove the ENTIRE PEM block
         // so Forget can never strip delimiters and leave an unredacted key body exposed!
         let removedHomeNotes = 0;
+        let touchedPeopleIndex = false;
+        let touchedGroupsIndex = false;
+        let touchedPlaybooksIndex = false;
         if (homeNoteFiles.size > 0) {
-          for (const [, { subdir, filePath, text, indices }] of homeNoteFiles) {
+          for (const [, { subdir, relPath, filePath, text, indices }] of homeNoteFiles) {
             const preserved = removeSelectedLinesPreservingBytes(text, indices);
             removedHomeNotes += preserved.removedCount;
-            if (!preserved.content.trim() && subdir !== "standing") {
+            const normRel = relPath.replace(/\\/gu, "/");
+            const isEntityOrPlaybook =
+              (subdir === "memory" &&
+                (normRel.startsWith("people/") || normRel.startsWith("groups/"))) ||
+              subdir === "playbooks";
+            const isDreamFile =
+              subdir === "dreams" && normRel !== "alignment/derived/ALIGNMENT_SYNTHESIS.md";
+            if (subdir === "memory" && normRel.startsWith("people/")) touchedPeopleIndex = true;
+            if (subdir === "memory" && normRel.startsWith("groups/")) touchedGroupsIndex = true;
+            if (subdir === "playbooks") touchedPlaybooksIndex = true;
+
+            let finalContent = preserved.content;
+            if (isDreamFile) {
+              finalContent = filterOriginScopedMarkdownLines(finalContent, {
+                pruneEmptySubheadings: true,
+              }).content;
+            }
+            const hasRemainingBody = finalContent
+              .split(/\r\n?|\n/u)
+              .some((l) => l.trim().length > 0 && !/^#{1,4}\s+/u.test(l.trim()));
+            if (
+              subdir !== "standing" &&
+              (!finalContent.trim() || ((isEntityOrPlaybook || isDreamFile) && !hasRemainingBody))
+            ) {
               await NodeFSP.rm(filePath, { force: true });
             } else {
-              await replacePrivateFile(filePath, preserved.content, { syncDir: true });
+              await replacePrivateFile(filePath, finalContent, { syncDir: true });
+            }
+          }
+        }
+        if (touchedPeopleIndex) {
+          await rebuildRelationshipIndex({ stateDir, binding, entityType: "person" }).catch(
+            () => {},
+          );
+        }
+        if (touchedGroupsIndex) {
+          await rebuildRelationshipIndex({ stateDir, binding, entityType: "group" }).catch(
+            () => {},
+          );
+        }
+        if (touchedPlaybooksIndex) {
+          await rebuildPlaybooksIndex({ stateDir, binding }).catch(() => {});
+        }
+        // Never let an LLM-paraphrased forgotten fact survive in ALIGNMENT_SYNTHESIS.md:
+        // rebuild deterministically when `mode=llm`; otherwise only strip matching excluded lines.
+        if (storedPlan.scope === "main" && selected.length > 0 && removedClaims === 0) {
+          const synthPath = NodePath.join(
+            assistantHome(stateDir, "personal").directory(binding),
+            "dreams",
+            "alignment",
+            "derived",
+            "ALIGNMENT_SYNTHESIS.md",
+          );
+          const existingSynth = await readPrivateFile(synthPath, { maxBytes: 16 * 1024 }).catch(
+            () => null,
+          );
+          if (existingSynth !== null) {
+            const prov = parseAlignmentSynthesisProvenance(existingSynth);
+            if (prov?.mode === "llm") {
+              const nowMs = Date.parse(nowIso);
+              const effectiveNowMs = Number.isFinite(nowMs)
+                ? nowMs
+                : DateTime.toEpochMillis(DateTime.nowUnsafe());
+              const durableLines = await buildSalienceRankedSynthesisLines(
+                keptClaimsAfterForget,
+                effectiveNowMs,
+              );
+              await rebuildAlignmentSynthesis({
+                stateDir,
+                binding,
+                nowIso,
+                synthesisLines: durableLines,
+              }).catch(() => {});
+            } else {
+              const filteredSynth = filterExcludedMemoryLines(existingSynth, updatedExclLookup);
+              if (filteredSynth.removedCount > 0) {
+                const hasBody = filteredSynth.content
+                  .split(/\r\n?|\n/u)
+                  .some((l) => l.trim().length > 0 && !/^#{1,4}\s+/u.test(l.trim()));
+                if (!hasBody) {
+                  await NodeFSP.rm(synthPath, { force: true }).catch(() => {});
+                } else {
+                  await replacePrivateFile(synthPath, filteredSynth.content, {
+                    syncDir: true,
+                  }).catch(() => {});
+                }
+              }
             }
           }
         }

@@ -2134,7 +2134,7 @@ export const make = Effect.gen(function* () {
         await memStore.recoverPendingOnly(binding);
         const [exclusionsStore, claimsStore, claimMetaEntries] = await Promise.all([
           memStore.readExclusions(binding.id),
-          memStore.readClaims(binding.id),
+          memStore.readAllClaims(binding.id),
           memStore.readClaimMetaEntries(binding.id),
         ]);
         const exclusions = buildExclusionLookup(exclusionsStore, binding.threadId);

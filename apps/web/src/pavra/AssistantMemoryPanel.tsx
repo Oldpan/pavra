@@ -1198,6 +1198,29 @@ function AuthorizedMemoryPanel({
                       <span>{copy.neverRun}</span>
                     )}
                   </div>
+                  {snapshot.reflectiveCounts &&
+                    snapshot.reflectiveCounts.dreams +
+                      snapshot.reflectiveCounts.relationships +
+                      snapshot.reflectiveCounts.playbooks >
+                      0 && (
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+                        {snapshot.reflectiveCounts.dreams > 0 && (
+                          <Badge key="reflective-dreams" size="sm" variant="outline">
+                            {`${copy.dreamsCountLabel}: ${snapshot.reflectiveCounts.dreams}`}
+                          </Badge>
+                        )}
+                        {snapshot.reflectiveCounts.relationships > 0 && (
+                          <Badge key="reflective-relationships" size="sm" variant="outline">
+                            {`${copy.relationshipsCountLabel}: ${snapshot.reflectiveCounts.relationships}`}
+                          </Badge>
+                        )}
+                        {snapshot.reflectiveCounts.playbooks > 0 && (
+                          <Badge key="reflective-playbooks" size="sm" variant="outline">
+                            {`${copy.playbooksCountLabel}: ${snapshot.reflectiveCounts.playbooks}`}
+                          </Badge>
+                        )}
+                      </div>
+                    )}
 
                   {/* Pending Conflicts */}
                   {snapshot.conflicts.length > 0 && (
@@ -1304,8 +1327,16 @@ function AuthorizedMemoryPanel({
 
               {/* Forget Search + Structured Learned Claims */}
               <div className="py-3">
-                <div className="text-sm font-medium text-foreground">
-                  {copy.claimsTitle} ({activeClaims.length})
+                <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-foreground">
+                  <span>
+                    {copy.claimsTitle} ({activeClaims.length})
+                  </span>
+                  {snapshot.totalClaimsCount !== undefined &&
+                    snapshot.totalClaimsCount > activeClaims.length && (
+                      <Badge size="sm" variant="outline">
+                        {`${copy.totalClaimsSummary}: ${snapshot.totalClaimsCount}`}
+                      </Badge>
+                    )}
                 </div>
 
                 <form

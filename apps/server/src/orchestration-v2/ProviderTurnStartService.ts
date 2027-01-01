@@ -3222,6 +3222,12 @@ export const layer: Layer.Layer<
             thread: projection.thread,
             cwd: resolvedRuntimePolicy.cwd,
             stateDir,
+            ...(providerMessage.createdBy === "user" &&
+            !slashCommand &&
+            !goalCommand &&
+            !isProviderCommand(providerMessage)
+              ? { userPrompt: providerMessage.text }
+              : {}),
             validateOnly:
               slashCommand ||
               goalCommand ||

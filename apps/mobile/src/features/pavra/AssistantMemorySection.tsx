@@ -1047,6 +1047,41 @@ function AuthorizedMobileMemorySection({
                       ? `${memoryDreamOutcomeLabel(snapshot.dreaming.lastRunSummary.outcome, copy)} · ${format(snapshot.dreaming.lastRunSummary.finishedAt)}`
                       : copy.neverRun}
                   </Text>
+                  {snapshot.reflectiveCounts &&
+                  snapshot.reflectiveCounts.dreams +
+                    snapshot.reflectiveCounts.relationships +
+                    snapshot.reflectiveCounts.playbooks >
+                    0 ? (
+                    <View className="flex-row flex-wrap gap-1.5">
+                      {snapshot.reflectiveCounts.dreams > 0 ? (
+                        <Text
+                          key="reflective-dreams"
+                          className="rounded-md px-2 py-0.5 text-xs text-foreground-secondary"
+                          style={{ backgroundColor: theme.controlFill }}
+                        >
+                          {`${copy.dreamsCountLabel}: ${snapshot.reflectiveCounts.dreams}`}
+                        </Text>
+                      ) : null}
+                      {snapshot.reflectiveCounts.relationships > 0 ? (
+                        <Text
+                          key="reflective-relationships"
+                          className="rounded-md px-2 py-0.5 text-xs text-foreground-secondary"
+                          style={{ backgroundColor: theme.controlFill }}
+                        >
+                          {`${copy.relationshipsCountLabel}: ${snapshot.reflectiveCounts.relationships}`}
+                        </Text>
+                      ) : null}
+                      {snapshot.reflectiveCounts.playbooks > 0 ? (
+                        <Text
+                          key="reflective-playbooks"
+                          className="rounded-md px-2 py-0.5 text-xs text-foreground-secondary"
+                          style={{ backgroundColor: theme.controlFill }}
+                        >
+                          {`${copy.playbooksCountLabel}: ${snapshot.reflectiveCounts.playbooks}`}
+                        </Text>
+                      ) : null}
+                    </View>
+                  ) : null}
 
                   {snapshot.conflicts.length > 0 ? (
                     <View
@@ -1127,9 +1162,17 @@ function AuthorizedMobileMemorySection({
 
               {/* Learned memories & Forget */}
               <View className="gap-2 border-t py-3" style={{ borderTopColor: theme.controlBorder }}>
-                <Text className="font-t3-medium text-sm">
-                  {copy.claimsTitle} ({activeClaims.length})
-                </Text>
+                <View className="flex-row flex-wrap items-center gap-2">
+                  <Text className="font-t3-medium text-sm">
+                    {copy.claimsTitle} ({activeClaims.length})
+                  </Text>
+                  {snapshot.totalClaimsCount !== undefined &&
+                  snapshot.totalClaimsCount > activeClaims.length ? (
+                    <Text className="text-xs text-foreground-muted">
+                      {`${copy.totalClaimsSummary}: ${snapshot.totalClaimsCount}`}
+                    </Text>
+                  ) : null}
+                </View>
 
                 <View className="flex-row items-center gap-2">
                   <AppTextInput

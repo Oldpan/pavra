@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   isPavraExecutableIdeasSupported,
   isPavraGoalBookkeepingSupported,
+  isPavraMemorySupported,
 } from "@t3tools/client-runtime/pavra/capabilities";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
@@ -11,6 +12,7 @@ import type {
   PavraGoalBookkeepingEntry,
   PavraGoalSuggestion,
 } from "@t3tools/contracts/pavraWorkspace";
+import { pavraMemoryCopy } from "@t3tools/shared/pavra/memoryCopy";
 import {
   goalSuggestionKindLabel,
   ideaLaneLabel,
@@ -50,17 +52,22 @@ export function PavraAssistantInsightsCard(threadRef: ScopedThreadRef) {
 
 function InsightsGate({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   const config = useAtomValue(serverEnvironment.configValueAtom(threadRef.environmentId));
+  const memoryAllowed = useAtomValue(
+    projectEnvironment.pavraMemoryCommand.permissionAtom(threadRef.environmentId),
+  );
   const focused = useIsFocused();
   const ideasSupported = isPavraExecutableIdeasSupported(config) && config?.pavraJournal === true;
   const bookkeepingSupported =
     isPavraGoalBookkeepingSupported(config) && config?.pavraWorkspace === true;
-  if (!focused || (!ideasSupported && !bookkeepingSupported)) return null;
+  const memorySupported = memoryAllowed && isPavraMemorySupported(config);
+  if (!focused || (!ideasSupported && !bookkeepingSupported && !memorySupported)) return null;
   return (
     <InsightsBody
       key={JSON.stringify([threadRef.environmentId, threadRef.threadId])}
       threadRef={threadRef}
       ideasSupported={ideasSupported}
       bookkeepingSupported={bookkeepingSupported}
+      memorySupported={memorySupported}
     />
   );
 }
@@ -69,22 +76,28 @@ function InsightsBody({
   threadRef,
   ideasSupported,
   bookkeepingSupported,
+  memorySupported,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly ideasSupported: boolean;
   readonly bookkeepingSupported: boolean;
+  readonly memorySupported: boolean;
 }) {
   const theme = useTheme();
-  const copy = pavraProactiveCopy(useMessages());
+  const messages = useMessages();
+  const copy = pavraProactiveCopy(messages);
+  const mcopy = pavraMemoryCopy(messages);
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
-  const { journalAtom, workspaceAtom, bookkeepingAtom } = selectInsightsSubscriptionAtoms(
-    threadRef,
-    { ideasSupported, bookkeepingSupported },
-    projectEnvironment,
-  );
+  const { journalAtom, workspaceAtom, bookkeepingAtom, memoryAtom } =
+    selectInsightsSubscriptionAtoms(
+      threadRef,
+      { ideasSupported, bookkeepingSupported, memorySupported },
+      projectEnvironment,
+    );
   const journalRes = useAtomValue(journalAtom);
   const workspaceRes = useAtomValue(workspaceAtom);
   const bookkeepingRes = useAtomValue(bookkeepingAtom);
+  const memoryRes = useAtomValue(memoryAtom);
 
   const ideaItems = ideasSupported && journalRes._tag === "Success" ? journalRes.value.ideas : [];
   const researchedFeed =
@@ -109,9 +122,36 @@ function InsightsBody({
       ),
     ) ?? activeGoals[0];
 
+  const memorySnapshot =
+    memorySupported && memoryRes._tag === "Success" && memoryRes.value !== null
+      ? memoryRes.value
+      : null;
+  const memorySummaryParts: string[] = [];
+  if (memorySnapshot && memorySnapshot.scope === "main" && !memorySnapshot.paused) {
+    const totalDurable =
+      memorySnapshot.totalClaimsCount ??
+      memorySnapshot.claims.filter((claim) => claim.status === "active").length;
+    if (totalDurable > 0) {
+      memorySummaryParts.push(`${mcopy.totalClaimsSummary} ${String(totalDurable)}`);
+    }
+    const counts = memorySnapshot.reflectiveCounts;
+    if (counts) {
+      if (counts.dreams > 0) {
+        memorySummaryParts.push(`${mcopy.dreamsCountLabel} ${String(counts.dreams)}`);
+      }
+      if (counts.relationships > 0) {
+        memorySummaryParts.push(`${mcopy.relationshipsCountLabel} ${String(counts.relationships)}`);
+      }
+      if (counts.playbooks > 0) {
+        memorySummaryParts.push(`${mcopy.playbooksCountLabel} ${String(counts.playbooks)}`);
+      }
+    }
+  }
+
   const showIdeasRow = ideasSupported && (ideaItems.length > 0 || researchedFeed.length > 0);
   const showGoalsRow = bookkeepingSupported && primaryGoal !== undefined;
-  if (!showIdeasRow && !showGoalsRow) return null;
+  const showMemoryRow = memorySummaryParts.length > 0;
+  if (!showIdeasRow && !showGoalsRow && !showMemoryRow) return null;
 
   return (
     <View
@@ -193,6 +233,32 @@ function InsightsBody({
           ) : null}
           <Icon name="chevron.right" size={11} color={theme.iconMuted} />
         </Pressable>
+      ) : null}
+      {(showIdeasRow || showGoalsRow) && showMemoryRow ? (
+        <View layout={{ height: 1 }} style={{ background: theme.borderSubtle }} />
+      ) : null}
+      {showMemoryRow ? (
+        <View
+          layout={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            paddingLeft: 12,
+            paddingRight: 12,
+            paddingTop: 10,
+            paddingBottom: 10,
+          }}
+        >
+          <Icon name="brain" size={14} color={theme.primaryText} />
+          <Text
+            fontSize={12}
+            color={theme.secondary}
+            numberOfLines={1}
+            layout={{ flex: 1, minWidth: 0 }}
+          >
+            {memorySummaryParts.join(" · ")}
+          </Text>
+        </View>
       ) : null}
     </View>
   );

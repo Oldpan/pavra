@@ -631,7 +631,7 @@ export const make = Effect.gen(function* () {
                 .read()
                 .catch((cause) => (isMissingFileError(cause) ? null : null))
             : Promise.resolve(null),
-          memStore.readClaims(binding.id).catch(() => null),
+          memStore.readAllClaims(binding.id).catch(() => null),
         ]),
       catch: () => [null, null, null, null] as const,
     }).pipe(Effect.orElseSucceed(() => [null, null, null, null] as const));

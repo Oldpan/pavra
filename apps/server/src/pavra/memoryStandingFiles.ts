@@ -25,21 +25,29 @@ import {
   replacePrivateFile,
 } from "./assistantHome.ts";
 import {
-  filterExcludedMemoryLines,
-  redactMemorySecrets,
-  redactMemorySecretsPreservingLines,
-  sha256Hex,
-  type ExclusionLookup,
-} from "./memoryRedaction.ts";
-import {
+  buildExclusionLookup,
   buildExpiredClaimIndex,
   type ClaimMetaEntry,
   countMemoryLines,
   type ExpiredClaimIndex,
   filterExpiredClaimLinesWithIndex,
+  isClaimEffective,
+  type MemoryExclusionsStore,
   memoryStatePaths,
   memoryVersionStore,
 } from "./memoryVersioning.ts";
+import {
+  claimIdHandleHashes,
+  filterExcludedMemoryLines,
+  fingerprintSourceHandle,
+  formatCanonicalMemoryBullet,
+  normalizeMemoryBulletKey,
+  redactMemorySecrets,
+  redactMemorySecretsPreservingLines,
+  sha256Hex,
+  textMatchesExclusionLookup,
+  type ExclusionLookup,
+} from "./memoryRedaction.ts";
 import { withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
 
 export const STANDING_IDENTITY_FILES: readonly Exclude<PavraIdentityFileName, "MEMORY.md">[] = [
@@ -66,6 +74,14 @@ const MAX_STANDING_READ_BYTES = 1024 * 1024;
 const MAX_DAILY_LOG_BYTES = 128 * 1024;
 const MAX_DREAM_REFLECTION_BYTES = 48 * 1024;
 const MAX_DREAM_REFLECTION_RECOVERY_READ_BYTES = 256 * 1024;
+const MAX_RELATIONSHIP_FILE_BYTES = 8 * 1024;
+const MAX_RELATIONSHIP_PEOPLE_FILES = 64;
+const MAX_RELATIONSHIP_GROUPS_FILES = 48;
+const MAX_RELATIONSHIP_LINES_PER_FILE = 32;
+const MAX_PLAYBOOK_FILE_BYTES = 12 * 1024;
+const MAX_PLAYBOOK_FILES = 48;
+const MAX_PLAYBOOK_LINES_PER_FILE = 40;
+const MAX_INDEX_FILE_BYTES = 12 * 1024;
 const MAX_LIBRARY_FILE_BYTES = 64 * 1024;
 const MAX_LIBRARY_PATH_CHARS = 320;
 const MAX_LIBRARY_WALK_ENTRIES = 200;
@@ -288,7 +304,7 @@ export async function readStandingIdentityFile(input: {
         const [claims, claimMetaEntries] = await Promise.all([
           input.claims !== undefined
             ? Promise.resolve(input.claims)
-            : versionStore.readClaims(input.binding.id).then((s) => s.claims),
+            : versionStore.readAllClaims(input.binding.id).then((s) => s.claims),
           input.claimMetaEntries !== undefined
             ? Promise.resolve(input.claimMetaEntries)
             : versionStore.readClaimMetaEntries(input.binding.id),
@@ -751,23 +767,158 @@ export async function removeSideChatMemoryDir(
   });
 }
 
+export function parseAlignmentSynthesisProvenance(raw: string): {
+  readonly mode: "llm" | "deterministic";
+  readonly claimIds: readonly string[];
+} | null {
+  const match =
+    /<!--\s*synthesis:mode=(llm|deterministic)\s*\|\s*claims=([a-f0-9,-]*)\s*-->/iu.exec(raw);
+  if (!match) return null;
+  const mode = match[1]!.toLowerCase() === "llm" ? "llm" : "deterministic";
+  const claimIds = (match[2] ?? "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter((id) => /^[0-9a-f-]{36}$/iu.test(id));
+  return { mode, claimIds };
+}
+
+/**
+ * Checks whether any provenance handle token inside a trailing HTML comment
+ * (`<!-- message:...|origin:... -->`) matches `exclusions.sourceHandleHashes`.
+ */
+export function lineMatchesProvenanceHandleExclusion(
+  line: string,
+  exclusions: ExclusionLookup,
+): boolean {
+  if (exclusions.sourceHandleHashes.size === 0) return false;
+  const commentMatch = /<!--\s*([^>]+?)\s*-->\s*$/u.exec(line.trim());
+  if (!commentMatch) return false;
+  for (const rawPart of commentMatch[1]!.split("|")) {
+    const part = rawPart.trim();
+    if (!part || part.startsWith("origin:")) continue;
+    if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(part))) {
+      return true;
+    }
+    const lower = part.toLowerCase();
+    if (lower !== part && exclusions.sourceHandleHashes.has(fingerprintSourceHandle(lower))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Extracts explicit `origin:<threadId>` markers from a provenance HTML comment on a Markdown line.
+ */
+export function parseLineOriginThreadId(line: string): string | null {
+  const commentMatch = /<!--\s*([^>]+?)\s*-->\s*$/u.exec(line.trim());
+  if (!commentMatch) return null;
+  for (const rawPart of commentMatch[1]!.split("|")) {
+    const part = rawPart.trim();
+    if (part.startsWith("origin:")) {
+      const tid = part.slice("origin:".length).trim();
+      if (tid.length > 0) return tid;
+    }
+  }
+  return null;
+}
+
+/**
+ * Filters lines carrying `origin:<sideTid>` when that side chat is archived/deleted OR when
+ * side-chat Forget exclusions (`thread:<sideTid>`) exclude the line, and prunes empty Markdown
+ * subheadings left without body items.
+ */
+export function filterOriginScopedMarkdownLines(
+  content: string,
+  options?: {
+    readonly inactiveSideThreads?: ReadonlySet<string>;
+    readonly exclusionsStore?: MemoryExclusionsStore;
+    readonly mainExclusions?: ExclusionLookup;
+    readonly pruneEmptySubheadings?: boolean;
+  },
+): { readonly content: string; readonly removedCount: number } {
+  if (!content) return { content: "", removedCount: 0 };
+  const inactive = options?.inactiveSideThreads;
+  const exclStore = options?.exclusionsStore;
+  const mainExcl = options?.mainExclusions;
+  const sideLookupCache = new Map<string, ExclusionLookup>();
+  const lookupForSide = (tid: string): ExclusionLookup | null => {
+    if (!exclStore) return null;
+    let cached = sideLookupCache.get(tid);
+    if (!cached) {
+      cached = buildExclusionLookup(exclStore, tid);
+      sideLookupCache.set(tid, cached);
+    }
+    return cached;
+  };
+  const lines = content.split(/\r\n?|\n/u);
+  const kept: string[] = [];
+  let removedCount = 0;
+  for (const line of lines) {
+    if (mainExcl && lineMatchesProvenanceHandleExclusion(line, mainExcl)) {
+      removedCount += 1;
+      continue;
+    }
+    const originTid = parseLineOriginThreadId(line);
+    if (originTid) {
+      if (inactive?.has(originTid)) {
+        removedCount += 1;
+        continue;
+      }
+      const sideLookup = lookupForSide(originTid);
+      if (
+        sideLookup &&
+        (lineMatchesProvenanceHandleExclusion(line, sideLookup) ||
+          filterExcludedMemoryLines(line, sideLookup).removedCount > 0 ||
+          textMatchesExclusionLookup(line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim(), sideLookup))
+      ) {
+        removedCount += 1;
+        continue;
+      }
+    }
+    kept.push(line);
+  }
+  if (options?.pruneEmptySubheadings) {
+    const pruned: string[] = [];
+    for (let i = 0; i < kept.length; i += 1) {
+      const line = kept[i]!;
+      const trimmed = line.trim();
+      if (/^#{2,4}\s+/u.test(trimmed)) {
+        let hasBody = false;
+        for (let j = i + 1; j < kept.length; j += 1) {
+          const next = kept[j]!.trim();
+          if (!next) continue;
+          if (/^#{1,4}\s+/u.test(next)) break;
+          hasBody = true;
+          break;
+        }
+        if (!hasBody) {
+          removedCount += 1;
+          continue;
+        }
+      }
+      pruned.push(line);
+    }
+    return { content: pruned.join("\n"), removedCount };
+  }
+  return { content: kept.join("\n"), removedCount };
+}
+
 /**
  * Rebuilds `dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md` from ALL effective durable lines
- * (or removes it when none remain so forgotten/expired facts never linger in derived synthesis).
+ * or a validated LLM-synthesized profile carrying claim provenance (or removes it when empty so
+ * forgotten/expired facts never linger in derived synthesis).
  */
 export async function rebuildAlignmentSynthesis(input: {
   readonly stateDir: string;
   readonly binding: Binding;
   readonly nowIso: string;
   readonly synthesisLines: readonly string[];
+  readonly synthesisContent?: string;
 }): Promise<void> {
   const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, true);
   const dateSlug = localDateSlug(input.nowIso);
-  const safeLines = input.synthesisLines
-    .map((line) => redactMemorySecrets(line.trim()).text)
-    .filter(Boolean)
-    .slice(0, 24);
-  if (safeLines.length === 0) {
+  const removeSynthesis = async () => {
     try {
       const derivedDir = await ensureSubdirChain(
         homeDir,
@@ -778,6 +929,26 @@ export async function rebuildAlignmentSynthesis(input: {
     } catch (cause) {
       if (!isMissingFileError(cause)) throw cause;
     }
+  };
+  if (input.synthesisContent !== undefined) {
+    const redactedContent = redactMemorySecrets(input.synthesisContent).text.trim();
+    if (!redactedContent) {
+      await removeSynthesis();
+      return;
+    }
+    const derivedDir = await ensureSubdirChain(homeDir, ["dreams", "alignment", "derived"], true);
+    const synthesisPath = NodePath.join(derivedDir, "ALIGNMENT_SYNTHESIS.md");
+    await replacePrivateFile(synthesisPath, (redactedContent + "\n").slice(0, 4_000), {
+      syncDir: true,
+    });
+    return;
+  }
+  const safeLines = input.synthesisLines
+    .map((line) => redactMemorySecrets(line.trim()).text)
+    .filter(Boolean)
+    .slice(0, 24);
+  if (safeLines.length === 0) {
+    await removeSynthesis();
     return;
   }
   const derivedDir = await ensureSubdirChain(homeDir, ["dreams", "alignment", "derived"], true);
@@ -881,6 +1052,9 @@ export async function readAlignmentSynthesis(input: {
   readonly stateDir: string;
   readonly binding: Binding;
   readonly exclusions?: ExclusionLookup;
+  readonly claims?: readonly PavraMemoryClaim[];
+  readonly expiredIndex?: ExpiredClaimIndex;
+  readonly nowMs?: number;
 }): Promise<string> {
   try {
     const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false);
@@ -888,10 +1062,79 @@ export async function readAlignmentSynthesis(input: {
     const raw = await readPrivateFile(NodePath.join(derivedDir, "ALIGNMENT_SYNTHESIS.md"), {
       maxBytes: 16 * 1024,
     });
+    const prov = parseAlignmentSynthesisProvenance(raw);
+    if (prov && prov.mode === "llm") {
+      // Fail closed on LLM-paraphrased ALIGNMENT_SYNTHESIS.md whenever ANY source claim ID
+      // is forgotten/excluded, expired, or no longer active — projecting cleanly from surviving
+      // durable claims instead so a paraphrased forgotten or expired fact NEVER leaks!
+      const effectiveNowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
+      const activeByIdLower =
+        input.claims !== undefined
+          ? new Map(
+              input.claims
+                .filter((c) => isClaimEffective(c, effectiveNowMs))
+                .map((c) => [c.claimId.toLowerCase(), c] as const),
+            )
+          : null;
+      let tainted = false;
+      for (const cid of prov.claimIds) {
+        const lower = cid.toLowerCase();
+        if (input.expiredIndex?.expiredClaimIds.has(lower)) {
+          tainted = true;
+          break;
+        }
+        if (
+          input.exclusions &&
+          claimIdHandleHashes(cid).some((h) => input.exclusions!.sourceHandleHashes.has(h))
+        ) {
+          tainted = true;
+          break;
+        }
+        if (activeByIdLower !== null && !activeByIdLower.has(lower)) {
+          tainted = true;
+          break;
+        }
+      }
+      if (tainted) {
+        if (!input.claims) return "";
+        const fallbackLines: string[] = [];
+        const seen = new Set<string>();
+        for (const claim of input.claims) {
+          if (
+            !isClaimEffective(claim, effectiveNowMs) ||
+            (claim.kind !== "preference" &&
+              claim.kind !== "boundary" &&
+              claim.kind !== "correction")
+          ) {
+            continue;
+          }
+          if (input.expiredIndex?.expiredClaimIds.has(claim.claimId.toLowerCase())) continue;
+          if (
+            input.exclusions &&
+            (claimIdHandleHashes(claim.claimId).some((h) =>
+              input.exclusions!.sourceHandleHashes.has(h),
+            ) ||
+              filterExcludedMemoryLines(claim.text, input.exclusions).removedCount > 0 ||
+              textMatchesExclusionLookup(claim.text, input.exclusions))
+          ) {
+            continue;
+          }
+          const bullet = formatCanonicalMemoryBullet(redactMemorySecrets(claim.text).text);
+          const key = normalizeMemoryBulletKey(bullet);
+          if (!key || seen.has(key)) continue;
+          seen.add(key);
+          fallbackLines.push(bullet);
+          if (fallbackLines.length >= 24) break;
+        }
+        if (fallbackLines.length === 0) return "";
+        return `# Alignment Synthesis\n${fallbackLines.join("\n")}`.trim().slice(0, 2_400);
+      }
+    }
     const redacted = redactMemorySecrets(raw).text;
+    const withoutProvComment = redacted.replace(/\s*<!--\s*synthesis:[^>]*-->\s*/gu, "\n").trim();
     const cleaned = input.exclusions
-      ? filterExcludedMemoryLines(redacted, input.exclusions).content
-      : redacted;
+      ? filterExcludedMemoryLines(withoutProvComment, input.exclusions).content
+      : withoutProvComment;
     return cleaned.trim().slice(0, 2_400);
   } catch (cause) {
     if (isMissingFileError(cause)) return "";
@@ -899,10 +1142,569 @@ export async function readAlignmentSynthesis(input: {
   }
 }
 
+const RESERVED_ENTITY_SLUGS = new Set(["index", "readme", "con", "prn", "aux", "nul"]);
+
+export function safeMemoryEntitySlug(rawName: string): string | null {
+  const normalized = rawName
+    .normalize("NFKC")
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{Script=Han}a-z0-9]+/gu, "-")
+    .replace(/-+/gu, "-")
+    .replace(/^-|-$/gu, "")
+    .slice(0, 64);
+  if (!normalized || RESERVED_ENTITY_SLUGS.has(normalized)) return null;
+  if (!isSafeTextNoteFilename(`${normalized}.md`)) return null;
+  return normalized;
+}
+
+export async function rebuildRelationshipIndex(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly entityType: "person" | "group";
+}): Promise<number> {
+  const sub = input.entityType === "person" ? "people" : "groups";
+  const heading = input.entityType === "person" ? "# People" : "# Groups";
+  let targetDir: string;
+  try {
+    const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false);
+    targetDir = await ensureSubdirChain(homeDir, ["memory", sub], false);
+  } catch (cause) {
+    if (isMissingFileError(cause)) return 0;
+    throw cause;
+  }
+  let dirents: NodeFS.Dirent<string>[];
+  try {
+    dirents = await NodeFSP.readdir(targetDir, { withFileTypes: true, encoding: "utf8" });
+  } catch (cause) {
+    if (isMissingFileError(cause)) return 0;
+    throw cause;
+  }
+  const indexPath = NodePath.join(targetDir, "INDEX.md");
+  const rows: Array<{ readonly slug: string; readonly title: string; readonly summary: string }> =
+    [];
+  for (const entry of dirents) {
+    if (
+      !entry.isFile() ||
+      entry.isSymbolicLink() ||
+      entry.name.startsWith(".") ||
+      entry.name.toLowerCase() === "index.md" ||
+      !isSafeTextNoteFilename(entry.name)
+    ) {
+      continue;
+    }
+    const fullPath = NodePath.join(targetDir, entry.name);
+    let raw: string;
+    try {
+      raw = await readPrivateFile(fullPath, { maxBytes: MAX_RELATIONSHIP_FILE_BYTES * 2 });
+    } catch {
+      continue;
+    }
+    const lines = raw.split(/\r\n?|\n/u);
+    const titleLine = lines.find((l) => l.trim().startsWith("# "));
+    const bulletRows = lines
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith("- "))
+      .map((l) => {
+        const commentMatch = /(\s*<!--[^>]*-->)\s*$/u.exec(l);
+        const text = l
+          .replace(/\s*<!--[^>]*-->\s*$/u, "")
+          .replace(/^-\s+/u, "")
+          .trim();
+        return { text, comment: commentMatch?.[1]?.trim() ?? "" };
+      })
+      .filter((row) => row.text.length > 0);
+    if (bulletRows.length === 0) {
+      await NodeFSP.rm(fullPath, { force: true }).catch(() => {});
+      continue;
+    }
+    const title = (titleLine?.trim().slice(2).trim() || entry.name.replace(/\.md$/iu, "")).slice(
+      0,
+      80,
+    );
+    const latestBullet = bulletRows[bulletRows.length - 1]!;
+    const summary = redactMemorySecrets(latestBullet.text).text.slice(0, 140);
+    rows.push({
+      slug: entry.name,
+      title,
+      summary: latestBullet.comment ? `${summary} ${latestBullet.comment}` : summary,
+    });
+  }
+  rows.sort((a, b) => a.title.localeCompare(b.title));
+  if (rows.length === 0) {
+    await NodeFSP.rm(indexPath, { force: true }).catch(() => {});
+    return 0;
+  }
+  const indexLines = [heading, ...rows.map((r) => `- **${r.title}** (${r.slug}): ${r.summary}`)];
+  const content = truncateUtf8(indexLines.join("\n") + "\n", MAX_INDEX_FILE_BYTES);
+  await replacePrivateFile(indexPath, content, { syncDir: true });
+  return rows.length;
+}
+
+export async function writeRelationshipObservation(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly entityType: "person" | "group";
+  readonly name: string;
+  readonly roleOrContext?: string;
+  readonly observation: string;
+  readonly handleKey: string;
+  readonly originThreadId?: ThreadId;
+  readonly claimId?: string;
+  readonly nowIso: string;
+}): Promise<{ readonly slug: string; readonly relPath: string; readonly added: boolean } | null> {
+  const slug = safeMemoryEntitySlug(input.name);
+  if (!slug) return null;
+  const safeName = redactMemorySecrets(input.name.replace(/\r?\n/gu, " ").trim()).text.slice(0, 80);
+  const safeRole = input.roleOrContext
+    ? redactMemorySecrets(input.roleOrContext.replace(/\r?\n/gu, " ").trim()).text.slice(0, 120)
+    : "";
+  const safeObs = redactMemorySecrets(input.observation.replace(/\r?\n/gu, " ").trim()).text.slice(
+    0,
+    240,
+  );
+  if (!safeName || !safeObs) return null;
+
+  const sub = input.entityType === "person" ? "people" : "groups";
+  const maxFiles =
+    input.entityType === "person" ? MAX_RELATIONSHIP_PEOPLE_FILES : MAX_RELATIONSHIP_GROUPS_FILES;
+  const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, true);
+  const targetDir = await ensureSubdirChain(homeDir, ["memory", sub], true);
+  const fileName = `${slug}.md`;
+  const filePath = NodePath.join(targetDir, fileName);
+
+  let existing = "";
+  let fileExists = false;
+  try {
+    existing = await readPrivateFile(filePath, { maxBytes: MAX_RELATIONSHIP_FILE_BYTES * 2 });
+    fileExists = true;
+  } catch (cause) {
+    if (!isMissingFileError(cause)) throw cause;
+  }
+
+  if (!fileExists) {
+    const dirents = await NodeFSP.readdir(targetDir, { withFileTypes: true, encoding: "utf8" });
+    const count = dirents.filter(
+      (d) =>
+        d.isFile() &&
+        !d.isSymbolicLink() &&
+        !d.name.startsWith(".") &&
+        d.name.toLowerCase() !== "index.md" &&
+        isSafeTextNoteFilename(d.name),
+    ).length;
+    if (count >= maxFiles) return null;
+  }
+
+  const isSideOrigin =
+    input.originThreadId !== undefined &&
+    isPavraSideChat(input.originThreadId) &&
+    input.originThreadId !== input.binding.threadId;
+  const bodyText = safeRole ? `${safeRole}: ${safeObs}` : safeObs;
+  const entryId = sha256Hex(
+    `${sub}|${slug}|${normalizeMemoryBulletKey(bodyText)}|${input.handleKey}`,
+  ).slice(0, 16);
+  const commentParts = [
+    `entry:${entryId}`,
+    ...(input.claimId ? [`claim:${input.claimId}`] : []),
+    ...(isSideOrigin ? [`origin:${input.originThreadId}`] : []),
+    input.handleKey,
+  ];
+  const dateTag = localDateSlug(input.nowIso);
+  const bulletLine = `- [${dateTag}] ${bodyText} <!-- ${commentParts.join(" | ")} -->`;
+
+  const existingLines = existing ? existing.trimEnd().split(/\r\n?|\n/u) : [`# ${safeName}`];
+  const heading = existingLines[0]?.startsWith("# ") ? existingLines[0]! : `# ${safeName}`;
+  const existingBody = existingLines[0]?.startsWith("# ") ? existingLines.slice(1) : existingLines;
+  const bodyNorm = normalizeMemoryBulletKey(bodyText);
+  const duplicate = existingBody.some((line) => {
+    if (line.includes(`entry:${entryId}`)) return true;
+    const stripped = line
+      .trim()
+      .replace(/\s*<!--[^>]*-->\s*$/u, "")
+      .replace(/^-\s*(?:\[\d{4}-\d{2}-\d{2}\]\s+)?/u, "")
+      .trim();
+    return normalizeMemoryBulletKey(stripped) === bodyNorm;
+  });
+  if (duplicate) {
+    return { slug, relPath: `memory/${sub}/${fileName}`, added: false };
+  }
+
+  const mergedBody = [...existingBody.filter((l) => l.trim().length > 0), bulletLine].slice(
+    -MAX_RELATIONSHIP_LINES_PER_FILE,
+  );
+  const headingBytes = Buffer.byteLength(heading + "\n", "utf8");
+  const kept: string[] = [];
+  let usedBytes = headingBytes;
+  for (let i = mergedBody.length - 1; i >= 0; i -= 1) {
+    const line = mergedBody[i]!;
+    const bytes = Buffer.byteLength(line + "\n", "utf8");
+    if (usedBytes + bytes > MAX_RELATIONSHIP_FILE_BYTES) break;
+    kept.push(line);
+    usedBytes += bytes;
+  }
+  kept.reverse();
+  const nextContent = [heading, ...kept].join("\n") + "\n";
+  await replacePrivateFile(filePath, nextContent, { syncDir: true });
+  await rebuildRelationshipIndex({
+    stateDir: input.stateDir,
+    binding: input.binding,
+    entityType: input.entityType,
+  });
+  return { slug, relPath: `memory/${sub}/${fileName}`, added: true };
+}
+
+export async function rebuildPlaybooksIndex(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+}): Promise<number> {
+  let targetDir: string;
+  try {
+    const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false);
+    targetDir = await ensureSubdirChain(homeDir, ["playbooks"], false);
+  } catch (cause) {
+    if (isMissingFileError(cause)) return 0;
+    throw cause;
+  }
+  let dirents: NodeFS.Dirent<string>[];
+  try {
+    dirents = await NodeFSP.readdir(targetDir, { withFileTypes: true, encoding: "utf8" });
+  } catch (cause) {
+    if (isMissingFileError(cause)) return 0;
+    throw cause;
+  }
+  const indexPath = NodePath.join(targetDir, "INDEX.md");
+  const rows: Array<{ readonly file: string; readonly title: string; readonly summary: string }> =
+    [];
+  for (const entry of dirents) {
+    if (
+      !entry.isFile() ||
+      entry.isSymbolicLink() ||
+      entry.name.startsWith(".") ||
+      entry.name.toLowerCase() === "index.md" ||
+      !isSafeTextNoteFilename(entry.name)
+    ) {
+      continue;
+    }
+    const fullPath = NodePath.join(targetDir, entry.name);
+    let raw: string;
+    try {
+      raw = await readPrivateFile(fullPath, { maxBytes: MAX_PLAYBOOK_FILE_BYTES * 2 });
+    } catch {
+      continue;
+    }
+    const lines = raw.split(/\r\n?|\n/u);
+    const titleLine = lines.find((l) => l.trim().startsWith("# "));
+    const bulletRows = lines
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith("- "))
+      .map((l) => {
+        const commentMatch = /(\s*<!--[^>]*-->)\s*$/u.exec(l);
+        const text = l
+          .replace(/\s*<!--[^>]*-->\s*$/u, "")
+          .replace(/^-\s+/u, "")
+          .trim();
+        return { text, comment: commentMatch?.[1]?.trim() ?? "" };
+      })
+      .filter((row) => row.text.length > 0);
+    if (bulletRows.length === 0) {
+      await NodeFSP.rm(fullPath, { force: true }).catch(() => {});
+      continue;
+    }
+    const title = (titleLine?.trim().slice(2).trim() || entry.name.replace(/\.md$/iu, "")).slice(
+      0,
+      80,
+    );
+    const firstBullet = bulletRows[0]!;
+    const summary = redactMemorySecrets(firstBullet.text).text.slice(0, 140);
+    rows.push({
+      file: entry.name,
+      title,
+      summary: firstBullet.comment ? `${summary} ${firstBullet.comment}` : summary,
+    });
+  }
+  rows.sort((a, b) => a.title.localeCompare(b.title));
+  if (rows.length === 0) {
+    await NodeFSP.rm(indexPath, { force: true }).catch(() => {});
+    return 0;
+  }
+  const indexLines = [
+    "# Playbooks",
+    ...rows.map((r) => `- **${r.title}** (${r.file}): ${r.summary}`),
+  ];
+  const content = truncateUtf8(indexLines.join("\n") + "\n", MAX_INDEX_FILE_BYTES);
+  await replacePrivateFile(indexPath, content, { syncDir: true });
+  return rows.length;
+}
+
+export async function writePlaybookEntry(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly title: string;
+  readonly summary: string;
+  readonly steps: readonly string[];
+  readonly handleKey: string;
+  readonly originThreadId?: ThreadId;
+  readonly nowIso: string;
+}): Promise<{ readonly slug: string; readonly relPath: string; readonly added: boolean } | null> {
+  const slug = safeMemoryEntitySlug(input.title);
+  if (!slug) return null;
+  const safeTitle = redactMemorySecrets(input.title.replace(/\r?\n/gu, " ").trim()).text.slice(
+    0,
+    80,
+  );
+  const safeSummary = redactMemorySecrets(input.summary.replace(/\r?\n/gu, " ").trim()).text.slice(
+    0,
+    200,
+  );
+  const safeSteps = input.steps
+    .map((s) => redactMemorySecrets(s.replace(/\r?\n/gu, " ").trim()).text.slice(0, 220))
+    .filter(Boolean)
+    .slice(0, 8);
+  if (!safeTitle || safeSteps.length === 0) return null;
+
+  const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, true);
+  const playbooksDir = await ensureSubdirChain(homeDir, ["playbooks"], true);
+  const fileName = `${slug}.md`;
+  const filePath = NodePath.join(playbooksDir, fileName);
+
+  let existing = "";
+  let fileExists = false;
+  try {
+    existing = await readPrivateFile(filePath, { maxBytes: MAX_PLAYBOOK_FILE_BYTES * 2 });
+    fileExists = true;
+  } catch (cause) {
+    if (!isMissingFileError(cause)) throw cause;
+  }
+
+  if (!fileExists) {
+    const dirents = await NodeFSP.readdir(playbooksDir, { withFileTypes: true, encoding: "utf8" });
+    const count = dirents.filter(
+      (d) =>
+        d.isFile() &&
+        !d.isSymbolicLink() &&
+        !d.name.startsWith(".") &&
+        d.name.toLowerCase() !== "index.md" &&
+        isSafeTextNoteFilename(d.name),
+    ).length;
+    if (count >= MAX_PLAYBOOK_FILES) return null;
+  }
+
+  const isSideOrigin =
+    input.originThreadId !== undefined &&
+    isPavraSideChat(input.originThreadId) &&
+    input.originThreadId !== input.binding.threadId;
+  const dateTag = localDateSlug(input.nowIso);
+
+  const existingLines = existing ? existing.trimEnd().split(/\r\n?|\n/u) : [`# ${safeTitle}`];
+  const heading = existingLines[0]?.startsWith("# ") ? existingLines[0]! : `# ${safeTitle}`;
+  const existingBody = existingLines[0]?.startsWith("# ") ? existingLines.slice(1) : existingLines;
+  const existingNorms = new Set(
+    existingBody
+      .map((line) =>
+        normalizeMemoryBulletKey(
+          line
+            .trim()
+            .replace(/\s*<!--[^>]*-->\s*$/u, "")
+            .replace(/^-\s*(?:\[\d{4}-\d{2}-\d{2}\]\s+)?/u, ""),
+        ),
+      )
+      .filter(Boolean),
+  );
+
+  const candidateBullets: string[] = [];
+  if (safeSummary && !existingNorms.has(normalizeMemoryBulletKey(safeSummary))) {
+    const entryId = sha256Hex(
+      `playbook|${slug}|summary|${normalizeMemoryBulletKey(safeSummary)}|${input.handleKey}`,
+    ).slice(0, 16);
+    const parts = [
+      `entry:${entryId}`,
+      ...(isSideOrigin ? [`origin:${input.originThreadId}`] : []),
+      input.handleKey,
+    ];
+    candidateBullets.push(`- [${dateTag}] ${safeSummary} <!-- ${parts.join(" | ")} -->`);
+    existingNorms.add(normalizeMemoryBulletKey(safeSummary));
+  }
+  for (const step of safeSteps) {
+    const norm = normalizeMemoryBulletKey(step);
+    if (!norm || existingNorms.has(norm)) continue;
+    existingNorms.add(norm);
+    const entryId = sha256Hex(`playbook|${slug}|${norm}|${input.handleKey}`).slice(0, 16);
+    const parts = [
+      `entry:${entryId}`,
+      ...(isSideOrigin ? [`origin:${input.originThreadId}`] : []),
+      input.handleKey,
+    ];
+    candidateBullets.push(`- [${dateTag}] ${step} <!-- ${parts.join(" | ")} -->`);
+  }
+  if (candidateBullets.length === 0) {
+    return { slug, relPath: `playbooks/${fileName}`, added: false };
+  }
+
+  const mergedBody = [
+    ...existingBody.filter((l) => l.trim().length > 0),
+    ...candidateBullets,
+  ].slice(-MAX_PLAYBOOK_LINES_PER_FILE);
+  const headingBytes = Buffer.byteLength(heading + "\n", "utf8");
+  const kept: string[] = [];
+  let usedBytes = headingBytes;
+  for (let i = mergedBody.length - 1; i >= 0; i -= 1) {
+    const line = mergedBody[i]!;
+    const bytes = Buffer.byteLength(line + "\n", "utf8");
+    if (usedBytes + bytes > MAX_PLAYBOOK_FILE_BYTES) break;
+    kept.push(line);
+    usedBytes += bytes;
+  }
+  kept.reverse();
+  const nextContent = [heading, ...kept].join("\n") + "\n";
+  await replacePrivateFile(filePath, nextContent, { syncDir: true });
+  await rebuildPlaybooksIndex({ stateDir: input.stateDir, binding: input.binding });
+  return { slug, relPath: `playbooks/${fileName}`, added: true };
+}
+
+export async function readPlaybooksIndexHead(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly exclusions?: ExclusionLookup;
+  readonly exclusionsStore?: MemoryExclusionsStore;
+  readonly inactiveSideThreads?: ReadonlySet<string>;
+  readonly expiredIndex?: ExpiredClaimIndex;
+  readonly failClosedExplicitClaims?: boolean;
+}): Promise<string> {
+  let playbooksDir: string;
+  try {
+    const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false);
+    playbooksDir = await ensureSubdirChain(homeDir, ["playbooks"], false);
+  } catch (cause) {
+    if (isMissingFileError(cause)) return "";
+    throw cause;
+  }
+  let dirents: NodeFS.Dirent<string>[];
+  try {
+    dirents = await NodeFSP.readdir(playbooksDir, { withFileTypes: true, encoding: "utf8" });
+  } catch (cause) {
+    if (isMissingFileError(cause)) return "";
+    throw cause;
+  }
+  const MAX_CHARS = 1_200;
+  const sections: string[] = [];
+  let totalChars = 0;
+
+  const playbookFiles = dirents
+    .filter(
+      (entry) =>
+        entry.isFile() &&
+        !entry.isSymbolicLink() &&
+        !entry.name.startsWith(".") &&
+        entry.name.toLowerCase() !== "index.md" &&
+        isSafeTextNoteFilename(entry.name),
+    )
+    .map((entry) => entry.name)
+    .sort((a, b) => a.localeCompare(b))
+    .slice(0, 12);
+
+  for (const fileName of playbookFiles) {
+    if (totalChars >= MAX_CHARS) break;
+    try {
+      const raw = await readPrivateFile(NodePath.join(playbooksDir, fileName), {
+        maxBytes: MAX_PLAYBOOK_FILE_BYTES * 2,
+      });
+      const originFiltered = filterOriginScopedMarkdownLines(raw, {
+        ...(input.inactiveSideThreads ? { inactiveSideThreads: input.inactiveSideThreads } : {}),
+        ...(input.exclusionsStore ? { exclusionsStore: input.exclusionsStore } : {}),
+      }).content;
+      const exclFiltered = input.exclusions
+        ? filterExcludedMemoryLines(originFiltered, input.exclusions).content
+        : originFiltered;
+      let filtered = exclFiltered;
+      if (/\bclaim:[0-9a-f-]{36}\b/iu.test(exclFiltered)) {
+        if (input.failClosedExplicitClaims) {
+          filtered = exclFiltered
+            .split(/\r\n?|\n/u)
+            .filter((line) => !/\bclaim:[0-9a-f-]{36}\b/iu.test(line))
+            .join("\n");
+        } else if (input.expiredIndex) {
+          filtered = filterExpiredClaimLinesWithIndex(exclFiltered, input.expiredIndex, {
+            explicitClaimIdOnly: true,
+          }).content;
+        }
+      }
+      const lines = redactMemorySecrets(filtered)
+        .text.split(/\r\n?|\n/u)
+        .map((l) => l.replace(/\s*<!--[^>]*-->\s*$/u, "").trim())
+        .filter(Boolean);
+      const title =
+        lines
+          .find((l) => l.startsWith("# "))
+          ?.slice(2)
+          .trim() ?? fileName;
+      const bullets = lines.filter((l) => l.startsWith("- ")).slice(0, 3);
+      if (bullets.length === 0) continue;
+      const block = `## ${title} (${fileName})\n${bullets.join("\n")}`;
+      const remaining = MAX_CHARS - totalChars;
+      const snippet = block.slice(0, Math.min(360, remaining)).trim();
+      if (!snippet) continue;
+      sections.push(snippet);
+      totalChars += snippet.length + 2;
+    } catch {
+      // Ignore unreadable playbook files safely.
+    }
+  }
+  return sections.join("\n\n").slice(0, MAX_CHARS).trim();
+}
+
+export async function countReflectiveArtifacts(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+}): Promise<{
+  readonly dreams: number;
+  readonly relationships: number;
+  readonly playbooks: number;
+}> {
+  let homeDir: string;
+  try {
+    homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false);
+  } catch (cause) {
+    if (isMissingFileError(cause)) return { dreams: 0, relationships: 0, playbooks: 0 };
+    throw cause;
+  }
+  const countMatching = async (
+    segments: readonly string[],
+    match: (name: string) => boolean,
+  ): Promise<number> => {
+    try {
+      const dir = await ensureSubdirChain(homeDir, segments, false);
+      const dirents = await NodeFSP.readdir(dir, { withFileTypes: true, encoding: "utf8" });
+      return dirents.filter(
+        (d) => d.isFile() && !d.isSymbolicLink() && !d.name.startsWith(".") && match(d.name),
+      ).length;
+    } catch {
+      return 0;
+    }
+  };
+  const [dreams, people, groups, playbooks] = await Promise.all([
+    countMatching(["dreams"], (name) => DAILY_LOG_FILE_RE.test(name)),
+    countMatching(
+      ["memory", "people"],
+      (name) => name.toLowerCase() !== "index.md" && isSafeTextNoteFilename(name),
+    ),
+    countMatching(
+      ["memory", "groups"],
+      (name) => name.toLowerCase() !== "index.md" && isSafeTextNoteFilename(name),
+    ),
+    countMatching(
+      ["playbooks"],
+      (name) => name.toLowerCase() !== "index.md" && isSafeTextNoteFilename(name),
+    ),
+  ]);
+  return { dreams, relationships: people + groups, playbooks };
+}
+
 export async function readRelationshipIndexHead(input: {
   readonly stateDir: string;
   readonly binding: Binding;
   readonly exclusions?: ExclusionLookup;
+  readonly exclusionsStore?: MemoryExclusionsStore;
+  readonly inactiveSideThreads?: ReadonlySet<string>;
   readonly expiredIndex?: ExpiredClaimIndex;
   readonly failClosedExplicitClaims?: boolean;
 }): Promise<string> {
@@ -935,9 +1737,13 @@ export async function readRelationshipIndexHead(input: {
         parentParts.length > 0 ? await ensureSubdirChain(homeDir, parentParts, false) : homeDir;
       const fullPath = NodePath.join(parentDir, relParts[relParts.length - 1]!);
       const raw = await readPrivateFile(fullPath, { maxBytes: 32 * 1024 });
+      const originFiltered = filterOriginScopedMarkdownLines(raw, {
+        ...(input.inactiveSideThreads ? { inactiveSideThreads: input.inactiveSideThreads } : {}),
+        ...(input.exclusionsStore ? { exclusionsStore: input.exclusionsStore } : {}),
+      }).content;
       const exclFiltered = input.exclusions
-        ? filterExcludedMemoryLines(raw, input.exclusions).content
-        : raw;
+        ? filterExcludedMemoryLines(originFiltered, input.exclusions).content
+        : originFiltered;
       let filtered = exclFiltered;
       if (/\bclaim:[0-9a-f-]{36}\b/iu.test(exclFiltered)) {
         if (input.failClosedExplicitClaims) {
@@ -951,8 +1757,16 @@ export async function readRelationshipIndexHead(input: {
           }).content;
         }
       }
-      const redacted = redactMemorySecrets(filtered).text.trim();
-      if (!redacted) return;
+      const redacted = redactMemorySecrets(filtered)
+        .text.split(/\r\n?|\n/u)
+        .map((line) => line.replace(/\s*<!--[^>]*-->\s*$/u, "").trimEnd())
+        .join("\n")
+        .trim();
+      // Drop header-only relationship files (e.g. `# People` when every bullet was filtered out).
+      const hasBodyContent = redacted
+        .split(/\r\n?|\n/u)
+        .some((l) => l.trim().length > 0 && !/^#{1,4}\s+/u.test(l.trim()));
+      if (!redacted || !hasBodyContent) return;
       const remaining = MAX_CHARS - totalChars;
       const snippet = redacted.slice(0, Math.min(600, remaining)).trim();
       if (!snippet) return;
@@ -1326,7 +2140,7 @@ export async function readAssistantLibraryFile(input: {
   if (isClaimBackedMemoryPath || hasExplicitClaimRefs) {
     const versionStore = memoryVersionStore(input.stateDir);
     const [claimsStore, claimMetaEntries] = await Promise.all([
-      versionStore.readClaims(input.binding.id),
+      versionStore.readAllClaims(input.binding.id),
       versionStore.readClaimMetaEntries(input.binding.id),
     ]);
     if (claimsStore.claims.length > 0 || claimMetaEntries.length > 0) {
@@ -1466,7 +2280,7 @@ export async function writeAssistantLibraryFile(input: {
       if (/\bclaim:[0-9a-f-]{36}\b/iu.test(existingExcl.content)) {
         const versionStore = memoryVersionStore(input.stateDir);
         const [claimsStore, claimMetaEntries] = await Promise.all([
-          versionStore.readClaims(input.binding.id),
+          versionStore.readAllClaims(input.binding.id),
           versionStore.readClaimMetaEntries(input.binding.id),
         ]);
         if (claimsStore.claims.length > 0 || claimMetaEntries.length > 0) {

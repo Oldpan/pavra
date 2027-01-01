@@ -3,7 +3,6 @@ import * as NodeCrypto from "node:crypto";
 import type { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { PAVRA_MEMORY_CHARS, PAVRA_MEMORY_LINES } from "@t3tools/contracts/pavraAssistant";
 import {
-  PAVRA_MEMORY_CLAIMS_MAX,
   PAVRA_MEMORY_CONFLICTS_MAX,
   type PavraDreamRunSummary,
   type PavraMemoryClaim,
@@ -37,8 +36,14 @@ import {
   redactMemorySecrets,
   sha256Hex,
   stripSensitiveInput,
+  textMatchesExclusionLookup,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
+import {
+  applyReflectiveArtifactsUnlocked,
+  buildDeterministicReflectiveOutputs,
+  type ReflectiveDreamOutputs,
+} from "./memoryReflectiveDreaming.ts";
 import {
   buildClaimExclusionFilter,
   buildExclusionLookup,
@@ -50,6 +55,9 @@ import {
   isConflictExcluded,
   isTimestampInPausedRange,
   memoryVersionStore,
+  PAVRA_MEMORY_CLAIMS_TOTAL_MAX,
+  rankClaimsForStorage,
+  type ClaimLifecycleEntry,
   type ClaimMetaEntry,
   type MemoryManifest,
   type PendingDailyEntry,
@@ -94,6 +102,7 @@ export interface DreamingSnapshot {
   readonly nextCursorLastId: string;
   readonly signals: readonly DreamingSignal[];
   readonly activeClaims: readonly PavraMemoryClaim[];
+  readonly claimLifecycle?: ReadonlyMap<string, ClaimLifecycleEntry>;
   readonly exclusions: ExclusionLookup;
   readonly rejectedFingerprints: ReadonlySet<string>;
 }
@@ -115,6 +124,8 @@ export interface ExtractedDreamCandidate {
 
 export interface ConsolidatedDreamPlan {
   readonly newClaims: readonly PavraMemoryClaim[];
+  readonly reinforcedClaims?: readonly PavraMemoryClaim[];
+  readonly lifecycleUpdates?: readonly ClaimLifecycleEntry[];
   readonly updatedClaims: readonly PavraMemoryClaim[];
   readonly supersededCount: number;
   readonly nextMemoryContent: string;
@@ -170,12 +181,13 @@ export async function buildDreamingSnapshot(input: {
 }): Promise<DreamingSnapshot | null> {
   const store = memoryVersionStore(input.stateDir);
   await store.recoverPendingOnly(input.binding);
-  const [manifest, disk, claimsStore, claimMetaEntries, exclusionsStore, mainConv] =
+  const [manifest, disk, claimsStore, claimMetaEntries, claimLifecycle, exclusionsStore, mainConv] =
     await Promise.all([
       store.readManifestOrDefault(input.binding.id),
       store.readDiskMemory(input.binding),
-      store.readClaims(input.binding.id),
+      store.readAllClaims(input.binding.id),
       store.readClaimMetaEntries(input.binding.id),
+      store.readClaimLifecycle(input.binding.id),
       store.readExclusions(input.binding.id),
       conversationFile(input.stateDir, input.binding, input.mainThreadId).read(),
     ]);
@@ -363,6 +375,7 @@ export async function buildDreamingSnapshot(input: {
     activeClaims: claimsStore.claims.filter(
       (c) => isClaimEffective(c, effectiveNowMs) && !claimExcluded(c),
     ),
+    claimLifecycle,
     exclusions,
     rejectedFingerprints: new Set(manifest.dreaming.rejectedCandidates.map((r) => r.fingerprint)),
   };
@@ -388,6 +401,7 @@ export async function buildSideChatDreamingSnapshot(input: {
     disk,
     claimsStore,
     claimMetaEntries,
+    claimLifecycle,
     exclusionsStore,
     sideConv,
     sideCapture,
@@ -397,8 +411,9 @@ export async function buildSideChatDreamingSnapshot(input: {
   ] = await Promise.all([
     store.readManifestOrDefault(input.binding.id),
     store.readDiskMemory(input.binding),
-    store.readClaims(input.binding.id),
+    store.readAllClaims(input.binding.id),
     store.readClaimMetaEntries(input.binding.id),
+    store.readClaimLifecycle(input.binding.id),
     store.readExclusions(input.binding.id),
     conversationFile(input.stateDir, input.binding, input.sideThreadId).read(),
     store.readSideCapture(input.binding.id),
@@ -616,6 +631,7 @@ export async function buildSideChatDreamingSnapshot(input: {
     activeClaims: claimsStore.claims.filter(
       (c) => isClaimEffective(c, effectiveNowMs) && !claimExcluded(c),
     ),
+    claimLifecycle,
     exclusions,
     rejectedFingerprints: new Set(manifest.dreaming.rejectedCandidates.map((r) => r.fingerprint)),
   };
@@ -787,7 +803,7 @@ const INTERROGATIVE_START_RE =
   /^(?:do|does|did|am|is|are|was|were|can|could|would|will|should|have|has|had|what|which|who|where|when|why|how|compare|explain|tell\s+me|list|describe|recommend|suggest|对比|比较|介绍|说说|讲讲|什么是|怎么|如何|为什么|能不能|可以帮我|帮我(?:对比|比较|查|看看|推荐)|请问|有没有|是不是)\b/iu;
 
 const NEGATION_POLARITY_RE =
-  /(?:\b(?:never|no|not|don't|do\s+not|doesn't|does\s+not|didn't|did\s+not|won't|will\s+not|can't|cannot|avoid|hate|dislike|stop(?:ped)?|without|refuse|quit)\b|(?:从不|决不|绝不|不要|不用|不喜欢|讨厌|不喝|不吃|避免|拒绝|别再|不再|没有|并非|不是))/iu;
+  /(?:\b(?:never|no|not|don't|do\s+not|doesn't|does\s+not|didn't|did\s+not|won't|will\s+not|can't|cannot|avoid|hate|dislike|stop(?:ped)?|without|refuse|quit|unsweetened|sugar-free)\b|(?:从不|决不|绝不|不要|不用|不喜欢|讨厌|不喝|不吃|不加|无糖|避免|拒绝|别再|不再|没有|并非|不是))/iu;
 
 const POLARITY_CLAUSE_SPLIT_RE =
   /(?:\s*[,;—]\s*|\s+\b(?:but|however|rather\s+than|instead\s+of|except|whereas|while)\b\s*|[，；]|(?:但是|不过|而不是|而非))/iu;
@@ -1128,12 +1144,150 @@ function numericClausesSupported(claimText: string, sourceText: string): boolean
   return true;
 }
 
+const CALIBRATED_PARAPHRASE_FRAMING_TOKENS = new Set([
+  ...GENERIC_CLAIM_FRAMING_TOKENS,
+  "always",
+  "usually",
+  "often",
+  "each",
+  "every",
+  "daily",
+  "weekly",
+  "monthly",
+  "typically",
+  "normally",
+  "generally",
+  "frequently",
+  "regularly",
+  "consistently",
+  "concise",
+  "brief",
+  "terse",
+  "succinct",
+  "crisp",
+  "detailed",
+  "short",
+  "long",
+  "reply",
+  "replies",
+  "response",
+  "responses",
+  "answer",
+  "answers",
+  "message",
+  "messages",
+  "summary",
+  "summaries",
+  "update",
+  "updates",
+  "work",
+  "working",
+  "style",
+  "format",
+  "bullet",
+  "bullets",
+  "point",
+  "points",
+  "list",
+  "lists",
+  "morning",
+  "afternoon",
+  "evening",
+  "night",
+  "weekly",
+  "weekday",
+  "weekdays",
+  "communication",
+  "沟通",
+  "回复",
+  "简洁",
+  "简短",
+  "详细",
+  "每天",
+  "平时",
+  "经常",
+  "方式",
+  "风格",
+  "要点",
+  "总结",
+  "内容",
+  "工作",
+]);
+
+const PARAPHRASE_SYNONYM_GROUPS: readonly (readonly string[])[] = [
+  ["pr", "prs", "pull", "request", "requests"],
+  ["concise", "brief", "short", "terse", "succinct", "compact"],
+  ["morning", "breakfast", "am", "early"],
+  ["evening", "night", "dinner", "pm", "late"],
+  ["typescript", "ts"],
+  ["javascript", "js"],
+  ["python", "py"],
+  ["markdown", "md"],
+  ["database", "db"],
+  ["notifications", "notification", "alerts", "alert", "notify", "ping", "pings"],
+  ["meetings", "meeting", "calls", "call", "sync", "syncs", "standup", "standups"],
+  ["remote", "wfh", "home"],
+  ["replies", "reply", "responses", "response", "answers", "answer", "output"],
+  ["review", "reviews", "reviewing", "check", "checks", "checking"],
+  ["code", "coding", "programming", "development", "dev"],
+  ["coffee", "espresso", "americano", "latte", "brew", "brewing"],
+  ["tea", "matcha", "oolong"],
+  ["dark", "light", "theme", "mode"],
+  ["unsweetened", "sugar", "sweet"],
+];
+
+const PARAPHRASE_SYNONYMS_MAP: ReadonlyMap<string, ReadonlySet<string>> = (() => {
+  const map = new Map<string, Set<string>>();
+  for (const group of PARAPHRASE_SYNONYM_GROUPS) {
+    for (const word of group) {
+      let peers = map.get(word);
+      if (!peers) {
+        peers = new Set();
+        map.set(word, peers);
+      }
+      for (const peer of group) peers.add(peer);
+    }
+  }
+  return map;
+})();
+
+const HAN_SCRIPT_RE = /\p{Script=Han}/u;
+const LATIN_WORD_RE = /[a-z]{2,}/iu;
+
+function tokenSupportedByParaphraseSynonyms(
+  token: string,
+  sourceTokens: ReadonlySet<string>,
+  sourceStems: ReadonlySet<string>,
+): boolean {
+  const peers =
+    PARAPHRASE_SYNONYMS_MAP.get(token) ?? PARAPHRASE_SYNONYMS_MAP.get(stemEnglishToken(token));
+  if (!peers) return false;
+  for (const peer of peers) {
+    if (sourceTokens.has(peer) || sourceStems.has(stemEnglishToken(peer))) return true;
+  }
+  return false;
+}
+
+function extractQuoteContainingClause(sourceText: string, verifiedQuote: string): string | null {
+  const normQuote = normalizeMemoryMatchText(verifiedQuote);
+  if (!normQuote) return null;
+  const clauses = sourceText
+    .split(/[\n\r.!?。！？;；,，]+/u)
+    .map((c) => c.trim())
+    .filter((c) => c.length > 0);
+  const matching = clauses.filter((c) => normalizeMemoryMatchText(c).includes(normQuote));
+  if (matching.length === 0) return null;
+  return matching.join(" ");
+}
+
 function overlapsSource(
   claimText: string,
   sourceText: string,
   options?: {
     readonly strictUserEvidence?: boolean;
     readonly assistantText?: string;
+    readonly verifiedUserQuote?: string;
+    readonly allowCalibratedParaphrase?: boolean;
   },
 ): boolean {
   const declarativeSource = options?.strictUserEvidence
@@ -1146,7 +1300,12 @@ function overlapsSource(
   const normClaim = normalizeMemoryBulletKey(claimText);
   if (!normSource || !normClaim) return false;
   if (options?.strictUserEvidence) {
-    if (hasNegationPolarity(effectiveSource) !== hasNegationPolarity(claimText)) return false;
+    const polarityScope =
+      options.allowCalibratedParaphrase === true && options.verifiedUserQuote
+        ? (extractQuoteContainingClause(effectiveSource, options.verifiedUserQuote) ??
+          effectiveSource)
+        : effectiveSource;
+    if (hasNegationPolarity(polarityScope) !== hasNegationPolarity(claimText)) return false;
     const srcPol = extractTokenPolarities(effectiveSource);
     const claimPol = extractTokenPolarities(claimText);
     for (const tok of claimPol.pos) {
@@ -1186,7 +1345,15 @@ function overlapsSource(
         }
       }
     }
+    // Hard numeric safety: NEVER permit fabricated or mutated numbers even with a verified quote!
+    for (const token of claimTokens) {
+      if (/\d/u.test(token) && !sourceTokens.has(token)) {
+        return false;
+      }
+    }
+
     const allowedIanaRegions = supportedIanaRegionTokens(claimText, sourceTokens, sourceStems);
+    let strictAllSupported = true;
     for (const token of claimTokens) {
       if (GENERIC_CLAIM_FRAMING_TOKENS.has(token)) continue;
       if (allowedIanaRegions.has(token)) continue;
@@ -1195,7 +1362,79 @@ function overlapsSource(
       if (sourceStems.has(stem)) continue;
       if (token.length >= 4 && !/\d/u.test(token) && normSource.includes(token)) continue;
       if (stem.length >= 4 && !/\d/u.test(stem) && normSource.includes(stem)) continue;
-      return false;
+      strictAllSupported = false;
+      break;
+    }
+
+    if (!strictAllSupported) {
+      const rawQuote = options.verifiedUserQuote?.trim();
+      const normQuote = rawQuote ? normalizeMemoryMatchText(rawQuote) : "";
+      const declarativeQuote = rawQuote ? extractDeclarativeUserText(rawQuote) : "";
+      const hasDeclarativeVerifiedQuote =
+        options.allowCalibratedParaphrase === true &&
+        normQuote.length >= 6 &&
+        declarativeQuote.length >= 4 &&
+        normalizeMemoryMatchText(effectiveSource).includes(normQuote);
+      if (!hasDeclarativeVerifiedQuote) return false;
+
+      // Calibrated Path A: Cross-lingual EN <-> ZH paraphrase backed by a verbatim declarative user quote.
+      const sourceHasHan = HAN_SCRIPT_RE.test(effectiveSource);
+      const claimHasHan = HAN_SCRIPT_RE.test(claimText);
+      const sourceHasLatin = LATIN_WORD_RE.test(effectiveSource);
+      const claimHasLatin = LATIN_WORD_RE.test(claimText);
+      const isCrossLingualEnZh =
+        (sourceHasHan && !claimHasHan && claimHasLatin) ||
+        (!sourceHasHan && sourceHasLatin && claimHasHan);
+      if (isCrossLingualEnZh) {
+        // Ensure any Latin tokens in an EN->ZH claim (e.g. "TypeScript", "Tokyo", "Rust") remain grounded.
+        if (claimHasHan && !sourceHasHan) {
+          for (const token of claimTokens) {
+            if (HAN_SCRIPT_RE.test(token)) continue;
+            if (CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(token)) continue;
+            if (allowedIanaRegions.has(token)) continue;
+            if (sourceTokens.has(token) || sourceStems.has(stemEnglishToken(token))) continue;
+            if (tokenSupportedByParaphraseSynonyms(token, sourceTokens, sourceStems)) continue;
+            if (token.length >= 4 && normSource.includes(token)) continue;
+            return false;
+          }
+        }
+        return claimTokens.size >= 1;
+      }
+
+      // Calibrated Path B: Same-language paraphrase backed by a verbatim declarative user quote (>= 8 chars).
+      if (normQuote.length < 8 || claimTokens.size === 0) return false;
+      let matchedTotal = 0;
+      let matchedDomain = 0;
+      let matchedHan = 0;
+      for (const token of claimTokens) {
+        const stem = stemEnglishToken(token);
+        const directMatch =
+          sourceTokens.has(token) ||
+          sourceStems.has(stem) ||
+          allowedIanaRegions.has(token) ||
+          (token.length >= 4 && !/\d/u.test(token) && normSource.includes(token)) ||
+          (stem.length >= 4 && !/\d/u.test(stem) && normSource.includes(stem));
+        const synonymMatch =
+          !directMatch && tokenSupportedByParaphraseSynonyms(token, sourceTokens, sourceStems);
+        const framingMatch =
+          !directMatch && !synonymMatch && CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(token);
+        if (!directMatch && !synonymMatch && !framingMatch) {
+          return false;
+        }
+        if (directMatch || synonymMatch) {
+          matchedTotal += 1;
+          if (!CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(token)) {
+            matchedDomain += 1;
+            if (HAN_SCRIPT_RE.test(token)) matchedHan += 1;
+          }
+        } else if (framingMatch) {
+          matchedTotal += 1;
+        }
+      }
+      if (claimHasHan) {
+        return matchedHan >= 1 && matchedTotal / claimTokens.size >= 0.5;
+      }
+      return matchedDomain >= 2 && matchedTotal / claimTokens.size >= 0.5;
     }
   }
   if (normClaim.length >= 4 && normSource.includes(normClaim)) return true;
@@ -1204,7 +1443,7 @@ function overlapsSource(
   let sharedHan = 0;
   let claimHanCount = 0;
   for (const token of claimTokens) {
-    const isHan = /\p{Script=Han}/u.test(token);
+    const isHan = HAN_SCRIPT_RE.test(token);
     if (isHan) claimHanCount += 1;
     const stem = stemEnglishToken(token);
     if (sourceTokens.has(token) || sourceStems.has(stem)) {
@@ -1280,13 +1519,20 @@ export function parseDreamCandidates(
         filterExcludedMemoryLines(rawQuote, snapshot.exclusions).removedCount > 0);
     const verifiedQuote =
       !quoteExcluded && (quoteInUser || quoteInAssistant) ? rawQuote : undefined;
+    const verifiedUserQuote = !quoteExcluded && quoteInUser ? rawQuote : undefined;
     // Always verify the claim text itself overlaps the source text (a verbatim unrelated quote
-    // in `reason` must NEVER ground a hallucinated `note`!).
+    // in `reason` must NEVER ground a hallucinated `note`!), while allowing calibrated paraphrased
+    // and cross-lingual EN<->ZH preference/fact/event/boundary/correction claims backed by a
+    // verified verbatim declarative user quote and passing all hard polarity/direction/numeric checks.
     const isPersonalDurableKind =
       kind === "preference" || kind === "boundary" || kind === "correction" || kind === "fact";
+    const allowCalibratedParaphrase =
+      verifiedUserQuote !== undefined && !isSensitiveBehaviorOrAuthorityEdit(rawText);
     const groundedInUser = overlapsSource(rawText, signal.userText, {
       strictUserEvidence: true,
       ...(signal.assistantText ? { assistantText: signal.assistantText } : {}),
+      ...(verifiedUserQuote ? { verifiedUserQuote } : {}),
+      ...(allowCalibratedParaphrase ? { allowCalibratedParaphrase: true } : {}),
     });
     const groundedInAssistant = signal.assistantText
       ? overlapsSource(rawText, signal.assistantText, { strictUserEvidence: true })
@@ -1320,6 +1566,10 @@ export function parseDreamCandidates(
       overlapsSource(cleanedLine, signal.userText, {
         strictUserEvidence: true,
         ...(signal.assistantText ? { assistantText: signal.assistantText } : {}),
+        ...(verifiedUserQuote ? { verifiedUserQuote } : {}),
+        ...(allowCalibratedParaphrase && !isSensitiveBehaviorOrAuthorityEdit(cleanedLine)
+          ? { allowCalibratedParaphrase: true }
+          : {}),
       });
 
     // Route sensitive behavior/authority proposals AND ungrounded/assistant-only claims/bullets
@@ -1405,11 +1655,52 @@ export function consolidateDreamCandidates(
   }
 
   const newClaims: PavraMemoryClaim[] = [];
+  const reinforcedClaims: PavraMemoryClaim[] = [];
+  const lifecycleUpdatesMap = new Map<string, ClaimLifecycleEntry>();
   const conflicts: PavraMemoryConflict[] = [];
   const memoryLinesToAdd: Array<{ readonly claimId: string; readonly line: string }> = [];
   const supersededExactNorms = new Set<string>();
   const supersededClaimIds = new Set<string>();
   let supersededCount = 0;
+
+  const findReinforceableClaim = (
+    candidate: ExtractedDreamCandidate,
+    norm: string,
+  ): PavraMemoryClaim | undefined => {
+    const exact = existingByNorm.get(norm);
+    if (exact && exact.status === "active" && isClaimEffective(exact, effectiveNowMs)) {
+      return exact;
+    }
+    const candTokens = tokenSet(candidate.text);
+    if (candTokens.size === 0) return undefined;
+    for (const existing of claimsList) {
+      if (existing.status !== "active" || !isClaimEffective(existing, effectiveNowMs)) continue;
+      if (existing.kind !== candidate.kind) continue;
+      if (looksOppositePolarity(existing.text, candidate.text)) continue;
+      const existTokens = tokenSet(existing.text);
+      if (existTokens.size === 0) continue;
+      let shared = 0;
+      for (const t of candTokens) {
+        if (existTokens.has(t)) shared += 1;
+      }
+      const union = candTokens.size + existTokens.size - shared;
+      const jaccard = union > 0 ? shared / union : 0;
+      const containment = shared / Math.min(candTokens.size, existTokens.size);
+      if (jaccard >= 0.7 || (shared >= 2 && containment >= 0.85)) {
+        return existing;
+      }
+    }
+    return undefined;
+  };
+
+  const promoteSalienceOnReinforce = (
+    current: PavraMemoryClaimSalience,
+    count: number,
+  ): PavraMemoryClaimSalience => {
+    if (count >= 3) return "high";
+    if (count >= 2 && current === "low") return "medium";
+    return current;
+  };
 
   const existingMemoryLines = snapshot.currentMemory
     .split(/\r\n?|\n/u)
@@ -1469,7 +1760,64 @@ export function consolidateDreamCandidates(
     }
 
     const norm = normalizeMemoryBulletKey(candidate.text);
-    if (!norm || existingByNorm.has(norm)) continue;
+    if (!norm) continue;
+
+    // Repeat-mention reinforcement: when a grounded candidate matches an existing active claim
+    // (same normalized fact or high-overlap non-contradictory mention) from a NEW evidence handle,
+    // reinforce it (bumping reinforcementCount, updatedAt/reinforcedAt, evidenceHandles, & salience).
+    const reinforceTarget = findReinforceableClaim(candidate, norm);
+    if (reinforceTarget) {
+      const candidateHandleKey = canonicalEvidenceHandleKey(candidate.evidenceHandle);
+      const alreadyHasHandle = reinforceTarget.evidenceHandles.some(
+        (h) => canonicalEvidenceHandleKey(h) === candidateHandleKey,
+      );
+      if (alreadyHasHandle) continue;
+      const prevLife =
+        lifecycleUpdatesMap.get(reinforceTarget.claimId) ??
+        snapshot.claimLifecycle?.get(reinforceTarget.claimId);
+      const nextCount =
+        (prevLife?.reinforcementCount ?? Math.max(1, reinforceTarget.evidenceHandles.length)) + 1;
+      const nextSalience = promoteSalienceOnReinforce(reinforceTarget.salience, nextCount);
+      const nextHandles: PavraMemoryEvidenceHandle[] =
+        reinforceTarget.evidenceHandles.length >= 16
+          ? [
+              reinforceTarget.evidenceHandles[0]!,
+              ...reinforceTarget.evidenceHandles.slice(-14),
+              candidate.evidenceHandle,
+            ]
+          : [...reinforceTarget.evidenceHandles, candidate.evidenceHandle];
+      const reinforced: PavraMemoryClaim = {
+        ...reinforceTarget,
+        salience: nextSalience,
+        confidence: confidenceForSalience(nextSalience),
+        speaker: candidate.speaker === "user" ? "user" : reinforceTarget.speaker,
+        ...(reinforceTarget.quote === undefined && candidate.quote
+          ? { quote: candidate.quote }
+          : {}),
+        evidenceHandles: nextHandles,
+        updatedAt: nowIso,
+      };
+      const listIdx = claimsList.findIndex((c) => c.claimId === reinforceTarget.claimId);
+      if (listIdx >= 0) claimsList[listIdx] = reinforced;
+      const newIdx = newClaims.findIndex((c) => c.claimId === reinforceTarget.claimId);
+      if (newIdx >= 0) newClaims[newIdx] = reinforced;
+      else {
+        const reIdx = reinforcedClaims.findIndex((c) => c.claimId === reinforceTarget.claimId);
+        if (reIdx >= 0) reinforcedClaims[reIdx] = reinforced;
+        else reinforcedClaims.push(reinforced);
+      }
+      existingByNorm.set(norm, reinforced);
+      const existingTargetKey = normalizeMemoryBulletKey(reinforceTarget.text);
+      if (existingTargetKey) existingByNorm.set(existingTargetKey, reinforced);
+      lifecycleUpdatesMap.set(reinforced.claimId, {
+        claimId: reinforced.claimId,
+        firstSeen: prevLife?.firstSeen ?? reinforceTarget.createdAt,
+        reinforcedAt: nowIso,
+        reinforcementCount: nextCount,
+        ...(prevLife?.lastRecalledAt ? { lastRecalledAt: prevLife.lastRecalledAt } : {}),
+      });
+      continue;
+    }
 
     // Evaluate temporal expiry BEFORE accepting a new claim: past-expired facts are recorded
     // as `expired` immediately and NEVER added to MEMORY.md or active projections.
@@ -1693,9 +2041,12 @@ export function consolidateDreamCandidates(
     nextMemoryContent = fitted.join("\n");
   }
 
+  const lifecycleUpdates = Array.from(lifecycleUpdatesMap.values());
   return {
     newClaims,
-    updatedClaims: claimsList.slice(0, PAVRA_MEMORY_CLAIMS_MAX),
+    ...(reinforcedClaims.length > 0 ? { reinforcedClaims } : {}),
+    ...(lifecycleUpdates.length > 0 ? { lifecycleUpdates } : {}),
+    updatedClaims: claimsList.slice(0, PAVRA_MEMORY_CLAIMS_TOTAL_MAX),
     supersededCount,
     nextMemoryContent,
     memoryChanged: nextMemoryContent !== snapshot.currentMemory,
@@ -1706,13 +2057,15 @@ export function consolidateDreamCandidates(
 /**
  * Stage 4 (Atomic Commit & Conflict Queue): acquires the shared per-binding write lock,
  * re-verifies !memoryPaused, exclusionEpoch, live exclusions, and baseRevision, then commits
- * MEMORY.md + claims.json + conflicts + manifest.json via a single crash-safe transaction.
+ * MEMORY.md + claims.json (+ claims-overflow.json + claim-lifecycle.json) + conflicts +
+ * reflective artifacts + manifest.json via a single crash-safe transaction.
  */
 export async function commitDreamingPlan(input: {
   readonly stateDir: string;
   readonly binding: Binding;
   readonly snapshot: DreamingSnapshot;
   readonly plan: ConsolidatedDreamPlan;
+  readonly reflectiveOutputs?: ReflectiveDreamOutputs | null;
   readonly startedAt: string;
   readonly nowIso: string;
   readonly nowDate: string;
@@ -1798,13 +2151,16 @@ export async function commitDreamingPlan(input: {
       }
     }
 
-    // Re-read exclusions, claims, and raw disk MEMORY.md under the binding lock BEFORE any
-    // reconciliation so externally added lines are never silently stripped before conflict check.
-    const [exclusionsStore, currentClaimsStore, claimMetaEntries] = await Promise.all([
-      store.readExclusions(input.binding.id),
-      store.readClaims(input.binding.id),
-      store.readClaimMetaEntries(input.binding.id),
-    ]);
+    // Re-read exclusions, ALL claims (primary + overflow), lifecycle metadata, and raw disk
+    // MEMORY.md under the binding lock BEFORE any reconciliation so externally added lines are
+    // never silently stripped before conflict check.
+    const [exclusionsStore, currentClaimsStore, claimMetaEntries, existingLifecycle] =
+      await Promise.all([
+        store.readExclusions(input.binding.id),
+        store.readAllClaims(input.binding.id),
+        store.readClaimMetaEntries(input.binding.id),
+        store.readClaimLifecycle(input.binding.id),
+      ]);
     const mainLiveExclusions = buildExclusionLookup(exclusionsStore, input.binding.threadId);
     const liveExclusions =
       isSideDream && sideThreadId !== null
@@ -2186,23 +2542,51 @@ export async function commitDreamingPlan(input: {
       return c;
     });
 
-    const mergedClaimsAll: PavraMemoryClaim[] = [
+    // Apply repeat-mention reinforcements from the plan (filtering against live exclusions).
+    const allowedReinforcedById = new Map<string, PavraMemoryClaim>();
+    for (const rc of input.plan.reinforcedClaims ?? []) {
+      if (isClaimExcluded(rc, liveExclusions) || existingClaimExcluded(rc)) continue;
+      if (effectiveSupersededIds.has(rc.claimId)) continue;
+      allowedReinforcedById.set(rc.claimId, rc);
+    }
+
+    const mergedLifecycleMap = new Map<string, ClaimLifecycleEntry>(existingLifecycle);
+    const txLifecycleUpdates: ClaimLifecycleEntry[] = [];
+    for (const claim of finalNewClaims) {
+      const entry: ClaimLifecycleEntry = {
+        claimId: claim.claimId,
+        firstSeen: claim.createdAt,
+        reinforcedAt: claim.updatedAt,
+        reinforcementCount: Math.max(1, claim.evidenceHandles.length),
+      };
+      mergedLifecycleMap.set(claim.claimId, entry);
+      txLifecycleUpdates.push(entry);
+    }
+    for (const upd of input.plan.lifecycleUpdates ?? []) {
+      if (!allowedReinforcedById.has(upd.claimId)) continue;
+      mergedLifecycleMap.set(upd.claimId, upd);
+      txLifecycleUpdates.push(upd);
+    }
+
+    const mergedClaimsRaw: PavraMemoryClaim[] = [
       ...finalNewClaims,
       ...currentClaimsStore.claims
         .filter((c) => !existingClaimExcluded(c))
         .map((c) => {
-          if (effectiveSupersededIds.has(c.claimId)) {
-            return { ...c, status: "superseded" as const, updatedAt: input.nowIso };
+          const reinforced = allowedReinforcedById.get(c.claimId);
+          const baseClaim = reinforced ?? c;
+          if (effectiveSupersededIds.has(baseClaim.claimId)) {
+            return { ...baseClaim, status: "superseded" as const, updatedAt: input.nowIso };
           }
-          if (c.status === "active" && !isClaimEffective(c, effectiveNowMs)) {
-            return { ...c, status: "expired" as const, updatedAt: input.nowIso };
+          if (baseClaim.status === "active" && !isClaimEffective(baseClaim, effectiveNowMs)) {
+            return { ...baseClaim, status: "expired" as const, updatedAt: input.nowIso };
           }
-          return c;
+          return baseClaim;
         }),
     ];
-    const mergedClaims = mergedClaimsAll.slice(0, PAVRA_MEMORY_CLAIMS_MAX);
-    const rolledOffClaimMeta: ClaimMetaEntry[] = mergedClaimsAll
-      .slice(PAVRA_MEMORY_CLAIMS_MAX)
+    const rankedClaims = rankClaimsForStorage(mergedClaimsRaw, mergedLifecycleMap, effectiveNowMs);
+    const mergedClaims = [...rankedClaims.primary, ...rankedClaims.overflow];
+    const rolledOffClaimMeta: ClaimMetaEntry[] = rankedClaims.evicted
       .filter((c) => c.validUntil !== undefined || c.status === "expired")
       .map((c) => {
         const hashes = fingerprintMemoryContentCandidates(c.text);
@@ -2216,7 +2600,13 @@ export async function commitDreamingPlan(input: {
         };
       });
 
-    if (finalNewClaims.length > 0 || effectiveSupersededCount > 0 || hasExpiredExisting) {
+    const reinforcedCount = allowedReinforcedById.size;
+    if (
+      finalNewClaims.length > 0 ||
+      reinforcedCount > 0 ||
+      effectiveSupersededCount > 0 ||
+      hasExpiredExisting
+    ) {
       nextClaimsStore = { version: 1, bindingId: input.binding.id, claims: mergedClaims };
     }
 
@@ -2242,36 +2632,61 @@ export async function commitDreamingPlan(input: {
       });
     }
 
-    const stagedReflectionLines = finalNewClaims.map(
-      (c) => `- (${c.kind}/${c.speaker}${c.status !== "active" ? `/${c.status}` : ""}) ${c.text}`,
+    const deterministicReflective = buildDeterministicReflectiveOutputs({
+      snapshot: input.snapshot,
+      finalNewClaims,
+      allClaims: mergedClaims,
+      lifecycleById: mergedLifecycleMap,
+      nowMs: effectiveNowMs,
+    });
+    const rawLlmReflective = input.reflectiveOutputs ?? null;
+    const filteredLlmReflections = (rawLlmReflective?.reflectionLines ?? []).filter((line) => {
+      const cleaned = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
+      if (!cleaned) return false;
+      if (/^#{2,4}\s+/u.test(cleaned)) return true;
+      return (
+        filterExcludedMemoryLines(line, liveExclusions).removedCount === 0 &&
+        !textMatchesExclusionLookup(cleaned, liveExclusions)
+      );
+    });
+    const hasLlmReflectionBullets = filteredLlmReflections.some(
+      (line) => !/^#{2,4}\s+/u.test(line.trim()),
     );
-    // Rebuild alignment synthesis from ALL effective active durable claims whenever claims or
-    // expiration changed so expired/superseded facts disappear from ALIGNMENT_SYNTHESIS.md.
+    const stagedReflectionLines = hasLlmReflectionBullets
+      ? filteredLlmReflections
+      : deterministicReflective.reflectionLines;
+
+    // Rebuild alignment synthesis from ALL effective active durable claims whenever claims,
+    // reinforcements, expiration, or LLM reflective synthesis produced updated profile context.
     const shouldRebuildSynthesis =
-      finalNewClaims.length > 0 || effectiveSupersededCount > 0 || hasExpiredExisting;
-    const stagedSynthesisLines = shouldRebuildSynthesis
-      ? (() => {
-          const seenKeys = new Set<string>();
-          const lines: string[] = [];
-          for (const claim of mergedClaims) {
-            if (
-              !isClaimEffective(claim, effectiveNowMs) ||
-              (claim.kind !== "preference" &&
-                claim.kind !== "boundary" &&
-                claim.kind !== "correction")
-            ) {
-              continue;
-            }
-            const bullet = formatCanonicalMemoryBullet(claim.text);
-            const key = normalizeMemoryBulletKey(bullet);
-            if (!key || seenKeys.has(key)) continue;
-            seenKeys.add(key);
-            lines.push(bullet);
-            if (lines.length >= 24) break;
-          }
-          return lines;
-        })()
-      : undefined;
+      finalNewClaims.length > 0 ||
+      reinforcedCount > 0 ||
+      effectiveSupersededCount > 0 ||
+      hasExpiredExisting ||
+      Boolean(rawLlmReflective?.synthesisContent);
+    const llmSynthesisUntainted =
+      rawLlmReflective?.synthesisContent !== undefined &&
+      contradictedClaimIds.size === 0 &&
+      filterExcludedMemoryLines(rawLlmReflective.synthesisContent, liveExclusions).removedCount ===
+        0 &&
+      !textMatchesExclusionLookup(
+        rawLlmReflective.synthesisContent.replace(/\s*<!--[^>]*-->\s*/gu, "\n"),
+        liveExclusions,
+      ) &&
+      (deterministicReflective.synthesisLines?.length ?? 0) > 0;
+    const stagedSynthesisContent =
+      shouldRebuildSynthesis && llmSynthesisUntainted
+        ? rawLlmReflective!.synthesisContent
+        : undefined;
+    const stagedSynthesisLines =
+      shouldRebuildSynthesis && stagedSynthesisContent === undefined
+        ? (deterministicReflective.synthesisLines ?? [])
+        : undefined;
+
+    const hasReflectiveArtifactsToWrite =
+      (rawLlmReflective?.relationships.length ?? 0) > 0 ||
+      (rawLlmReflective?.playbooks.length ?? 0) > 0 ||
+      hasLlmReflectionBullets;
 
     const dailyRunCount =
       manifest.dreaming.dailyRunDate === input.nowDate ? manifest.dreaming.dailyRunCount + 1 : 1;
@@ -2281,9 +2696,18 @@ export async function commitDreamingPlan(input: {
     ).length;
 
     const outcome =
-      dedupedQueued.length > 0 && (concurrentEdit || (!memoryChanged && activeNewClaimsCount === 0))
+      dedupedQueued.length > 0 &&
+      (concurrentEdit ||
+        (!memoryChanged &&
+          activeNewClaimsCount === 0 &&
+          reinforcedCount === 0 &&
+          !hasReflectiveArtifactsToWrite))
         ? "conflict_queued"
-        : memoryChanged || activeNewClaimsCount > 0 || finalNewClaims.length > 0
+        : memoryChanged ||
+            activeNewClaimsCount > 0 ||
+            finalNewClaims.length > 0 ||
+            reinforcedCount > 0 ||
+            hasReflectiveArtifactsToWrite
           ? "committed"
           : "no_signal";
 
@@ -2300,8 +2724,11 @@ export async function commitDreamingPlan(input: {
         ? "Queued Dreaming proposal because MEMORY.md changed concurrently."
         : dedupedQueued.length > 0
           ? `Added ${activeNewClaimsCount} memory item(s) and queued ${dedupedQueued.length} conflict(s).`
-          : memoryChanged || activeNewClaimsCount > 0
-            ? `Consolidated ${input.snapshot.signals.length} exchange(s) into ${activeNewClaimsCount} memory item(s).`
+          : memoryChanged ||
+              activeNewClaimsCount > 0 ||
+              reinforcedCount > 0 ||
+              hasReflectiveArtifactsToWrite
+            ? `Consolidated ${input.snapshot.signals.length} exchange(s) into ${activeNewClaimsCount} memory item(s)${reinforcedCount > 0 ? ` (${reinforcedCount} reinforced)` : ""}.`
             : "Reviewed recent exchanges; no durable memory changes needed.",
     };
 
@@ -2341,11 +2768,16 @@ export async function commitDreamingPlan(input: {
             },
           }
         : {}),
-      ...(nextClaimsStore ? { claimsStore: nextClaimsStore } : {}),
+      ...(nextClaimsStore ? { claimsStore: nextClaimsStore, rankClaimsBySalience: true } : {}),
+      ...(txLifecycleUpdates.length > 0 ? { claimLifecycleUpdates: txLifecycleUpdates } : {}),
       ...(rolledOffClaimMeta.length > 0 ? { rolledOffClaimMeta } : {}),
       ...(stagedDailyEntries.length > 0 ? { dailyEntries: stagedDailyEntries } : {}),
       ...(stagedReflectionLines.length > 0 ? { reflectionLines: stagedReflectionLines } : {}),
-      ...(stagedSynthesisLines !== undefined ? { synthesisLines: stagedSynthesisLines } : {}),
+      ...(stagedSynthesisContent !== undefined
+        ? { synthesisContent: stagedSynthesisContent }
+        : stagedSynthesisLines !== undefined
+          ? { synthesisLines: stagedSynthesisLines }
+          : {}),
       buildNextManifest,
       ...(input.simulateCrashAfterStage
         ? { simulateCrashAfterStage: input.simulateCrashAfterStage }
@@ -2429,6 +2861,19 @@ export async function commitDreamingPlan(input: {
       };
       await store.writeManifest(fallbackManifest);
       return { summary: conflictSummary, manifest: fallbackManifest };
+    }
+
+    if (
+      rawLlmReflective &&
+      (rawLlmReflective.relationships.length > 0 || rawLlmReflective.playbooks.length > 0)
+    ) {
+      await applyReflectiveArtifactsUnlocked({
+        stateDir: input.stateDir,
+        binding: input.binding,
+        outputs: rawLlmReflective,
+        liveExclusions,
+        nowIso: input.nowIso,
+      });
     }
 
     if (isSideDream && sideThreadId !== null) {

@@ -350,6 +350,14 @@ export const PavraMemorySnapshot = Schema.Struct({
   exclusionCount: NonNegativeInt,
   expiredMetaCount: Schema.optionalKey(NonNegativeInt),
   searchInvalidationEpoch: Schema.optionalKey(NonNegativeInt),
+  totalClaimsCount: Schema.optionalKey(NonNegativeInt),
+  reflectiveCounts: Schema.optionalKey(
+    Schema.Struct({
+      dreams: NonNegativeInt,
+      relationships: NonNegativeInt,
+      playbooks: NonNegativeInt,
+    }),
+  ),
 });
 export type PavraMemorySnapshot = typeof PavraMemorySnapshot.Type;
 

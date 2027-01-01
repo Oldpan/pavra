@@ -65,10 +65,15 @@ const uuid = Schema.String.check(Schema.isUUID());
 
 const MAX_MANIFEST_BYTES = 512 * 1024;
 const MAX_CLAIMS_BYTES = 2 * 1024 * 1024;
+const MAX_CLAIMS_OVERFLOW_BYTES = 16 * 1024 * 1024;
+const MAX_CLAIM_LIFECYCLE_BYTES = 4 * 1024 * 1024;
 const MAX_CLAIM_META_BYTES = 8 * 1024 * 1024;
 const MAX_EXCLUSIONS_BYTES = 4 * 1024 * 1024;
 const MAX_CONFLICT_PAYLOAD_BYTES = PAVRA_MEMORY_CHARS * 12 + 8192;
-const MAX_PENDING_TX_BYTES = 3 * 1024 * 1024;
+const MAX_PENDING_TX_BYTES = 16 * 1024 * 1024;
+export const PAVRA_MEMORY_CLAIMS_TOTAL_MAX = 2_000;
+export const PAVRA_MEMORY_CLAIMS_OVERFLOW_MAX =
+  PAVRA_MEMORY_CLAIMS_TOTAL_MAX - PAVRA_MEMORY_CLAIMS_MAX;
 const MAX_REJECTED_CANDIDATES = 128;
 const MAX_EXCLUSIONS = 16_384;
 const MAX_PAUSED_RANGES = 128;
@@ -147,6 +152,33 @@ export const MemoryClaimsStoreSchema = Schema.Struct({
   claims: Schema.Array(PavraMemoryClaim).check(Schema.isMaxLength(PAVRA_MEMORY_CLAIMS_MAX)),
 });
 export type MemoryClaimsStore = typeof MemoryClaimsStoreSchema.Type;
+
+export const MemoryClaimsOverflowStoreSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  claims: Schema.Array(PavraMemoryClaim).check(
+    Schema.isMaxLength(PAVRA_MEMORY_CLAIMS_OVERFLOW_MAX),
+  ),
+});
+export type MemoryClaimsOverflowStore = typeof MemoryClaimsOverflowStoreSchema.Type;
+
+export const ClaimLifecycleEntrySchema = Schema.Struct({
+  claimId: uuid,
+  firstSeen: IsoDateTime,
+  reinforcedAt: IsoDateTime,
+  reinforcementCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  lastRecalledAt: Schema.optionalKey(IsoDateTime),
+});
+export type ClaimLifecycleEntry = typeof ClaimLifecycleEntrySchema.Type;
+
+export const ClaimLifecycleSidecarSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  entries: Schema.Array(ClaimLifecycleEntrySchema).check(
+    Schema.isMaxLength(PAVRA_MEMORY_CLAIMS_TOTAL_MAX),
+  ),
+});
+export type ClaimLifecycleSidecar = typeof ClaimLifecycleSidecarSchema.Type;
 
 export const MemoryExclusionEntrySchema = Schema.Struct({
   id: uuid,
@@ -307,6 +339,8 @@ const PendingRollbackMetaSchema = Schema.Struct({
   dreamingLastRunAt: Schema.optionalKey(IsoDateTime),
   memory: Schema.optionalKey(PendingRollbackPartSchema),
   claims: Schema.optionalKey(PendingRollbackPartSchema),
+  claimsOverflow: Schema.optionalKey(PendingRollbackPartSchema),
+  claimLifecycle: Schema.optionalKey(PendingRollbackPartSchema),
   claimMeta: Schema.optionalKey(PendingRollbackPartSchema),
   derivedFiles: Schema.optionalKey(
     Schema.Array(PendingRollbackFileSchema).check(Schema.isMaxLength(128)),
@@ -329,6 +363,10 @@ const PendingDreamingTxSchema = Schema.Struct({
     Schema.Array(uuid).check(Schema.isMaxLength(PAVRA_MEMORY_VERSIONS_MAX + 4)),
   ),
   claimsStore: Schema.optionalKey(MemoryClaimsStoreSchema),
+  claimsOverflowStore: Schema.optionalKey(MemoryClaimsOverflowStoreSchema),
+  claimLifecycleUpdates: Schema.optionalKey(
+    Schema.Array(ClaimLifecycleEntrySchema).check(Schema.isMaxLength(512)),
+  ),
   rolledOffClaimMeta: Schema.optionalKey(
     Schema.Array(ClaimMetaEntrySchema).check(Schema.isMaxLength(256)),
   ),
@@ -342,6 +380,7 @@ const PendingDreamingTxSchema = Schema.Struct({
   synthesisLines: Schema.optionalKey(
     Schema.Array(Schema.String.check(Schema.isMaxLength(600))).check(Schema.isMaxLength(32)),
   ),
+  synthesisContent: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(4_000))),
   externalConflictPayloads: Schema.optionalKey(
     Schema.Array(ExternalConflictPayloadSchema).check(
       Schema.isMaxLength(PAVRA_MEMORY_CONFLICTS_MAX),
@@ -379,6 +418,18 @@ const decodeClaimMeta = Schema.decodeUnknownSync(Schema.fromJsonString(ClaimMeta
 const encodeClaimMeta = Schema.encodeSync(Schema.fromJsonString(ClaimMetaSidecarSchema));
 const decodeClaims = Schema.decodeUnknownSync(Schema.fromJsonString(MemoryClaimsStoreSchema));
 const encodeClaims = Schema.encodeSync(Schema.fromJsonString(MemoryClaimsStoreSchema));
+const decodeClaimsOverflow = Schema.decodeUnknownSync(
+  Schema.fromJsonString(MemoryClaimsOverflowStoreSchema),
+  { errors: "first", onExcessProperty: "error" },
+);
+const encodeClaimsOverflow = Schema.encodeSync(
+  Schema.fromJsonString(MemoryClaimsOverflowStoreSchema),
+);
+const decodeClaimLifecycle = Schema.decodeUnknownSync(
+  Schema.fromJsonString(ClaimLifecycleSidecarSchema),
+  { errors: "first", onExcessProperty: "error" },
+);
+const encodeClaimLifecycle = Schema.encodeSync(Schema.fromJsonString(ClaimLifecycleSidecarSchema));
 const decodeExclusions = Schema.decodeUnknownSync(
   Schema.fromJsonString(MemoryExclusionsStoreSchema),
 );
@@ -439,6 +490,8 @@ export function memoryStatePaths(stateDir: string, bindingId: string) {
       return NodePath.join(dir, `staged-${txId}.${part}.stage`);
     },
     claimsFile: NodePath.join(dir, "claims.json"),
+    claimsOverflowFile: NodePath.join(dir, "claims-overflow.json"),
+    claimLifecycleFile: NodePath.join(dir, "claim-lifecycle.json"),
     claimMetaFile: NodePath.join(dir, "claim-meta.json"),
     exclusionsFile: NodePath.join(dir, "exclusions.json"),
     exclusionsOverflowFile: NodePath.join(dir, "exclusions-overflow.json"),
@@ -514,6 +567,104 @@ export function isClaimEffective(claim: PavraMemoryClaim, nowMs: number): boolea
   const expiryMs = Date.parse(claim.validUntil);
   if (!Number.isFinite(expiryMs)) return true;
   return expiryMs > nowMs;
+}
+
+/**
+ * Computes deterministic effective claim salience incorporating base salience, claim durability
+ * kind (boundaries & corrections decay slower), user speaker boost, repeat-mention reinforcement,
+ * and gentle exponential time decay from `reinforcedAt ?? updatedAt`.
+ */
+export function computeEffectiveClaimSalience(
+  claim: PavraMemoryClaim,
+  lifecycle: ClaimLifecycleEntry | undefined,
+  nowMs: number,
+): number {
+  if (claim.status === "forgotten") return -2;
+  if (!isClaimEffective(claim, nowMs)) {
+    return claim.status === "superseded" ? 0 : -1;
+  }
+  const baseSalience = claim.salience === "high" ? 1.0 : claim.salience === "medium" ? 0.65 : 0.35;
+  const kindBoost =
+    claim.kind === "boundary" || claim.kind === "correction"
+      ? 0.12
+      : claim.kind === "preference"
+        ? 0.06
+        : 0;
+  const baseHalfLifeDays =
+    claim.kind === "boundary" || claim.kind === "correction"
+      ? 180
+      : claim.kind === "preference"
+        ? 120
+        : claim.kind === "fact"
+          ? 90
+          : 45;
+  const speakerBonus = claim.speaker === "user" ? 0.08 : 0;
+  const count = Math.max(1, lifecycle?.reinforcementCount ?? 1);
+  const reinforcementBonus = Math.min(0.6, Math.log2(count) * 0.22);
+  const halfLifeDays =
+    baseHalfLifeDays *
+    (claim.salience === "high" ? 1.5 : 1.0) *
+    (1 + 0.35 * Math.min(4, count - 1));
+  const refMs = Date.parse(lifecycle?.reinforcedAt ?? claim.updatedAt);
+  const ageDays = Number.isFinite(refMs) ? Math.max(0, (nowMs - refMs) / (24 * 60 * 60_000)) : 0;
+  const decayFactor = 0.25 + 0.75 * Math.pow(0.5, ageDays / halfLifeDays);
+  const score = (baseSalience + kindBoost + speakerBonus + reinforcementBonus) * decayFactor;
+  return Number(score.toFixed(6));
+}
+
+/**
+ * Ranks deduplicated claims so effective active claims (by decayed salience + reinforcement +
+ * recency, tie-breaking by input order) occupy primary `claims.json` (<= 200) first, overflow
+ * claims occupy `claims-overflow.json` (slots 201..2,000), and expired/superseded claims never
+ * evict high-salience active claims prematurely.
+ */
+export function rankClaimsForStorage(
+  claims: readonly PavraMemoryClaim[],
+  lifecycleById: ReadonlyMap<string, ClaimLifecycleEntry>,
+  nowMs: number,
+): {
+  readonly allRanked: readonly PavraMemoryClaim[];
+  readonly primary: readonly PavraMemoryClaim[];
+  readonly overflow: readonly PavraMemoryClaim[];
+  readonly evicted: readonly PavraMemoryClaim[];
+} {
+  const seen = new Set<string>();
+  const deduped: Array<{
+    readonly claim: PavraMemoryClaim;
+    readonly index: number;
+    readonly active: boolean;
+    readonly score: number;
+    readonly refMs: number;
+  }> = [];
+  for (let i = 0; i < claims.length; i += 1) {
+    const claim = claims[i]!;
+    if (seen.has(claim.claimId)) continue;
+    seen.add(claim.claimId);
+    const lifecycle = lifecycleById.get(claim.claimId);
+    const active = isClaimEffective(claim, nowMs);
+    const score = computeEffectiveClaimSalience(claim, lifecycle, nowMs);
+    const parsedRef = Date.parse(lifecycle?.reinforcedAt ?? claim.updatedAt);
+    deduped.push({
+      claim,
+      index: i,
+      active,
+      score,
+      refMs: Number.isFinite(parsedRef) ? parsedRef : 0,
+    });
+  }
+  deduped.sort((a, b) => {
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    if (a.active && Math.abs(b.score - a.score) > 1e-6) {
+      return b.score - a.score;
+    }
+    if (b.refMs !== a.refMs) return b.refMs - a.refMs;
+    return a.index - b.index;
+  });
+  const allRanked = deduped.map((entry) => entry.claim);
+  const primary = allRanked.slice(0, PAVRA_MEMORY_CLAIMS_MAX);
+  const overflow = allRanked.slice(PAVRA_MEMORY_CLAIMS_MAX, PAVRA_MEMORY_CLAIMS_TOTAL_MAX);
+  const evicted = allRanked.slice(PAVRA_MEMORY_CLAIMS_TOTAL_MAX);
+  return { allRanked, primary, overflow, evicted };
 }
 
 export function toPublicRetrievalConfig(
@@ -2271,7 +2422,18 @@ export function memoryVersionStore(stateDir: string) {
           maxBytes: MAX_CLAIMS_BYTES,
           privateMode: true,
         }).catch((cause) => (isMissingFileError(cause) ? null : Promise.reject(cause)));
-        const preClaims = preClaimsRaw !== null ? decodeClaims(preClaimsRaw) : null;
+        const preClaimsOverflow = await readClaimsOverflowRaw(binding.id).catch((cause) =>
+          isMissingFileError(cause) ? null : Promise.reject(cause),
+        );
+        const preClaimsPrimary = preClaimsRaw !== null ? decodeClaims(preClaimsRaw) : null;
+        const preClaims: MemoryClaimsStore | null =
+          preClaimsPrimary !== null || (preClaimsOverflow && preClaimsOverflow.claims.length > 0)
+            ? {
+                version: 1,
+                bindingId: preClaimsPrimary?.bindingId ?? preClaimsOverflow!.bindingId,
+                claims: [...(preClaimsPrimary?.claims ?? []), ...(preClaimsOverflow?.claims ?? [])],
+              }
+            : null;
         const preMetaMap = await readClaimMetaRaw(binding.id);
         const backupClaims =
           tx.rollback?.claims?.state === "file" && tx.rollback.claims.backupPart
@@ -2566,7 +2728,7 @@ export function memoryVersionStore(stateDir: string) {
             synthesisLines: [],
           });
         }
-        if (tx.synthesisLines !== undefined) {
+        if (tx.synthesisLines !== undefined || tx.synthesisContent !== undefined) {
           await rebuildAlignmentSynthesis({
             stateDir,
             binding,
@@ -2574,13 +2736,19 @@ export function memoryVersionStore(stateDir: string) {
               tx.nowIso ??
               tx.manifest.dreaming.lastRunAt ??
               DateTime.formatIso(DateTime.nowUnsafe()),
-            synthesisLines: tx.synthesisLines,
+            synthesisLines: tx.synthesisLines ?? [],
+            ...(tx.synthesisContent !== undefined ? { synthesisContent: tx.synthesisContent } : {}),
           });
         }
-        if (tx.claimsStore !== undefined) {
+        if (tx.claimsStore !== undefined || tx.claimsOverflowStore !== undefined) {
+          const combinedTxClaims = [
+            ...(tx.claimsStore?.claims ?? []),
+            ...(tx.claimsOverflowStore?.claims ?? []),
+          ];
           const anchoredClaims: MemoryClaimsStore = {
-            ...tx.claimsStore,
-            claims: tx.claimsStore.claims.map((claim) => {
+            version: 1,
+            bindingId: binding.id,
+            claims: combinedTxClaims.map((claim) => {
               const anchor = anchors.get(claim.claimId);
               return anchor && !claim.sourcePath
                 ? { ...claim, sourcePath: anchor.sourcePath, sourceLine: anchor.sourceLine }
@@ -2590,6 +2758,8 @@ export function memoryVersionStore(stateDir: string) {
           await writeClaimsUnlocked(anchoredClaims, {
             ...(tx.rolledOffClaimMeta ? { extraMetaEntries: tx.rolledOffClaimMeta } : {}),
             ...(txPurgeMetaIds ? { purgeClaimMetaIds: txPurgeMetaIds } : {}),
+            ...(tx.claimLifecycleUpdates ? { lifecycleUpdates: tx.claimLifecycleUpdates } : {}),
+            ...(tx.nowIso ? { nowMs: Date.parse(tx.nowIso) } : {}),
           });
         }
       } else {
@@ -2605,7 +2775,7 @@ export function memoryVersionStore(stateDir: string) {
             synthesisLines: [],
           });
         }
-        if (tx.synthesisLines !== undefined) {
+        if (tx.synthesisLines !== undefined || tx.synthesisContent !== undefined) {
           await rebuildAlignmentSynthesis({
             stateDir,
             binding,
@@ -2613,14 +2783,24 @@ export function memoryVersionStore(stateDir: string) {
               tx.nowIso ??
               tx.manifest.dreaming.lastRunAt ??
               DateTime.formatIso(DateTime.nowUnsafe()),
-            synthesisLines: tx.synthesisLines,
+            synthesisLines: tx.synthesisLines ?? [],
+            ...(tx.synthesisContent !== undefined ? { synthesisContent: tx.synthesisContent } : {}),
           });
         }
-        if (tx.claimsStore !== undefined) {
-          await writeClaimsUnlocked(tx.claimsStore, {
-            ...(tx.rolledOffClaimMeta ? { extraMetaEntries: tx.rolledOffClaimMeta } : {}),
-            ...(txPurgeMetaIds ? { purgeClaimMetaIds: txPurgeMetaIds } : {}),
-          });
+        if (tx.claimsStore !== undefined || tx.claimsOverflowStore !== undefined) {
+          const combinedTxClaims = [
+            ...(tx.claimsStore?.claims ?? []),
+            ...(tx.claimsOverflowStore?.claims ?? []),
+          ];
+          await writeClaimsUnlocked(
+            { version: 1, bindingId: binding.id, claims: combinedTxClaims },
+            {
+              ...(tx.rolledOffClaimMeta ? { extraMetaEntries: tx.rolledOffClaimMeta } : {}),
+              ...(txPurgeMetaIds ? { purgeClaimMetaIds: txPurgeMetaIds } : {}),
+              ...(tx.claimLifecycleUpdates ? { lifecycleUpdates: tx.claimLifecycleUpdates } : {}),
+              ...(tx.nowIso ? { nowMs: Date.parse(tx.nowIso) } : {}),
+            },
+          );
         }
       }
       if (tx.versionId && tx.memoryContent !== undefined) {
@@ -2946,6 +3126,63 @@ export function memoryVersionStore(stateDir: string) {
           }
         }
       }
+      if (rollback?.claimsOverflow) {
+        if (rollback.claimsOverflow.state === "file" && rollback.claimsOverflow.backupPart) {
+          const rawOverflowBackup = await readPrivateFile(
+            paths.rollbackFile(tx.txId, rollback.claimsOverflow.backupPart),
+            { maxBytes: MAX_CLAIMS_OVERFLOW_BYTES, privateMode: true },
+          );
+          const parsedOverflowBackup = decodeClaimsOverflow(rawOverflowBackup);
+          const keptOverflow = parsedOverflowBackup.claims.filter(
+            (c) => !isClaimExcluded(c, effectiveRollbackExcl) && !txClaimExcluded(c),
+          );
+          if (keptOverflow.length === 0) {
+            await NodeFSP.rm(paths.claimsOverflowFile, { force: true });
+          } else {
+            await replacePrivateFile(
+              paths.claimsOverflowFile,
+              encodeClaimsOverflow({
+                version: 1,
+                bindingId: binding.id,
+                claims: keptOverflow,
+              }) + "\n",
+              { syncDir: true },
+            );
+          }
+        } else {
+          await NodeFSP.rm(paths.claimsOverflowFile, { force: true });
+        }
+      }
+      if (rollback?.claimLifecycle) {
+        if (rollback.claimLifecycle.state === "file" && rollback.claimLifecycle.backupPart) {
+          const rawLifecycleBackup = await readPrivateFile(
+            paths.rollbackFile(tx.txId, rollback.claimLifecycle.backupPart),
+            { maxBytes: MAX_CLAIM_LIFECYCLE_BYTES, privateMode: true },
+          );
+          const parsedLifecycleBackup = decodeClaimLifecycle(rawLifecycleBackup);
+          const keptLifecycle = parsedLifecycleBackup.entries.filter(
+            (entry) =>
+              !claimIdHandleHashes(entry.claimId).some((h) =>
+                effectiveRollbackExcl.sourceHandleHashes.has(h),
+              ),
+          );
+          if (keptLifecycle.length === 0) {
+            await NodeFSP.rm(paths.claimLifecycleFile, { force: true });
+          } else {
+            await replacePrivateFile(
+              paths.claimLifecycleFile,
+              encodeClaimLifecycle({
+                version: 1,
+                bindingId: binding.id,
+                entries: keptLifecycle,
+              }) + "\n",
+              { syncDir: true },
+            );
+          }
+        } else {
+          await NodeFSP.rm(paths.claimLifecycleFile, { force: true });
+        }
+      }
       if (rollback?.derivedFiles) {
         for (const fileSpec of rollback.derivedFiles) {
           const targetPath =
@@ -3207,7 +3444,18 @@ export function memoryVersionStore(stateDir: string) {
         maxBytes: MAX_CLAIMS_BYTES,
         privateMode: true,
       }).catch((cause) => (isMissingFileError(cause) ? null : Promise.reject(cause)));
-      const preClaims = preClaimsRaw !== null ? decodeClaims(preClaimsRaw) : null;
+      const preClaimsOverflow = await readClaimsOverflowRaw(binding.id).catch((cause) =>
+        isMissingFileError(cause) ? null : Promise.reject(cause),
+      );
+      const preClaimsPrimary = preClaimsRaw !== null ? decodeClaims(preClaimsRaw) : null;
+      const preClaims: MemoryClaimsStore | null =
+        preClaimsPrimary !== null || (preClaimsOverflow && preClaimsOverflow.claims.length > 0)
+          ? {
+              version: 1,
+              bindingId: preClaimsPrimary?.bindingId ?? preClaimsOverflow!.bindingId,
+              claims: [...(preClaimsPrimary?.claims ?? []), ...(preClaimsOverflow?.claims ?? [])],
+            }
+          : null;
       const preMetaMap = await readClaimMetaRaw(binding.id);
 
       const augmentedContentHashes = new Set(baseExcl.contentHashes);
@@ -3459,7 +3707,18 @@ export function memoryVersionStore(stateDir: string) {
         maxBytes: MAX_CLAIMS_BYTES,
         privateMode: true,
       }).catch((cause) => (isMissingFileError(cause) ? null : Promise.reject(cause)));
-      const liveClaims = liveClaimsRaw !== null ? decodeClaims(liveClaimsRaw) : null;
+      const liveClaimsOverflow = await readClaimsOverflowRaw(binding.id).catch((cause) =>
+        isMissingFileError(cause) ? null : Promise.reject(cause),
+      );
+      const liveClaimsPrimary = liveClaimsRaw !== null ? decodeClaims(liveClaimsRaw) : null;
+      const liveClaims: MemoryClaimsStore | null =
+        liveClaimsPrimary !== null || (liveClaimsOverflow && liveClaimsOverflow.claims.length > 0)
+          ? {
+              version: 1,
+              bindingId: liveClaimsPrimary?.bindingId ?? liveClaimsOverflow!.bindingId,
+              claims: [...(liveClaimsPrimary?.claims ?? []), ...(liveClaimsOverflow?.claims ?? [])],
+            }
+          : null;
       const originExcludedClaims =
         liveClaims !== null && liveClaims.bindingId === binding.id
           ? liveClaims.claims.filter((c) => sideClaimExcluded(c))
@@ -3989,6 +4248,74 @@ export function memoryVersionStore(stateDir: string) {
     return Array.from(map.values());
   }
 
+  async function readClaimsOverflowRaw(bindingId: string): Promise<MemoryClaimsOverflowStore> {
+    try {
+      const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
+      const raw = await readPrivateFile(paths.claimsOverflowFile, {
+        maxBytes: MAX_CLAIMS_OVERFLOW_BYTES,
+        privateMode: true,
+      });
+      const parsed = decodeClaimsOverflow(raw);
+      if (parsed.bindingId !== bindingId) {
+        throw new AssistantFileError({
+          message: "Overflow memory claims belong to another binding.",
+        });
+      }
+      return parsed;
+    } catch (cause) {
+      if (isMissingFileError(cause)) return { version: 1, bindingId, claims: [] };
+      throw cause;
+    }
+  }
+
+  async function readClaimLifecycleRaw(
+    bindingId: string,
+  ): Promise<Map<string, ClaimLifecycleEntry>> {
+    try {
+      const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
+      const raw = await readPrivateFile(paths.claimLifecycleFile, {
+        maxBytes: MAX_CLAIM_LIFECYCLE_BYTES,
+        privateMode: true,
+      });
+      const parsed = decodeClaimLifecycle(raw);
+      if (parsed.bindingId !== bindingId) {
+        throw new AssistantFileError({
+          message: "Claim lifecycle metadata belongs to another binding.",
+        });
+      }
+      return new Map(parsed.entries.map((entry) => [entry.claimId, entry] as const));
+    } catch (cause) {
+      if (isMissingFileError(cause)) return new Map();
+      throw cause;
+    }
+  }
+
+  async function readClaimLifecycle(
+    bindingId: string,
+  ): Promise<ReadonlyMap<string, ClaimLifecycleEntry>> {
+    return readClaimLifecycleRaw(bindingId);
+  }
+
+  function enrichClaimsWithMeta(
+    claims: readonly PavraMemoryClaim[],
+    metaByClaimId: ReadonlyMap<string, ClaimMetaEntry>,
+  ): readonly PavraMemoryClaim[] {
+    if (metaByClaimId.size === 0) return claims;
+    return claims.map((claim) => {
+      const meta = metaByClaimId.get(claim.claimId);
+      if (!meta) return claim;
+      return {
+        ...claim,
+        ...(claim.memoryLine === undefined && meta.memoryLine !== undefined
+          ? { memoryLine: meta.memoryLine }
+          : {}),
+        ...(claim.validUntil === undefined && meta.validUntil !== undefined
+          ? { validUntil: meta.validUntil }
+          : {}),
+      };
+    });
+  }
+
   async function readClaims(bindingId: string): Promise<MemoryClaimsStore> {
     try {
       const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
@@ -4001,22 +4328,9 @@ export function memoryVersionStore(stateDir: string) {
         throw new AssistantFileError({ message: "Memory claims belong to another binding." });
       }
       const metaByClaimId = await readClaimMetaRaw(bindingId);
-      if (metaByClaimId.size === 0) return parsed;
       return {
         ...parsed,
-        claims: parsed.claims.map((claim) => {
-          const meta = metaByClaimId.get(claim.claimId);
-          if (!meta) return claim;
-          return {
-            ...claim,
-            ...(claim.memoryLine === undefined && meta.memoryLine !== undefined
-              ? { memoryLine: meta.memoryLine }
-              : {}),
-            ...(claim.validUntil === undefined && meta.validUntil !== undefined
-              ? { validUntil: meta.validUntil }
-              : {}),
-          };
-        }),
+        claims: enrichClaimsWithMeta(parsed.claims, metaByClaimId),
       };
     } catch (cause) {
       if (isMissingFileError(cause)) {
@@ -4028,11 +4342,47 @@ export function memoryVersionStore(stateDir: string) {
     }
   }
 
+  async function readAllClaims(bindingId: string): Promise<
+    MemoryClaimsStore & {
+      readonly primaryCount: number;
+      readonly overflowCount: number;
+    }
+  > {
+    const [primary, overflow, metaByClaimId] = await Promise.all([
+      readClaims(bindingId),
+      readClaimsOverflowRaw(bindingId),
+      readClaimMetaRaw(bindingId),
+    ]);
+    if (overflow.claims.length === 0) {
+      return {
+        ...primary,
+        primaryCount: primary.claims.length,
+        overflowCount: 0,
+      };
+    }
+    const primaryIds = new Set(primary.claims.map((c) => c.claimId));
+    const dedupedOverflow = enrichClaimsWithMeta(
+      overflow.claims.filter((c) => !primaryIds.has(c.claimId)),
+      metaByClaimId,
+    );
+    const merged = [...primary.claims, ...dedupedOverflow].slice(0, PAVRA_MEMORY_CLAIMS_TOTAL_MAX);
+    return {
+      version: 1,
+      bindingId,
+      claims: merged,
+      primaryCount: primary.claims.length,
+      overflowCount: Math.max(0, merged.length - primary.claims.length),
+    };
+  }
+
   async function prepareClaimsAndMetaUnlocked(
     store: MemoryClaimsStore,
     options?: {
       readonly purgeClaimMetaIds?: ReadonlySet<string>;
       readonly extraMetaEntries?: readonly ClaimMetaEntry[];
+      readonly lifecycleUpdates?: readonly ClaimLifecycleEntry[];
+      readonly rankBySalience?: boolean;
+      readonly nowMs?: number;
       readonly reserveClaimsAnchorBytes?: number;
       readonly projectedMemoryContent?: string;
       readonly projectedThreadId?: ThreadId;
@@ -4042,22 +4392,118 @@ export function memoryVersionStore(stateDir: string) {
     },
   ): Promise<{
     readonly paths: ReturnType<typeof memoryStatePaths>;
+    readonly primaryClaims: readonly PavraMemoryClaim[];
+    readonly overflowClaims: readonly PavraMemoryClaim[];
     readonly encoded: string;
+    readonly encodedOverflow: string | null;
+    readonly encodedLifecycle: string | null;
     readonly encodedMeta: string | null;
   }> {
     const paths = await ensureMemoryDirectoryChain(stateDir, store.bindingId, true, ["versions"]);
-    const boundedClaims = store.claims.slice(0, PAVRA_MEMORY_CLAIMS_MAX);
-    const bounded: MemoryClaimsStore = {
+    const existingLifecycle = await readClaimLifecycleRaw(store.bindingId).catch((cause) => {
+      if (isMissingFileError(cause)) return new Map<string, ClaimLifecycleEntry>();
+      throw cause;
+    });
+    const mergedLifecycle = new Map<string, ClaimLifecycleEntry>(existingLifecycle);
+    for (const upd of options?.lifecycleUpdates ?? []) {
+      mergedLifecycle.set(upd.claimId, upd);
+    }
+    const nowMs =
+      options?.nowMs !== undefined && Number.isFinite(options.nowMs)
+        ? options.nowMs
+        : DateTime.toEpochMillis(DateTime.nowUnsafe());
+
+    const shouldRank =
+      options?.rankBySalience === true || store.claims.length > PAVRA_MEMORY_CLAIMS_MAX;
+    let primaryClaims: readonly PavraMemoryClaim[];
+    let overflowClaims: readonly PavraMemoryClaim[];
+    let evictedClaims: readonly PavraMemoryClaim[];
+    if (shouldRank) {
+      const ranked = rankClaimsForStorage(store.claims, mergedLifecycle, nowMs);
+      primaryClaims = ranked.primary;
+      overflowClaims = ranked.overflow;
+      evictedClaims = ranked.evicted;
+    } else {
+      primaryClaims = store.claims.slice(0, PAVRA_MEMORY_CLAIMS_MAX);
+      overflowClaims = [];
+      evictedClaims = [];
+    }
+
+    const boundedPrimary: MemoryClaimsStore = {
       ...store,
-      claims: boundedClaims,
+      claims: primaryClaims,
     };
-    const encoded = encodeClaims(bounded) + "\n";
+    const encoded = encodeClaims(boundedPrimary) + "\n";
     if (
       Buffer.byteLength(encoded, "utf8") + (options?.reserveClaimsAnchorBytes ?? 0) >
       MAX_CLAIMS_BYTES
     ) {
       throw new AssistantFileError({ message: "Memory claims store exceeds size limit." });
     }
+
+    const encodedOverflow =
+      overflowClaims.length > 0
+        ? encodeClaimsOverflow({
+            version: 1,
+            bindingId: store.bindingId,
+            claims: overflowClaims,
+          }) + "\n"
+        : null;
+    if (
+      encodedOverflow !== null &&
+      Buffer.byteLength(encodedOverflow, "utf8") > MAX_CLAIMS_OVERFLOW_BYTES
+    ) {
+      throw new AssistantFileError({
+        message: "Overflow memory claims store exceeds size limit.",
+      });
+    }
+
+    const keptClaimsAll = [...primaryClaims, ...overflowClaims];
+    const purgeLower =
+      options?.purgeClaimMetaIds && options.purgeClaimMetaIds.size > 0
+        ? new Set(Array.from(options.purgeClaimMetaIds, (id) => id.toLowerCase()))
+        : null;
+
+    // Synchronize claim-lifecycle.json with kept primary + overflow claims, creating baseline
+    // lifecycle entries for claims that carry updates or when lifecycle tracking is active.
+    const nextLifecycleEntries: ClaimLifecycleEntry[] = [];
+    const hasLifecycleUpdates =
+      (options?.lifecycleUpdates?.length ?? 0) > 0 ||
+      existingLifecycle.size > 0 ||
+      overflowClaims.length > 0;
+    if (hasLifecycleUpdates) {
+      for (const claim of keptClaimsAll) {
+        if (purgeLower?.has(claim.claimId.toLowerCase())) continue;
+        const existingEntry = mergedLifecycle.get(claim.claimId);
+        if (existingEntry) {
+          nextLifecycleEntries.push(existingEntry);
+        } else {
+          nextLifecycleEntries.push({
+            claimId: claim.claimId,
+            firstSeen: claim.createdAt,
+            reinforcedAt: claim.updatedAt,
+            reinforcementCount: Math.max(1, claim.evidenceHandles.length),
+          });
+        }
+      }
+    }
+    const encodedLifecycle =
+      nextLifecycleEntries.length > 0
+        ? encodeClaimLifecycle({
+            version: 1,
+            bindingId: store.bindingId,
+            entries: nextLifecycleEntries.slice(0, PAVRA_MEMORY_CLAIMS_TOTAL_MAX),
+          }) + "\n"
+        : null;
+    if (
+      encodedLifecycle !== null &&
+      Buffer.byteLength(encodedLifecycle, "utf8") > MAX_CLAIM_LIFECYCLE_BYTES
+    ) {
+      throw new AssistantFileError({
+        message: "Claim lifecycle store exceeds size limit.",
+      });
+    }
+
     // Prepare and validate `claim-meta.json` BEFORE writing `claims.json` (and before staging a
     // Dreaming transaction) so size/count limits NEVER leave `pending-tx.json` stuck or
     // `claims.json` and `claim-meta.json` out of sync!
@@ -4065,12 +4511,8 @@ export function memoryVersionStore(stateDir: string) {
       if (isMissingFileError(cause)) return new Map<string, ClaimMetaEntry>();
       throw cause;
     });
-    const purgeLower =
-      options?.purgeClaimMetaIds && options.purgeClaimMetaIds.size > 0
-        ? new Set(Array.from(options.purgeClaimMetaIds, (id) => id.toLowerCase()))
-        : null;
     const nextMetaMap = new Map<string, ClaimMetaEntry>();
-    for (const claim of boundedClaims) {
+    for (const claim of keptClaimsAll) {
       if (purgeLower?.has(claim.claimId.toLowerCase())) continue;
       const prior = existingMeta.get(claim.claimId);
       const memoryLine = claim.memoryLine ?? prior?.memoryLine;
@@ -4088,9 +4530,9 @@ export function memoryVersionStore(stateDir: string) {
         });
       }
     }
-    // Also preserve rolled-off claims from the input `store.claims` slice AND previously persisted
+    // Also preserve evicted claims past the 2,000-claim total cap AND previously persisted
     // timed/expired claims in `claim-meta.json` until explicitly purged by Forget!
-    for (const claim of store.claims.slice(PAVRA_MEMORY_CLAIMS_MAX)) {
+    for (const claim of evictedClaims) {
       if (purgeLower?.has(claim.claimId.toLowerCase())) continue;
       if (claim.validUntil !== undefined || claim.status === "expired") {
         const textHashes = fingerprintMemoryContentCandidates(claim.text);
@@ -4104,6 +4546,7 @@ export function memoryVersionStore(stateDir: string) {
         });
       }
     }
+    const boundedClaims = keptClaimsAll;
     for (const meta of options?.extraMetaEntries ?? []) {
       if (nextMetaMap.has(meta.claimId)) continue;
       if (purgeLower?.has(meta.claimId.toLowerCase())) continue;
@@ -4376,7 +4819,15 @@ export function memoryVersionStore(stateDir: string) {
     if (encodedMeta !== null && Buffer.byteLength(encodedMeta, "utf8") > MAX_CLAIM_META_BYTES) {
       throw new AssistantFileError({ message: "Claim metadata store exceeds size limit." });
     }
-    return { paths, encoded, encodedMeta };
+    return {
+      paths,
+      primaryClaims,
+      overflowClaims,
+      encoded,
+      encodedOverflow,
+      encodedLifecycle,
+      encodedMeta,
+    };
   }
 
   async function writeClaimsUnlocked(
@@ -4384,11 +4835,15 @@ export function memoryVersionStore(stateDir: string) {
     options?: {
       readonly purgeClaimMetaIds?: ReadonlySet<string>;
       readonly extraMetaEntries?: readonly ClaimMetaEntry[];
+      readonly lifecycleUpdates?: readonly ClaimLifecycleEntry[];
+      readonly rankBySalience?: boolean;
+      readonly nowMs?: number;
       readonly skipMetaWrite?: boolean;
     },
   ): Promise<void> {
     return withBindingRevocationWrite(stateDir, store.bindingId, async () => {
-      const { paths, encoded, encodedMeta } = await prepareClaimsAndMetaUnlocked(store, options);
+      const { paths, encoded, encodedOverflow, encodedLifecycle, encodedMeta } =
+        await prepareClaimsAndMetaUnlocked(store, options);
       if (!options?.skipMetaWrite) {
         if (encodedMeta !== null) {
           await replacePrivateFile(paths.claimMetaFile, encodedMeta, { syncDir: true });
@@ -4396,16 +4851,44 @@ export function memoryVersionStore(stateDir: string) {
           await NodeFSP.rm(paths.claimMetaFile, { force: true });
         }
       }
+      if (encodedLifecycle !== null) {
+        await replacePrivateFile(paths.claimLifecycleFile, encodedLifecycle, { syncDir: true });
+      } else {
+        await NodeFSP.rm(paths.claimLifecycleFile, { force: true });
+      }
+      if (encodedOverflow !== null) {
+        await replacePrivateFile(paths.claimsOverflowFile, encodedOverflow, { syncDir: true });
+      } else {
+        await NodeFSP.rm(paths.claimsOverflowFile, { force: true });
+      }
       await replacePrivateFile(paths.claimsFile, encoded, { syncDir: true });
     });
   }
 
   async function writeClaims(
     store: MemoryClaimsStore,
-    options?: { readonly purgeClaimMetaIds?: ReadonlySet<string> },
+    options?: {
+      readonly purgeClaimMetaIds?: ReadonlySet<string>;
+      readonly lifecycleUpdates?: readonly ClaimLifecycleEntry[];
+      readonly rankBySalience?: boolean;
+      readonly nowMs?: number;
+    },
   ): Promise<void> {
     return withBindingMemoryLock(stateDir, store.bindingId, () =>
       writeClaimsUnlocked(store, options),
+    );
+  }
+
+  async function writeAllClaims(
+    store: MemoryClaimsStore,
+    options?: {
+      readonly purgeClaimMetaIds?: ReadonlySet<string>;
+      readonly lifecycleUpdates?: readonly ClaimLifecycleEntry[];
+      readonly nowMs?: number;
+    },
+  ): Promise<void> {
+    return withBindingMemoryLock(stateDir, store.bindingId, () =>
+      writeClaimsUnlocked(store, { ...options, rankBySalience: true }),
     );
   }
 
@@ -4628,7 +5111,7 @@ export function memoryVersionStore(stateDir: string) {
           }
         }
       }
-      const claimsForProtect = await readClaims(store.bindingId).catch(() => null);
+      const claimsForProtect = await readAllClaims(store.bindingId).catch(() => null);
       for (const claim of claimsForProtect?.claims ?? []) {
         for (const field of [claim.text, claim.memoryLine, claim.quote]) {
           if (!field) continue;
@@ -5387,7 +5870,7 @@ export function memoryVersionStore(stateDir: string) {
       if (input.actor === "user" || input.actor === "rollback") {
         const [exclusionsStore, claimsStore, claimMetaEntries] = await Promise.all([
           readExclusions(input.binding.id),
-          readClaims(input.binding.id),
+          readAllClaims(input.binding.id),
           readClaimMetaEntries(input.binding.id),
         ]);
         const lookup = buildExclusionLookup(exclusionsStore, input.binding.threadId);
@@ -5709,11 +6192,14 @@ export function memoryVersionStore(stateDir: string) {
       readonly operator?: string;
     };
     readonly claimsStore?: MemoryClaimsStore;
+    readonly claimLifecycleUpdates?: readonly ClaimLifecycleEntry[];
+    readonly rankClaimsBySalience?: boolean;
     readonly rolledOffClaimMeta?: readonly ClaimMetaEntry[];
     readonly purgeClaimMetaIds?: ReadonlySet<string>;
     readonly dailyEntries?: readonly PendingDailyEntry[];
     readonly reflectionLines?: readonly string[];
     readonly synthesisLines?: readonly string[];
+    readonly synthesisContent?: string;
     readonly resolvedConflictId?: string;
     readonly rollForwardOnCrash?: boolean;
     readonly conflictClaimRollback?: {
@@ -5745,7 +6231,7 @@ export function memoryVersionStore(stateDir: string) {
       if (input.memoryUpdate || input.requireBaseRevisionMatch) {
         const [exclusionsStore, claimsStore, claimMetaEntries] = await Promise.all([
           readExclusions(input.binding.id),
-          readClaims(input.binding.id),
+          readAllClaims(input.binding.id),
           readClaimMetaEntries(input.binding.id),
         ]);
         const lookup = buildExclusionLookup(exclusionsStore, input.binding.threadId);
@@ -5835,35 +6321,30 @@ export function memoryVersionStore(stateDir: string) {
         externalPayloads.length > 0 ? ["versions", "conflicts"] : ["versions"];
       const paths = await ensureMemoryDirectoryChain(stateDir, input.binding.id, true, subdirs);
 
-      // 0. Bound claimsStore to PAVRA_MEMORY_CLAIMS_MAX and pre-validate against projected
-      // post-write contents BEFORE staging `pending-tx.json` or writing `MEMORY.md`.
+      // 0. Rank and split claims across primary `claims.json` (<= 200 exact v2.18.1 schema) and
+      // `claims-overflow.json` (slots 201..2,000), and pre-validate against projected post-write
+      // contents BEFORE staging `pending-tx.json` or writing `MEMORY.md`.
       let boundedClaimsStore: MemoryClaimsStore | undefined;
+      let boundedOverflowStore: MemoryClaimsOverflowStore | undefined;
+      let allStagedClaimsStore: MemoryClaimsStore | undefined;
       let mergedRolledOffMeta: readonly ClaimMetaEntry[] = input.rolledOffClaimMeta ?? [];
+      const parsedTxNowMs = nowIso ? Date.parse(nowIso) : Number.NaN;
+      const effectiveTxNowMs = Number.isFinite(parsedTxNowMs)
+        ? parsedTxNowMs
+        : DateTime.toEpochMillis(DateTime.nowUnsafe());
       if (input.claimsStore) {
-        const keptClaims = input.claimsStore.claims.slice(0, PAVRA_MEMORY_CLAIMS_MAX);
-        const rolledOff = input.claimsStore.claims
-          .slice(PAVRA_MEMORY_CLAIMS_MAX)
-          .filter((c) => c.validUntil !== undefined || c.status === "expired")
-          .map((c) => {
-            const hashes = fingerprintMemoryContentCandidates(c.text);
-            return {
-              claimId: c.claimId,
-              ...(c.memoryLine !== undefined ? { memoryLine: c.memoryLine } : {}),
-              ...(c.validUntil !== undefined ? { validUntil: c.validUntil } : {}),
-              textHash: hashes[0]!,
-              ...(hashes.length > 1 ? { bulletTextHash: hashes[1]! } : {}),
-              ...(c.status === "expired" ? { expired: true as const } : {}),
-            };
-          });
-        boundedClaimsStore = { ...input.claimsStore, claims: keptClaims };
-        if (rolledOff.length > 0) {
-          mergedRolledOffMeta = [...mergedRolledOffMeta, ...rolledOff];
-        }
-        await prepareClaimsAndMetaUnlocked(boundedClaimsStore, {
+        const prepared = await prepareClaimsAndMetaUnlocked(input.claimsStore, {
           ...(mergedRolledOffMeta.length > 0 ? { extraMetaEntries: mergedRolledOffMeta } : {}),
           ...(input.purgeClaimMetaIds && input.purgeClaimMetaIds.size > 0
             ? { purgeClaimMetaIds: input.purgeClaimMetaIds }
             : {}),
+          ...(input.claimLifecycleUpdates && input.claimLifecycleUpdates.length > 0
+            ? { lifecycleUpdates: input.claimLifecycleUpdates }
+            : {}),
+          ...(input.rankClaimsBySalience !== undefined
+            ? { rankBySalience: input.rankClaimsBySalience }
+            : {}),
+          nowMs: effectiveTxNowMs,
           reserveClaimsAnchorBytes: (input.dailyEntries?.length ?? 0) * 160,
           projectedThreadId: input.binding.threadId,
           ...(finalMemoryContent !== undefined
@@ -5879,10 +6360,51 @@ export function memoryVersionStore(stateDir: string) {
             ? { projectedSynthesisLines: input.synthesisLines }
             : {}),
         });
+        boundedClaimsStore = { ...input.claimsStore, claims: prepared.primaryClaims };
+        if (prepared.overflowClaims.length > 0) {
+          boundedOverflowStore = {
+            version: 1,
+            bindingId: input.claimsStore.bindingId,
+            claims: prepared.overflowClaims,
+          };
+        }
+        allStagedClaimsStore = {
+          version: 1,
+          bindingId: input.claimsStore.bindingId,
+          claims: [...prepared.primaryClaims, ...prepared.overflowClaims],
+        };
+        const keptIdsSet = new Set(allStagedClaimsStore.claims.map((c) => c.claimId));
+        const rolledOff = input.claimsStore.claims
+          .filter(
+            (c) =>
+              !keptIdsSet.has(c.claimId) && (c.validUntil !== undefined || c.status === "expired"),
+          )
+          .map((c) => {
+            const hashes = fingerprintMemoryContentCandidates(c.text);
+            return {
+              claimId: c.claimId,
+              ...(c.memoryLine !== undefined ? { memoryLine: c.memoryLine } : {}),
+              ...(c.validUntil !== undefined ? { validUntil: c.validUntil } : {}),
+              textHash: hashes[0]!,
+              ...(hashes.length > 1 ? { bulletTextHash: hashes[1]! } : {}),
+              ...(c.status === "expired" ? { expired: true as const } : {}),
+            };
+          });
+        if (rolledOff.length > 0) {
+          mergedRolledOffMeta = [...mergedRolledOffMeta, ...rolledOff];
+        }
       }
 
       const prevClaimsRaw = await readPrivateFile(paths.claimsFile, {
         maxBytes: MAX_CLAIMS_BYTES,
+        privateMode: true,
+      }).catch((cause) => (isMissingFileError(cause) ? null : Promise.reject(cause)));
+      const prevClaimsOverflowRaw = await readPrivateFile(paths.claimsOverflowFile, {
+        maxBytes: MAX_CLAIMS_OVERFLOW_BYTES,
+        privateMode: true,
+      }).catch((cause) => (isMissingFileError(cause) ? null : Promise.reject(cause)));
+      const prevClaimLifecycleRaw = await readPrivateFile(paths.claimLifecycleFile, {
+        maxBytes: MAX_CLAIM_LIFECYCLE_BYTES,
         privateMode: true,
       }).catch((cause) => (isMissingFileError(cause) ? null : Promise.reject(cause)));
       const prevClaimMetaRaw = await readPrivateFile(paths.claimMetaFile, {
@@ -5929,7 +6451,7 @@ export function memoryVersionStore(stateDir: string) {
           : null;
       const synthesisRelPath = "dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md";
       const synthesisPath =
-        input.synthesisLines !== undefined
+        input.synthesisLines !== undefined || input.synthesisContent !== undefined
           ? NodePath.join(homeDir, "dreams", "alignment", "derived", "ALIGNMENT_SYNTHESIS.md")
           : null;
       const prevSynthesisRaw =
@@ -5973,6 +6495,12 @@ export function memoryVersionStore(stateDir: string) {
       }
       if (boundedClaimsStore) {
         if (prevClaimsRaw !== null) backupWrites.push({ part: "claims", raw: prevClaimsRaw });
+        if (prevClaimsOverflowRaw !== null) {
+          backupWrites.push({ part: "claims-overflow", raw: prevClaimsOverflowRaw });
+        }
+        if (prevClaimLifecycleRaw !== null) {
+          backupWrites.push({ part: "claim-lifecycle", raw: prevClaimLifecycleRaw });
+        }
         if (prevClaimMetaRaw !== null) backupWrites.push({ part: "meta", raw: prevClaimMetaRaw });
       }
       let dailyBackupIdx = 0;
@@ -6035,6 +6563,10 @@ export function memoryVersionStore(stateDir: string) {
         ...(versionSummary ? { versionId: versionSummary.versionId } : {}),
         preTxVersionIds: manifest.versions.map((v) => v.versionId),
         ...(boundedClaimsStore ? { claimsStore: boundedClaimsStore } : {}),
+        ...(boundedOverflowStore ? { claimsOverflowStore: boundedOverflowStore } : {}),
+        ...(input.claimLifecycleUpdates && input.claimLifecycleUpdates.length > 0
+          ? { claimLifecycleUpdates: input.claimLifecycleUpdates.slice(0, 512) }
+          : {}),
         ...(mergedRolledOffMeta.length > 0 ? { rolledOffClaimMeta: mergedRolledOffMeta } : {}),
         ...(input.purgeClaimMetaIds && input.purgeClaimMetaIds.size > 0
           ? { purgeClaimMetaIds: Array.from(input.purgeClaimMetaIds) }
@@ -6046,6 +6578,9 @@ export function memoryVersionStore(stateDir: string) {
           ? { reflectionLines: input.reflectionLines }
           : {}),
         ...(input.synthesisLines !== undefined ? { synthesisLines: input.synthesisLines } : {}),
+        ...(input.synthesisContent !== undefined
+          ? { synthesisContent: input.synthesisContent.slice(0, 4_000) }
+          : {}),
         ...(externalPayloads.length > 0 ? { externalConflictPayloads: externalPayloads } : {}),
         rollback: {
           ...(resolvedConflictId ? { resolvedConflictId } : {}),
@@ -6063,6 +6598,14 @@ export function memoryVersionStore(stateDir: string) {
                 claims:
                   prevClaimsRaw !== null
                     ? { state: "file" as const, backupPart: "claims" }
+                    : { state: "missing" as const },
+                claimsOverflow:
+                  prevClaimsOverflowRaw !== null
+                    ? { state: "file" as const, backupPart: "claims-overflow" }
+                    : { state: "missing" as const },
+                claimLifecycle:
+                  prevClaimLifecycleRaw !== null
+                    ? { state: "file" as const, backupPart: "claim-lifecycle" }
                     : { state: "missing" as const },
                 claimMeta:
                   prevClaimMetaRaw !== null
@@ -6242,34 +6785,44 @@ export function memoryVersionStore(stateDir: string) {
             synthesisLines: [],
           });
         }
-        if (input.synthesisLines !== undefined) {
+        if (input.synthesisLines !== undefined || input.synthesisContent !== undefined) {
           touchedSynthesis = true;
           await rebuildAlignmentSynthesis({
             stateDir,
             binding: input.binding,
             nowIso: effectiveDeriveNowIso,
-            synthesisLines: input.synthesisLines,
+            synthesisLines: input.synthesisLines ?? [],
+            ...(input.synthesisContent !== undefined
+              ? { synthesisContent: input.synthesisContent }
+              : {}),
           });
         }
-        if (boundedClaimsStore) {
+        if (allStagedClaimsStore) {
           const anchoredClaims: MemoryClaimsStore =
             anchors.size > 0
               ? {
-                  ...boundedClaimsStore,
-                  claims: boundedClaimsStore.claims.map((claim) => {
+                  ...allStagedClaimsStore,
+                  claims: allStagedClaimsStore.claims.map((claim) => {
                     const anchor = anchors.get(claim.claimId);
                     return anchor && !claim.sourcePath
                       ? { ...claim, sourcePath: anchor.sourcePath, sourceLine: anchor.sourceLine }
                       : claim;
                   }),
                 }
-              : boundedClaimsStore;
+              : allStagedClaimsStore;
           touchedClaims = true;
           await writeClaimsUnlocked(anchoredClaims, {
             ...(mergedRolledOffMeta.length > 0 ? { extraMetaEntries: mergedRolledOffMeta } : {}),
             ...(input.purgeClaimMetaIds && input.purgeClaimMetaIds.size > 0
               ? { purgeClaimMetaIds: input.purgeClaimMetaIds }
               : {}),
+            ...(input.claimLifecycleUpdates && input.claimLifecycleUpdates.length > 0
+              ? { lifecycleUpdates: input.claimLifecycleUpdates }
+              : {}),
+            ...(input.rankClaimsBySalience !== undefined
+              ? { rankBySalience: input.rankClaimsBySalience }
+              : {}),
+            nowMs: effectiveTxNowMs,
           });
         }
         await publishStagedFileUnlocked(stagedManifestPath, paths.manifestFile, encoded);
@@ -6313,6 +6866,8 @@ export function memoryVersionStore(stateDir: string) {
         };
         if (touchedClaims) {
           await restoreFile(paths.claimsFile, prevClaimsRaw, stagedClaimsPrevPath);
+          await restoreFile(paths.claimsOverflowFile, prevClaimsOverflowRaw);
+          await restoreFile(paths.claimLifecycleFile, prevClaimLifecycleRaw);
           await restoreFile(paths.claimMetaFile, prevClaimMetaRaw, stagedMetaPrevPath);
         }
         if (touchedSynthesis && synthesisPath !== null) {
@@ -6481,8 +7036,12 @@ export function memoryVersionStore(stateDir: string) {
     recoverPendingOnly,
     reconcileWithDisk,
     readClaimMetaEntries,
+    readClaimLifecycle,
+    readClaimsOverflow: readClaimsOverflowRaw,
     readClaims,
+    readAllClaims,
     writeClaims,
+    writeAllClaims,
     readExclusions,
     readSideExclusions: readSideExclusionsRaw,
     readSideExclusionIndicator,

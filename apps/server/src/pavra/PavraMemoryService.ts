@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Server-owned memory control plane, Dreaming scheduler, and scoped MCP retrieval.
 import * as NodeCrypto from "node:crypto";
+import * as NodePath from "node:path";
 import type { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
@@ -25,7 +26,12 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { ServerConfig } from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
-import { assistantHome, isAssistantFileError, type Binding } from "./assistantHome.ts";
+import {
+  assistantHome,
+  isAssistantFileError,
+  readPrivateFile,
+  type Binding,
+} from "./assistantHome.ts";
 import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
 import { chatPinStore } from "./chatPinStore.ts";
 import { completedExchanges, suitableForDigest } from "./journalDigest.ts";
@@ -43,6 +49,10 @@ import {
   validateDreamExtractionEntries,
   type DreamingSnapshot,
 } from "./memoryDreaming.ts";
+import {
+  runReflectiveDreamingWithRunner,
+  type ReflectiveDreamOutputs,
+} from "./memoryReflectiveDreaming.ts";
 import { buildEmbeddingModelKey, memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
 import {
   buildForgetPlan,
@@ -75,12 +85,15 @@ import {
 } from "./memoryRetrieval.ts";
 import {
   appendDailyMemoryEntry,
+  countReflectiveArtifacts,
   deleteAssistantLibraryFile,
   listAssistantLibraryFiles,
   listStandingIdentityFiles,
   mkdirAssistantLibrary,
+  parseAlignmentSynthesisProvenance,
   readAssistantLibraryFile,
   readStandingIdentityFile,
+  rebuildAlignmentSynthesis,
   renameAssistantLibraryFile,
   saveStandingIdentityFile,
   writeAssistantLibraryFile,
@@ -91,12 +104,14 @@ import {
   buildConflictExclusionFilter,
   buildExclusionLookup,
   buildOriginExcludedClaimLookup,
+  computeEffectiveClaimSalience,
   countMemoryLines,
   isClaimEffective,
   isConflictExcluded,
   isTimestampInPausedRange,
   memoryVersionStore,
   mergeExclusionLookups,
+  PAVRA_MEMORY_CLAIMS_TOTAL_MAX,
   readExclusionEpoch,
   readMemoryPaused,
   readSideSearchInvalidationEpoch,
@@ -344,6 +359,76 @@ export const make = Effect.gen(function* () {
   const forgetPlans = new Map<string, StoredForgetPlan>();
   const recoveredBindings = new Set<string>();
   const lastNotifiedExpiredClaimKeys = new Map<string, string>();
+  const backgroundReindexGen = new Map<string, number>();
+
+  const cancelBackgroundReindex = (bindingId: string) => {
+    backgroundReindexGen.set(bindingId, (backgroundReindexGen.get(bindingId) ?? 0) + 1);
+  };
+
+  /**
+   * Schedules a non-blocking, debounced background semantic reindex after Dreaming or Forget
+   * commits. Never blocks durability, skips immediately when paused or when embedding is disabled,
+   * and respects all live fences inside `reindexScopedMemory`.
+   */
+  const scheduleBackgroundReindex = Effect.fn("PavraMemoryService.scheduleBackgroundReindex")(
+    function* (binding: Binding) {
+      const nextGen = (backgroundReindexGen.get(binding.id) ?? 0) + 1;
+      backgroundReindexGen.set(binding.id, nextGen);
+      const task = Effect.gen(function* () {
+        yield* Effect.sleep("2 seconds");
+        if (backgroundReindexGen.get(binding.id) !== nextGen) return;
+        const paused = yield* files(() => readMemoryPaused(stateDir, binding.id)).pipe(
+          Effect.orElseSucceed(() => true),
+        );
+        if (paused) return;
+        const loadedCfg = yield* files(() => store.readRetrievalConfigSafe(binding.id)).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        if (
+          !loadedCfg ||
+          loadedCfg.corrupted ||
+          !loadedCfg.config.embedding.enabled ||
+          validateRetrievalBaseUrl(loadedCfg.config.embedding.baseUrl) === null
+        ) {
+          return;
+        }
+        if (backgroundReindexGen.get(binding.id) !== nextGen) return;
+        const services = yield* Effect.context<never>();
+        const runWithServices = Effect.runPromiseWith(services);
+        const now = yield* DateTime.now;
+        const isBindingLive = () =>
+          runWithServices(
+            assistant.resolve("personal").pipe(
+              Effect.map((b) => b.id === binding.id),
+              Effect.orElseSucceed(() => false),
+            ),
+          );
+        const isSideThreadLive = (sideTid: ThreadId) =>
+          runWithServices(
+            assistant.resolvePersonalConversation(sideTid).pipe(
+              Effect.map((c) => c.binding.id === binding.id && !c.archived),
+              Effect.orElseSucceed(() => false),
+            ),
+          );
+        yield* Effect.tryPromise({
+          try: () =>
+            reindexScopedMemory({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              getNowMs: () =>
+                runWithServices(DateTime.now.pipe(Effect.map(DateTime.toEpochMillis))),
+              nowIso: DateTime.formatIso(now),
+              isBindingLive,
+              isSideThreadLive,
+            }),
+          catch: () => undefined,
+        }).pipe(Effect.ignore);
+        yield* notify;
+      }).pipe(Effect.ignore);
+      yield* Effect.forkIn(task, serviceScope);
+    },
+  );
 
   const cancelActiveDreamJob = Effect.fn("PavraMemoryService.cancelActiveDreamJob")(function* (
     bindingId: string,
@@ -446,9 +531,10 @@ export const make = Effect.gen(function* () {
       indexStats,
       mainExclusionEpoch,
       sideSearchEpoch,
+      reflectiveCounts,
     ] = yield* files(() =>
       Promise.all([
-        store.readClaims(binding.id),
+        store.readAllClaims(binding.id),
         store.readClaimMetaEntries(binding.id),
         store.readExclusions(binding.id),
         store.readRetrievalConfigSafe(binding.id),
@@ -456,6 +542,7 @@ export const make = Effect.gen(function* () {
         memoryEmbeddingIndexStore(stateDir).readStats(binding.id),
         readExclusionEpoch(stateDir, binding.id),
         readSideSearchInvalidationEpoch(stateDir, binding.id),
+        countReflectiveArtifacts({ stateDir, binding }),
       ]),
     );
     const searchInvalidationEpoch = mainExclusionEpoch + sideSearchEpoch;
@@ -493,13 +580,15 @@ export const make = Effect.gen(function* () {
       },
     );
     const claimExcluded = buildClaimExclusionFilter(exclusionsStore, binding.threadId);
-    const projectedClaims = claimsStore.claims
+    const allProjectedClaims = claimsStore.claims
       .filter((c) => c.status !== "forgotten" && !claimExcluded(c))
       .map((c) =>
         c.status === "active" && !isClaimEffective(c, nowMs)
           ? { ...c, status: "expired" as const }
           : c,
       );
+    const projectedClaims = allProjectedClaims.slice(0, PAVRA_MEMORY_CLAIMS_MAX);
+    const totalActiveClaimsCount = allProjectedClaims.filter((c) => c.status === "active").length;
     let expiredMetaCount = 0;
     for (const meta of claimMetaEntries) {
       if (
@@ -574,6 +663,12 @@ export const make = Effect.gen(function* () {
       ).length,
       ...(expiredMetaCount > 0 ? { expiredMetaCount } : {}),
       ...(searchInvalidationEpoch > 0 ? { searchInvalidationEpoch } : {}),
+      ...(totalActiveClaimsCount > 0 ? { totalClaimsCount: totalActiveClaimsCount } : {}),
+      ...(reflectiveCounts.dreams > 0 ||
+      reflectiveCounts.relationships > 0 ||
+      reflectiveCounts.playbooks > 0
+        ? { reflectiveCounts }
+        : {}),
     };
     return snapshot;
   });
@@ -1036,8 +1131,9 @@ export const make = Effect.gen(function* () {
     readonly snapshot: DreamingSnapshot;
     readonly stop: Deferred.Deferred<void>;
     readonly startedAt: string;
+    readonly manual?: boolean;
   }) => {
-    const { binding, snapshot, stop, startedAt } = job;
+    const { binding, snapshot, stop, startedAt, manual } = job;
     const prompt = buildDreamingExtractionPrompt(snapshot);
 
     const body = Effect.gen(function* () {
@@ -1048,7 +1144,56 @@ export const make = Effect.gen(function* () {
         ),
       );
 
-      yield* lock(
+      // Run multi-objective Reflective Dreaming (reflection + alignment synthesis +
+      // relationships + playbooks) outside the service lock via PavraBackgroundRunner, raced
+      // against immediate Pause/Forget cancellation and fenced on exclusionEpoch + !memoryPaused!
+      let reflectiveOutputs: ReflectiveDreamOutputs | null = null;
+      let preValidatedPlan: ReturnType<typeof consolidateDreamCandidates> | null = null;
+      let reflectiveAborted = false;
+      if (
+        !extracted.aborted &&
+        extracted.entries !== null &&
+        validateDreamExtractionEntries(snapshot, extracted.entries)
+      ) {
+        const midNowIso = DateTime.formatIso(yield* DateTime.now) as IsoDateTime;
+        const candidates = parseDreamCandidates(snapshot, extracted.entries);
+        preValidatedPlan = consolidateDreamCandidates(snapshot, candidates, midNowIso);
+        const runner = Option.isSome(backgroundRunnerOpt) ? backgroundRunnerOpt.value : null;
+        if (runner && activeDreamJobs.get(binding.id)?.jobId === snapshot.jobId) {
+          const preReflectPaused = yield* files(() => readMemoryPaused(stateDir, binding.id)).pipe(
+            Effect.orElseSucceed(() => true),
+          );
+          const preReflectEpoch = yield* files(() => readExclusionEpoch(stateDir, binding.id)).pipe(
+            Effect.orElseSucceed(() => -1),
+          );
+          if (!preReflectPaused && preReflectEpoch === snapshot.exclusionEpoch) {
+            const durableClaimsForSynth = preValidatedPlan.updatedClaims.filter(
+              (c) =>
+                c.status === "active" &&
+                (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
+            );
+            const reflRes = yield* runReflectiveDreamingWithRunner({
+              runner,
+              bindingId: binding.id,
+              projectId: binding.projectId,
+              mainThreadId: binding.threadId,
+              snapshot,
+              durableClaims: durableClaimsForSynth,
+              nowIso: midNowIso,
+              ...(manual !== undefined ? { manual } : {}),
+            }).pipe(
+              Effect.map((outputs) => ({ aborted: false as const, outputs })),
+              Effect.raceFirst(
+                Deferred.await(stop).pipe(Effect.as({ aborted: true as const, outputs: null })),
+              ),
+            );
+            reflectiveAborted = reflRes.aborted;
+            reflectiveOutputs = reflRes.outputs;
+          }
+        }
+      }
+
+      const committedResult = yield* lock(
         Effect.gen(function* () {
           const active = activeDreamJobs.get(binding.id);
           const fencedOut = !active || active.jobId !== snapshot.jobId;
@@ -1059,9 +1204,9 @@ export const make = Effect.gen(function* () {
           const finishedIso = DateTime.formatIso(finishedNow);
           const finishedDate = finishedIso.slice(0, 10);
 
-          if (fencedOut || extracted.aborted) {
+          if (fencedOut || extracted.aborted || reflectiveAborted) {
             yield* notify;
-            return;
+            return null;
           }
           if (extracted.entries === null) {
             // Model unavailable -> preserve cursor watermark without mutating external MEMORY.md.
@@ -1091,7 +1236,7 @@ export const make = Effect.gen(function* () {
               );
             }
             yield* notify;
-            return;
+            return null;
           }
 
           if (!validateDreamExtractionEntries(snapshot, extracted.entries)) {
@@ -1122,11 +1267,12 @@ export const make = Effect.gen(function* () {
               );
             }
             yield* notify;
-            return;
+            return null;
           }
 
           const candidates = parseDreamCandidates(snapshot, extracted.entries);
-          const plan = consolidateDreamCandidates(snapshot, candidates, finishedIso);
+          const plan =
+            preValidatedPlan ?? consolidateDreamCandidates(snapshot, candidates, finishedIso);
           const services = yield* Effect.context<never>();
           const runWithServices = Effect.runPromiseWith(services);
           const verifySideChatLive =
@@ -1155,12 +1301,13 @@ export const make = Effect.gen(function* () {
                     }),
                   )
               : undefined;
-          yield* files(() =>
+          const committed = yield* files(() =>
             commitDreamingPlan({
               stateDir,
               binding,
               snapshot,
               plan,
+              ...(reflectiveOutputs ? { reflectiveOutputs } : {}),
               startedAt,
               nowIso: finishedIso,
               nowDate: finishedDate,
@@ -1168,8 +1315,12 @@ export const make = Effect.gen(function* () {
             }),
           );
           yield* notify;
+          return committed;
         }),
       );
+      if (committedResult && committedResult.summary.outcome === "committed") {
+        yield* scheduleBackgroundReindex(binding);
+      }
     });
 
     return body.pipe(
@@ -1195,10 +1346,13 @@ export const make = Effect.gen(function* () {
     if (options.manual) {
       // Launch manual Dreaming in a service-owned background fiber so the RPC returns immediately
       // and the user can immediately click Pause to abort an active run from the same device.
-      yield* Effect.forkIn(executeDreamingJob(setup).pipe(Effect.ignore), serviceScope);
+      yield* Effect.forkIn(
+        executeDreamingJob({ ...setup, manual: true }).pipe(Effect.ignore),
+        serviceScope,
+      );
       return "started" as const;
     }
-    yield* executeDreamingJob(setup);
+    yield* executeDreamingJob({ ...setup, manual: false });
     return "started" as const;
   });
 
@@ -1631,6 +1785,7 @@ export const make = Effect.gen(function* () {
             yield* files(() => store.recoverPendingOnly(binding));
             const manifest = yield* files(() => store.readManifestOrDefault(binding.id));
             if (input.paused) {
+              cancelBackgroundReindex(binding.id);
               yield* cancelActiveDreamJob(binding.id);
               if (Option.isSome(backgroundRunnerOpt)) {
                 yield* backgroundRunnerOpt.value.cancelBinding(binding.id).pipe(Effect.ignore);
@@ -1650,7 +1805,7 @@ export const make = Effect.gen(function* () {
             const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
               Promise.all([
                 store.readExclusions(binding.id),
-                store.readClaims(binding.id),
+                store.readAllClaims(binding.id),
                 store.readClaimMetaEntries(binding.id),
               ]),
             );
@@ -1728,7 +1883,7 @@ export const make = Effect.gen(function* () {
             const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
               Promise.all([
                 store.readExclusions(binding.id),
-                store.readClaims(binding.id),
+                store.readAllClaims(binding.id),
                 store.readClaimMetaEntries(binding.id),
               ]),
             );
@@ -1855,7 +2010,7 @@ export const make = Effect.gen(function* () {
                 // Validate disk MEMORY.md & exclusions first, strip any existing list marker
                 // before building the canonical bullet, deduplicate, and commit atomically.
                 const disk = yield* files(() => store.readDiskMemory(binding));
-                const claimsStore = yield* files(() => store.readClaims(binding.id));
+                const claimsStore = yield* files(() => store.readAllClaims(binding.id));
                 const claimMetaEntries = yield* files(() => store.readClaimMetaEntries(binding.id));
                 const existingClaim = target.existingClaimId
                   ? claimsStore.claims.find((c) => c.claimId === target.existingClaimId)
@@ -2026,13 +2181,13 @@ export const make = Effect.gen(function* () {
                       },
                       ...updatedExistingClaims,
                     ];
-                const boundedClaims = allNextClaims.slice(0, PAVRA_MEMORY_CLAIMS_MAX);
+                const boundedClaims = allNextClaims.slice(0, PAVRA_MEMORY_CLAIMS_TOTAL_MAX);
                 const rolledOffClaims = allNextClaims.slice(
                   PAVRA_MEMORY_CLAIMS_MAX,
                   PAVRA_MEMORY_CLAIMS_MAX + 4,
                 );
                 const rolledOffMeta = allNextClaims
-                  .slice(PAVRA_MEMORY_CLAIMS_MAX)
+                  .slice(PAVRA_MEMORY_CLAIMS_TOTAL_MAX)
                   .filter((c) => c.validUntil !== undefined || c.status === "expired")
                   .map((c) => {
                     const hashes = fingerprintMemoryContentCandidates(c.text);
@@ -2301,6 +2456,7 @@ export const make = Effect.gen(function* () {
             );
             forgetPlans.delete(input.planId);
             yield* notify;
+            yield* scheduleBackgroundReindex(binding);
             if (Option.isSome(journalService)) {
               yield* journalService.value.notifyChanged;
             }
@@ -2377,7 +2533,7 @@ export const make = Effect.gen(function* () {
             const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
               Promise.all([
                 store.readExclusions(binding.id),
-                store.readClaims(binding.id),
+                store.readAllClaims(binding.id),
                 store.readClaimMetaEntries(binding.id),
               ]),
             );
@@ -2399,7 +2555,7 @@ export const make = Effect.gen(function* () {
             const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
               Promise.all([
                 store.readExclusions(binding.id),
-                store.readClaims(binding.id),
+                store.readAllClaims(binding.id),
                 store.readClaimMetaEntries(binding.id),
               ]),
             );
@@ -2422,7 +2578,7 @@ export const make = Effect.gen(function* () {
             const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
               Promise.all([
                 store.readExclusions(binding.id),
-                store.readClaims(binding.id),
+                store.readAllClaims(binding.id),
                 store.readClaimMetaEntries(binding.id),
               ]),
             );
@@ -3018,7 +3174,14 @@ export const make = Effect.gen(function* () {
       message: encodeJsonUnknown({
         ...(explained.paused ? { paused: true } : {}),
         claims: explained.claims.map(
-          ({ claim, effectiveStatus, hasConflict, predecessorChain, supersededByClaimIds }) => ({
+          ({
+            claim,
+            effectiveStatus,
+            hasConflict,
+            lifecycle,
+            predecessorChain,
+            supersededByClaimIds,
+          }) => ({
             claimId: claim.claimId,
             kind: claim.kind,
             salience: claim.salience,
@@ -3034,6 +3197,13 @@ export const make = Effect.gen(function* () {
               ? { supersedesClaimId: claim.supersedesClaimId }
               : {}),
             observedAt: claim.updatedAt,
+            ...(lifecycle
+              ? {
+                  firstSeen: lifecycle.firstSeen,
+                  reinforcedAt: lifecycle.reinforcedAt,
+                  reinforcementCount: lifecycle.reinforcementCount,
+                }
+              : {}),
             evidenceHandles: claim.evidenceHandles,
             hasConflict,
             ...(predecessorChain.length > 0
@@ -3247,17 +3417,22 @@ export const make = Effect.gen(function* () {
     if (Option.isSome(chatService)) {
       yield* chatService.value.tick.pipe(Effect.ignore);
     }
-    // Wake idle memory subscribers whenever any time-bounded claim (including rolled-off
-    // claims retained only in `claim-meta.json` past slot 200!) naturally crosses `validUntil`.
-    const tickNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    // Wake idle memory subscribers whenever any time-bounded claim (including overflow & rolled-off
+    // claims retained in `claims-overflow.json` or `claim-meta.json`) naturally crosses `validUntil`,
+    // and rebuild `ALIGNMENT_SYNTHESIS.md` deterministically if an LLM synthesis references a newly
+    // expired claim so expired paraphrases are scrubbed on disk too!
+    const tickNow = yield* DateTime.now;
+    const tickNowMs = DateTime.toEpochMillis(tickNow);
+    const tickNowIso = DateTime.formatIso(tickNow);
     const claimState = yield* files(() =>
       Promise.all([
-        store.readClaims(binding.value.id),
+        store.readAllClaims(binding.value.id),
         store.readClaimMetaEntries(binding.value.id),
+        store.readClaimLifecycle(binding.value.id).catch(() => new Map()),
       ]),
     ).pipe(Effect.orElseSucceed(() => null));
     if (claimState) {
-      const [claimsStore, claimMetaEntries] = claimState;
+      const [claimsStore, claimMetaEntries, claimLifecycle] = claimState;
       const expiredIdSet = new Set<string>();
       for (const claim of claimsStore.claims) {
         if (claim.status === "active" && !isClaimEffective(claim, tickNowMs)) {
@@ -3276,6 +3451,59 @@ export const make = Effect.gen(function* () {
       const prevKey = lastNotifiedExpiredClaimKeys.get(binding.value.id) ?? "";
       if (expiredKey !== prevKey) {
         lastNotifiedExpiredClaimKeys.set(binding.value.id, expiredKey);
+        if (expiredIdSet.size > 0) {
+          yield* files(async () => {
+            if (await readMemoryPaused(stateDir, binding.value.id)) return;
+            await withBindingMemoryLock(stateDir, binding.value.id, async () => {
+              const homeDir = assistantHome(stateDir, "personal").directory(binding.value);
+              const synthPath = NodePath.join(
+                homeDir,
+                "dreams",
+                "alignment",
+                "derived",
+                "ALIGNMENT_SYNTHESIS.md",
+              );
+              const rawSynth = await readPrivateFile(synthPath, { maxBytes: 16 * 1024 }).catch(
+                () => null,
+              );
+              if (!rawSynth) return;
+              const prov = parseAlignmentSynthesisProvenance(rawSynth);
+              const expiredLower = new Set(Array.from(expiredIdSet, (id) => id.toLowerCase()));
+              if (
+                prov?.mode === "llm" &&
+                prov.claimIds.some((id) => expiredLower.has(id.toLowerCase()))
+              ) {
+                const surviving = claimsStore.claims
+                  .filter(
+                    (c) =>
+                      isClaimEffective(c, tickNowMs) &&
+                      (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
+                  )
+                  .map((c) => ({
+                    claim: c,
+                    score: computeEffectiveClaimSalience(
+                      c,
+                      claimLifecycle.get(c.claimId),
+                      tickNowMs,
+                    ),
+                  }))
+                  .sort(
+                    (a, b) =>
+                      b.score - a.score ||
+                      Date.parse(b.claim.updatedAt) - Date.parse(a.claim.updatedAt),
+                  )
+                  .slice(0, 24)
+                  .map(({ claim }) => formatCanonicalMemoryBullet(claim.text));
+                await rebuildAlignmentSynthesis({
+                  stateDir,
+                  binding: binding.value,
+                  nowIso: tickNowIso,
+                  synthesisLines: surviving,
+                });
+              }
+            });
+          }).pipe(Effect.ignore);
+        }
         yield* notify;
       }
     }

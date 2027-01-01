@@ -62,9 +62,11 @@ import {
   buildExclusionLookup,
   buildExpiredClaimFingerprint,
   buildExpiredClaimIndex,
+  buildOriginExcludedClaimLookup,
   filterExpiredClaimLinesWithIndex,
   isClaimEffective,
   memoryVersionStore,
+  mergeExclusionLookups,
   readExclusionEpoch,
   readMemoryPaused,
   readSideExclusionEpochsMap,
@@ -1157,6 +1159,18 @@ async function filterLiveAuthorizedDocs(input: {
         claimsStore && claimMetaEntries
           ? buildExpiredClaimIndex(claimsStore.claims, effectiveNowMs, claimMetaEntries)
           : null;
+      const originExcludedLookup = claimsStore
+        ? buildOriginExcludedClaimLookup({
+            claims: claimsStore.claims,
+            exclusionsStore,
+            callerThreadId: input.callerThreadId,
+            nowMs: effectiveNowMs,
+          })
+        : null;
+      const hasOriginExcluded =
+        originExcludedLookup !== null &&
+        (originExcludedLookup.contentHashes.size > 0 ||
+          originExcludedLookup.sourceHandleHashes.size > 0);
       const kept: RetrievalDocument[] = [];
       for (const doc of input.docs) {
         if (callerIsArchivedSide && isSharedPersonalMemoryDoc(doc, input.callerThreadId)) {
@@ -1178,6 +1192,20 @@ async function filterLiveAuthorizedDocs(input: {
           continue;
         }
         let nextDoc = doc;
+        if (hasOriginExcluded && originExcludedLookup) {
+          if (doc.sourceKind === "claim") {
+            if (isDocumentExcluded(doc, originExcludedLookup)) continue;
+          } else if (doc.ref === "dream:ALIGNMENT_SYNTHESIS.md") {
+            const originRes = filterExcludedMemoryLines(doc.text, originExcludedLookup);
+            if (originRes.removedCount > 0) {
+              const nextText = originRes.content.trim();
+              if (!nextText) continue;
+              nextDoc = { ...doc, text: nextText };
+            }
+          } else if (doc.sourceKind === "memory" && doc.ref.startsWith("memory:L")) {
+            if (isDocumentExcluded(doc, originExcludedLookup)) continue;
+          }
+        }
         if (expiredIndex && !expiredIndex.isEmpty) {
           if (doc.sourceKind === "claim") {
             const cid = doc.ref.slice("claim:".length).toLowerCase();
@@ -1227,18 +1255,6 @@ async function filterLiveAuthorizedDocs(input: {
   } catch {
     return { paused: false, invalidated: true, docs: [] };
   }
-}
-
-function mergeExclusionLookups(a: ExclusionLookup, b: ExclusionLookup): ExclusionLookup {
-  if (a === b) return a;
-  return {
-    contentHashes: new Set([...a.contentHashes, ...b.contentHashes]),
-    legacyContentHashes: new Set([
-      ...(a.legacyContentHashes ?? []),
-      ...(b.legacyContentHashes ?? []),
-    ]),
-    sourceHandleHashes: new Set([...a.sourceHandleHashes, ...b.sourceHandleHashes]),
-  };
 }
 
 // Scoped document loader: both main and active side chats can search non-forgotten, non-expired
@@ -1335,6 +1351,15 @@ async function loadScopedMemoryDocuments(input: {
       nowMs,
       claimMetaEntries,
     );
+    const memoryExclusions = mergeExclusionLookups(
+      exclusions,
+      buildOriginExcludedClaimLookup({
+        claims: claimsForStatus.claims,
+        exclusionsStore,
+        callerThreadId: threadId,
+        nowMs,
+      }),
+    );
     if (wants("memory")) {
       try {
         const mem = await home.readMemory(binding);
@@ -1352,14 +1377,16 @@ async function loadScopedMemoryDocuments(input: {
           if (
             matchesExcludedContentHash(
               rawLine,
-              exclusions.contentHashes,
-              exclusions.legacyContentHashes,
+              memoryExclusions.contentHashes,
+              memoryExclusions.legacyContentHashes,
             ) ||
             matchesExcludedContentHash(
               safeLine,
-              exclusions.contentHashes,
-              exclusions.legacyContentHashes,
-            )
+              memoryExclusions.contentHashes,
+              memoryExclusions.legacyContentHashes,
+            ) ||
+            filterExcludedMemoryLines(rawLine, memoryExclusions).removedCount > 0 ||
+            filterExcludedMemoryLines(safeLine, memoryExclusions).removedCount > 0
           ) {
             continue;
           }
@@ -1431,7 +1458,11 @@ async function loadScopedMemoryDocuments(input: {
         }
       }
       try {
-        const rawSynthesis = await readAlignmentSynthesis({ stateDir, binding, exclusions });
+        const rawSynthesis = await readAlignmentSynthesis({
+          stateDir,
+          binding,
+          exclusions: memoryExclusions,
+        });
         const synthesis = rawSynthesis
           ? redactSafe(
               filterExpiredClaimLinesWithIndex(rawSynthesis, expiredFullIndex).content,
@@ -3445,7 +3476,16 @@ export async function getScopedMemoryRef(input: {
       return { masked, targetSuppressed: false };
     };
     const initialExpiredIdx = buildExpiredClaimIndex(claimsStore.claims, nowMs, claimMetaEntries);
-    const initialMasked = buildMaskedMemory(exclusions, initialExpiredIdx);
+    const initialMemExclusions = mergeExclusionLookups(
+      exclusions,
+      buildOriginExcludedClaimLookup({
+        claims: claimsStore.claims,
+        exclusionsStore,
+        callerThreadId: input.threadId,
+        nowMs,
+      }),
+    );
+    const initialMasked = buildMaskedMemory(initialMemExclusions, initialExpiredIdx);
     if (initialMasked.targetSuppressed) {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
@@ -3458,14 +3498,23 @@ export async function getScopedMemoryRef(input: {
     );
     return finalizeGet(
       { paused: false, found: true, ref, sourceKind: "memory", ...bounded },
-      async (liveExclusions) => {
+      async (liveExclusions, liveExclusionsStore) => {
         const [liveClaims, liveMeta, checkNowMs] = await Promise.all([
           store.readClaims(input.binding.id),
           store.readClaimMetaEntries(input.binding.id),
           liveNowMs(),
         ]);
         const liveExpiredIdx = buildExpiredClaimIndex(liveClaims.claims, checkNowMs, liveMeta);
-        const liveMasked = buildMaskedMemory(liveExclusions, liveExpiredIdx);
+        const liveMemExclusions = mergeExclusionLookups(
+          liveExclusions,
+          buildOriginExcludedClaimLookup({
+            claims: liveClaims.claims,
+            exclusionsStore: liveExclusionsStore,
+            callerThreadId: input.threadId,
+            nowMs: checkNowMs,
+          }),
+        );
+        const liveMasked = buildMaskedMemory(liveMemExclusions, liveExpiredIdx);
         if (liveMasked.targetSuppressed) return false;
         return {
           ok: true,
@@ -3726,7 +3775,7 @@ export async function getScopedMemoryRef(input: {
       sourceKind: doc.sourceKind,
       ...sliceLinesBounded(doc.text, input.startLine, input.endLine),
     },
-    async (liveExclusions) => {
+    async (liveExclusions, liveExclusionsStore) => {
       if (isDocumentExcluded(doc, liveExclusions)) return false;
       {
         const [liveClaims, liveMeta, checkNowMs] = await Promise.all([
@@ -3735,6 +3784,27 @@ export async function getScopedMemoryRef(input: {
           liveNowMs(),
         ]);
         const liveExpiredIdx = buildExpiredClaimIndex(liveClaims.claims, checkNowMs, liveMeta);
+        let refreshedContent = doc.text;
+        let contentChanged = false;
+        if (doc.sourceKind === "memory" && !doc.ref.startsWith("standing:")) {
+          const liveOriginLookup = buildOriginExcludedClaimLookup({
+            claims: liveClaims.claims,
+            exclusionsStore: liveExclusionsStore,
+            callerThreadId: input.threadId,
+            nowMs: checkNowMs,
+          });
+          if (
+            liveOriginLookup.contentHashes.size > 0 ||
+            liveOriginLookup.sourceHandleHashes.size > 0
+          ) {
+            const originRes = filterExcludedMemoryLines(refreshedContent, liveOriginLookup);
+            if (originRes.removedCount > 0) {
+              if (!originRes.content.trim()) return false;
+              refreshedContent = originRes.content;
+              contentChanged = true;
+            }
+          }
+        }
         if (!liveExpiredIdx.isEmpty) {
           if (doc.sourceKind === "daily_note") {
             const handleExpired = (doc.canonicalHandles ?? []).some(
@@ -3744,7 +3814,7 @@ export async function getScopedMemoryRef(input: {
             );
             if (
               handleExpired ||
-              filterExpiredClaimLinesWithIndex(doc.text, liveExpiredIdx).removedCount > 0
+              filterExpiredClaimLinesWithIndex(refreshedContent, liveExpiredIdx).removedCount > 0
             ) {
               return false;
             }
@@ -3759,12 +3829,15 @@ export async function getScopedMemoryRef(input: {
               return { ok: true, refreshedFullContent: refreshed };
             }
           } else if (doc.sourceKind === "memory") {
-            const expRes = filterExpiredClaimLinesWithIndex(doc.text, liveExpiredIdx);
+            const expRes = filterExpiredClaimLinesWithIndex(refreshedContent, liveExpiredIdx);
             if (expRes.removedCount > 0) {
               if (!expRes.content.trim()) return false;
               return { ok: true, refreshedFullContent: expRes.content };
             }
           }
+        }
+        if (contentChanged) {
+          return { ok: true, refreshedFullContent: refreshedContent };
         }
       }
       return true;

@@ -48,6 +48,7 @@ import {
   redactMemorySecretsPreservingLines,
   sha256Hex,
   stableSavedExcerptRef,
+  type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import { lookupVerifiedChatRetrievalRef } from "./memoryRetrieval.ts";
 import {
@@ -61,6 +62,7 @@ import {
 } from "./memoryStandingFiles.ts";
 import { routineGoalLinksStore } from "./routinesStore.ts";
 import {
+  buildConflictExclusionFilter,
   buildExclusionLookup,
   isClaimEffective,
   isClaimExcluded,
@@ -3048,7 +3050,10 @@ export async function executeForgetSweep(input: {
                 synthesisLines: durableLines,
               }).catch(() => {});
 
-              // Remove orphan MEMORY.md lines introduced ONLY by these removed side-sourced claims.
+              // Remove orphan MEMORY.md lines, dreams/*.md reflection lines, and historical
+              // versions/*.json snapshots introduced ONLY by these removed strictly-this-side
+              // claims — WITHOUT ever touching main `exclusions.json` or bumping
+              // `manifest.exclusionEpoch`!
               const activeKeptKeys = new Set<string>();
               for (const k of kept) {
                 if (!isClaimEffective(k, effectiveNowMs)) continue;
@@ -3060,44 +3065,157 @@ export async function executeForgetSweep(input: {
                 }
               }
               const orphanBulletKeys = new Set<string>();
+              const orphanContentHashes = new Set<string>();
+              const orphanHandleHashes = new Set<string>();
+              const orphanScrubTerms = new Set<string>();
               for (const rc of sideClaimsToRemove) {
+                for (const h of claimIdHandleHashes(rc.claimId)) {
+                  orphanHandleHashes.add(h);
+                }
                 for (const cand of [rc.memoryLine, formatCanonicalMemoryBullet(rc.text), rc.text]) {
                   if (!cand) continue;
                   const key = normalizeMemoryBulletKey(cand);
-                  if (key && !activeKeptKeys.has(key)) orphanBulletKeys.add(key);
+                  if (key && !activeKeptKeys.has(key)) {
+                    orphanBulletKeys.add(key);
+                    orphanScrubTerms.add(cand);
+                    for (const h of fingerprintMemoryContentCandidates(cand)) {
+                      orphanContentHashes.add(h);
+                    }
+                  }
+                }
+                if (rc.quote) {
+                  const qKey = normalizeMemoryBulletKey(rc.quote);
+                  if (qKey && !activeKeptKeys.has(qKey)) {
+                    orphanScrubTerms.add(rc.quote);
+                  }
                 }
               }
+              const orphanExclLookup: ExclusionLookup = {
+                contentHashes: orphanContentHashes,
+                sourceHandleHashes: orphanHandleHashes,
+              };
+              const homeDir = assistantHome(stateDir, "personal").directory(binding);
+              let scrubbedSideLiveMemoryRevision: string | undefined;
               if (orphanBulletKeys.size > 0) {
                 const liveDiskMem = await store.readDiskMemory(binding).catch(() => null);
                 if (liveDiskMem && liveDiskMem.content) {
                   const memLines = liveDiskMem.content.split(/\r\n?|\n/u);
                   const keptMemLines = memLines.filter((line) => {
                     const key = normalizeMemoryBulletKey(line);
-                    return !key || !orphanBulletKeys.has(key);
+                    if (key && orphanBulletKeys.has(key)) return false;
+                    if (filterExcludedMemoryLines(line, orphanExclLookup).removedCount > 0) {
+                      return false;
+                    }
+                    return true;
                   });
                   const droppedCount = memLines.length - keptMemLines.length;
                   if (droppedCount > 0) {
                     const nextMem = keptMemLines.join("\n");
-                    const homeDir = assistantHome(stateDir, "personal").directory(binding);
                     await replacePrivateFile(NodePath.join(homeDir, "MEMORY.md"), nextMem, {
                       syncDir: true,
                     });
                     removedMemoryLines += droppedCount;
-                    const liveManifest = await store.readManifestRaw(binding.id).catch(() => null);
-                    if (liveManifest) {
-                      await store
-                        .writeManifest({
-                          ...liveManifest,
-                          currentRevision: sha256Hex(nextMem),
-                        })
-                        .catch(() => {});
-                    }
+                    scrubbedSideLiveMemoryRevision = sha256Hex(nextMem);
                   }
                 }
               }
 
+              // Scrub matching lines from `dreams/**/*.md` (excluding ALIGNMENT_SYNTHESIS.md which
+              // was already rebuilt above) and delete empty or header-only dream files cleanly.
+              const dreamsDir = NodePath.join(homeDir, "dreams");
+              const dreamFiles = await walkPrivateMarkdownFiles(dreamsDir, 4).catch(() => []);
+              for (const { relPath, fullPath } of dreamFiles) {
+                if (relPath.replace(/\\/gu, "/") === "alignment/derived/ALIGNMENT_SYNTHESIS.md") {
+                  continue;
+                }
+                const rawDream = await readPrivateFile(fullPath, { maxBytes: 128 * 1024 }).catch(
+                  () => null,
+                );
+                if (!rawDream) continue;
+                const dLines = rawDream.split(/\r\n?|\n/u);
+                const dropIndices = new Set<number>();
+                for (let idx = 0; idx < dLines.length; idx += 1) {
+                  const line = dLines[idx]!;
+                  const trimmed = line.trim();
+                  if (!trimmed) continue;
+                  let matched = false;
+                  for (const m of line.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu)) {
+                    if (removeIds.has(m[1]!.toLowerCase()) || removeIds.has(m[1]!)) {
+                      matched = true;
+                      break;
+                    }
+                  }
+                  if (
+                    !matched &&
+                    filterExcludedMemoryLines(line, orphanExclLookup).removedCount > 0
+                  ) {
+                    matched = true;
+                  }
+                  if (!matched && orphanBulletKeys.size > 0) {
+                    const withoutComment = trimmed.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
+                    const strippedBullet = withoutComment
+                      .replace(/^(?:[-*+•]\s+|\d+[.)]\s+)/u, "")
+                      .trim();
+                    const reflectionBody = strippedBullet
+                      .replace(
+                        /^\((?:fact|event|correction|preference|boundary)\/(?:user|observed)(?:\/(?:active|superseded|expired|forgotten))?\)\s+/u,
+                        "",
+                      )
+                      .trim();
+                    const keyA = normalizeMemoryBulletKey(strippedBullet);
+                    const keyB = normalizeMemoryBulletKey(reflectionBody);
+                    if (
+                      (keyA && orphanBulletKeys.has(keyA)) ||
+                      (keyB && orphanBulletKeys.has(keyB))
+                    ) {
+                      matched = true;
+                    }
+                  }
+                  if (matched) dropIndices.add(idx);
+                }
+                if (dropIndices.size > 0) {
+                  const preserved = removeSelectedLinesPreservingBytes(rawDream, dropIndices);
+                  const hasRemainingBody = preserved.content.split(/\r\n?|\n/u).some((l) => {
+                    const t = l.trim();
+                    return t.length > 0 && !/^#\s+Dreaming\b/iu.test(t);
+                  });
+                  if (!preserved.content.trim() || !hasRemainingBody) {
+                    await NodeFSP.rm(fullPath, { force: true }).catch(() => {});
+                  } else {
+                    await replacePrivateFile(fullPath, preserved.content, { syncDir: true }).catch(
+                      () => {},
+                    );
+                  }
+                }
+              }
+
+              // Scrub historical `versions/*.json` snapshots (and keep `versions/<activeVersionId>.json`
+              // and `manifest.versions` / `currentRevision` consistent with `MEMORY.md`) WITHOUT
+              // touching main `exclusions.json` or bumping `manifest.exclusionEpoch`!
+              if (
+                orphanExclLookup.contentHashes.size > 0 ||
+                orphanExclLookup.sourceHandleHashes.size > 0 ||
+                scrubbedSideLiveMemoryRevision !== undefined
+              ) {
+                const liveManifest = await store.readManifestRaw(binding.id).catch(() => null);
+                if (liveManifest) {
+                  await store
+                    .scrubHistoricalVersionsUnlocked({
+                      bindingId: binding.id,
+                      binding,
+                      manifest: liveManifest,
+                      exclusions: orphanExclLookup,
+                      scrubSummaryTerms: Array.from(orphanScrubTerms),
+                      skipConflictPurge: true,
+                      ...(scrubbedSideLiveMemoryRevision !== undefined
+                        ? { liveMemoryRevision: scrubbedSideLiveMemoryRevision }
+                        : {}),
+                    })
+                    .catch(() => {});
+                }
+              }
+
               // Scrub any main daily memory anchor lines carrying `claim:<removedClaimId>`.
-              const homeDir = assistantHome(stateDir, "personal").directory(binding);
               const dailyDir = NodePath.join(homeDir, "memory");
               const dailyFiles = await walkPrivateMarkdownFiles(dailyDir, 1).catch(() => []);
               for (const { fullPath } of dailyFiles) {
@@ -3132,21 +3250,35 @@ export async function executeForgetSweep(input: {
           // Also scrub strictly-this-side-chat pending conflicts matching side exclusions.
           const liveManifestForSide = await store.readManifestRaw(binding.id).catch(() => null);
           if (liveManifestForSide && liveManifestForSide.pendingConflicts.length > 0) {
-            const keptConflicts = liveManifestForSide.pendingConflicts.filter((conflict) => {
+            const hydratedSideConflicts = await store
+              .hydratePendingConflictsUnlocked(binding.id, liveManifestForSide.pendingConflicts)
+              .catch(() => liveManifestForSide.pendingConflicts);
+            const sideConflictExcluded = buildConflictExclusionFilter(
+              updatedExclusionsStore,
+              binding.threadId,
+            );
+            const excludedSideConflictIds = new Set<string>();
+            for (const conflict of hydratedSideConflicts) {
               const strictlyThisSide =
                 conflict.evidenceHandles.length > 0 &&
                 conflict.evidenceHandles.every((h) => h.threadId === storedPlan.threadId);
-              if (!strictlyThisSide) return true;
-              return !isConflictExcluded(conflict, updatedExclLookup);
-            });
-            if (keptConflicts.length !== liveManifestForSide.pendingConflicts.length) {
+              if (strictlyThisSide && sideConflictExcluded(conflict)) {
+                excludedSideConflictIds.add(conflict.conflictId);
+              }
+            }
+            if (excludedSideConflictIds.size > 0) {
+              const keptConflicts = liveManifestForSide.pendingConflicts.filter(
+                (conflict) => !excludedSideConflictIds.has(conflict.conflictId),
+              );
               removedConflicts +=
                 liveManifestForSide.pendingConflicts.length - keptConflicts.length;
+              const nextSideManifest = {
+                ...liveManifestForSide,
+                pendingConflicts: keptConflicts,
+              };
+              await store.writeManifest(nextSideManifest).catch(() => {});
               await store
-                .writeManifest({
-                  ...liveManifestForSide,
-                  pendingConflicts: keptConflicts,
-                })
+                .pruneConflictsForManifestUnlocked(binding.id, nextSideManifest)
                 .catch(() => {});
             }
           }

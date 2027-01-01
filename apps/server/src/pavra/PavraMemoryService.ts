@@ -87,13 +87,15 @@ import {
 import {
   applyPauseTransition,
   buildClaimExclusionFilter,
+  buildConflictExclusionFilter,
   buildExclusionLookup,
+  buildOriginExcludedClaimLookup,
   countMemoryLines,
   isClaimEffective,
-  isClaimExcluded,
   isConflictExcluded,
   isTimestampInPausedRange,
   memoryVersionStore,
+  mergeExclusionLookups,
   readExclusionEpoch,
   readMemoryPaused,
   readSideSearchInvalidationEpoch,
@@ -454,6 +456,16 @@ export const make = Effect.gen(function* () {
     );
     const searchInvalidationEpoch = mainExclusionEpoch + sideSearchEpoch;
     const exclusions = buildExclusionLookup(exclusionsStore);
+    const memoryExclusions = mergeExclusionLookups(
+      exclusions,
+      buildOriginExcludedClaimLookup({
+        claims: claimsStore.claims,
+        exclusionsStore,
+        callerThreadId: binding.threadId,
+        nowMs,
+      }),
+    );
+    const conflictExcluded = buildConflictExclusionFilter(exclusionsStore, binding.threadId);
     // Read MEMORY.md with bounded fallback for externally overgrown files (>200 lines or >16,000
     // chars) AND detect lossy previews (redacted secrets / excluded / expired lines) so both Web
     // and Mobile keep the raw index read-only instead of offering an unsavable or lossy Save!
@@ -463,7 +475,7 @@ export const make = Effect.gen(function* () {
           stateDir,
           binding,
           fileName: "MEMORY.md",
-          exclusions,
+          exclusions: memoryExclusions,
           claims: claimsStore.claims,
           claimMetaEntries,
           nowMs,
@@ -510,7 +522,7 @@ export const make = Effect.gen(function* () {
       }),
       claims: projectedClaims,
       conflicts: manifest.pendingConflicts
-        .filter((c) => !isConflictExcluded(c, exclusions))
+        .filter((c) => !conflictExcluded(c))
         .map((c) => {
           const safeCurrent = redactMemorySecrets(c.currentText).text.slice(0, PAVRA_MEMORY_CHARS);
           const safeCandidate = redactMemorySecrets(c.candidateText).text.slice(
@@ -1770,7 +1782,22 @@ export const make = Effect.gen(function* () {
             if (input.decision === "accept_candidate") {
               const exclusionsStore = yield* files(() => store.readExclusions(binding.id));
               const liveExclusions = buildExclusionLookup(exclusionsStore, binding.threadId);
-              if (isConflictExcluded(target, liveExclusions)) {
+              const conflictExcluded = buildConflictExclusionFilter(
+                exclusionsStore,
+                binding.threadId,
+              );
+              const claimExcluded = buildClaimExclusionFilter(exclusionsStore, binding.threadId);
+              const originLookups = [
+                liveExclusions,
+                ...Array.from(
+                  new Set(
+                    target.evidenceHandles
+                      .map((h) => h.threadId)
+                      .filter((tid): tid is ThreadId => Boolean(tid && tid !== binding.threadId)),
+                  ),
+                ).map((tid) => buildExclusionLookup(exclusionsStore, tid)),
+              ];
+              if (conflictExcluded(target)) {
                 return yield* failed(
                   "This proposed memory matches a forgotten item and cannot be accepted.",
                 );
@@ -1829,14 +1856,18 @@ export const make = Effect.gen(function* () {
                 const existingMeta = target.existingClaimId
                   ? claimMetaEntries.find((m) => m.claimId === target.existingClaimId)
                   : undefined;
-                if (existingClaim && isClaimExcluded(existingClaim, liveExclusions)) {
+                if (existingClaim && claimExcluded(existingClaim)) {
                   return yield* failed(
                     "This proposed memory matches a forgotten item and cannot be accepted.",
                   );
                 }
                 const cleanCandidateText = target.candidateText.replace(/\r?\n/gu, " ").trim();
                 const bullet = formatCanonicalMemoryBullet(cleanCandidateText);
-                if (filterExcludedMemoryLines(bullet, liveExclusions).removedCount > 0) {
+                if (
+                  originLookups.some(
+                    (lookup) => filterExcludedMemoryLines(bullet, lookup).removedCount > 0,
+                  )
+                ) {
                   return yield* failed(
                     "This proposed memory matches a forgotten item and cannot be accepted.",
                   );

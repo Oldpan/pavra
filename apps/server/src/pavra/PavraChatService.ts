@@ -17,7 +17,12 @@ import * as Schema from "effect/Schema";
 import { ServerConfig } from "../config.ts";
 import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
-import { isAssistantFileError, sideChatProjectId, type Binding } from "./assistantHome.ts";
+import {
+  isAssistantFileError,
+  isMissingFileError,
+  sideChatProjectId,
+  type Binding,
+} from "./assistantHome.ts";
 import { assistantWorkspaceStore, isValidSideChatId } from "./assistantWorkspace.ts";
 import {
   buildChatHubReceiptKey,
@@ -49,8 +54,14 @@ import {
   type PausedRange,
 } from "./memoryVersioning.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
-import { taskHubStore } from "./taskHubStore.ts";
-import { pruneCoordinatorLocalTasks, taskLedger, terminal } from "./taskLedger.ts";
+import { taskHubStore, type StoredTaskHubState } from "./taskHubStore.ts";
+import {
+  pruneCoordinatorLocalTasks,
+  taskKey,
+  taskLedger,
+  terminal,
+  type Outbox,
+} from "./taskLedger.ts";
 
 export interface PavraChatInput {
   readonly action: "list" | "read" | "create" | "report";
@@ -96,6 +107,17 @@ const HUB_DISPATCH_MODES = {
   runtimeMode: "approval-required",
   interactionMode: "default",
 } as const;
+
+function sliceSafeUtf16Prefix(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return "";
+  if (maxUnits >= text.length) return text;
+  let end = maxUnits;
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
@@ -296,10 +318,93 @@ const make = Effect.gen(function* () {
       }
 
       const toDrop = new Set<string>();
+      const convCache = new Map<
+        ThreadId,
+        Awaited<ReturnType<ReturnType<typeof conversationFile>["read"]>> | null
+      >();
+      const messageTimeCache = new Map<ThreadId, ReadonlyMap<string, number> | null>();
       for (const entry of hubState.pending) {
         const chat = chatById.get(entry.originChatId);
         if (!chat || deletedSet.has(entry.originChatId) || chat.archived) continue;
         if (entry.kind === "idle_summary" && memoryPaused) continue;
+
+        if (entry.kind === "idle_summary") {
+          let conv = convCache.get(entry.originChatId);
+          if (conv === undefined) {
+            conv = yield* tryFiles(() =>
+              conversationFile(stateDir, binding, entry.originChatId).read(),
+            ).pipe(Effect.orElseSucceed(() => null));
+            convCache.set(entry.originChatId, conv);
+          }
+          if (!conv) continue;
+          if (!conv.preferences.autoNotes) {
+            toDrop.add(entry.eventKey);
+            continue;
+          }
+          const ignoredSet = new Set(conv.ignored);
+          if (
+            (entry.sourceMessageId !== undefined &&
+              (ignoredSet.has(entry.sourceMessageId) ||
+                ignoredSet.has(taskKey("note", entry.originChatId, entry.sourceMessageId)))) ||
+            (entry.sourceAnswerMessageId !== undefined &&
+              ignoredSet.has(entry.sourceAnswerMessageId))
+          ) {
+            toDrop.add(entry.eventKey);
+            continue;
+          }
+          if (conv.notesAfter) {
+            const notesAfterMs = Date.parse(conv.notesAfter);
+            if (Number.isFinite(notesAfterMs)) {
+              const createdMs = Date.parse(entry.createdAt);
+              let sourceMs =
+                entry.sourceRequestAt !== undefined
+                  ? Date.parse(entry.sourceRequestAt)
+                  : Number.NaN;
+              if (!Number.isFinite(sourceMs) && entry.sourceMessageId !== undefined) {
+                let msgTimes = messageTimeCache.get(entry.originChatId);
+                if (msgTimes === undefined) {
+                  const page = yield* threads
+                    .getTimelinePage(entry.originChatId, {
+                      view: "messages",
+                      limit: 60,
+                      beforePosition: Number.POSITIVE_INFINITY,
+                    })
+                    .pipe(Effect.orElseSucceed(() => null));
+                  if (page) {
+                    const map = new Map<string, number>();
+                    for (const row of page.items) {
+                      if (
+                        row.visibility === "local" &&
+                        row.item.threadId === entry.originChatId &&
+                        (row.item.type === "user_message" || row.item.type === "assistant_message")
+                      ) {
+                        map.set(row.item.messageId, DateTime.toEpochMillis(row.item.updatedAt));
+                      }
+                    }
+                    msgTimes = map;
+                  } else {
+                    msgTimes = null;
+                  }
+                  messageTimeCache.set(entry.originChatId, msgTimes);
+                }
+                const foundMs = msgTimes?.get(entry.sourceMessageId);
+                if (foundMs !== undefined && Number.isFinite(foundMs)) {
+                  sourceMs = foundMs;
+                }
+              }
+              const effectiveEntryMs =
+                Number.isFinite(sourceMs) && Number.isFinite(createdMs)
+                  ? Math.min(sourceMs, createdMs)
+                  : Number.isFinite(sourceMs)
+                    ? sourceMs
+                    : createdMs;
+              if (Number.isFinite(effectiveEntryMs) && effectiveEntryMs <= notesAfterMs) {
+                toDrop.add(entry.eventKey);
+                continue;
+              }
+            }
+          }
+        }
 
         const lookup = buildExclusionLookup(exclusionsStore, entry.originChatId);
         const msgExcluded =
@@ -385,19 +490,29 @@ const make = Effect.gen(function* () {
     );
     if (activeSides.length === 0) return;
 
-    const outbox =
-      assistant.network?.role === "coordinator"
-        ? yield* tryFiles(() => taskLedger(secretsDir, assistant.network!.id).read()).pipe(
-            Effect.map((ledger) => pruneCoordinatorLocalTasks(ledger).outbox),
-            Effect.orElseSucceed(() => []),
-          )
-        : [];
-    const taskHubState =
-      assistant.network?.role === "coordinator"
-        ? yield* tryFiles(() => taskHubStore(stateDir).read(binding.id)).pipe(
-            Effect.orElseSucceed(() => null),
-          )
-        : null;
+    let outbox: readonly Outbox[] = [];
+    let taskHubState: StoredTaskHubState | null = null;
+    if (assistant.network?.role === "coordinator") {
+      // Fail CLOSED if `taskLedger.read()` or `taskHubStore.read()` fails with I/O or
+      // JSON/schema corruption. Genuinely missing files return empty defaults.
+      const ledgerResult = yield* Effect.tryPromise({
+        try: () => taskLedger(secretsDir, assistant.network!.id).read(),
+        catch: (cause): "missing" | "failed" => (isMissingFileError(cause) ? "missing" : "failed"),
+      }).pipe(Effect.result);
+      if (Result.isFailure(ledgerResult)) {
+        if (ledgerResult.failure !== "missing") return;
+      } else {
+        outbox = pruneCoordinatorLocalTasks(ledgerResult.success).outbox;
+      }
+
+      const taskHubResult = yield* tryFiles(() => taskHubStore(stateDir).read(binding.id)).pipe(
+        Effect.result,
+      );
+      if (Result.isFailure(taskHubResult)) {
+        return;
+      }
+      taskHubState = taskHubResult.success;
+    }
 
     const watermarkByThread = new Map(
       sideCapture.chats.map((entry) => [entry.threadId, entry] as const),
@@ -480,7 +595,12 @@ const make = Effect.gen(function* () {
       }
 
       const ignoredSet = new Set(conv.ignored);
-      if (ignoredSet.has(latest.request.messageId) || ignoredSet.has(latest.answer.messageId)) {
+      const derivedNoteId = taskKey("note", chat.threadId, latest.request.messageId);
+      if (
+        ignoredSet.has(derivedNoteId) ||
+        ignoredSet.has(latest.request.messageId) ||
+        ignoredSet.has(latest.answer.messageId)
+      ) {
         continue;
       }
 
@@ -491,6 +611,7 @@ const make = Effect.gen(function* () {
             item.originChatId === chat.threadId &&
             item.kind === "explicit_report" &&
             (item.sourceAnswerMessageId === latest.answer.messageId ||
+              item.sourceMessageId === latest.request.messageId ||
               Date.parse(item.createdAt) >= requestMs),
         ) ||
         chatHubState.delivered.some(
@@ -498,6 +619,7 @@ const make = Effect.gen(function* () {
             item.originChatId === chat.threadId &&
             item.kind === "explicit_report" &&
             (item.sourceAnswerMessageId === latest.answer.messageId ||
+              item.sourceMessageId === latest.request.messageId ||
               Date.parse(item.deliveredAt) >= requestMs),
         );
       const coveredByWorkerTask =
@@ -544,24 +666,38 @@ const make = Effect.gen(function* () {
       const ansHandle = `message:${chat.threadId}:${latest.answer.messageId}`;
       const reqChatHandle = `chat:${chat.threadId}:${latest.request.messageId}`;
       const ansChatHandle = `chat:${chat.threadId}:${latest.answer.messageId}`;
-      if (
-        sideLookup.sourceHandleHashes.has(fingerprintSourceHandle(reqHandle)) ||
-        sideLookup.sourceHandleHashes.has(fingerprintSourceHandle(ansHandle)) ||
-        sideLookup.sourceHandleHashes.has(fingerprintSourceHandle(reqChatHandle)) ||
-        sideLookup.sourceHandleHashes.has(fingerprintSourceHandle(ansChatHandle)) ||
+      const redactedReqText = redactMemorySecrets(latest.request.text).text;
+      const redactedAnsText = redactMemorySecrets(latest.answer.text).text;
+      const matchesExchangeExclusions = (lookup: ReturnType<typeof buildExclusionLookup>) =>
+        lookup.sourceHandleHashes.has(fingerprintSourceHandle(reqHandle)) ||
+        lookup.sourceHandleHashes.has(fingerprintSourceHandle(ansHandle)) ||
+        lookup.sourceHandleHashes.has(fingerprintSourceHandle(reqChatHandle)) ||
+        lookup.sourceHandleHashes.has(fingerprintSourceHandle(ansChatHandle)) ||
         matchesExcludedContentHash(
           latest.request.text,
-          sideLookup.contentHashes,
-          sideLookup.legacyContentHashes,
+          lookup.contentHashes,
+          lookup.legacyContentHashes,
+        ) ||
+        matchesExcludedContentHash(
+          redactedReqText,
+          lookup.contentHashes,
+          lookup.legacyContentHashes,
         ) ||
         matchesExcludedContentHash(
           latest.answer.text,
-          sideLookup.contentHashes,
-          sideLookup.legacyContentHashes,
+          lookup.contentHashes,
+          lookup.legacyContentHashes,
         ) ||
-        filterExcludedMemoryLines(latest.request.text, sideLookup).removedCount > 0 ||
-        filterExcludedMemoryLines(latest.answer.text, sideLookup).removedCount > 0
-      ) {
+        matchesExcludedContentHash(
+          redactedAnsText,
+          lookup.contentHashes,
+          lookup.legacyContentHashes,
+        ) ||
+        filterExcludedMemoryLines(latest.request.text, lookup).removedCount > 0 ||
+        filterExcludedMemoryLines(redactedReqText, lookup).removedCount > 0 ||
+        filterExcludedMemoryLines(latest.answer.text, lookup).removedCount > 0 ||
+        filterExcludedMemoryLines(redactedAnsText, lookup).removedCount > 0;
+      if (matchesExchangeExclusions(sideLookup)) {
         continue;
       }
 
@@ -581,7 +717,7 @@ const make = Effect.gen(function* () {
       const eventKey = buildChatIdleSummaryEventKey(chat.threadId, latest.answer.messageId);
       if (isChatHubEventKnown(chatHubState, eventKey)) continue;
 
-      // Re-verify live pause, ownership, non-archived, non-deleted, and live exclusions before enqueue!
+      // Re-verify live pause, ownership, non-archived, non-deleted, and ALL live exclusions before enqueue!
       const recheck = yield* tryFiles(async () => {
         if (await readMemoryPaused(stateDir, binding.id)) return null;
         const [liveWs, livePin, liveConv, liveExclStore] = await Promise.all([
@@ -593,14 +729,21 @@ const make = Effect.gen(function* () {
         if (livePin.deletedThreadIds.includes(chat.threadId)) return null;
         const liveChat = liveWs.chats.find((c) => c.threadId === chat.threadId);
         if (!liveChat || liveChat.archived || !liveConv.preferences.autoNotes) return null;
+        const liveIgnoredSet = new Set(liveConv.ignored);
+        if (
+          liveIgnoredSet.has(derivedNoteId) ||
+          liveIgnoredSet.has(latest.request.messageId) ||
+          liveIgnoredSet.has(latest.answer.messageId)
+        ) {
+          return null;
+        }
         const liveAfterMs = liveConv.notesAfter
           ? Date.parse(liveConv.notesAfter)
           : Number.NEGATIVE_INFINITY;
         if (Number.isFinite(liveAfterMs) && requestMs <= liveAfterMs) return null;
         const liveLookup = buildExclusionLookup(liveExclStore, chat.threadId);
         if (
-          liveLookup.sourceHandleHashes.has(fingerprintSourceHandle(reqHandle)) ||
-          liveLookup.sourceHandleHashes.has(fingerprintSourceHandle(ansHandle)) ||
+          matchesExchangeExclusions(liveLookup) ||
           matchesExcludedContentHash(
             summary,
             liveLookup.contentHashes,
@@ -624,6 +767,7 @@ const make = Effect.gen(function* () {
           summaryHash: sha256Hex(summary),
           sourceMessageId: latest.request.messageId,
           sourceAnswerMessageId: latest.answer.messageId,
+          sourceRequestAt: latest.request.updatedAt as IsoDateTime,
           createdAt: nowIso,
         }),
       ).pipe(Effect.orElseSucceed(() => null));
@@ -732,6 +876,7 @@ const make = Effect.gen(function* () {
         isTimestampInPausedRange(observedMs, options.pausedRanges);
       const msgHandle = `message:${targetThreadId}:${item.messageId}`;
       const chatHandle = `chat:${targetThreadId}:${item.messageId}`;
+      const redactedText = redactMemorySecrets(item.text).text;
       const isExcluded =
         options.exclusions.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
         options.exclusions.sourceHandleHashes.has(fingerprintSourceHandle(chatHandle)) ||
@@ -740,7 +885,13 @@ const make = Effect.gen(function* () {
           options.exclusions.contentHashes,
           options.exclusions.legacyContentHashes,
         ) ||
-        filterExcludedMemoryLines(item.text, options.exclusions).removedCount > 0;
+        matchesExcludedContentHash(
+          redactedText,
+          options.exclusions.contentHashes,
+          options.exclusions.legacyContentHashes,
+        ) ||
+        filterExcludedMemoryLines(item.text, options.exclusions).removedCount > 0 ||
+        filterExcludedMemoryLines(redactedText, options.exclusions).removedCount > 0;
 
       if (item.type === "user_message") {
         const isHubInitPrompt =
@@ -763,10 +914,7 @@ const make = Effect.gen(function* () {
           if (runId) blockedRuns.add(runId);
           continue;
         }
-        const safeText = filterExcludedMemoryLines(
-          redactMemorySecrets(item.text).text,
-          options.exclusions,
-        ).content.trim();
+        const safeText = filterExcludedMemoryLines(redactedText, options.exclusions).content.trim();
         if (!safeText) {
           if (runId) blockedRuns.add(runId);
           continue;
@@ -799,10 +947,7 @@ const make = Effect.gen(function* () {
         continue;
       }
       if (!runId) continue;
-      const safeText = filterExcludedMemoryLines(
-        redactMemorySecrets(item.text).text,
-        options.exclusions,
-      ).content.trim();
+      const safeText = filterExcludedMemoryLines(redactedText, options.exclusions).content.trim();
       if (!safeText) continue;
       collected.push({
         runId,
@@ -1011,12 +1156,16 @@ const make = Effect.gen(function* () {
         return yield* failed("Memory exclusions changed while reading side-chat history. Retry.");
       }
 
-      // Enforce hard <= 12,000-char total JSON output ceiling by capping long individual turns
-      // and dropping oldest turns if needed.
+      // Enforce hard <= 12,000-char total JSON output ceiling by capping long individual turns,
+      // dropping oldest turns, and binary-searching a safe UTF-16 prefix of `kept[0].text` so
+      // even worst-case JSON control-character escaping NEVER exceeds MAX_READ_OUTPUT_CHARS!
       const safeTitle = compactChatHubText(chatEntry.title, 120) || "Side chat";
       const normalized = messages.map((msg) => ({
         ...msg,
-        text: msg.text.length > 2_000 ? `${msg.text.slice(0, 1_999).trimEnd()}…` : msg.text,
+        text:
+          msg.text.length > 2_000
+            ? `${sliceSafeUtf16Prefix(msg.text, 1_999).trimEnd()}…`
+            : msg.text,
       }));
       const kept = [...normalized];
       const buildPayload = (rows: typeof kept, isTruncated: boolean) =>
@@ -1034,13 +1183,30 @@ const make = Effect.gen(function* () {
       }
       if (serialized.length > MAX_READ_OUTPUT_CHARS && kept.length === 1) {
         const only = kept[0]!;
-        const overhead = buildPayload([{ ...only, text: "" }], true).length;
-        const allowedTextChars = Math.max(32, MAX_READ_OUTPUT_CHARS - overhead - 16);
-        kept[0] = {
-          ...only,
-          text: `${only.text.slice(0, allowedTextChars).trimEnd()}…`,
-        };
-        serialized = buildPayload(kept, true);
+        const emptySerialized = buildPayload([{ ...only, text: "" }], true);
+        if (emptySerialized.length <= MAX_READ_OUTPUT_CHARS) {
+          let low = 0;
+          let high = only.text.length;
+          let bestText = "";
+          let bestSerialized = emptySerialized;
+          while (low <= high) {
+            const mid = Math.floor((low + high) / 2);
+            const prefix = sliceSafeUtf16Prefix(only.text, mid).trimEnd();
+            const candidateText = prefix.length > 0 ? `${prefix}…` : "";
+            const candidateSerialized = buildPayload([{ ...only, text: candidateText }], true);
+            if (candidateSerialized.length <= MAX_READ_OUTPUT_CHARS) {
+              bestText = candidateText;
+              bestSerialized = candidateSerialized;
+              low = mid + 1;
+            } else {
+              high = mid - 1;
+            }
+          }
+          kept[0] = { ...only, text: bestText };
+          serialized = bestSerialized;
+        } else {
+          serialized = buildPayload([], true);
+        }
       }
       return { message: serialized };
     }
@@ -1131,18 +1297,52 @@ const make = Effect.gen(function* () {
       );
     }
 
-    // Record the latest completed exchange id (if present) so automatic idle summary handoff
-    // never duplicates an explicit `pavra_chat report` for the same exchange.
-    const latestPage = yield* threads
-      .getTimelinePage(callerThreadId, {
-        view: "messages",
-        limit: 20,
-        beforePosition: Number.POSITIVE_INFINITY,
-      })
-      .pipe(Effect.orElseSucceed(() => null));
-    const latestExchanges = latestPage ? completedExchanges(callerThreadId, latestPage.items) : [];
-    const latestExchange =
-      latestExchanges.length > 0 ? latestExchanges[latestExchanges.length - 1] : undefined;
+    // Record accurate exchange provenance so automatic idle summary handoff never duplicates
+    // an explicit `pavra_chat report` AND mid-turn calls (Turn 2 activeRunId !== null) NEVER
+    // misattribute the report to Turn 1's completed message IDs!
+    const [callerShell, latestPage] = yield* Effect.all([
+      threads.getThreadShell(callerThreadId).pipe(Effect.orElseSucceed(() => null)),
+      threads
+        .getTimelinePage(callerThreadId, {
+          view: "messages",
+          limit: 20,
+          beforePosition: Number.POSITIVE_INFINITY,
+        })
+        .pipe(Effect.orElseSucceed(() => null)),
+    ]);
+    const isMidTurn = callerShell !== null && callerShell.activeRunId !== null;
+    let sourceMessageId: string | undefined;
+    let sourceAnswerMessageId: string | undefined;
+    let completedExchangeForWatermark:
+      | { readonly answerMessageId: string; readonly answerUpdatedAt: string }
+      | undefined;
+    if (isMidTurn && callerShell) {
+      const activeUserRow = latestPage?.items.find(
+        (row) =>
+          row.visibility === "local" &&
+          row.sourceThreadId === callerThreadId &&
+          row.item.threadId === callerThreadId &&
+          row.item.type === "user_message" &&
+          row.item.runId === callerShell.activeRunId,
+      );
+      if (activeUserRow && activeUserRow.item.type === "user_message") {
+        sourceMessageId = activeUserRow.item.messageId;
+      }
+    } else {
+      const latestExchanges = latestPage
+        ? completedExchanges(callerThreadId, latestPage.items)
+        : [];
+      const latestExchange =
+        latestExchanges.length > 0 ? latestExchanges[latestExchanges.length - 1] : undefined;
+      if (latestExchange) {
+        sourceMessageId = latestExchange.request.messageId;
+        sourceAnswerMessageId = latestExchange.answer.messageId;
+        completedExchangeForWatermark = {
+          answerMessageId: latestExchange.answer.messageId,
+          answerUpdatedAt: latestExchange.answer.updatedAt,
+        };
+      }
+    }
 
     const now = yield* DateTime.now;
     const nowIso = DateTime.formatIso(now);
@@ -1154,12 +1354,8 @@ const make = Effect.gen(function* () {
         originChatTitle: sideEntry.title,
         requestId: rawRequestId,
         summary: redactedSummary,
-        ...(latestExchange
-          ? {
-              sourceMessageId: latestExchange.request.messageId,
-              sourceAnswerMessageId: latestExchange.answer.messageId,
-            }
-          : {}),
+        ...(sourceMessageId !== undefined ? { sourceMessageId } : {}),
+        ...(sourceAnswerMessageId !== undefined ? { sourceAnswerMessageId } : {}),
         nowIso,
         nowMs,
       }),
@@ -1177,7 +1373,7 @@ const make = Effect.gen(function* () {
       return yield* failed("Main chat briefing queue is full. Try again shortly.");
     }
 
-    if (recorded.status === "queued" && latestExchange) {
+    if (recorded.status === "queued" && completedExchangeForWatermark) {
       yield* tryFiles(() =>
         memStore.updateSideCapture(binding.id, (current) => {
           const existing = current.chats.find((e) => e.threadId === callerThreadId);
@@ -1187,8 +1383,8 @@ const make = Effect.gen(function* () {
               ...current.chats.filter((e) => e.threadId !== callerThreadId),
               {
                 ...(existing ?? { threadId: callerThreadId }),
-                lastBriefedMessageId: latestExchange.answer.messageId,
-                lastBriefedAt: latestExchange.answer.updatedAt as IsoDateTime,
+                lastBriefedMessageId: completedExchangeForWatermark.answerMessageId,
+                lastBriefedAt: completedExchangeForWatermark.answerUpdatedAt as IsoDateTime,
               },
             ],
           };

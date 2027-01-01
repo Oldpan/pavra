@@ -32,6 +32,7 @@ import {
   resolveProjectProviderInstanceEnabled,
   type ServerSettings,
 } from "@t3tools/contracts/settings";
+import { resolveAssistantModel } from "@t3tools/shared/pavra/assistantModel";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
@@ -360,6 +361,49 @@ export const make = Effect.gen(function* () {
         Effect.uninterruptible,
       ),
   );
+
+  // Untraced: resolves the effective model for a hub-created side chat using live availability
+  // validation (matching Orchestrator.resolvePersonalAssistantEffectiveModel): prefer validated
+  // Main Chat `thread.modelSelection`, then validated `settings.pavraAssistantModel`, then
+  // `initialSelection(...)`.
+  const resolveHubSideChatModelSelection = Effect.fnUntraced(function* (
+    binding: Pick<Binding, "projectId">,
+    project: Project,
+    mainThreadSelection: ModelSelection,
+  ) {
+    const settings = resolveProjectSettings(
+      yield* serverSettings.getSettings,
+      project.id,
+      project,
+    ).settings;
+    const providerList = yield* providers.getProviders;
+    const { managedPolicy } = serverSettings;
+    const assistantConfig = {
+      settings,
+      providers: providerList,
+      ...(managedPolicy ? { managedPolicy } : {}),
+      pavraAssistantModelSettings: { projectId: binding.projectId },
+      pavraPersonalProviderSwitch: true as const,
+    };
+    const validatedMainThread = resolveAssistantModel(
+      assistantConfig,
+      mainThreadSelection,
+      binding.projectId,
+    );
+    if (validatedMainThread !== null) return validatedMainThread.selection;
+    const validatedDefault = resolveAssistantModel(
+      assistantConfig,
+      settings.pavraAssistantModel,
+      binding.projectId,
+    );
+    if (validatedDefault !== null) return validatedDefault.selection;
+    return initialSelection(
+      binding,
+      settings,
+      providerList,
+      DateTime.toEpochMillis(yield* DateTime.now),
+    );
+  });
 
   // Untraced: shares the enclosing open or updateWorkspace span.
   const resolveAssistantModelSelection = Effect.fnUntraced(function* (
@@ -2478,6 +2522,48 @@ export const make = Effect.gen(function* () {
     const projectId = sideChatProjectId(binding, targetThreadId);
     const now = DateTime.formatIso(yield* DateTime.now);
     let created = false;
+    let launchedNewThread = false;
+    let committedWorkspace = false;
+    let recordedIdempotency = false;
+
+    const rollbackBrandNewSideChat = Effect.fnUntraced(function* () {
+      if (recordedIdempotency) {
+        yield* files(() => chatHub.removeCreateIdempotency(binding.id, requestId)).pipe(
+          Effect.ignore,
+        );
+      }
+      if (committedWorkspace) {
+        const afterWs = yield* files(() => workspaceStore.read(binding)).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        if (afterWs && afterWs.chats.some((entry) => entry.threadId === targetThreadId)) {
+          yield* commitWorkspace(binding, {
+            ...afterWs,
+            revision: afterWs.revision + 1,
+            chats: afterWs.chats.filter((entry) => entry.threadId !== targetThreadId),
+          }).pipe(Effect.ignore);
+        }
+      }
+      if (launchedNewThread) {
+        yield* threads
+          .dispatch({
+            type: "thread.delete",
+            commandId: CommandId.make("pavra-rollback-chat-" + deterministicUuid),
+            threadId: targetThreadId,
+          })
+          .pipe(
+            Effect.catch(() =>
+              threads
+                .dispatch({
+                  type: "thread.archive",
+                  commandId: CommandId.make("pavra-rollback-archive-chat-" + deterministicUuid),
+                  threadId: targetThreadId,
+                })
+                .pipe(Effect.ignore),
+            ),
+          );
+      }
+    });
 
     if (existingChat) {
       const existingShell = yield* threads.getThreadShell(existingChat.threadId).pipe(
@@ -2567,10 +2653,10 @@ export const make = Effect.gen(function* () {
             );
           }
           if (!existingShell) {
-            const modelSelection = yield* resolveAssistantModelSelection(
-              "personal",
+            const modelSelection = yield* resolveHubSideChatModelSelection(
               binding,
               project,
+              thread.modelSelection,
             );
             yield* launch
               .launch({
@@ -2587,8 +2673,14 @@ export const make = Effect.gen(function* () {
                 creationSource: "server",
               })
               .pipe(Effect.provideService(AllowPavraThreadCreate, true));
+            launchedNewThread = true;
           }
-          yield* commitWorkspace(binding, outcome.next);
+          const commitRes = yield* Effect.result(commitWorkspace(binding, outcome.next));
+          if (Result.isFailure(commitRes)) {
+            yield* rollbackBrandNewSideChat();
+            return yield* commitRes.failure;
+          }
+          committedWorkspace = true;
           created = true;
         }),
       ).pipe(
@@ -2603,14 +2695,26 @@ export const make = Effect.gen(function* () {
       );
     }
 
-    yield* files(() =>
-      chatHub.recordCreateIdempotency(binding.id, {
-        requestId,
-        threadId: targetThreadId,
-        paramsHash,
-        createdAt: now,
-      }),
-    ).pipe(Effect.ignore);
+    const recordIdemRes = yield* Effect.result(
+      files(() =>
+        chatHub.recordCreateIdempotency(binding.id, {
+          requestId,
+          threadId: targetThreadId,
+          paramsHash,
+          createdAt: now,
+        }),
+      ),
+    );
+    if (Result.isFailure(recordIdemRes)) {
+      if (created) {
+        yield* Effect.uninterruptible(rollbackBrandNewSideChat());
+      }
+      return yield* failMcp(
+        "orchestration_error",
+        "Could not persist side-chat creation idempotency state.",
+      );
+    }
+    recordedIdempotency = true;
 
     let dispatched = false;
     if (initialPrompt !== undefined) {
@@ -2621,36 +2725,42 @@ export const make = Effect.gen(function* () {
       if (alreadySent) {
         dispatched = true;
       } else {
-        yield* threads
-          .sendToThread({
-            commandId: initCommandId,
-            projectId,
-            threadId: targetThreadId,
-            messageId: MessageId.make("pavra-chat-init-msg-" + deterministicUuid),
-            text: initialPrompt,
-            attachments: [],
-            mode: "queue",
-            createdBy: "agent",
-            creationSource: "server",
-          })
-          .pipe(
-            Effect.provideService(DispatchModeLimit, {
-              runtimeMode: "approval-required",
-              interactionMode: "default",
-            }),
-            Effect.tapError((cause) =>
-              Effect.logWarning("PavraAssistant.createSideChatForHub.sendToThread failed", {
-                cause,
+        const sendRes = yield* Effect.result(
+          threads
+            .sendToThread({
+              commandId: initCommandId,
+              projectId,
+              threadId: targetThreadId,
+              messageId: MessageId.make("pavra-chat-init-msg-" + deterministicUuid),
+              text: initialPrompt,
+              attachments: [],
+              mode: "queue",
+              createdBy: "agent",
+              creationSource: "server",
+            })
+            .pipe(
+              Effect.provideService(DispatchModeLimit, {
+                runtimeMode: "approval-required",
+                interactionMode: "default",
               }),
-            ),
-            Effect.mapError(
-              () =>
-                new OrchestratorMcpFailure({
-                  code: "orchestration_error",
-                  message: "Created the side chat, but could not dispatch its initial prompt.",
+              Effect.tapError((cause) =>
+                Effect.logWarning("PavraAssistant.createSideChatForHub.sendToThread failed", {
+                  cause,
                 }),
+              ),
             ),
+        );
+        if (Result.isFailure(sendRes)) {
+          if (created) {
+            yield* Effect.uninterruptible(rollbackBrandNewSideChat());
+          }
+          return yield* failMcp(
+            "orchestration_error",
+            created
+              ? "Could not dispatch the side chat's initial prompt; side-chat creation was rolled back."
+              : "Could not dispatch the side chat's initial prompt.",
           );
+        }
         dispatched = true;
       }
     }

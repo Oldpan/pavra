@@ -46,6 +46,7 @@ export const PendingChatHubNoticeSchema = Schema.Struct({
   summaryHash: hex64,
   sourceMessageId: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(320))),
   sourceAnswerMessageId: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(320))),
+  sourceRequestAt: Schema.optionalKey(IsoDateTime),
   createdAt: IsoDateTime,
 });
 export type PendingChatHubNotice = typeof PendingChatHubNoticeSchema.Type;
@@ -470,6 +471,19 @@ export function chatHubStore(stateDir: string) {
       await writeUnlocked(next);
     });
 
+  const removeCreateIdempotency = (bindingId: string, requestId: string): Promise<void> =>
+    withBindingChatHubLock(stateDir, bindingId, async () => {
+      const { state: current, exists } = await readUnlockedWithStatus(bindingId);
+      if (!exists) return;
+      const existing = current.createdChats ?? [];
+      const nextCreated = existing.filter((item) => item.requestId !== requestId);
+      if (nextCreated.length === existing.length) return;
+      await writeUnlocked({
+        ...current,
+        createdChats: nextCreated,
+      });
+    });
+
   return {
     read,
     recordExplicitReport,
@@ -480,6 +494,7 @@ export function chatHubStore(stateDir: string) {
     scrubForgotten,
     lookupCreateIdempotency,
     recordCreateIdempotency,
+    removeCreateIdempotency,
   };
 }
 

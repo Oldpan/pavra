@@ -29,11 +29,15 @@ import {
 } from "./chatHubStore.ts";
 import { chatPinStore } from "./chatPinStore.ts";
 import { conversationFile } from "./journalStore.ts";
-import { fingerprintMemoryContent } from "./memoryRedaction.ts";
+import {
+  fingerprintMemoryContent,
+  fingerprintSourceHandle,
+  redactMemorySecrets,
+} from "./memoryRedaction.ts";
 import { memoryVersionStore } from "./memoryVersioning.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import * as PavraChatService from "./PavraChatService.ts";
-import { taskLedger } from "./taskLedger.ts";
+import { taskKey, taskLedger } from "./taskLedger.ts";
 
 describe("chatHubStore", () => {
   it("enforces 0o600 storage, secret redaction, idempotency/conflict, sliding rate limits, backpressure, retirement pruning, and Forget scrubbing", async () => {
@@ -867,6 +871,451 @@ describe("PavraChatService (Phase 1B Main <-> Side Chat Hub)", () => {
             yield* restarted.tick;
           }).pipe(Effect.provide(buildLayer()));
           expect(sentToThreads).toHaveLength(sentCountBeforeRestart);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Probes 4a-4f (P1-4, P2-1, P2-2): fail-closed worker guard, post-redaction Forget blocking, exact <=12k output ceiling under worst-case escaping, mid-turn report provenance, idle_summary autoNotes/notesAfter drop, and ignored/TOCTOU recheck",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-29T12:00:00.000Z"));
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-chat-probes-" });
+          const secretsDir = NodePath.join(stateDir, "secrets");
+          yield* fs.makeDirectory(secretsDir, { recursive: true, mode: 0o700 });
+
+          const coordSecret = "22".repeat(32);
+          const coordPub = noisePublicKey(Uint8Array.from(Buffer.from(coordSecret, "hex")));
+          const coordId = pavraHostId(coordPub);
+          const coordOrigin = pavraRelayOrigin("wss://relay.example", coordPub);
+
+          const home = assistantHome(stateDir, "personal");
+          const binding = {
+            ...(yield* Effect.promise(home.initialize)),
+            launched: true,
+          };
+          yield* Effect.promise(() => home.storeBinding(binding));
+          const memStore = memoryVersionStore(stateDir);
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const hubStore = chatHubStore(stateDir);
+
+          const sideA = sideChatThreadId("aaaaaaaa-4444-4444-8444-444444444441");
+          const sideB = sideChatThreadId("bbbbbbbb-4444-4444-8444-444444444442");
+          const sideEsc = sideChatThreadId("cccccccc-4444-4444-8444-444444444443");
+          for (const sid of [sideA, sideB, sideEsc]) {
+            yield* Effect.promise(() => sideChatHome(stateDir, binding, sid, true));
+          }
+
+          const ws0 = yield* Effect.promise(() => wsStore.read(binding));
+          yield* Effect.promise(() =>
+            wsStore.write(binding, {
+              ...ws0,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side A",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: "2026-12-29T00:00:00.000Z",
+                },
+                {
+                  threadId: sideB,
+                  title: "Side B",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: "2026-12-29T00:00:00.000Z",
+                },
+                {
+                  threadId: sideEsc,
+                  title: "Control chars",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: "2026-12-29T00:00:00.000Z",
+                },
+              ],
+            }),
+          );
+          for (const sid of [sideA, sideB]) {
+            yield* Effect.promise(async () => {
+              const conv = await conversationFile(stateDir, binding, sid).read();
+              await conversationFile(stateDir, binding, sid).write({
+                ...conv,
+                preferences: { ...conv.preferences, autoNotes: true },
+              });
+            });
+          }
+
+          const secretToken = "sk-ant-api03-1234567890abcdefghijklmnop";
+          const rawAssistantSecretMsg = `Stored token ${secretToken} for Project Hyperion rollout.`;
+          const redactedAssistantSecretMsg = redactMemorySecrets(rawAssistantSecretMsg).text;
+
+          // Record ONLY the post-redaction content hash (as Forget does) in sideA exclusions!
+          yield* Effect.promise(() =>
+            memStore.writeExclusions(
+              {
+                version: 1,
+                bindingId: binding.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `thread:${sideA}`,
+                    contentHash: fingerprintMemoryContent(redactedAssistantSecretMsg),
+                    normalizedV2: true,
+                    createdAt: "2026-12-29T01:00:00.000Z",
+                  },
+                ],
+              },
+              { sideOnly: true, bumpSideEpochThreadIds: [sideA] },
+            ),
+          );
+
+          const mkMsg = (
+            tid: ThreadId,
+            pos: number,
+            type: "user_message" | "assistant_message",
+            runId: string,
+            messageId: string,
+            text: string,
+            iso: string,
+          ) => ({
+            position: pos,
+            visibility: "local",
+            sourceThreadId: tid,
+            item: {
+              type,
+              threadId: tid,
+              runId,
+              messageId,
+              text,
+              createdBy: "user",
+              creationSource: "user",
+              streaming: false,
+              status: "completed",
+              updatedAt: DateTime.makeUnsafe(Date.parse(iso)),
+            },
+          });
+
+          const timelines = new Map<ThreadId, readonly unknown[]>();
+          // Side A has:
+          // - Turn 1 (run-postredact): user prompt + assistant message matching post-redaction Forget hash -> BOTH must be blocked!
+          // - Turn 2 (run-active-turn2): active mid-turn user message for Probe 4d!
+          timelines.set(sideA, [
+            mkMsg(
+              sideA,
+              1,
+              "user_message",
+              "run-postredact",
+              "msg-pr-req",
+              "Please inspect the Hyperion token configuration carefully.",
+              "2026-12-29T10:00:00.000Z",
+            ),
+            mkMsg(
+              sideA,
+              2,
+              "assistant_message",
+              "run-postredact",
+              "msg-pr-ans",
+              rawAssistantSecretMsg,
+              "2026-12-29T10:00:10.000Z",
+            ),
+            mkMsg(
+              sideA,
+              3,
+              "user_message",
+              "run-clean-t1",
+              "msg-t1-req",
+              "Summarize the database migration plan for release 2.20 in detail.",
+              "2026-12-29T10:10:00.000Z",
+            ),
+            mkMsg(
+              sideA,
+              4,
+              "assistant_message",
+              "run-clean-t1",
+              "msg-t1-ans",
+              "The database migration plan adds WAL checkpoint metrics and preserves full backward compatibility.",
+              "2026-12-29T10:10:20.000Z",
+            ),
+            mkMsg(
+              sideA,
+              5,
+              "user_message",
+              "run-active-t2",
+              "msg-t2-req",
+              "Now audit the Linux systemd watchdog timeout values.",
+              "2026-12-29T11:55:00.000Z",
+            ),
+          ]);
+          // Side B has a substantive idle exchange (> 5m old) for Probe 4a & 4f.
+          timelines.set(sideB, [
+            mkMsg(
+              sideB,
+              1,
+              "user_message",
+              "run-b-1",
+              "msg-b-req",
+              "Compare NVMe throughput benchmarks across Spark and Mac builds.",
+              "2026-12-29T10:00:00.000Z",
+            ),
+            mkMsg(
+              sideB,
+              2,
+              "assistant_message",
+              "run-b-1",
+              "msg-b-ans",
+              "Spark sustained 5.2 GB/s sequential read while Mac sustained 4.8 GB/s with lower tail latency.",
+              "2026-12-29T10:00:30.000Z",
+            ),
+          ]);
+          // Side Esc has worst-case control chars + emoji surrogate pairs (6x JSON expansion > 12,000!).
+          timelines.set(sideEsc, [
+            mkMsg(
+              sideEsc,
+              1,
+              "user_message",
+              "run-esc-1",
+              "msg-esc-req",
+              `${"\u0001".repeat(1950)}${"🚀".repeat(10)}${"\u0001".repeat(30)}`,
+              "2026-12-29T10:00:00.000Z",
+            ),
+          ]);
+
+          const activeRuns = new Map<ThreadId, string | null>([
+            [sideA, "run-active-t2"],
+            [sideB, null],
+            [sideEsc, null],
+          ]);
+          const sentToThreads: Array<{ readonly threadId: ThreadId; readonly text: string }> = [];
+          const sentReceipts = new Set<string>();
+          const oldTs = DateTime.makeUnsafe(Date.parse("2026-12-29T10:00:30.000Z"));
+          const makeShell = (tid: ThreadId) => ({
+            id: tid,
+            projectId:
+              tid === binding.threadId ? binding.projectId : sideChatProjectId(binding, tid),
+            archivedAt: null,
+            deletedAt: null,
+            activeRunId: activeRuns.get(tid) ?? null,
+            latestRunCompletedAt: oldTs,
+            latestUserMessageAt: oldTs,
+            latestVisibleMessage: null,
+            lineage: { parentThreadId: null },
+            forkedFrom: null,
+            worktreePath: null,
+          });
+
+          const buildLayer = () =>
+            PavraChatService.layer.pipe(
+              Layer.provide(
+                Layer.succeed(ServerConfig.ServerConfig, {
+                  stateDir,
+                  secretsDir,
+                } as unknown as ServerConfig.ServerConfig["Service"]),
+              ),
+              Layer.provide(
+                Layer.succeed(PavraAssistant, {
+                  network: {
+                    role: "coordinator" as const,
+                    id: coordId,
+                    name: "Spark",
+                    origin: coordOrigin,
+                  },
+                  resolve: () => Effect.succeed(binding),
+                  resolvePersonalConversation: (tid: ThreadId) =>
+                    Effect.succeed({
+                      binding,
+                      projectId:
+                        tid === binding.threadId
+                          ? binding.projectId
+                          : sideChatProjectId(binding, tid),
+                      archived: false,
+                    }),
+                  retiredTaskOrigins: () => Effect.succeed(new Set<ThreadId>()),
+                } as unknown as PavraAssistant["Service"]),
+              ),
+              Layer.provide(
+                Layer.succeed(ThreadManagementService, {
+                  getShellSnapshot: ({ threadIds }: { readonly threadIds: readonly ThreadId[] }) =>
+                    Effect.succeed({
+                      threads: threadIds.map((tid) => makeShell(tid)),
+                      archivedThreads: [],
+                    }),
+                  getThreadShell: (tid: ThreadId) => Effect.succeed(makeShell(tid)),
+                  getTimelinePage: (tid: ThreadId) =>
+                    Effect.succeed({
+                      items: timelines.get(tid) ?? [],
+                      hasEarlier: false,
+                      hasMore: false,
+                    }),
+                  hasReceipt: (commandId: string) => Effect.succeed(sentReceipts.has(commandId)),
+                  sendToThread: (input: {
+                    readonly threadId: ThreadId;
+                    readonly commandId: string;
+                    readonly text: string;
+                  }) =>
+                    Effect.sync(() => {
+                      sentReceipts.add(input.commandId);
+                      sentToThreads.push({ threadId: input.threadId, text: input.text });
+                    }),
+                } as unknown as ThreadManagementService["Service"]),
+              ),
+            );
+
+          yield* Effect.gen(function* () {
+            const service = yield* PavraChatService.PavraChatService;
+
+            // Probe 4b (P1-4): Post-redaction Forget match blocks entire paired exchange (user + assistant).
+            const readA = JSON.parse(
+              (yield* service.run(binding.threadId, { action: "read", threadId: sideA })).message,
+            ) as {
+              readonly messages: ReadonlyArray<{
+                readonly messageId: string;
+                readonly text: string;
+              }>;
+            };
+            expect(readA.messages.some((m) => m.messageId === "msg-pr-req")).toBe(false);
+            expect(readA.messages.some((m) => m.messageId === "msg-pr-ans")).toBe(false);
+            expect(readA.messages.some((m) => m.messageId === "msg-t1-req")).toBe(true);
+            expect(readA.messages.some((m) => m.messageId === "msg-t1-ans")).toBe(true);
+
+            // Probe 4c (P2-1): Worst-case JSON control-char escaping strictly <= 12,000 chars & valid UTF-16.
+            const readEscRaw = (yield* service.run(binding.threadId, {
+              action: "read",
+              threadId: sideEsc,
+            })).message;
+            expect(readEscRaw.length).toBeLessThanOrEqual(12_000);
+            const readEsc = JSON.parse(readEscRaw) as {
+              readonly truncated: boolean;
+              readonly messages: ReadonlyArray<{ readonly text: string }>;
+            };
+            expect(readEsc.truncated).toBe(true);
+            expect(readEsc.messages).toHaveLength(1);
+            expect(
+              /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(
+                readEsc.messages[0]!.text,
+              ),
+            ).toBe(false);
+
+            // Probe 4d (P2-2): Mid-turn `pavra_chat report` during Turn 2 attributes to Turn 2, never Turn 1.
+            yield* service.run(sideA, {
+              action: "report",
+              requestId: "mid-turn-rep-2",
+              summary: "Systemd watchdog timeout is safely configured to 30s.",
+            });
+            const hubAfterReport = yield* Effect.promise(() => hubStore.read(binding.id));
+            const deliveredRep = hubAfterReport.delivered.find((d) =>
+              d.eventKey.startsWith(`report:${sideA}:`),
+            );
+            expect(deliveredRep).toBeDefined();
+            expect(deliveredRep?.sourceMessageId).toBe("msg-t2-req");
+            expect(deliveredRep?.sourceAnswerMessageId).toBeUndefined();
+
+            // Probe 4a (P1-4): Fail-closed worker guard on corrupt taskLedger or corrupt taskHubStore.
+            const ledgerPath = NodePath.join(secretsDir, "pavra-tasks.json");
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(ledgerPath, "{corrupt json", { mode: 0o600 }),
+            );
+            const sentBeforeCorruptLedger = sentToThreads.length;
+            yield* service.handoffIdleSideChats;
+            expect(sentToThreads).toHaveLength(sentBeforeCorruptLedger);
+
+            // Remove corrupt ledger; corrupt task-hub/<bindingId>.json -> still fails closed!
+            yield* Effect.promise(() => NodeFSP.rm(ledgerPath, { force: true }));
+            const taskHubDir = NodePath.join(stateDir, "pavra", "task-hub");
+            yield* Effect.promise(() =>
+              NodeFSP.mkdir(taskHubDir, { recursive: true, mode: 0o700 }),
+            );
+            const taskHubPath = NodePath.join(taskHubDir, `${binding.id}.json`);
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(taskHubPath, "{corrupt task hub", { mode: 0o600 }),
+            );
+            yield* service.handoffIdleSideChats;
+            expect(sentToThreads).toHaveLength(sentBeforeCorruptLedger);
+
+            // Remove corrupt task-hub (both genuinely missing!) -> now check Probe 4f `taskKey("note", ...)` ignore!
+            yield* Effect.promise(() => NodeFSP.rm(taskHubPath, { force: true }));
+            yield* Effect.promise(async () => {
+              const convB = await conversationFile(stateDir, binding, sideB).read();
+              await conversationFile(stateDir, binding, sideB).write({
+                ...convB,
+                ignored: [taskKey("note", sideB, "msg-b-req")],
+              });
+            });
+            yield* service.handoffIdleSideChats;
+            expect(sentToThreads).toHaveLength(sentBeforeCorruptLedger);
+
+            // Clear ignored, exclude via `chat:<sideB>:<msgId>` handle -> still skipped!
+            yield* Effect.promise(async () => {
+              const convB = await conversationFile(stateDir, binding, sideB).read();
+              await conversationFile(stateDir, binding, sideB).write({ ...convB, ignored: [] });
+              const curSide = await memStore.readSideExclusions(binding.id);
+              await memStore.writeExclusions(
+                {
+                  version: 1,
+                  bindingId: binding.id,
+                  exclusions: [
+                    ...curSide.exclusions,
+                    {
+                      id: NodeCrypto.randomUUID(),
+                      scopeKey: `thread:${sideB}`,
+                      sourceHandleHash: fingerprintSourceHandle(`chat:${sideB}:msg-b-req`),
+                      createdAt: "2026-12-29T11:00:00.000Z",
+                    },
+                  ],
+                },
+                { sideOnly: true, bumpSideEpochThreadIds: [sideB] },
+              );
+            });
+            yield* service.handoffIdleSideChats;
+            expect(sentToThreads).toHaveLength(sentBeforeCorruptLedger);
+
+            // Probe 4e (P2-2): drainBriefingsForBinding drops idle_summary when autoNotes disabled or notesAfter advanced.
+            const keyAutoOff = buildChatIdleSummaryEventKey(sideA, "ans-auto-off");
+            const keyCutoff = buildChatIdleSummaryEventKey(sideB, "ans-cutoff");
+            yield* Effect.promise(async () => {
+              await hubStore.enqueueIdleSummary(binding.id, {
+                eventKey: keyAutoOff,
+                kind: "idle_summary",
+                originChatId: sideA,
+                originChatTitle: "Side A",
+                summary: "Pending idle summary that should be dropped when autoNotes is off.",
+                summaryHash: NodeCrypto.createHash("sha256").update("auto-off").digest("hex"),
+                sourceMessageId: "msg-auto-off-req",
+                sourceAnswerMessageId: "ans-auto-off",
+                sourceRequestAt: IsoDateTime.make("2026-12-29T09:00:00.000Z"),
+                createdAt: IsoDateTime.make("2026-12-29T09:10:00.000Z"),
+              });
+              await hubStore.enqueueIdleSummary(binding.id, {
+                eventKey: keyCutoff,
+                kind: "idle_summary",
+                originChatId: sideB,
+                originChatTitle: "Side B",
+                summary: "Pending idle summary that should be dropped when notesAfter advances.",
+                summaryHash: NodeCrypto.createHash("sha256").update("cutoff").digest("hex"),
+                sourceMessageId: "msg-cutoff-req",
+                sourceAnswerMessageId: "ans-cutoff",
+                sourceRequestAt: IsoDateTime.make("2026-12-29T09:00:00.000Z"),
+                createdAt: IsoDateTime.make("2026-12-29T09:10:00.000Z"),
+              });
+              const convA = await conversationFile(stateDir, binding, sideA).read();
+              await conversationFile(stateDir, binding, sideA).write({
+                ...convA,
+                preferences: { ...convA.preferences, autoNotes: false },
+              });
+              const convB = await conversationFile(stateDir, binding, sideB).read();
+              await conversationFile(stateDir, binding, sideB).write({
+                ...convB,
+                notesAfter: "2026-12-29T09:05:00.000Z",
+              });
+            });
+            const sentBeforeDrain = sentToThreads.length;
+            yield* service.drainBriefings;
+            expect(sentToThreads).toHaveLength(sentBeforeDrain);
+            const hubAfterDrain = yield* Effect.promise(() => hubStore.read(binding.id));
+            expect(hubAfterDrain.pending.some((p) => p.eventKey === keyAutoOff)).toBe(false);
+            expect(hubAfterDrain.pending.some((p) => p.eventKey === keyCutoff)).toBe(false);
+          }).pipe(Effect.provide(buildLayer()));
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );

@@ -1663,4 +1663,148 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
       }
     },
   );
+
+  it("resets cancellation submitting state on success so a resumed worker can be cancelled again while the dialog stays open (P3-2)", async () => {
+    await page.viewport(540, 915);
+    const sourceRef = scopeThreadRef(HOST_ENV, MAIN_THREAD);
+    const cancelCalls: Array<{ readonly threadId: ThreadId; readonly taskId: string }> = [];
+    const target = new PrimaryConnectionTarget({
+      environmentId: HOST_ENV,
+      label: "Spark",
+      httpBaseUrl: "https://example.test",
+      wsBaseUrl: "wss://example.test",
+    });
+    const rpcSession = {
+      client: {
+        [WS_METHODS.pavraCancelTask]: (input: {
+          readonly threadId: ThreadId;
+          readonly taskId: string;
+        }) =>
+          Effect.sync(() => {
+            cancelCalls.push(input);
+            return {};
+          }),
+      },
+    };
+    const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (_envId, effect) =>
+      SubscriptionRef.make(Option.some(rpcSession)).pipe(
+        Effect.flatMap((sessionRef) =>
+          Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, {
+            target,
+            session: sessionRef,
+          } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"]),
+        ),
+      );
+    const envRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
+      run,
+    } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+    const FULL_SCOPES: readonly AuthEnvironmentScope[] = [
+      AuthAccessReadScope,
+      AuthAccessWriteScope,
+      AuthOrchestrationReadScope,
+      AuthOrchestrationOperateScope,
+      AuthFilesystemReadScope,
+      AuthFilesystemWriteScope,
+    ];
+    const sessionState = {
+      authenticated: true,
+      auth: { policy: "desktop-managed-local" },
+      sessionMethod: "bearer-session-token",
+      permissions: FULL_SCOPES,
+    } as unknown as AuthSessionState;
+    const httpClient = HttpClient.make((request) =>
+      Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(sessionState))),
+    );
+    const runtimeContext = Context.make(EnvironmentRegistry.EnvironmentRegistry, envRegistry).pipe(
+      Context.add(HttpClient.HttpClient, httpClient),
+    );
+    const preparedConnection = {
+      environmentId: HOST_ENV,
+      target,
+      httpBaseUrl: "https://example.test",
+      wsBaseUrl: "wss://example.test",
+      authMode: "none" as const,
+    };
+    const workingTask: PavraTaskSummary = {
+      ...makeTaskSummary(),
+      status: "working",
+      workerName: "mac-builder",
+      workerKind: "project",
+    };
+    const details: PavraTaskDetails = {
+      ...makeDetails([]),
+      status: "working",
+    };
+    const atoms: Array<Atom.Atom<unknown>> = [];
+    const seed = <A,>(atom: Atom.Atom<A>, value: A, skipInitialRun = false) => {
+      atoms.push(atom);
+      return skipInitialRun
+        ? Atom.initialValue(atom, value, { skipInitialRun: true })
+        : Atom.initialValue(atom, value);
+    };
+    const registry = AtomRegistry.make({
+      initialValues: [
+        seed(connectionAtomRuntime, AsyncResult.success(runtimeContext as never), true),
+        seed(
+          environmentCatalog.catalogAtom,
+          AsyncResult.success({ isReady: true, entries: new Map() }),
+          true,
+        ),
+        seed(
+          environmentSession.preparedConnectionAtom(HOST_ENV),
+          AsyncResult.success(Option.some(preparedConnection as never)),
+          true,
+        ),
+        seed(
+          environmentSession.transportSessionAtom(HOST_ENV),
+          AsyncResult.success(Option.some(rpcSession as never)),
+          true,
+        ),
+        seed(
+          environmentSession.sessionStateAtom(HOST_ENV),
+          AsyncResult.success(sessionState),
+          true,
+        ),
+        seed(
+          environmentPresentations.presentationsAtom,
+          new Map([[HOST_ENV, makePresentation(HOST_ENV, "Spark", HOST_CONFIG)]]),
+        ),
+        seed(projectEnvironment.pavraTaskDetails.permissionAtom(HOST_ENV), true),
+        seed(projectEnvironment.pavraCancelTask.permissionAtom(HOST_ENV), true),
+        seed(
+          projectEnvironment.pavraTaskDetailsAtom(sourceRef, workingTask),
+          AsyncResult.success(details),
+          true,
+        ),
+      ],
+    });
+    for (const atom of atoms) registry.mount(atom);
+    try {
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <PavraTaskDialog
+            threadRef={sourceRef}
+            timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+            onOpenThread={() => {}}
+            task={workingTask}
+            selection={{ id: workingTask.id, confirm: true }}
+            select={() => {}}
+            canCancel={true}
+          />
+        </RegistryContext>,
+        { locale: "en" },
+      );
+      const dialog = page.getByRole("dialog");
+      const confirmBtn = dialog.getByRole("button", { name: "Request cancellation" });
+      await expect.element(confirmBtn).toBeVisible();
+      await confirmBtn.click();
+      await expect.poll(() => cancelCalls.length).toBe(1);
+      // Button must re-enable after success (submitting reset to false) so a resumed worker can be cancelled again.
+      await expect.element(confirmBtn).toBeEnabled();
+      await confirmBtn.click();
+      await expect.poll(() => cancelCalls.length).toBe(2);
+    } finally {
+      registry.dispose();
+    }
+  });
 });

@@ -41,7 +41,9 @@ import {
   filterExcludedMemoryLines,
   fingerprintMemoryContentCandidates,
   fingerprintSourceHandle,
+  formatCanonicalMemoryBullet,
   matchesExcludedContentHash,
+  normalizeMemoryBulletKey,
   redactMemorySecrets,
   sha256Hex,
   splitLinesPreservingTerminators,
@@ -851,6 +853,193 @@ export function buildClaimExclusionFilter(
     }
     return false;
   };
+}
+
+/**
+ * Merges two `ExclusionLookup` structures without mutating either input.
+ */
+export function mergeExclusionLookups(a: ExclusionLookup, b: ExclusionLookup): ExclusionLookup {
+  if (a === b) return a;
+  if (
+    b.contentHashes.size === 0 &&
+    (b.legacyContentHashes?.size ?? 0) === 0 &&
+    b.sourceHandleHashes.size === 0
+  ) {
+    return a;
+  }
+  if (
+    a.contentHashes.size === 0 &&
+    (a.legacyContentHashes?.size ?? 0) === 0 &&
+    a.sourceHandleHashes.size === 0
+  ) {
+    return b;
+  }
+  return {
+    contentHashes: new Set([...a.contentHashes, ...b.contentHashes]),
+    legacyContentHashes: new Set([
+      ...(a.legacyContentHashes ?? []),
+      ...(b.legacyContentHashes ?? []),
+    ]),
+    sourceHandleHashes: new Set([...a.sourceHandleHashes, ...b.sourceHandleHashes]),
+  };
+}
+
+/**
+ * Checks a conflict's side-originated fields (`evidenceHandles`, contradiction `candidateText`, or
+ * newly added lines in `concurrent_edit`) against `originLookup` without checking pre-existing
+ * Main `currentText` against side-only `thread:<sideId>` tombstones.
+ */
+function isConflictOriginExcluded(
+  conflict: PavraMemoryConflict,
+  originLookup: ExclusionLookup,
+  originThreadId: string,
+): boolean {
+  for (const handle of conflict.evidenceHandles) {
+    if (handle.threadId !== originThreadId) continue;
+    if (
+      originLookup.sourceHandleHashes.has(
+        fingerprintSourceHandle(canonicalEvidenceHandleKey(handle)),
+      )
+    ) {
+      return true;
+    }
+    if (
+      handle.sourceKind === "message" &&
+      handle.messageId &&
+      originLookup.sourceHandleHashes.has(
+        fingerprintSourceHandle(`chat:${originThreadId}:${handle.messageId}`),
+      )
+    ) {
+      return true;
+    }
+  }
+  if (
+    conflict.existingClaimId &&
+    claimIdHandleHashes(conflict.existingClaimId).some((h) =>
+      originLookup.sourceHandleHashes.has(h),
+    )
+  ) {
+    return true;
+  }
+  if (conflict.reason === "concurrent_edit") {
+    const currentKeys = new Set(
+      conflict.currentText
+        .split(/\r\n?|\n/u)
+        .map((line) => normalizeMemoryBulletKey(line))
+        .filter(Boolean),
+    );
+    const candidateSource = conflict.candidateMemoryContent ?? conflict.candidateText;
+    const addedLines = candidateSource.split(/\r\n?|\n/u).filter((line) => {
+      const key = normalizeMemoryBulletKey(line);
+      return key.length > 0 && !currentKeys.has(key);
+    });
+    if (addedLines.length > 0) {
+      const addedText = addedLines.join("\n");
+      if (filterExcludedMemoryLines(addedText, originLookup).removedCount > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (
+    conflict.candidateText.trim() &&
+    (matchesExcludedContentHash(
+      conflict.candidateText,
+      originLookup.contentHashes,
+      originLookup.legacyContentHashes,
+    ) ||
+      filterExcludedMemoryLines(conflict.candidateText, originLookup).removedCount > 0)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Checks conflict exclusions against both the caller's lookup AND every side-chat origin scope
+ * referenced in `conflict.evidenceHandles`, so a conflict sourced from a side chat cannot be
+ * accepted or exposed after Forget in either Main Chat or its originating side chat.
+ */
+export function buildConflictExclusionFilter(
+  store: MemoryExclusionsStore,
+  callerThreadId?: string,
+): (conflict: PavraMemoryConflict) => boolean {
+  const callerLookup = buildExclusionLookup(store, callerThreadId);
+  const byOrigin = new Map<string, ExclusionLookup>();
+  if (callerThreadId) byOrigin.set(callerThreadId, callerLookup);
+  const lookupForOrigin = (originThreadId: string): ExclusionLookup => {
+    let cached = byOrigin.get(originThreadId);
+    if (!cached) {
+      cached = buildExclusionLookup(store, originThreadId);
+      byOrigin.set(originThreadId, cached);
+    }
+    return cached;
+  };
+  return (conflict: PavraMemoryConflict): boolean => {
+    if (isConflictExcluded(conflict, callerLookup)) return true;
+    const checkedOrigins = new Set<string>();
+    for (const handle of conflict.evidenceHandles) {
+      if (!handle.threadId || handle.threadId === callerThreadId) continue;
+      if (checkedOrigins.has(handle.threadId)) continue;
+      checkedOrigins.add(handle.threadId);
+      if (isConflictOriginExcluded(conflict, lookupForOrigin(handle.threadId), handle.threadId)) {
+        return true;
+      }
+    }
+    return false;
+  };
+}
+
+/**
+ * Computes content hashes and `claim:<id>` handle hashes for lines backed exclusively by
+ * origin-excluded claims (checked via `buildClaimExclusionFilter` when no other effective,
+ * non-excluded claim backs the same normalized line).
+ */
+export function buildOriginExcludedClaimLookup(input: {
+  readonly claims: readonly PavraMemoryClaim[];
+  readonly exclusionsStore: MemoryExclusionsStore;
+  readonly callerThreadId?: string;
+  readonly nowMs: number;
+}): ExclusionLookup {
+  const claimExcluded = buildClaimExclusionFilter(input.exclusionsStore, input.callerThreadId);
+  const backedEffectiveKeys = new Set<string>();
+  const excludedClaims: PavraMemoryClaim[] = [];
+  for (const claim of input.claims) {
+    if (claimExcluded(claim)) {
+      excludedClaims.push(claim);
+    } else if (isClaimEffective(claim, input.nowMs)) {
+      const k1 = normalizeMemoryBulletKey(claim.text);
+      if (k1) backedEffectiveKeys.add(k1);
+      if (claim.memoryLine) {
+        const k2 = normalizeMemoryBulletKey(claim.memoryLine);
+        if (k2) backedEffectiveKeys.add(k2);
+      }
+    }
+  }
+  const contentHashes = new Set<string>();
+  const sourceHandleHashes = new Set<string>();
+  if (excludedClaims.length === 0) {
+    return { contentHashes, sourceHandleHashes };
+  }
+  for (const claim of excludedClaims) {
+    for (const h of claimIdHandleHashes(claim.claimId)) {
+      sourceHandleHashes.add(h);
+    }
+    for (const cand of [claim.memoryLine, formatCanonicalMemoryBullet(claim.text), claim.text]) {
+      if (!cand) continue;
+      const key = normalizeMemoryBulletKey(cand);
+      if (!key || backedEffectiveKeys.has(key)) continue;
+      for (const hash of fingerprintMemoryContentCandidates(cand)) {
+        contentHashes.add(hash);
+      }
+    }
+  }
+  return { contentHashes, sourceHandleHashes };
+}
+
+function extractOriginThreadIdFromHandleKey(handleKey: string): string | null {
+  const match = /^(?:message|note|chat):([^:]+):/u.exec(handleKey.trim());
+  return match?.[1] ? match[1] : null;
 }
 
 export function isConflictExcluded(
@@ -1749,6 +1938,42 @@ export function memoryVersionStore(stateDir: string) {
     const currentManifest = liveManifestEntry?.manifest ?? null;
     const liveExclStore = await readExclusions(binding.id);
     const liveExcl = buildExclusionLookup(liveExclStore, binding.threadId);
+    const txClaimExcluded = buildClaimExclusionFilter(liveExclStore, binding.threadId);
+    const txConflictExcluded = buildConflictExclusionFilter(liveExclStore, binding.threadId);
+    const txOriginLookupCache = new Map<string, ExclusionLookup>([[binding.threadId, liveExcl]]);
+    const txLookupForOrigin = (originThreadId: string): ExclusionLookup => {
+      let cached = txOriginLookupCache.get(originThreadId);
+      if (!cached) {
+        cached = buildExclusionLookup(liveExclStore, originThreadId);
+        txOriginLookupCache.set(originThreadId, cached);
+      }
+      return cached;
+    };
+    const isPendingDailyEntryExcluded = (entry: PendingDailyEntry): boolean => {
+      const originThreadId = extractOriginThreadIdFromHandleKey(entry.handleKey);
+      const lookups: ExclusionLookup[] = [liveExcl];
+      if (originThreadId && originThreadId !== binding.threadId) {
+        lookups.push(txLookupForOrigin(originThreadId));
+      }
+      const handleHash = fingerprintSourceHandle(entry.handleKey);
+      const claimHandleHashes = entry.claimId ? claimIdHandleHashes(entry.claimId) : [];
+      return lookups.some(
+        (lookup) =>
+          lookup.sourceHandleHashes.has(handleHash) ||
+          claimHandleHashes.some((h) => lookup.sourceHandleHashes.has(h)) ||
+          matchesExcludedContentHash(
+            entry.text,
+            lookup.contentHashes,
+            lookup.legacyContentHashes,
+          ) ||
+          (entry.quote !== undefined &&
+            matchesExcludedContentHash(
+              entry.quote,
+              lookup.contentHashes,
+              lookup.legacyContentHashes,
+            )),
+      );
+    };
     const hydratedTxPendingConflicts = await hydrateConflicts(
       binding.id,
       tx.manifest.pendingConflicts,
@@ -1762,9 +1987,8 @@ export function memoryVersionStore(stateDir: string) {
     const txContentExcluded =
       (tx.memoryContent !== undefined &&
         filterExcludedMemoryLines(tx.memoryContent, liveExcl).removedCount > 0) ||
-      (tx.claimsStore !== undefined &&
-        tx.claimsStore.claims.some((c) => isClaimExcluded(c, liveExcl))) ||
-      hydratedTxPendingConflicts.some((c) => isConflictExcluded(c, liveExcl)) ||
+      (tx.claimsStore !== undefined && tx.claimsStore.claims.some((c) => txClaimExcluded(c))) ||
+      hydratedTxPendingConflicts.some((c) => txConflictExcluded(c)) ||
       (tx.externalConflictPayloads !== undefined &&
         tx.externalConflictPayloads.some(
           (p) =>
@@ -1776,21 +2000,7 @@ export function memoryVersionStore(stateDir: string) {
               filterExcludedMemoryLines(p.candidateMemoryContent, liveExcl).removedCount > 0),
         )) ||
       (tx.dailyEntries !== undefined &&
-        tx.dailyEntries.some(
-          (entry) =>
-            liveExcl.sourceHandleHashes.has(fingerprintSourceHandle(entry.handleKey)) ||
-            matchesExcludedContentHash(
-              entry.text,
-              liveExcl.contentHashes,
-              liveExcl.legacyContentHashes,
-            ) ||
-            (entry.quote !== undefined &&
-              matchesExcludedContentHash(
-                entry.quote,
-                liveExcl.contentHashes,
-                liveExcl.legacyContentHashes,
-              )),
-        )) ||
+        tx.dailyEntries.some((entry) => isPendingDailyEntryExcluded(entry))) ||
       (tx.reflectionLines !== undefined &&
         tx.reflectionLines.some(
           (line) => filterExcludedMemoryLines(line, liveExcl).removedCount > 0,
@@ -2530,7 +2740,10 @@ export function memoryVersionStore(stateDir: string) {
             return rest;
           };
           const keptLiveWithoutTx = preRecoveryLiveClaims.claims.filter(
-            (c) => !txAddedIds.has(c.claimId) && !isClaimExcluded(c, effectiveRollbackExcl),
+            (c) =>
+              !txAddedIds.has(c.claimId) &&
+              !isClaimExcluded(c, effectiveRollbackExcl) &&
+              !txClaimExcluded(c),
           );
           const independentlySupersededIds = new Set(
             keptLiveWithoutTx
@@ -2579,7 +2792,8 @@ export function memoryVersionStore(stateDir: string) {
             (b) =>
               !keptIds.has(b.claimId) &&
               !txClaimIds.has(b.claimId) &&
-              !isClaimExcluded(b, effectiveRollbackExcl),
+              !isClaimExcluded(b, effectiveRollbackExcl) &&
+              !txClaimExcluded(b),
           );
           const mergedRestored = [...keptLive, ...restoredRolledOff].slice(
             0,
@@ -2594,10 +2808,12 @@ export function memoryVersionStore(stateDir: string) {
             rollback.claimMeta ? { skipMetaWrite: true } : undefined,
           );
         } else if (
-          backupClaimsStore.claims.some((c) => isClaimExcluded(c, effectiveRollbackExcl))
+          backupClaimsStore.claims.some(
+            (c) => isClaimExcluded(c, effectiveRollbackExcl) || txClaimExcluded(c),
+          )
         ) {
           const keptBackup = backupClaimsStore.claims.filter(
-            (c) => !isClaimExcluded(c, effectiveRollbackExcl),
+            (c) => !isClaimExcluded(c, effectiveRollbackExcl) && !txClaimExcluded(c),
           );
           restoredLiveClaimIds = new Set(keptBackup.map((c) => c.claimId));
           await writeClaimsUnlocked(
@@ -2623,7 +2839,10 @@ export function memoryVersionStore(stateDir: string) {
           if (parsedClaims.bindingId === binding.id) {
             const { addedClaimId, supersededClaimId, rolledOffClaims } = tx.conflictClaimRollback;
             const filteredRaw = parsedClaims.claims.filter(
-              (c) => c.claimId !== addedClaimId && !isClaimExcluded(c, effectiveRollbackExcl),
+              (c) =>
+                c.claimId !== addedClaimId &&
+                !isClaimExcluded(c, effectiveRollbackExcl) &&
+                !txClaimExcluded(c),
             );
             const independentlySupersededIds = new Set(
               filteredRaw
@@ -2646,7 +2865,10 @@ export function memoryVersionStore(stateDir: string) {
             });
             const existingIds = new Set(filtered.map((c) => c.claimId));
             const restoredTail = (rolledOffClaims ?? []).filter(
-              (c) => !existingIds.has(c.claimId) && !isClaimExcluded(c, effectiveRollbackExcl),
+              (c) =>
+                !existingIds.has(c.claimId) &&
+                !isClaimExcluded(c, effectiveRollbackExcl) &&
+                !txClaimExcluded(c),
             );
             const restoredClaims = [...filtered, ...restoredTail].slice(0, PAVRA_MEMORY_CLAIMS_MAX);
             await writeClaimsUnlocked({ ...parsedClaims, claims: restoredClaims });
@@ -2953,7 +3175,9 @@ export function memoryVersionStore(stateDir: string) {
       baseExcl.contentHashes.size > 0 ||
       (baseExcl.legacyContentHashes?.size ?? 0) > 0 ||
       baseExcl.sourceHandleHashes.size > 0;
-    if (!hasBaseExcl) return;
+    const bindingScopeKey = `binding:${binding.id}`;
+    const hasSideExcl = existingExclStore.exclusions.some((e) => e.scopeKey !== bindingScopeKey);
+    if (!hasBaseExcl && !hasSideExcl) return;
 
     const paths = await ensureMemoryDirectoryChain(stateDir, binding.id, false).catch((cause) =>
       isMissingFileError(cause) ? null : Promise.reject(cause),
@@ -2978,238 +3202,469 @@ export function memoryVersionStore(stateDir: string) {
       if (reflectionBody) target.add(reflectionBody);
     };
 
-    const preClaimsRaw = await readPrivateFile(paths.claimsFile, {
-      maxBytes: MAX_CLAIMS_BYTES,
-      privateMode: true,
-    }).catch((cause) => (isMissingFileError(cause) ? null : Promise.reject(cause)));
-    const preClaims = preClaimsRaw !== null ? decodeClaims(preClaimsRaw) : null;
-    const preMetaMap = await readClaimMetaRaw(binding.id);
+    if (hasBaseExcl) {
+      const preClaimsRaw = await readPrivateFile(paths.claimsFile, {
+        maxBytes: MAX_CLAIMS_BYTES,
+        privateMode: true,
+      }).catch((cause) => (isMissingFileError(cause) ? null : Promise.reject(cause)));
+      const preClaims = preClaimsRaw !== null ? decodeClaims(preClaimsRaw) : null;
+      const preMetaMap = await readClaimMetaRaw(binding.id);
 
-    const augmentedContentHashes = new Set(baseExcl.contentHashes);
-    const augmentedHandleHashes = new Set(baseExcl.sourceHandleHashes);
-    const scrubSummaryTerms = new Set<string>();
-    let grew = true;
-    while (grew) {
-      grew = false;
-      const currentLookup: ExclusionLookup = {
+      const augmentedContentHashes = new Set(baseExcl.contentHashes);
+      const augmentedHandleHashes = new Set(baseExcl.sourceHandleHashes);
+      const scrubSummaryTerms = new Set<string>();
+      let grew = true;
+      while (grew) {
+        grew = false;
+        const currentLookup: ExclusionLookup = {
+          contentHashes: augmentedContentHashes,
+          ...(baseExcl.legacyContentHashes
+            ? { legacyContentHashes: baseExcl.legacyContentHashes }
+            : {}),
+          sourceHandleHashes: augmentedHandleHashes,
+        };
+        const addContentHash = (h: string | undefined) => {
+          if (h && !augmentedContentHashes.has(h)) {
+            augmentedContentHashes.add(h);
+            grew = true;
+          }
+        };
+        const addHandleHash = (h: string | undefined) => {
+          if (h && !augmentedHandleHashes.has(h)) {
+            augmentedHandleHashes.add(h);
+            grew = true;
+          }
+        };
+        for (const claim of preClaims?.claims ?? []) {
+          if (!isClaimExcluded(claim, currentLookup)) continue;
+          for (const ch of claimIdHandleHashes(claim.claimId)) addHandleHash(ch);
+          addTermVariants(scrubSummaryTerms, claim.text);
+          for (const h of fingerprintMemoryContentCandidates(claim.text)) addContentHash(h);
+          if (claim.memoryLine) {
+            addTermVariants(scrubSummaryTerms, claim.memoryLine);
+            for (const h of fingerprintMemoryContentCandidates(claim.memoryLine)) addContentHash(h);
+          }
+          if (claim.quote) {
+            addTermVariants(scrubSummaryTerms, claim.quote);
+            for (const h of fingerprintMemoryContentCandidates(claim.quote)) addContentHash(h);
+          }
+        }
+        for (const entry of preMetaMap.values()) {
+          const claimHandleHashes = claimIdHandleHashes(entry.claimId);
+          const matched =
+            claimHandleHashes.some((h) => augmentedHandleHashes.has(h)) ||
+            (entry.textHash !== undefined && augmentedContentHashes.has(entry.textHash)) ||
+            (entry.bulletTextHash !== undefined &&
+              augmentedContentHashes.has(entry.bulletTextHash)) ||
+            (entry.memoryLine !== undefined &&
+              matchesExcludedContentHash(
+                entry.memoryLine,
+                augmentedContentHashes,
+                baseExcl.legacyContentHashes,
+              ));
+          if (!matched) continue;
+          for (const ch of claimHandleHashes) addHandleHash(ch);
+          addContentHash(entry.textHash);
+          addContentHash(entry.bulletTextHash);
+          if (entry.memoryLine) {
+            addTermVariants(scrubSummaryTerms, entry.memoryLine);
+            for (const h of fingerprintMemoryContentCandidates(entry.memoryLine)) addContentHash(h);
+          }
+        }
+      }
+
+      const effectiveExcl: ExclusionLookup = {
         contentHashes: augmentedContentHashes,
         ...(baseExcl.legacyContentHashes
           ? { legacyContentHashes: baseExcl.legacyContentHashes }
           : {}),
         sourceHandleHashes: augmentedHandleHashes,
       };
-      const addContentHash = (h: string | undefined) => {
-        if (h && !augmentedContentHashes.has(h)) {
-          augmentedContentHashes.add(h);
-          grew = true;
+
+      const newlyDiscoveredContentHashes = Array.from(augmentedContentHashes).filter(
+        (h) => !baseExcl.contentHashes.has(h),
+      );
+      const newlyDiscoveredHandleHashes = Array.from(augmentedHandleHashes).filter(
+        (h) => !baseExcl.sourceHandleHashes.has(h),
+      );
+      if (newlyDiscoveredContentHashes.length > 0 || newlyDiscoveredHandleHashes.length > 0) {
+        const nowPersistIso = DateTime.formatIso(DateTime.nowUnsafe());
+        const bindingScope = `binding:${binding.id}`;
+        const existingHashSet = new Set(
+          existingExclStore.exclusions
+            .filter((e) => e.scopeKey === bindingScope && e.contentHash)
+            .map((e) => e.contentHash!),
+        );
+        const existingHandleSet = new Set(
+          existingExclStore.exclusions
+            .filter((e) => e.scopeKey === bindingScope && e.sourceHandleHash)
+            .map((e) => e.sourceHandleHash!),
+        );
+        const toAppend: MemoryExclusionEntry[] = [];
+        for (const h of newlyDiscoveredContentHashes) {
+          if (existingHashSet.has(h)) continue;
+          existingHashSet.add(h);
+          toAppend.push({
+            id: NodeCrypto.randomUUID(),
+            scopeKey: bindingScope,
+            contentHash: h,
+            normalizedV2: true,
+            createdAt: nowPersistIso,
+          });
         }
-      };
-      const addHandleHash = (h: string | undefined) => {
-        if (h && !augmentedHandleHashes.has(h)) {
-          augmentedHandleHashes.add(h);
-          grew = true;
+        for (const hh of newlyDiscoveredHandleHashes) {
+          if (existingHandleSet.has(hh)) continue;
+          existingHandleSet.add(hh);
+          toAppend.push({
+            id: NodeCrypto.randomUUID(),
+            scopeKey: bindingScope,
+            sourceHandleHash: hh,
+            createdAt: nowPersistIso,
+          });
         }
-      };
-      for (const claim of preClaims?.claims ?? []) {
-        if (!isClaimExcluded(claim, currentLookup)) continue;
-        for (const ch of claimIdHandleHashes(claim.claimId)) addHandleHash(ch);
-        addTermVariants(scrubSummaryTerms, claim.text);
-        for (const h of fingerprintMemoryContentCandidates(claim.text)) addContentHash(h);
-        if (claim.memoryLine) {
-          addTermVariants(scrubSummaryTerms, claim.memoryLine);
-          for (const h of fingerprintMemoryContentCandidates(claim.memoryLine)) addContentHash(h);
-        }
-        if (claim.quote) {
-          addTermVariants(scrubSummaryTerms, claim.quote);
-          for (const h of fingerprintMemoryContentCandidates(claim.quote)) addContentHash(h);
+        if (toAppend.length > 0) {
+          const allProtectedContentHashes = new Set<string>(augmentedContentHashes);
+          for (const e of existingExclStore.exclusions) {
+            if (e.scopeKey === bindingScope && e.contentHash) {
+              allProtectedContentHashes.add(e.contentHash);
+            }
+          }
+          const { mainEncoded, overflowEncoded } = await prepareExclusionsPayloadsUnlocked(
+            {
+              version: 1,
+              bindingId: binding.id,
+              exclusions: [...existingExclStore.exclusions, ...toAppend],
+            },
+            {
+              extraProtectedContentHashes: allProtectedContentHashes,
+              allowRecoveryOverflow: true,
+            },
+          );
+          await replacePrivateFile(paths.exclusionsFile, mainEncoded, { syncDir: true });
+          if (overflowEncoded !== null) {
+            await replacePrivateFile(paths.exclusionsOverflowFile, overflowEncoded, {
+              syncDir: true,
+            });
+          } else {
+            await NodeFSP.rm(paths.exclusionsOverflowFile, { force: true }).catch(() => {});
+          }
         }
       }
-      for (const entry of preMetaMap.values()) {
-        const claimHandleHashes = claimIdHandleHashes(entry.claimId);
-        const matched =
-          claimHandleHashes.some((h) => augmentedHandleHashes.has(h)) ||
-          (entry.textHash !== undefined && augmentedContentHashes.has(entry.textHash)) ||
+
+      const latestManifest = await readManifestRaw(binding.id);
+      let preScrubDiskRev: string | undefined;
+      let scrubbedLiveDiskRev: string | undefined;
+      if (latestManifest !== null) {
+        try {
+          const disk = await readDiskMemory(binding);
+          if (disk.revision === latestManifest.currentRevision) {
+            const filteredLive = filterExcludedMemoryLines(disk.content, effectiveExcl);
+            if (filteredLive.removedCount > 0) {
+              preScrubDiskRev = disk.revision;
+              for (const line of disk.content.split(/\r\n?|\n/u)) {
+                if (
+                  line.trim() &&
+                  filterExcludedMemoryLines(line, effectiveExcl).removedCount > 0
+                ) {
+                  addTermVariants(scrubSummaryTerms, line);
+                }
+              }
+              const memoryPath = NodePath.join(home.directory(binding), "MEMORY.md");
+              await replacePrivateFile(memoryPath, filteredLive.content, { syncDir: true });
+              scrubbedLiveDiskRev = sha256Hex(filteredLive.content);
+            }
+          }
+        } catch (cause) {
+          if (!(isAssistantFileError(cause) && (await isOversizedRegularMemoryFile(binding)))) {
+            throw cause;
+          }
+        }
+      }
+
+      // Complete historical snapshot & summary scrubbing BEFORE removing claims/claim-meta so
+      // an interrupted detail/manifest write retains plaintext associations on retry.
+      if (latestManifest) {
+        const liveRevOverride =
+          scrubbedLiveDiskRev !== undefined &&
+          preScrubDiskRev !== undefined &&
+          latestManifest.currentRevision === preScrubDiskRev
+            ? scrubbedLiveDiskRev
+            : undefined;
+        await scrubHistoricalVersionsUnlocked({
+          bindingId: binding.id,
+          binding,
+          manifest: latestManifest,
+          exclusions: effectiveExcl,
+          scrubSummaryTerms: Array.from(scrubSummaryTerms),
+          ...(liveRevOverride !== undefined ? { liveMemoryRevision: liveRevOverride } : {}),
+        });
+      }
+
+      if (
+        preClaims !== null &&
+        preClaims.bindingId === binding.id &&
+        preClaims.claims.some((c) => isClaimExcluded(c, effectiveExcl))
+      ) {
+        const keptClaims = preClaims.claims.filter((c) => !isClaimExcluded(c, effectiveExcl));
+        await writeClaimsUnlocked({ ...preClaims, claims: keptClaims }, { skipMetaWrite: true });
+      }
+      if (preMetaMap.size > 0) {
+        const isMetaExcluded = (entry: ClaimMetaEntry) =>
+          claimIdHandleHashes(entry.claimId).some((h) => effectiveExcl.sourceHandleHashes.has(h)) ||
+          (entry.textHash !== undefined && effectiveExcl.contentHashes.has(entry.textHash)) ||
           (entry.bulletTextHash !== undefined &&
-            augmentedContentHashes.has(entry.bulletTextHash)) ||
+            effectiveExcl.contentHashes.has(entry.bulletTextHash)) ||
           (entry.memoryLine !== undefined &&
             matchesExcludedContentHash(
               entry.memoryLine,
-              augmentedContentHashes,
-              baseExcl.legacyContentHashes,
+              effectiveExcl.contentHashes,
+              effectiveExcl.legacyContentHashes,
             ));
-        if (!matched) continue;
-        for (const ch of claimHandleHashes) addHandleHash(ch);
-        addContentHash(entry.textHash);
-        addContentHash(entry.bulletTextHash);
-        if (entry.memoryLine) {
-          addTermVariants(scrubSummaryTerms, entry.memoryLine);
-          for (const h of fingerprintMemoryContentCandidates(entry.memoryLine)) addContentHash(h);
+        let removedMeta = false;
+        const keptMeta: ClaimMetaEntry[] = [];
+        for (const entry of preMetaMap.values()) {
+          if (isMetaExcluded(entry)) {
+            removedMeta = true;
+            continue;
+          }
+          keptMeta.push(entry);
         }
-      }
-    }
-
-    const effectiveExcl: ExclusionLookup = {
-      contentHashes: augmentedContentHashes,
-      ...(baseExcl.legacyContentHashes
-        ? { legacyContentHashes: baseExcl.legacyContentHashes }
-        : {}),
-      sourceHandleHashes: augmentedHandleHashes,
-    };
-
-    const newlyDiscoveredContentHashes = Array.from(augmentedContentHashes).filter(
-      (h) => !baseExcl.contentHashes.has(h),
-    );
-    const newlyDiscoveredHandleHashes = Array.from(augmentedHandleHashes).filter(
-      (h) => !baseExcl.sourceHandleHashes.has(h),
-    );
-    if (newlyDiscoveredContentHashes.length > 0 || newlyDiscoveredHandleHashes.length > 0) {
-      const nowPersistIso = DateTime.formatIso(DateTime.nowUnsafe());
-      const bindingScope = `binding:${binding.id}`;
-      const existingHashSet = new Set(
-        existingExclStore.exclusions
-          .filter((e) => e.scopeKey === bindingScope && e.contentHash)
-          .map((e) => e.contentHash!),
-      );
-      const existingHandleSet = new Set(
-        existingExclStore.exclusions
-          .filter((e) => e.scopeKey === bindingScope && e.sourceHandleHash)
-          .map((e) => e.sourceHandleHash!),
-      );
-      const toAppend: MemoryExclusionEntry[] = [];
-      for (const h of newlyDiscoveredContentHashes) {
-        if (existingHashSet.has(h)) continue;
-        existingHashSet.add(h);
-        toAppend.push({
-          id: NodeCrypto.randomUUID(),
-          scopeKey: bindingScope,
-          contentHash: h,
-          normalizedV2: true,
-          createdAt: nowPersistIso,
-        });
-      }
-      for (const hh of newlyDiscoveredHandleHashes) {
-        if (existingHandleSet.has(hh)) continue;
-        existingHandleSet.add(hh);
-        toAppend.push({
-          id: NodeCrypto.randomUUID(),
-          scopeKey: bindingScope,
-          sourceHandleHash: hh,
-          createdAt: nowPersistIso,
-        });
-      }
-      if (toAppend.length > 0) {
-        const allProtectedContentHashes = new Set<string>(augmentedContentHashes);
-        for (const e of existingExclStore.exclusions) {
-          if (e.scopeKey === bindingScope && e.contentHash) {
-            allProtectedContentHashes.add(e.contentHash);
+        if (removedMeta) {
+          if (keptMeta.length === 0) {
+            await NodeFSP.rm(paths.claimMetaFile, { force: true });
+          } else {
+            await replacePrivateFile(
+              paths.claimMetaFile,
+              encodeClaimMeta({ version: 1, bindingId: binding.id, entries: keptMeta }) + "\n",
+              { syncDir: true },
+            );
           }
         }
-        const { mainEncoded, overflowEncoded } = await prepareExclusionsPayloadsUnlocked(
-          {
-            version: 1,
-            bindingId: binding.id,
-            exclusions: [...existingExclStore.exclusions, ...toAppend],
-          },
-          {
-            extraProtectedContentHashes: allProtectedContentHashes,
-            allowRecoveryOverflow: true,
-          },
-        );
-        await replacePrivateFile(paths.exclusionsFile, mainEncoded, { syncDir: true });
-        if (overflowEncoded !== null) {
-          await replacePrivateFile(paths.exclusionsOverflowFile, overflowEncoded, {
-            syncDir: true,
-          });
-        } else {
-          await NodeFSP.rm(paths.exclusionsOverflowFile, { force: true }).catch(() => {});
-        }
       }
     }
 
-    const latestManifest = await readManifestRaw(binding.id);
-    let preScrubDiskRev: string | undefined;
-    let scrubbedLiveDiskRev: string | undefined;
-    if (latestManifest !== null) {
-      try {
-        const disk = await readDiskMemory(binding);
-        if (disk.revision === latestManifest.currentRevision) {
-          const filteredLive = filterExcludedMemoryLines(disk.content, effectiveExcl);
-          if (filteredLive.removedCount > 0) {
-            preScrubDiskRev = disk.revision;
-            for (const line of disk.content.split(/\r\n?|\n/u)) {
-              if (line.trim() && filterExcludedMemoryLines(line, effectiveExcl).removedCount > 0) {
-                addTermVariants(scrubSummaryTerms, line);
+    // Origin-aware reconciliation for side-chat exclusions (`thread:<sideId>`): strip any
+    // origin-excluded side claims, orphan MEMORY.md/dreams/daily/historical version lines, and
+    // origin-excluded pending conflicts WITHOUT touching main `exclusions.json` or bumping
+    // `manifest.exclusionEpoch`.
+    if (hasSideExcl) {
+      const nowIso = DateTime.formatIso(DateTime.nowUnsafe());
+      const nowMs = DateTime.toEpochMillis(DateTime.nowUnsafe());
+      const sideClaimExcluded = buildClaimExclusionFilter(existingExclStore, binding.threadId);
+      const sideConflictExcluded = buildConflictExclusionFilter(
+        existingExclStore,
+        binding.threadId,
+      );
+      const liveClaimsRaw = await readPrivateFile(paths.claimsFile, {
+        maxBytes: MAX_CLAIMS_BYTES,
+        privateMode: true,
+      }).catch((cause) => (isMissingFileError(cause) ? null : Promise.reject(cause)));
+      const liveClaims = liveClaimsRaw !== null ? decodeClaims(liveClaimsRaw) : null;
+      const originExcludedClaims =
+        liveClaims !== null && liveClaims.bindingId === binding.id
+          ? liveClaims.claims.filter((c) => sideClaimExcluded(c))
+          : [];
+
+      if (originExcludedClaims.length > 0 && liveClaims !== null) {
+        const originOrphanLookup = buildOriginExcludedClaimLookup({
+          claims: liveClaims.claims,
+          exclusionsStore: existingExclStore,
+          callerThreadId: binding.threadId,
+          nowMs,
+        });
+        const removeIds = new Set(originExcludedClaims.map((c) => c.claimId));
+        const removeIdsLower = new Set(originExcludedClaims.map((c) => c.claimId.toLowerCase()));
+        const keptClaims = liveClaims.claims.filter((c) => !removeIds.has(c.claimId));
+        const activeKeptKeys = new Set<string>();
+        for (const k of keptClaims) {
+          if (!isClaimEffective(k, nowMs)) continue;
+          const k1 = normalizeMemoryBulletKey(k.text);
+          if (k1) activeKeptKeys.add(k1);
+          if (k.memoryLine) {
+            const k2 = normalizeMemoryBulletKey(k.memoryLine);
+            if (k2) activeKeptKeys.add(k2);
+          }
+        }
+        const originScrubTerms = new Set<string>();
+        for (const rc of originExcludedClaims) {
+          for (const cand of [rc.memoryLine, formatCanonicalMemoryBullet(rc.text), rc.text]) {
+            if (!cand) continue;
+            const key = normalizeMemoryBulletKey(cand);
+            if (key && !activeKeptKeys.has(key)) addTermVariants(originScrubTerms, cand);
+          }
+        }
+
+        const homeDir = home.directory(binding);
+        const sideManifest = await readManifestRaw(binding.id);
+        let preSideDiskRev: string | undefined;
+        let scrubbedSideDiskRev: string | undefined;
+        if (sideManifest !== null && originOrphanLookup.contentHashes.size > 0) {
+          try {
+            const disk = await readDiskMemory(binding);
+            if (disk.revision === sideManifest.currentRevision) {
+              const filteredLive = filterExcludedMemoryLines(disk.content, originOrphanLookup);
+              if (filteredLive.removedCount > 0) {
+                preSideDiskRev = disk.revision;
+                for (const line of disk.content.split(/\r\n?|\n/u)) {
+                  if (
+                    line.trim() &&
+                    filterExcludedMemoryLines(line, originOrphanLookup).removedCount > 0
+                  ) {
+                    addTermVariants(originScrubTerms, line);
+                  }
+                }
+                await replacePrivateFile(
+                  NodePath.join(homeDir, "MEMORY.md"),
+                  filteredLive.content,
+                  {
+                    syncDir: true,
+                  },
+                );
+                scrubbedSideDiskRev = sha256Hex(filteredLive.content);
               }
             }
-            const memoryPath = NodePath.join(home.directory(binding), "MEMORY.md");
-            await replacePrivateFile(memoryPath, filteredLive.content, { syncDir: true });
-            scrubbedLiveDiskRev = sha256Hex(filteredLive.content);
+          } catch (cause) {
+            if (!(isAssistantFileError(cause) && (await isOversizedRegularMemoryFile(binding)))) {
+              throw cause;
+            }
           }
         }
-      } catch (cause) {
-        if (!(isAssistantFileError(cause) && (await isOversizedRegularMemoryFile(binding)))) {
-          throw cause;
-        }
-      }
-    }
 
-    // Complete historical snapshot & summary scrubbing BEFORE removing claims/claim-meta so
-    // an interrupted detail/manifest write retains plaintext associations on retry.
-    if (latestManifest) {
-      const liveRevOverride =
-        scrubbedLiveDiskRev !== undefined &&
-        preScrubDiskRev !== undefined &&
-        latestManifest.currentRevision === preScrubDiskRev
-          ? scrubbedLiveDiskRev
-          : undefined;
-      await scrubHistoricalVersionsUnlocked({
-        bindingId: binding.id,
-        binding,
-        manifest: latestManifest,
-        exclusions: effectiveExcl,
-        scrubSummaryTerms: Array.from(scrubSummaryTerms),
-        ...(liveRevOverride !== undefined ? { liveMemoryRevision: liveRevOverride } : {}),
-      });
-    }
+        // Scrub dreams/*.md (skipping alignment/derived/ALIGNMENT_SYNTHESIS.md which is rebuilt below).
+        if (
+          originOrphanLookup.contentHashes.size > 0 ||
+          originOrphanLookup.sourceHandleHashes.size > 0
+        ) {
+          const walkAndScrubDreams = async (dirPath: string, relPrefix: string, depth: number) => {
+            if (depth > 4) return;
+            const entries = await NodeFSP.readdir(dirPath, {
+              withFileTypes: true,
+              encoding: "utf8",
+            }).catch((cause) => (isMissingFileError(cause) ? [] : Promise.reject(cause)));
+            for (const ent of entries) {
+              if (ent.isSymbolicLink() || ent.name.startsWith(".")) continue;
+              const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+              const full = NodePath.join(dirPath, ent.name);
+              if (ent.isDirectory()) {
+                await walkAndScrubDreams(full, rel, depth + 1);
+                continue;
+              }
+              if (!ent.isFile() || !ent.name.toLowerCase().endsWith(".md")) continue;
+              if (rel === "alignment/derived/ALIGNMENT_SYNTHESIS.md") continue;
+              const rawDream = await readPrivateFile(full, { maxBytes: 128 * 1024 }).catch(
+                () => null,
+              );
+              if (!rawDream) continue;
+              const filteredDream = filterExcludedMemoryLines(rawDream, originOrphanLookup);
+              if (filteredDream.removedCount > 0) {
+                const hasBody = filteredDream.content
+                  .split(/\r\n?|\n/u)
+                  .some((l) => l.trim().length > 0 && !/^#\s+Dreaming\b/iu.test(l.trim()));
+                if (!filteredDream.content.trim() || !hasBody) {
+                  await NodeFSP.rm(full, { force: true }).catch(() => {});
+                } else {
+                  await replacePrivateFile(full, filteredDream.content, { syncDir: true }).catch(
+                    () => {},
+                  );
+                }
+              }
+            }
+          };
+          await walkAndScrubDreams(NodePath.join(homeDir, "dreams"), "", 0).catch(() => {});
 
-    if (
-      preClaims !== null &&
-      preClaims.bindingId === binding.id &&
-      preClaims.claims.some((c) => isClaimExcluded(c, effectiveExcl))
-    ) {
-      const keptClaims = preClaims.claims.filter((c) => !isClaimExcluded(c, effectiveExcl));
-      await writeClaimsUnlocked({ ...preClaims, claims: keptClaims }, { skipMetaWrite: true });
-    }
-    if (preMetaMap.size > 0) {
-      const isMetaExcluded = (entry: ClaimMetaEntry) =>
-        claimIdHandleHashes(entry.claimId).some((h) => effectiveExcl.sourceHandleHashes.has(h)) ||
-        (entry.textHash !== undefined && effectiveExcl.contentHashes.has(entry.textHash)) ||
-        (entry.bulletTextHash !== undefined &&
-          effectiveExcl.contentHashes.has(entry.bulletTextHash)) ||
-        (entry.memoryLine !== undefined &&
-          matchesExcludedContentHash(
-            entry.memoryLine,
-            effectiveExcl.contentHashes,
-            effectiveExcl.legacyContentHashes,
-          ));
-      let removedMeta = false;
-      const keptMeta: ClaimMetaEntry[] = [];
-      for (const entry of preMetaMap.values()) {
-        if (isMetaExcluded(entry)) {
-          removedMeta = true;
-          continue;
+          // Scrub main daily logs referencing `claim:<removedClaimId>`.
+          const dailyDir = NodePath.join(homeDir, "memory");
+          const dailyEntries = await NodeFSP.readdir(dailyDir, {
+            withFileTypes: true,
+            encoding: "utf8",
+          }).catch(() => []);
+          for (const ent of dailyEntries) {
+            if (!ent.isFile() || ent.isSymbolicLink() || !ent.name.toLowerCase().endsWith(".md")) {
+              continue;
+            }
+            const full = NodePath.join(dailyDir, ent.name);
+            const rawDaily = await readPrivateFile(full, { maxBytes: 128 * 1024 }).catch(
+              () => null,
+            );
+            if (!rawDaily) continue;
+            const tokens = splitLinesPreservingTerminators(rawDaily);
+            const keptTokens = tokens.filter((tok) => {
+              for (const m of tok.text.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu)) {
+                if (removeIdsLower.has(m[1]!.toLowerCase())) return false;
+              }
+              return true;
+            });
+            if (keptTokens.length !== tokens.length) {
+              const nextDaily = keptTokens.map((t) => t.text + t.eol).join("");
+              if (!nextDaily.trim()) {
+                await NodeFSP.rm(full, { force: true }).catch(() => {});
+              } else {
+                await replacePrivateFile(full, nextDaily, { syncDir: true }).catch(() => {});
+              }
+            }
+          }
         }
-        keptMeta.push(entry);
+
+        // Scrub historical versions & manifest summaries BEFORE deleting claims.
+        if (sideManifest) {
+          const liveRevOverride =
+            scrubbedSideDiskRev !== undefined &&
+            preSideDiskRev !== undefined &&
+            sideManifest.currentRevision === preSideDiskRev
+              ? scrubbedSideDiskRev
+              : undefined;
+          await scrubHistoricalVersionsUnlocked({
+            bindingId: binding.id,
+            binding,
+            manifest: sideManifest,
+            exclusions: originOrphanLookup,
+            scrubSummaryTerms: Array.from(originScrubTerms),
+            skipConflictPurge: true,
+            ...(liveRevOverride !== undefined ? { liveMemoryRevision: liveRevOverride } : {}),
+          });
+        }
+
+        await writeClaimsUnlocked(
+          { ...liveClaims, claims: keptClaims },
+          { purgeClaimMetaIds: removeIds },
+        );
+        const durableLines = keptClaims
+          .filter(
+            (c) =>
+              isClaimEffective(c, nowMs) &&
+              (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
+          )
+          .slice(0, 24)
+          .map((c) => `- ${c.text}`);
+        await rebuildAlignmentSynthesis({
+          stateDir,
+          binding,
+          nowIso,
+          synthesisLines: durableLines,
+        }).catch(() => {});
       }
-      if (removedMeta) {
-        if (keptMeta.length === 0) {
-          await NodeFSP.rm(paths.claimMetaFile, { force: true });
-        } else {
-          await replacePrivateFile(
-            paths.claimMetaFile,
-            encodeClaimMeta({ version: 1, bindingId: binding.id, entries: keptMeta }) + "\n",
-            { syncDir: true },
+
+      // Also purge any pending conflicts whose origin scope excludes them.
+      const manifestForSideConflicts = await readManifestRaw(binding.id);
+      if (manifestForSideConflicts && manifestForSideConflicts.pendingConflicts.length > 0) {
+        const hydrated = await hydrateConflicts(
+          binding.id,
+          manifestForSideConflicts.pendingConflicts,
+        );
+        const excludedIds = new Set(
+          hydrated.filter((c) => sideConflictExcluded(c)).map((c) => c.conflictId),
+        );
+        if (excludedIds.size > 0) {
+          const keptConflicts = manifestForSideConflicts.pendingConflicts.filter(
+            (c) => !excludedIds.has(c.conflictId),
           );
+          await writeManifestUnlocked({
+            ...manifestForSideConflicts,
+            pendingConflicts: keptConflicts,
+          });
+          for (const cid of excludedIds) {
+            await NodeFSP.rm(paths.conflictFile(cid), { force: true }).catch(() => {});
+          }
         }
       }
     }
@@ -4570,6 +5025,7 @@ export function memoryVersionStore(stateDir: string) {
     readonly exclusions: ExclusionLookup;
     readonly scrubSummaryTerms?: readonly string[];
     readonly liveMemoryRevision?: string;
+    readonly skipConflictPurge?: boolean;
   }): Promise<{ readonly manifest: MemoryManifest; readonly scrubbedVersions: number }> {
     const allTerms = new Set<string>(input.scrubSummaryTerms ?? []);
     // Pass 1: Read retained version details and collect stripped bodies of any excluded lines
@@ -4738,7 +5194,7 @@ export function memoryVersionStore(stateDir: string) {
     // downgrade subscriptions never expose forgotten text inside retained concurrent-edit conflicts!
     let nextPendingConflicts = input.manifest.pendingConflicts;
     const removedConflictIds: string[] = [];
-    if (input.manifest.pendingConflicts.length > 0) {
+    if (input.skipConflictPurge !== true && input.manifest.pendingConflicts.length > 0) {
       const hydratedConflicts = await hydrateConflicts(
         input.bindingId,
         input.manifest.pendingConflicts,

@@ -43,8 +43,10 @@ import {
 import {
   buildExclusionLookup,
   buildExpiredClaimIndex,
+  buildOriginExcludedClaimLookup,
   filterExpiredClaimLines,
   memoryVersionStore,
+  mergeExclusionLookups,
   readMemoryPaused,
 } from "./memoryVersioning.ts";
 import { readNetwork, type PavraNetwork } from "./network.ts";
@@ -459,8 +461,22 @@ async function personalSections(
       }
     }
     if (exclusions && options.includeSynthesis !== false) {
+      const synthesisExclusions =
+        exclusionsStore && claimsStore
+          ? mergeExclusionLookups(
+              exclusions,
+              buildOriginExcludedClaimLookup({
+                claims: claimsStore.claims,
+                exclusionsStore,
+                callerThreadId: threadId,
+                nowMs: options.nowMs,
+              }),
+            )
+          : exclusions;
       const [synthesis, relationshipHead] = await Promise.all([
-        readAlignmentSynthesis({ stateDir, binding, exclusions }).catch(() => ""),
+        readAlignmentSynthesis({ stateDir, binding, exclusions: synthesisExclusions }).catch(
+          () => "",
+        ),
         readRelationshipIndexHead({
           stateDir,
           binding,
@@ -561,10 +577,19 @@ async function readProtectedMemoryForTurn(input: {
   }
   const [claimsStore, claimMetaEntries] = claimsAndMeta;
   const exclusions = buildExclusionLookup(exclusionsStore, input.scopeThreadId);
+  const memoryExclusions = mergeExclusionLookups(
+    exclusions,
+    buildOriginExcludedClaimLookup({
+      claims: claimsStore.claims,
+      exclusionsStore,
+      callerThreadId: input.scopeThreadId,
+      nowMs: input.nowMs,
+    }),
+  );
   let safeMemoryText: string;
   try {
     const diskMem = (await input.home.readMemory(input.binding)).content;
-    const exclusionFiltered = filterExcludedMemoryLines(diskMem, exclusions).content;
+    const exclusionFiltered = filterExcludedMemoryLines(diskMem, memoryExclusions).content;
     safeMemoryText = filterExpiredClaimLines(
       exclusionFiltered,
       claimsStore.claims,
@@ -577,7 +602,7 @@ async function readProtectedMemoryForTurn(input: {
       stateDir: input.stateDir,
       binding: input.binding,
       fileName: "MEMORY.md",
-      exclusions,
+      exclusions: memoryExclusions,
       claims: claimsStore.claims,
       claimMetaEntries,
       nowMs: input.nowMs,

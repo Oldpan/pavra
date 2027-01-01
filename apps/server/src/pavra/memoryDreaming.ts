@@ -67,6 +67,7 @@ const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 export interface DreamingSignal {
   readonly index: number;
   readonly signalId: string;
+  readonly requestMs?: number;
   readonly seqMs: number;
   readonly observedAt: string;
   readonly evidenceHandle: PavraMemoryEvidenceHandle;
@@ -263,6 +264,7 @@ export async function buildDreamingSnapshot(input: {
       }
       rawSignals.push({
         signalId,
+        requestMs,
         seqMs,
         observedAt: pair.answer.updatedAt,
         evidenceHandle: reqHandle,
@@ -505,6 +507,7 @@ export async function buildSideChatDreamingSnapshot(input: {
     }
     rawSignals.push({
       signalId,
+      requestMs,
       seqMs,
       observedAt: pair.answer.updatedAt,
       evidenceHandle: reqHandle,
@@ -1786,7 +1789,9 @@ export async function commitDreamingPlan(input: {
         const liveAfterMs = Date.parse(liveSideConv.notesAfter);
         if (
           Number.isFinite(liveAfterMs) &&
-          input.snapshot.signals.some((sig) => sig.seqMs <= liveAfterMs)
+          input.snapshot.signals.some(
+            (sig) => Math.min(sig.requestMs ?? sig.seqMs, sig.seqMs) <= liveAfterMs,
+          )
         ) {
           return pausedResult("Skipped commit because side-chat notes cutoff changed.");
         }
@@ -1809,10 +1814,10 @@ export async function commitDreamingPlan(input: {
       exclusionsStore,
       input.binding.threadId,
     );
-    const allowedNewClaims = input.plan.newClaims.filter(
+    const initialAllowedNewClaims = input.plan.newClaims.filter(
       (claim) => !isClaimExcluded(claim, liveExclusions),
     );
-    const allowedConflicts = input.plan.conflicts.filter(
+    const allowedConflicts: PavraMemoryConflict[] = input.plan.conflicts.filter(
       (conflict) => !isConflictExcluded(conflict, liveExclusions),
     );
 
@@ -1834,37 +1839,213 @@ export async function commitDreamingPlan(input: {
       diskExcluded.removedCount > 0 ||
       diskExpired.removedCount > 0;
 
-    // For `side_chat_idle`, if side-only Forget hid unrelated Main-authored MEMORY.md lines from
-    // `snapshot.currentMemory`, merge ONLY the side-chat plan's newly added/superseded bullets onto
-    // `diskExpired.content` so side-only exclusions never strip unrelated Main lines!
-    let candidateMemoryContent = filterExcludedMemoryLines(
+    const supersededIds = new Set(
+      input.plan.updatedClaims.filter((c) => c.status === "superseded").map((c) => c.claimId),
+    );
+    const supersededBulletKeys = new Set<string>();
+    for (const c of [...input.plan.updatedClaims, ...currentClaimsStore.claims]) {
+      if (!supersededIds.has(c.claimId)) continue;
+      const k1 = normalizeMemoryBulletKey(c.text);
+      if (k1) supersededBulletKeys.add(k1);
+      if (c.memoryLine) {
+        const k2 = normalizeMemoryBulletKey(c.memoryLine);
+        if (k2) supersededBulletKeys.add(k2);
+      }
+    }
+
+    const rawCandidateMemory = filterExcludedMemoryLines(
       redactMemorySecrets(input.plan.nextMemoryContent).text,
       liveExclusions,
     ).content;
-    if (isSideDream && candidateMemoryContent !== input.snapshot.currentMemory) {
+    const snapshotBaseKeys = new Set(
+      input.snapshot.currentMemory
+        .split(/\r\n?|\n/u)
+        .map((line) => normalizeMemoryBulletKey(line))
+        .filter(Boolean),
+    );
+    const rawAddedLines = rawCandidateMemory.split(/\r\n?|\n/u).filter((line) => {
+      const key = normalizeMemoryBulletKey(line);
+      return key.length > 0 && !snapshotBaseKeys.has(key);
+    });
+
+    // Under-lock contradiction check for `side_chat_idle`: side-only Forget can hide Main-visible
+    // claims and MEMORY.md lines from the side snapshot, so ALWAYS verify newly extracted claims
+    // and added bullets against Main-visible `diskExpired.content` and Main-visible active claims
+    // under the commit lock so a side chat can NEVER bypass `pendingConflicts`!
+    const contradictedClaimIds = new Set<string>();
+    const contradictedLineKeys = new Set<string>();
+    if (isSideDream) {
+      const mainVisibleActiveClaims = currentClaimsStore.claims.filter(
+        (c) => isClaimEffective(c, effectiveNowMs) && !existingClaimExcluded(c),
+      );
+      const mainVisibleDiskLines = diskExpired.content
+        .split(/\r\n?|\n/u)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      const seenUnderLockKeys = new Set<string>();
+      const pushUnderLockConflict = (conflict: PavraMemoryConflict) => {
+        if (isConflictExcluded(conflict, mainLiveExclusions)) return;
+        const key = normalizeMemoryBulletKey(conflict.candidateText);
+        if (key && seenUnderLockKeys.has(key)) return;
+        if (key) seenUnderLockKeys.add(key);
+        allowedConflicts.push(conflict);
+      };
+
+      for (const claim of initialAllowedNewClaims) {
+        if (claim.status !== "active" || !isClaimEffective(claim, effectiveNowMs)) continue;
+        const existingOverlap = mainVisibleActiveClaims.find(
+          (existing) =>
+            existing.claimId !== claim.claimId &&
+            existing.claimId !== claim.supersedesClaimId &&
+            !supersededIds.has(existing.claimId) &&
+            sharesTopic(existing.text, claim.text) &&
+            looksOppositePolarity(existing.text, claim.text) &&
+            (existing.kind === claim.kind ||
+              (existing.speaker === "user" &&
+                (existing.kind === "preference" ||
+                  existing.kind === "boundary" ||
+                  existing.kind === "correction"))),
+        );
+        if (existingOverlap) {
+          contradictedClaimIds.add(claim.claimId);
+          for (const cand of [
+            claim.memoryLine,
+            formatCanonicalMemoryBullet(claim.text),
+            claim.text,
+          ]) {
+            if (!cand) continue;
+            const k = normalizeMemoryBulletKey(cand);
+            if (k) contradictedLineKeys.add(k);
+          }
+          const handleKey = claim.evidenceHandles[0]
+            ? canonicalEvidenceHandleKey(claim.evidenceHandles[0])
+            : (sideThreadId ?? input.binding.threadId);
+          pushUnderLockConflict({
+            conflictId: NodeCrypto.randomUUID(),
+            reason: "contradiction",
+            createdAt: input.nowIso,
+            baseRevision: disk.revision,
+            currentText: existingOverlap.text,
+            candidateText: claim.memoryLine ?? claim.text,
+            summary: `Possible conflict with existing ${existingOverlap.kind} memory`,
+            observedAt: claim.evidenceHandles[0]?.observedAt ?? input.snapshot.nextCursorAt,
+            evidenceHandles: claim.evidenceHandles,
+            claimKind: claim.kind,
+            speaker: claim.speaker,
+            sourceFingerprint: sha256Hex(
+              JSON.stringify([handleKey, fingerprintMemoryContent(claim.text)]),
+            ),
+            existingClaimId: existingOverlap.claimId,
+          });
+          continue;
+        }
+        const textToCheck = claim.memoryLine ?? claim.text;
+        const conflictingDiskLine = mainVisibleDiskLines.find(
+          (line) => sharesTopic(line, textToCheck) && looksOppositePolarity(line, textToCheck),
+        );
+        if (conflictingDiskLine) {
+          contradictedClaimIds.add(claim.claimId);
+          for (const cand of [
+            claim.memoryLine,
+            formatCanonicalMemoryBullet(claim.text),
+            claim.text,
+          ]) {
+            if (!cand) continue;
+            const k = normalizeMemoryBulletKey(cand);
+            if (k) contradictedLineKeys.add(k);
+          }
+          const handleKey = claim.evidenceHandles[0]
+            ? canonicalEvidenceHandleKey(claim.evidenceHandles[0])
+            : (sideThreadId ?? input.binding.threadId);
+          pushUnderLockConflict({
+            conflictId: NodeCrypto.randomUUID(),
+            reason: "contradiction",
+            createdAt: input.nowIso,
+            baseRevision: disk.revision,
+            currentText: conflictingDiskLine,
+            candidateText: textToCheck,
+            summary: "Contradicts an existing MEMORY.md preference",
+            observedAt: claim.evidenceHandles[0]?.observedAt ?? input.snapshot.nextCursorAt,
+            evidenceHandles: claim.evidenceHandles,
+            claimKind: claim.kind,
+            speaker: claim.speaker,
+            sourceFingerprint: sha256Hex(
+              JSON.stringify([handleKey, fingerprintMemoryContent(textToCheck)]),
+            ),
+          });
+        }
+      }
+
+      for (const line of rawAddedLines) {
+        const lineKey = normalizeMemoryBulletKey(line);
+        if (!lineKey || contradictedLineKeys.has(lineKey)) continue;
+        const conflictingDiskLine = mainVisibleDiskLines.find(
+          (diskLine) => sharesTopic(diskLine, line) && looksOppositePolarity(diskLine, line),
+        );
+        if (!conflictingDiskLine) continue;
+        contradictedLineKeys.add(lineKey);
+        for (const claim of initialAllowedNewClaims) {
+          if (
+            normalizeMemoryBulletKey(claim.text) === lineKey ||
+            (claim.memoryLine && normalizeMemoryBulletKey(claim.memoryLine) === lineKey)
+          ) {
+            contradictedClaimIds.add(claim.claimId);
+          }
+        }
+        pushUnderLockConflict({
+          conflictId: NodeCrypto.randomUUID(),
+          reason: "contradiction",
+          createdAt: input.nowIso,
+          baseRevision: disk.revision,
+          currentText: conflictingDiskLine,
+          candidateText: line,
+          summary: "Contradicts an existing MEMORY.md preference",
+          observedAt: input.snapshot.nextCursorAt,
+          evidenceHandles: input.snapshot.signals.slice(-3).map((s) => s.evidenceHandle),
+          sourceFingerprint: sha256Hex(
+            JSON.stringify([
+              sideThreadId ?? input.binding.threadId,
+              fingerprintMemoryContent(line),
+            ]),
+          ),
+        });
+      }
+    }
+
+    const allowedNewClaims = initialAllowedNewClaims.filter(
+      (claim) => !contradictedClaimIds.has(claim.claimId),
+    );
+    const allowedAddedLines = rawAddedLines.filter((line) => {
+      const key = normalizeMemoryBulletKey(line);
+      return key.length > 0 && !contradictedLineKeys.has(key);
+    });
+
+    // Merge side additions and superseded removals onto `diskExpired.content` (never raw
+    // `disk.content`) regardless of revision drift so secrets never leak and Main lines survive.
+    let candidateMemoryContent = rawCandidateMemory;
+    if (isSideDream) {
       const sideHiddenFromDisk = filterExcludedMemoryLines(
         diskExpired.content,
         liveExclusions,
       ).removedCount;
-      if (sideHiddenFromDisk > 0 && disk.revision === input.snapshot.baseRevision) {
-        const baseKeys = new Set(
-          input.snapshot.currentMemory
-            .split(/\r\n?|\n/u)
-            .map((line) => normalizeMemoryBulletKey(line))
-            .filter(Boolean),
-        );
-        const addedLines = candidateMemoryContent.split(/\r\n?|\n/u).filter((line) => {
-          const key = normalizeMemoryBulletKey(line);
-          return key.length > 0 && !baseKeys.has(key);
-        });
-        const existingDiskLines = disk.content.trimEnd()
-          ? disk.content.trimEnd().split(/\r\n?|\n/u)
+      if (sideHiddenFromDisk > 0) {
+        const existingDiskLines = diskExpired.content.trimEnd()
+          ? diskExpired.content.trimEnd().split(/\r\n?|\n/u)
           : [];
+        const mergedLines: string[] = [];
+        let mergedChanged = false;
+        for (const line of existingDiskLines) {
+          const key = normalizeMemoryBulletKey(line);
+          if (key && supersededBulletKeys.has(key)) {
+            mergedChanged = true;
+            continue;
+          }
+          mergedLines.push(line);
+        }
         const existingDiskKeys = new Set(
-          existingDiskLines.map((line) => normalizeMemoryBulletKey(line)).filter(Boolean),
+          mergedLines.map((line) => normalizeMemoryBulletKey(line)).filter(Boolean),
         );
-        const mergedLines = [...existingDiskLines];
-        for (const line of addedLines) {
+        for (const line of allowedAddedLines) {
           const key = normalizeMemoryBulletKey(line);
           if (!key || existingDiskKeys.has(key)) continue;
           if (mergedLines.length >= PAVRA_MEMORY_LINES) break;
@@ -1872,8 +2053,19 @@ export async function commitDreamingPlan(input: {
           if (nextJoined.length > PAVRA_MEMORY_CHARS) break;
           mergedLines.push(line);
           existingDiskKeys.add(key);
+          mergedChanged = true;
         }
-        candidateMemoryContent = mergedLines.join("\n");
+        candidateMemoryContent = mergedChanged ? mergedLines.join("\n") : diskExpired.content;
+      } else if (contradictedLineKeys.size > 0) {
+        const keptCandidateLines = rawCandidateMemory.split(/\r\n?|\n/u).filter((line) => {
+          const key = normalizeMemoryBulletKey(line);
+          return !key || !contradictedLineKeys.has(key);
+        });
+        const rebuilt = keptCandidateLines.join("\n");
+        candidateMemoryContent =
+          rebuilt.trimEnd() === input.snapshot.currentMemory.trimEnd()
+            ? input.snapshot.currentMemory
+            : rebuilt;
       }
     }
     const filteredMemory = candidateMemoryContent;
@@ -1933,9 +2125,6 @@ export async function commitDreamingPlan(input: {
     let nextClaimsStore: Awaited<ReturnType<typeof store.readClaims>> | undefined;
     const hasExpiredExisting = currentClaimsStore.claims.some(
       (c) => c.status === "active" && !isClaimEffective(c, effectiveNowMs),
-    );
-    const supersededIds = new Set(
-      input.plan.updatedClaims.filter((c) => c.status === "superseded").map((c) => c.claimId),
     );
     const finalNewClaims: PavraMemoryClaim[] = allowedNewClaims.map((c) => {
       if (supersededIds.has(c.claimId)) {

@@ -14,6 +14,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
+import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as ServerConfig from "../config.ts";
@@ -36,6 +37,7 @@ import {
 import { buildForgetPlan, executeForgetSweep } from "./memoryForget.ts";
 import {
   fingerprintMemoryContent,
+  fingerprintSourceHandle,
   isForbiddenDreamMutation,
   redactMemorySecrets,
   stripSensitiveInput,
@@ -51,7 +53,11 @@ import {
   type RetrievalFetch,
 } from "./memoryRetrieval.ts";
 import { memoryStatePaths, memoryVersionStore } from "./memoryVersioning.ts";
-import { sideChatDailyMemoryDir, writeDreamReflectionFiles } from "./memoryStandingFiles.ts";
+import {
+  rebuildAlignmentSynthesis,
+  sideChatDailyMemoryDir,
+  writeDreamReflectionFiles,
+} from "./memoryStandingFiles.ts";
 import { AssistantContextDeliveryTracker, assistantTurnContextDelivery } from "./turnContext.ts";
 
 describe("Pavra Phase 3 Memory System", () => {
@@ -5407,6 +5413,1058 @@ describe("Pavra Phase 3 Memory System", () => {
           );
           const memAfterMainForget = yield* Effect.promise(() => store.readDiskMemory(binding));
           expect(memAfterMainForget.content).not.toContain("pnpm workspaces");
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Probe 1 (P0/P1-1): Side-chat Forget scrubs dreams/*.md & historical/active versions/*.json without touching main exclusions.json or exclusionEpoch so Main rollback never resurrects forgotten facts",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-26T12:00:00.000Z"));
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-probe1-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = {
+            ...(yield* Effect.promise(home.initialize)),
+            launched: true,
+          };
+          yield* Effect.promise(() => home.storeBinding(binding));
+          const store = memoryVersionStore(stateDir);
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const paths = memoryStatePaths(stateDir, binding.id);
+
+          const sideA = sideChatThreadId("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1");
+          const sideB = sideChatThreadId("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2");
+          yield* Effect.promise(() => sideChatHome(stateDir, binding, sideA, true));
+          yield* Effect.promise(() => sideChatHome(stateDir, binding, sideB, true));
+          yield* Effect.promise(async () => {
+            const ws = await wsStore.read(binding);
+            await wsStore.write(binding, {
+              ...ws,
+              revision: ws.revision + 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side A",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: "2026-12-26T00:00:00.000Z",
+                },
+                {
+                  threadId: sideB,
+                  title: "Side B",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: "2026-12-26T00:00:00.000Z",
+                },
+              ],
+            });
+            const convA = await conversationFile(stateDir, binding, sideA).read();
+            await conversationFile(stateDir, binding, sideA).write({
+              ...convA,
+              preferences: { ...convA.preferences, autoNotes: true },
+            });
+          });
+
+          // v1: Main Chat baseline memory.
+          const initDisk = yield* Effect.promise(() => store.readDiskMemory(binding));
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: initDisk.revision,
+              content: "- Main baseline preference: tea at 4pm",
+              actor: "user",
+              summary: "Main baseline",
+              nowIso: "2026-12-26T01:00:00.000Z",
+            }),
+          );
+
+          // v2: Side Chat A Dreaming commits strictly Side-A-sourced fact into MEMORY.md, dreams/YYYY-MM-DD.md, versions/<v2>.json.
+          const snap = yield* Effect.promise(() =>
+            buildSideChatDreamingSnapshot({
+              stateDir,
+              binding,
+              sideThreadId: sideA,
+              exchanges: [
+                {
+                  request: {
+                    threadId: sideA,
+                    messageId: "msg-p1-req",
+                    text: "Please remember my secret dark roast recipe uses Ethiopian Sidamo beans.",
+                    updatedAt: "2026-12-26T02:00:00.000Z",
+                  },
+                  answer: {
+                    threadId: sideA,
+                    messageId: "msg-p1-ans",
+                    text: "Noted: secret dark roast recipe uses Ethiopian Sidamo beans.",
+                    updatedAt: "2026-12-26T02:00:15.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-26T02:10:00.000Z",
+            }),
+          );
+          expect(snap).not.toBeNull();
+          const cands = parseDreamCandidates(snap!, [
+            {
+              index: 0,
+              note: "Secret dark roast recipe uses Ethiopian Sidamo beans",
+              headline: "preference|high|0.95|user",
+              update: "Secret dark roast recipe uses Ethiopian Sidamo beans",
+              idea: "",
+              reason: "Ethiopian Sidamo beans",
+            },
+          ]);
+          const plan = consolidateDreamCandidates(snap!, cands, "2026-12-26T02:10:00.000Z");
+          const dreamCommit = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot: snap!,
+              plan,
+              startedAt: "2026-12-26T02:10:00.000Z",
+              nowIso: "2026-12-26T02:10:00.000Z",
+              nowDate: "2026-12-26",
+              verifySideChatLive: async () => true,
+            }),
+          );
+          expect(dreamCommit.summary.outcome).toBe("committed");
+          const sideDreamVersionId = dreamCommit.manifest.activeVersionId!;
+          expect(sideDreamVersionId).toBeTruthy();
+
+          const dreamFile = NodePath.join(home.directory(binding), "dreams", "2026-12-26.md");
+          expect(yield* Effect.promise(() => NodeFSP.readFile(dreamFile, "utf8"))).toContain(
+            "Ethiopian Sidamo",
+          );
+
+          // v3: Main Chat makes a subsequent edit so v2 becomes a historical version snapshot!
+          const diskAfterV2 = yield* Effect.promise(() => store.readDiskMemory(binding));
+          const v3Res = yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: diskAfterV2.revision,
+              content: `${diskAfterV2.content}\n- Main follow-up preference: quiet Fridays`,
+              actor: "user",
+              summary: "Main follow-up",
+              nowIso: "2026-12-26T03:00:00.000Z",
+            }),
+          );
+          expect(v3Res.conflict).toBe(false);
+          const v3VersionId = v3Res.versionId!;
+
+          const mainExclExistedBefore = yield* Effect.promise(() =>
+            NodeFSP.lstat(paths.exclusionsFile)
+              .then(() => true)
+              .catch(() => false),
+          );
+          const epochBefore = (yield* Effect.promise(() => store.readManifestOrDefault(binding.id)))
+            .exclusionEpoch;
+
+          // Side Chat A runs Forget for "Ethiopian Sidamo".
+          const forgetPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: "Ethiopian Sidamo",
+              nowIso: "2026-12-26T04:00:00.000Z",
+            }),
+          );
+          expect(forgetPlan.plan.targets.length).toBeGreaterThan(0);
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding,
+              storedPlan: forgetPlan,
+              targetIds: forgetPlan.plan.targets.map((t) => t.targetId),
+              nowIso: "2026-12-26T04:00:00.000Z",
+            }),
+          );
+
+          // 1. Main exclusions.json untouched & manifest.exclusionEpoch NOT bumped!
+          const mainExclExistsAfter = yield* Effect.promise(() =>
+            NodeFSP.lstat(paths.exclusionsFile)
+              .then(() => true)
+              .catch(() => false),
+          );
+          expect(mainExclExistsAfter).toBe(mainExclExistedBefore);
+          const manifestAfterForget = yield* Effect.promise(() =>
+            store.readManifestOrDefault(binding.id),
+          );
+          expect(manifestAfterForget.exclusionEpoch).toBe(epochBefore);
+
+          // 2. dreams/2026-12-26.md deleted cleanly (had only the forgotten side-chat reflection line).
+          const dreamExistsAfter = yield* Effect.promise(() =>
+            NodeFSP.lstat(dreamFile)
+              .then(() => true)
+              .catch(() => false),
+          );
+          expect(dreamExistsAfter).toBe(false);
+
+          // 3. BOTH historical v2 AND active v3 versions/*.json are scrubbed & consistent with MEMORY.md!
+          const rawV2 = yield* Effect.promise(() =>
+            NodeFSP.readFile(paths.versionFile(sideDreamVersionId), "utf8"),
+          );
+          const rawV3 = yield* Effect.promise(() =>
+            NodeFSP.readFile(paths.versionFile(v3VersionId), "utf8"),
+          );
+          expect(rawV2).not.toContain("Ethiopian Sidamo");
+          expect(rawV3).not.toContain("Ethiopian Sidamo");
+          expect(rawV2).toContain("Main baseline preference");
+          const diskAfterForget = yield* Effect.promise(() => store.readDiskMemory(binding));
+          expect(diskAfterForget.content).not.toContain("Ethiopian Sidamo");
+          expect(manifestAfterForget.currentRevision).toBe(diskAfterForget.revision);
+          const activeVerSummary = manifestAfterForget.versions.find(
+            (v) => v.versionId === v3VersionId,
+          );
+          expect(activeVerSummary?.revision).toBe(diskAfterForget.revision);
+
+          // 4. Main Chat rolls back to v2 -> forgotten Side A fact MUST NOT resurrect anywhere!
+          const rollbackRes = yield* Effect.promise(() =>
+            store.rollbackMemoryVersion({
+              binding,
+              versionId: sideDreamVersionId,
+              baseRevision: diskAfterForget.revision,
+              operator: "owner",
+              nowIso: "2026-12-26T05:00:00.000Z",
+            }),
+          );
+          expect(rollbackRes.conflict).toBe(false);
+          const diskAfterRollback = yield* Effect.promise(() => store.readDiskMemory(binding));
+          expect(diskAfterRollback.content).not.toContain("Ethiopian Sidamo");
+          expect(diskAfterRollback.content).toContain("Main baseline preference");
+
+          const mainTurn = yield* assistantTurnContextDelivery({
+            stateDir,
+            cwd: home.directory(binding),
+            thread: { id: binding.threadId, projectId: binding.projectId, worktreePath: null },
+          });
+          expect(mainTurn.text).not.toContain("Ethiopian Sidamo");
+          expect(mainTurn.text).toContain("Main baseline preference");
+
+          const sideBTurn = yield* assistantTurnContextDelivery({
+            stateDir,
+            cwd: yield* Effect.promise(() => sideChatHome(stateDir, binding, sideB)),
+            thread: {
+              id: sideB,
+              projectId: sideChatProjectId(binding, sideB),
+              worktreePath: null,
+            },
+          });
+          expect(sideBTurn.text).not.toContain("Ethiopian Sidamo");
+
+          const mainSearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "Ethiopian Sidamo",
+              nowIso: "2026-12-26T05:01:00.000Z",
+            }),
+          );
+          expect(mainSearch.results).toHaveLength(0);
+          const sideBSearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideB,
+              query: "Ethiopian Sidamo",
+              nowIso: "2026-12-26T05:01:00.000Z",
+            }),
+          );
+          expect(sideBSearch.results).toHaveLength(0);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Probes 2A & 2B (P1-2): origin-aware thread:<sideId> exclusions roll back crashed side-chat pending tx, strip origin-excluded claims/lines in reconciliation, filter turnContext & memoryRetrieval, and block PavraMemoryService.resolveConflict",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-27T12:00:00.000Z"));
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-probe2-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = {
+            ...(yield* Effect.promise(home.initialize)),
+            launched: true,
+          };
+          yield* Effect.promise(() => home.storeBinding(binding));
+          const store = memoryVersionStore(stateDir);
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const paths = memoryStatePaths(stateDir, binding.id);
+
+          const sideA = sideChatThreadId("11111111-2222-4333-8444-555555555551");
+          const sideB = sideChatThreadId("11111111-2222-4333-8444-555555555552");
+          yield* Effect.promise(() => sideChatHome(stateDir, binding, sideA, true));
+          yield* Effect.promise(() => sideChatHome(stateDir, binding, sideB, true));
+          yield* Effect.promise(async () => {
+            const ws = await wsStore.read(binding);
+            await wsStore.write(binding, {
+              ...ws,
+              revision: ws.revision + 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side A",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: "2026-12-27T00:00:00.000Z",
+                },
+                {
+                  threadId: sideB,
+                  title: "Side B",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: "2026-12-27T00:00:00.000Z",
+                },
+              ],
+            });
+            const convA = await conversationFile(stateDir, binding, sideA).read();
+            await conversationFile(stateDir, binding, sideA).write({
+              ...convA,
+              preferences: { ...convA.preferences, autoNotes: true },
+            });
+          });
+
+          const initMem = yield* Effect.promise(() => store.readDiskMemory(binding));
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: initMem.revision,
+              content: "- Main durable fact: runs on Spark",
+              actor: "user",
+              summary: "Main init",
+              nowIso: "2026-12-27T01:00:00.000Z",
+            }),
+          );
+
+          // Probe 2A (Part 1): Crash after staging side-chat pending tx -> side Forget -> recovery rolls back.
+          const snap2A = yield* Effect.promise(() =>
+            buildSideChatDreamingSnapshot({
+              stateDir,
+              binding,
+              sideThreadId: sideA,
+              exchanges: [
+                {
+                  request: {
+                    threadId: sideA,
+                    messageId: "msg-crash-req-1",
+                    text: "Remember my private staging vault lives on cluster-orchid-9.",
+                    updatedAt: "2026-12-27T02:00:00.000Z",
+                  },
+                  answer: {
+                    threadId: sideA,
+                    messageId: "msg-crash-ans-1",
+                    text: "Saved: staging vault lives on cluster-orchid-9.",
+                    updatedAt: "2026-12-27T02:00:10.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-27T02:05:00.000Z",
+            }),
+          );
+          expect(snap2A).not.toBeNull();
+          const cands2A = parseDreamCandidates(snap2A!, [
+            {
+              index: 0,
+              note: "Private staging vault lives on cluster-orchid-9",
+              headline: "preference|high|0.95|user",
+              update: "Private staging vault lives on cluster-orchid-9",
+              idea: "",
+              reason: "cluster-orchid-9",
+            },
+          ]);
+          const plan2A = consolidateDreamCandidates(snap2A!, cands2A, "2026-12-27T02:05:00.000Z");
+          let crashed = false;
+          yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot: snap2A!,
+              plan: plan2A,
+              startedAt: "2026-12-27T02:05:00.000Z",
+              nowIso: "2026-12-27T02:05:00.000Z",
+              nowDate: "2026-12-27",
+              verifySideChatLive: async () => true,
+              simulateCrashAfterStage: async () => {
+                throw new Error("INJECTED_CRASH_AFTER_STAGE");
+              },
+            }).catch(() => {
+              crashed = true;
+            }),
+          );
+          expect(crashed).toBe(true);
+
+          // Persist ONLY a thread:<sideA> side exclusion (without touching main exclusions.json or exclusionEpoch!).
+          yield* Effect.promise(() =>
+            store.writeExclusions(
+              {
+                version: 1,
+                bindingId: binding.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `thread:${sideA}`,
+                    sourceHandleHash: fingerprintSourceHandle(`message:${sideA}:msg-crash-req-1`),
+                    createdAt: "2026-12-27T02:06:00.000Z",
+                  },
+                ],
+              },
+              { sideOnly: true, bumpSideEpochThreadIds: [sideA] },
+            ),
+          );
+
+          // Recovery MUST roll back the staged side-chat tx instead of rolling it forward!
+          yield* Effect.promise(() => store.recoverPendingOnly(binding));
+          const memAfter2A = yield* Effect.promise(() => store.readDiskMemory(binding));
+          expect(memAfter2A.content).not.toContain("cluster-orchid-9");
+          expect(memAfter2A.content).toContain("runs on Spark");
+          const claimsAfter2A = yield* Effect.promise(() => store.readClaims(binding.id));
+          expect(claimsAfter2A.claims.some((c) => c.text.includes("cluster-orchid-9"))).toBe(false);
+          expect(
+            yield* Effect.promise(() =>
+              NodeFSP.lstat(paths.exclusionsFile)
+                .then(() => true)
+                .catch(() => false),
+            ),
+          ).toBe(false);
+
+          // Probe 2A (Part 2): Read-time filtering in memoryRetrieval & turnContext + reconciliation.
+          const canaryClaimId = "99999999-1111-4111-8111-111111111111";
+          const mainClaimId = "99999999-2222-4222-8222-222222222222";
+          const diskBefore2B = yield* Effect.promise(() => store.readDiskMemory(binding));
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: diskBefore2B.revision,
+              content:
+                "- Main durable fact: runs on Spark\n- Side A exclusive canary route: canary-nebula-42",
+              actor: "dreaming",
+              summary: "Seed side canary",
+              nowIso: "2026-12-27T03:00:00.000Z",
+            }),
+          );
+          yield* Effect.promise(async () => {
+            await store.writeClaims({
+              version: 1,
+              bindingId: binding.id,
+              claims: [
+                {
+                  claimId: mainClaimId,
+                  kind: "preference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Main durable fact: runs on Spark",
+                  memoryLine: "- Main durable fact: runs on Spark",
+                  status: "active",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: binding.threadId,
+                      messageId: "msg-main-1",
+                      observedAt: "2026-12-27T01:00:00.000Z",
+                    },
+                  ],
+                  createdAt: "2026-12-27T01:00:00.000Z",
+                  updatedAt: "2026-12-27T01:00:00.000Z",
+                },
+                {
+                  claimId: canaryClaimId,
+                  kind: "preference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Side A exclusive canary route: canary-nebula-42",
+                  memoryLine: "- Side A exclusive canary route: canary-nebula-42",
+                  status: "active",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: sideA,
+                      messageId: "msg-canary-1",
+                      observedAt: "2026-12-27T03:00:00.000Z",
+                    },
+                  ],
+                  createdAt: "2026-12-27T03:00:00.000Z",
+                  updatedAt: "2026-12-27T03:00:00.000Z",
+                },
+              ],
+            });
+            await rebuildAlignmentSynthesis({
+              stateDir,
+              binding,
+              nowIso: "2026-12-27T03:00:00.000Z",
+              synthesisLines: [
+                "- Main durable fact: runs on Spark",
+                "- Side A exclusive canary route: canary-nebula-42",
+              ],
+            });
+            // Write ONLY a thread:<sideA> tombstone directly into side-exclusions.json (simulating
+            // unscrubbed MEMORY.md & ALIGNMENT_SYNTHESIS.md prior to reconciliation).
+            const existingSide = await store.readSideExclusions(binding.id);
+            await store.writeExclusions(
+              {
+                version: 1,
+                bindingId: binding.id,
+                exclusions: [
+                  ...existingSide.exclusions,
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `thread:${sideA}`,
+                    sourceHandleHash: fingerprintSourceHandle(`message:${sideA}:msg-canary-1`),
+                    createdAt: "2026-12-27T03:01:00.000Z",
+                  },
+                ],
+              },
+              { sideOnly: true, bumpSideEpochThreadIds: [sideA] },
+            );
+          });
+
+          // Before reconciliation runs, memoryRetrieval (search & get on MEMORY.md and ALIGNMENT_SYNTHESIS.md)
+          // MUST already suppress lines backed exclusively by origin-excluded claims!
+          const preReconcileSearchMain = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "canary-nebula-42",
+              nowIso: "2026-12-27T03:02:00.000Z",
+            }),
+          );
+          expect(preReconcileSearchMain.results).toHaveLength(0);
+          const preReconcileGetMem = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir,
+              binding,
+              threadId: sideB,
+              ref: "memory",
+              nowMs: Date.parse("2026-12-27T03:02:00.000Z"),
+            }),
+          );
+          expect(preReconcileGetMem.content).toContain("runs on Spark");
+          expect(preReconcileGetMem.content).not.toContain("canary-nebula-42");
+          const preReconcileGetSyn = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              ref: "dream:ALIGNMENT_SYNTHESIS.md",
+              nowMs: Date.parse("2026-12-27T03:02:00.000Z"),
+            }),
+          );
+          expect(preReconcileGetSyn.content).toContain("runs on Spark");
+          expect(preReconcileGetSyn.content).not.toContain("canary-nebula-42");
+
+          // Turn context (Main & Side B) and reconciliation physically clean up the origin-excluded claim & lines!
+          const mainTurnAfter = yield* assistantTurnContextDelivery({
+            stateDir,
+            cwd: home.directory(binding),
+            thread: { id: binding.threadId, projectId: binding.projectId, worktreePath: null },
+          });
+          expect(mainTurnAfter.text).toContain("runs on Spark");
+          expect(mainTurnAfter.text).not.toContain("canary-nebula-42");
+          const diskAfterReconcile = yield* Effect.promise(() => store.readDiskMemory(binding));
+          expect(diskAfterReconcile.content).not.toContain("canary-nebula-42");
+          const claimsAfterReconcile = yield* Effect.promise(() => store.readClaims(binding.id));
+          expect(claimsAfterReconcile.claims.some((c) => c.claimId === canaryClaimId)).toBe(false);
+          expect(claimsAfterReconcile.claims.some((c) => c.claimId === mainClaimId)).toBe(true);
+
+          // Probe 2B: PavraMemoryService.resolveConflict rejects side-excluded conflict via handle.threadId.
+          const sideConflictId = "88888888-1111-4111-8111-111111111111";
+          yield* Effect.promise(async () => {
+            const manifest = await store.readManifestOrDefault(binding.id);
+            await store.writeManifest({
+              ...manifest,
+              pendingConflicts: [
+                {
+                  conflictId: sideConflictId,
+                  reason: "contradiction",
+                  createdAt: "2026-12-27T04:00:00.000Z",
+                  baseRevision: manifest.currentRevision,
+                  currentText: "Main durable fact: runs on Spark",
+                  candidateText: "Side A forgotten conflict proposal: cluster-zeta-99",
+                  summary: "Possible conflict",
+                  observedAt: "2026-12-27T04:00:00.000Z",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: sideA,
+                      messageId: "msg-side-conflict-1",
+                      observedAt: "2026-12-27T04:00:00.000Z",
+                    },
+                  ],
+                  sourceFingerprint: "a".repeat(64),
+                },
+              ],
+            });
+            const existingSide = await store.readSideExclusions(binding.id);
+            await store.writeExclusions(
+              {
+                version: 1,
+                bindingId: binding.id,
+                exclusions: [
+                  ...existingSide.exclusions,
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `thread:${sideA}`,
+                    sourceHandleHash: fingerprintSourceHandle(
+                      `message:${sideA}:msg-side-conflict-1`,
+                    ),
+                    createdAt: "2026-12-27T04:01:00.000Z",
+                  },
+                ],
+              },
+              { sideOnly: true, bumpSideEpochThreadIds: [sideA] },
+            );
+          });
+
+          const memServiceLayer = Layer.effect(
+            PavraMemoryService.PavraMemoryService,
+            PavraMemoryService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(binding),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding,
+                    projectId:
+                      tid === binding.threadId
+                        ? binding.projectId
+                        : sideChatProjectId(binding, tid),
+                    archived: false,
+                  }),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getTimelinePage: () => Effect.succeed({ items: [], hasMore: false }),
+                getThreadShell: () => Effect.succeed(null),
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () => Effect.succeed(null),
+              }),
+            ),
+          );
+          const resolveOutcome = yield* Effect.gen(function* () {
+            const svc = yield* PavraMemoryService.PavraMemoryService;
+            return yield* Effect.result(
+              svc.command({
+                action: "resolveConflict",
+                threadId: binding.threadId,
+                conflictId: sideConflictId,
+                decision: "accept_candidate",
+              }),
+            );
+          }).pipe(Effect.provide(memServiceLayer));
+          expect(Result.isFailure(resolveOutcome)).toBe(true);
+          const finalMem2B = yield* Effect.promise(() => store.readDiskMemory(binding));
+          expect(finalMem2B.content).not.toContain("cluster-zeta-99");
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Probes 3, 3C & P3-1 (P1-3): side_chat_idle blocks contradiction bypass after side-only Forget, merges onto redacted diskExpired (never raw secrets) across concurrent edits with superseded removals, and enforces requestMs <= notesAfter",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-28T12:00:00.000Z"));
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-probe3-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = {
+            ...(yield* Effect.promise(home.initialize)),
+            launched: true,
+          };
+          yield* Effect.promise(() => home.storeBinding(binding));
+          const store = memoryVersionStore(stateDir);
+          const wsStore = assistantWorkspaceStore(stateDir);
+
+          const sideA = sideChatThreadId("cccccccc-1111-4111-8111-111111111111");
+          yield* Effect.promise(() => sideChatHome(stateDir, binding, sideA, true));
+          yield* Effect.promise(async () => {
+            const ws = await wsStore.read(binding);
+            await wsStore.write(binding, {
+              ...ws,
+              revision: ws.revision + 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side A",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: "2026-12-28T00:00:00.000Z",
+                },
+              ],
+            });
+            const convA = await conversationFile(stateDir, binding, sideA).read();
+            await conversationFile(stateDir, binding, sideA).write({
+              ...convA,
+              preferences: { ...convA.preferences, autoNotes: true },
+            });
+          });
+
+          // Probe 3: Side-only Forget hides Main preference, then Side A dreams opposing polarity.
+          const initMem = yield* Effect.promise(() => store.readDiskMemory(binding));
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: initMem.revision,
+              content: "- Always send verbose deployment summaries",
+              actor: "user",
+              summary: "Main preference",
+              nowIso: "2026-12-28T01:00:00.000Z",
+            }),
+          );
+          const mainPrefClaimId = "66666666-1111-4111-8111-111111111111";
+          yield* Effect.promise(async () => {
+            await store.writeClaims({
+              version: 1,
+              bindingId: binding.id,
+              claims: [
+                {
+                  claimId: mainPrefClaimId,
+                  kind: "preference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Always send verbose deployment summaries",
+                  memoryLine: "- Always send verbose deployment summaries",
+                  status: "active",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: binding.threadId,
+                      messageId: "msg-main-pref",
+                      observedAt: "2026-12-28T01:00:00.000Z",
+                    },
+                  ],
+                  createdAt: "2026-12-28T01:00:00.000Z",
+                  updatedAt: "2026-12-28T01:00:00.000Z",
+                },
+              ],
+            });
+            // Side A forgets "Always send verbose deployment summaries" locally (thread:<sideA> ONLY!).
+            await store.writeExclusions(
+              {
+                version: 1,
+                bindingId: binding.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `thread:${sideA}`,
+                    contentHash: fingerprintMemoryContent(
+                      "Always send verbose deployment summaries",
+                    ),
+                    normalizedV2: true,
+                    createdAt: "2026-12-28T01:05:00.000Z",
+                  },
+                ],
+              },
+              { sideOnly: true, bumpSideEpochThreadIds: [sideA] },
+            );
+          });
+
+          const snapContra = yield* Effect.promise(() =>
+            buildSideChatDreamingSnapshot({
+              stateDir,
+              binding,
+              sideThreadId: sideA,
+              exchanges: [
+                {
+                  request: {
+                    threadId: sideA,
+                    messageId: "msg-contra-req",
+                    text: "Please never send verbose deployment summaries.",
+                    updatedAt: "2026-12-28T02:00:00.000Z",
+                  },
+                  answer: {
+                    threadId: sideA,
+                    messageId: "msg-contra-ans",
+                    text: "Understood: never send verbose deployment summaries.",
+                    updatedAt: "2026-12-28T02:00:10.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-28T02:10:00.000Z",
+            }),
+          );
+          expect(snapContra).not.toBeNull();
+          // Snapshot hid Main's preference from Side A!
+          expect(snapContra!.currentMemory).not.toContain("verbose deployment summaries");
+          const candsContra = parseDreamCandidates(snapContra!, [
+            {
+              index: 0,
+              note: "Never send verbose deployment summaries",
+              headline: "preference|high|0.95|user",
+              update: "Never send verbose deployment summaries",
+              idea: "",
+              reason: "never send verbose deployment summaries",
+            },
+          ]);
+          const planContra = consolidateDreamCandidates(
+            snapContra!,
+            candsContra,
+            "2026-12-28T02:10:00.000Z",
+          );
+          const commitContra = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot: snapContra!,
+              plan: planContra,
+              startedAt: "2026-12-28T02:10:00.000Z",
+              nowIso: "2026-12-28T02:10:00.000Z",
+              nowDate: "2026-12-28",
+              verifySideChatLive: async () => true,
+            }),
+          );
+          expect(commitContra.summary.outcome).toBe("conflict_queued");
+          const memAfterContra = yield* Effect.promise(() => store.readDiskMemory(binding));
+          expect(memAfterContra.content).toContain("Always send verbose deployment summaries");
+          expect(memAfterContra.content).not.toContain("Never send verbose deployment summaries");
+          const claimsAfterContra = yield* Effect.promise(() => store.readClaims(binding.id));
+          expect(
+            claimsAfterContra.claims.some((c) =>
+              c.text.includes("Never send verbose deployment summaries"),
+            ),
+          ).toBe(false);
+          expect(
+            commitContra.manifest.pendingConflicts.some(
+              (c) =>
+                c.reason === "contradiction" &&
+                c.candidateText.includes("Never send verbose deployment summaries") &&
+                c.existingClaimId === mainPrefClaimId,
+            ),
+          ).toBe(true);
+          // Contradiction conflict MUST survive recoverPendingOnly (not wrongly purged because currentText matched thread:<sideA>!).
+          yield* Effect.promise(() => store.recoverPendingOnly(binding));
+          const manifestAfterRecover = yield* Effect.promise(() =>
+            store.readManifestOrDefault(binding.id),
+          );
+          expect(
+            manifestAfterRecover.pendingConflicts.some(
+              (c) =>
+                c.reason === "contradiction" &&
+                c.candidateText.includes("Never send verbose deployment summaries"),
+            ),
+          ).toBe(true);
+
+          // Probe 3 (Secret redaction + concurrent edit preservation + P3-1 superseded removal).
+          const rawSecret = "sk-ant-api03-99998888777766665555444433332222";
+          const inferredClaimId = "66666666-2222-4222-8222-222222222222";
+          yield* Effect.promise(async () => {
+            // Write raw MEMORY.md on disk containing a side-hidden Main line, an inferred line, AND an unredacted secret!
+            await NodeFSP.writeFile(
+              NodePath.join(home.directory(binding), "MEMORY.md"),
+              [
+                "- Always send verbose deployment summaries",
+                "- Build tool preference: maven",
+                `- External secret token: ${rawSecret}`,
+              ].join("\n"),
+              { mode: 0o600 },
+            );
+            const curClaims = await store.readClaims(binding.id);
+            await store.writeClaims({
+              ...curClaims,
+              claims: [
+                ...curClaims.claims,
+                {
+                  claimId: inferredClaimId,
+                  kind: "preference",
+                  salience: "medium",
+                  confidence: 0.7,
+                  speaker: "observed",
+                  text: "Build tool preference: maven",
+                  memoryLine: "- Build tool preference: maven",
+                  status: "active",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "note",
+                      threadId: binding.threadId,
+                      noteId: "inferred-1",
+                      observedAt: "2026-12-28T02:15:00.000Z",
+                    },
+                  ],
+                  createdAt: "2026-12-28T02:15:00.000Z",
+                  updatedAt: "2026-12-28T02:15:00.000Z",
+                },
+              ],
+            });
+          });
+
+          const snapMerge = yield* Effect.promise(() =>
+            buildSideChatDreamingSnapshot({
+              stateDir,
+              binding,
+              sideThreadId: sideA,
+              exchanges: [
+                {
+                  request: {
+                    threadId: sideA,
+                    messageId: "msg-merge-req",
+                    text: "Correction: my build tool preference is gradle now.",
+                    updatedAt: "2026-12-28T03:00:00.000Z",
+                  },
+                  answer: {
+                    threadId: sideA,
+                    messageId: "msg-merge-ans",
+                    text: "Updated: build tool preference is gradle.",
+                    updatedAt: "2026-12-28T03:00:10.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-28T03:10:00.000Z",
+            }),
+          );
+          expect(snapMerge).not.toBeNull();
+          const candsMerge = parseDreamCandidates(snapMerge!, [
+            {
+              index: 0,
+              note: "Build tool preference: gradle",
+              headline: "correction|high|0.95|user",
+              update: "Build tool preference: gradle",
+              idea: "supersedes:Build tool preference: maven",
+              reason: "gradle now",
+            },
+          ]);
+          const planMerge = consolidateDreamCandidates(
+            snapMerge!,
+            candsMerge,
+            "2026-12-28T03:10:00.000Z",
+          );
+          expect(planMerge.supersededCount).toBe(1);
+
+          // Simulate concurrent Main edit on disk while keeping the raw secret on disk!
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(home.directory(binding), "MEMORY.md"),
+              [
+                "- Always send verbose deployment summaries",
+                "- Build tool preference: maven",
+                `- External secret token: ${rawSecret}`,
+                "- Main concurrent line: release on Mondays",
+              ].join("\n"),
+              { mode: 0o600 },
+            ),
+          );
+
+          const commitMerge = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot: snapMerge!,
+              plan: planMerge,
+              startedAt: "2026-12-28T03:10:00.000Z",
+              nowIso: "2026-12-28T03:10:00.000Z",
+              nowDate: "2026-12-28",
+              verifySideChatLive: async () => true,
+            }),
+          );
+          expect(commitMerge.summary.outcome).toBe("conflict_queued");
+          const concurrentConflict = commitMerge.manifest.pendingConflicts.find(
+            (c) => c.reason === "concurrent_edit",
+          );
+          expect(concurrentConflict).toBeDefined();
+          // ZERO raw secrets leaked into pendingConflicts!
+          expect(concurrentConflict!.currentText).not.toContain(rawSecret);
+          expect(concurrentConflict!.candidateText).not.toContain(rawSecret);
+          expect(concurrentConflict!.candidateMemoryContent).not.toContain(rawSecret);
+          // Preserves BOTH side-hidden Main line AND Main concurrent addition!
+          expect(concurrentConflict!.candidateMemoryContent).toContain(
+            "Always send verbose deployment summaries",
+          );
+          expect(concurrentConflict!.candidateMemoryContent).toContain(
+            "Main concurrent line: release on Mondays",
+          );
+          // P3-1: Superseded inferred bullet removed AND new gradle bullet added!
+          expect(concurrentConflict!.candidateMemoryContent).not.toContain(
+            "Build tool preference: maven",
+          );
+          expect(concurrentConflict!.candidateMemoryContent).toContain(
+            "Build tool preference: gradle",
+          );
+
+          // Probe 3C: Advancing notesAfter between request.updatedAt and answer.updatedAt suppresses commit.
+          const snap3C = yield* Effect.promise(() =>
+            buildSideChatDreamingSnapshot({
+              stateDir,
+              binding,
+              sideThreadId: sideA,
+              exchanges: [
+                {
+                  request: {
+                    threadId: sideA,
+                    messageId: "msg-3c-req",
+                    text: "Remember I always prefer mechanical split keyboards.",
+                    updatedAt: "2026-12-28T04:00:10.000Z",
+                  },
+                  answer: {
+                    threadId: sideA,
+                    messageId: "msg-3c-ans",
+                    text: "Noted: mechanical split keyboards.",
+                    updatedAt: "2026-12-28T04:00:30.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-28T04:05:00.000Z",
+            }),
+          );
+          expect(snap3C).not.toBeNull();
+          expect(snap3C!.signals[0]?.requestMs).toBe(Date.parse("2026-12-28T04:00:10.000Z"));
+          const cands3C = parseDreamCandidates(snap3C!, [
+            {
+              index: 0,
+              note: "Always prefer mechanical split keyboards",
+              headline: "preference|high|0.95|user",
+              update: "Always prefer mechanical split keyboards",
+              idea: "",
+              reason: "mechanical split keyboards",
+            },
+          ]);
+          const plan3C = consolidateDreamCandidates(snap3C!, cands3C, "2026-12-28T04:05:00.000Z");
+
+          // Advance notesAfter strictly between request.updatedAt (04:00:10) and answer.updatedAt (04:00:30)!
+          yield* Effect.promise(async () => {
+            const conv = await conversationFile(stateDir, binding, sideA).read();
+            await conversationFile(stateDir, binding, sideA).write({
+              ...conv,
+              notesAfter: "2026-12-28T04:00:20.000Z",
+            });
+          });
+
+          const commit3C = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot: snap3C!,
+              plan: plan3C,
+              startedAt: "2026-12-28T04:05:00.000Z",
+              nowIso: "2026-12-28T04:05:00.000Z",
+              nowDate: "2026-12-28",
+              verifySideChatLive: async () => true,
+            }),
+          );
+          expect(commit3C.summary.outcome).toBe("paused");
+          expect(commit3C.summary.summary).toContain("notes cutoff");
+          const claimsAfter3C = yield* Effect.promise(() => store.readClaims(binding.id));
+          expect(
+            claimsAfter3C.claims.some((c) => c.text.includes("mechanical split keyboards")),
+          ).toBe(false);
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );

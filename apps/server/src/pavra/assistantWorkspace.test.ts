@@ -30,7 +30,8 @@ import {
   type PavraWorkspaceUpdate,
 } from "@t3tools/contracts/pavraWorkspace";
 import type { Project } from "@t3tools/contracts/project";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
 import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
@@ -54,7 +55,10 @@ import {
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import * as CommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 import { ProjectService } from "../project/ProjectService.ts";
-import { layerEmpty as layerEmptyProviders } from "../provider/ProviderRegistry.ts";
+import {
+  ProviderRegistry,
+  layerEmpty as layerEmptyProviders,
+} from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as PavraAssistant from "./PavraAssistant.ts";
@@ -182,8 +186,44 @@ interface HarnessOptions {
   readonly stateDir: string;
   readonly networkRole?: "coordinator" | "member";
   readonly pavraAssistantModel?: ModelSelection | null;
+  readonly providers?: readonly ServerProvider[];
   readonly onLaunch?: (input: ThreadLaunchInput) => Effect.Effect<void>;
   readonly allowSendToThread?: boolean;
+  readonly failSendToThread?: () => boolean;
+}
+
+function makeTestProvider(
+  instanceId: string,
+  driver: "codex" | "claudeAgent" | "antigravity" | "opencode",
+  modelSlug: string,
+  options?: {
+    readonly enabled?: boolean;
+    readonly installed?: boolean;
+    readonly status?: "ready" | "warning" | "error";
+    readonly authStatus?: "authenticated" | "unauthenticated";
+  },
+): ServerProvider {
+  return {
+    instanceId: ProviderInstanceId.make(instanceId),
+    driver: ProviderDriverKind.make(driver),
+    enabled: options?.enabled ?? true,
+    installed: options?.installed ?? true,
+    version: "1.0.0",
+    status: options?.status ?? "ready",
+    auth: { status: options?.authStatus ?? "authenticated" },
+    checkedAt: "2026-12-25T00:00:00.000Z",
+    models: [
+      {
+        slug: modelSlug,
+        name: modelSlug,
+        isCustom: false,
+        isDefault: true,
+        capabilities: null,
+      },
+    ],
+    slashCommands: [],
+    skills: [],
+  } as unknown as ServerProvider;
 }
 
 const DEFAULT_MEMBER_SECRET = "33".repeat(32);
@@ -248,6 +288,24 @@ function makeHarness(options: HarnessOptions) {
   let settings: ServerSettings = {
     ...DEFAULT_SERVER_SETTINGS,
     pavraAssistantModel: options.pavraAssistantModel ?? null,
+    ...(options.providers
+      ? {
+          providerInstances: {
+            ...DEFAULT_SERVER_SETTINGS.providerInstances,
+            ...Object.fromEntries(
+              options.providers.map((p) => [
+                p.instanceId,
+                {
+                  ...(DEFAULT_SERVER_SETTINGS.providerInstances[p.instanceId] ?? {
+                    driver: p.driver,
+                  }),
+                  enabled: p.enabled,
+                },
+              ]),
+            ),
+          },
+        }
+      : {}),
   };
   let nextUuid = 1;
 
@@ -327,6 +385,12 @@ function makeHarness(options: HarnessOptions) {
         if (command.type === "thread.unarchive" && command.threadId) {
           const found = threadMap.get(command.threadId);
           if (found) found.archivedAt = null;
+        } else if (command.type === "thread.delete" && command.threadId) {
+          const found = threadMap.get(command.threadId);
+          if (found) found.deletedAt = DateTime.makeUnsafe(Date.parse("2026-12-25T00:00:00.000Z"));
+        } else if (command.type === "thread.archive" && command.threadId) {
+          const found = threadMap.get(command.threadId);
+          if (found) found.archivedAt = DateTime.makeUnsafe(Date.parse("2026-12-25T00:00:00.000Z"));
         }
         return {} as never;
       }),
@@ -335,16 +399,20 @@ function makeHarness(options: HarnessOptions) {
       readonly commandId: CommandId;
       readonly text: string;
     }) =>
-      options.allowSendToThread
-        ? Effect.sync(() => {
-            receipts.add(input.commandId);
-            sentMessages.push({
-              threadId: input.threadId,
-              commandId: input.commandId,
-              text: input.text,
-            });
-          })
-        : Effect.die("workspace must never send messages"),
+      options.failSendToThread?.()
+        ? Effect.fail(
+            new OrchestrationDispatchCommandError({ message: "Injected dispatch failure" }),
+          )
+        : options.allowSendToThread
+          ? Effect.sync(() => {
+              receipts.add(input.commandId);
+              sentMessages.push({
+                threadId: input.threadId,
+                commandId: input.commandId,
+                text: input.text,
+              });
+            })
+          : Effect.die("workspace must never send messages"),
     streamDomainEvents: Stream.callback<unknown>((queue) =>
       Effect.acquireRelease(
         Effect.sync(() => {
@@ -410,12 +478,19 @@ function makeHarness(options: HarnessOptions) {
     uuidV4: () => Effect.sync(() => NodeCrypto.randomUUID()),
   } as unknown as SecureRandom.SecureRandom["Service"];
 
+  const providersLayer =
+    options.providers !== undefined
+      ? Layer.succeed(ProviderRegistry, {
+          getProviders: Effect.sync(() => options.providers!),
+        } as unknown as ProviderRegistry["Service"])
+      : layerEmptyProviders;
+
   const dependencies = Layer.mergeAll(
     Layer.succeed(ServerConfig, serverConfig),
     Layer.succeed(ProjectService, projectService),
     Layer.succeed(ThreadManagementService, threadService),
     Layer.succeed(ThreadLaunchService, launchService),
-    layerEmptyProviders,
+    providersLayer,
     Layer.succeed(ServerSettingsService, settingsService),
     Layer.succeed(CommandReceipts.OrchestrationCommandReceiptRepository, receiptRepo),
     Layer.succeed(SecureRandom.SecureRandom, secureRandom),
@@ -4453,6 +4528,7 @@ it.effect(
         const harness = makeHarness({
           stateDir,
           pavraAssistantModel: configuredModel,
+          providers: [makeTestProvider("claudeAgent", "claudeAgent", "claude-sonnet-4-5")],
           allowSendToThread: true,
         });
         const assistant = yield* harness.buildAssistant();
@@ -4563,6 +4639,139 @@ it.effect(
         expect(sideCapAfter.chats.some((c) => c.threadId === created.threadId)).toBe(false);
         const hubAfter = yield* Effect.promise(() => hub.read(opened.id));
         expect(hubAfter.pending.some((p) => p.originChatId === created.threadId)).toBe(false);
+      }),
+    ),
+);
+
+it.effect(
+  "Probe 5 (P2-3): createSideChatForHub validates model selection via resolveAssistantModel (live Main Chat switch -> settings default -> initialSelection), propagates idempotency write failures, and rolls back workspace/thread on initialPrompt dispatch failure",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const stateDir = yield* Effect.promise(makeTempStateDir);
+        const defaultClaude: ModelSelection = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-sonnet-4-5",
+        };
+        const switchedGemini: ModelSelection = {
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "gemini-2.5-pro",
+        };
+        const codexFallback: ModelSelection = {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        };
+        let failNextSend = false;
+        const providerList: ServerProvider[] = [
+          makeTestProvider("claudeAgent", "claudeAgent", "claude-sonnet-4-5"),
+          makeTestProvider("antigravity", "antigravity", "gemini-2.5-pro"),
+          makeTestProvider("codex", "codex", "gpt-5.4"),
+        ];
+        const harness = makeHarness({
+          stateDir,
+          pavraAssistantModel: defaultClaude,
+          providers: providerList,
+          allowSendToThread: true,
+          failSendToThread: () => failNextSend,
+        });
+        const assistant = yield* harness.buildAssistant();
+        yield* assistant.provision;
+        const opened = yield* assistant.request({ action: "open" });
+
+        // 1. Live switched Main Chat modelSelection (antigravity) takes precedence over settings.pavraAssistantModel (claudeAgent)!
+        harness.threadMap.get(opened.threadId)!.modelSelection = switchedGemini;
+        const createdSwitched = yield* assistant.createSideChatForHub!({
+          callerThreadId: opened.threadId,
+          requestId: "probe5-switched",
+          title: "Switched provider chat",
+          spaceId: null,
+        });
+        expect(harness.launchedInputs.at(-1)?.modelSelection).toEqual(switchedGemini);
+        expect(createdSwitched.created).toBe(true);
+
+        // 2. When Main Chat's model becomes unavailable/unauthenticated, fall back to validated settings.pavraAssistantModel!
+        providerList[1] = makeTestProvider("antigravity", "antigravity", "gemini-2.5-pro", {
+          authStatus: "unauthenticated",
+        });
+        const createdDefaultFallback = yield* assistant.createSideChatForHub!({
+          callerThreadId: opened.threadId,
+          requestId: "probe5-default-fallback",
+          title: "Settings default fallback chat",
+          spaceId: null,
+        });
+        expect(harness.launchedInputs.at(-1)?.modelSelection).toEqual(defaultClaude);
+        expect(createdDefaultFallback.created).toBe(true);
+
+        // 3. When BOTH Main Chat model AND settings.pavraAssistantModel are unavailable, fall back to initialSelection (healthy codex)!
+        providerList[0] = makeTestProvider("claudeAgent", "claudeAgent", "claude-sonnet-4-5", {
+          enabled: false,
+        });
+        const createdInitialFallback = yield* assistant.createSideChatForHub!({
+          callerThreadId: opened.threadId,
+          requestId: "probe5-initial-fallback",
+          title: "Initial selection fallback chat",
+          spaceId: null,
+        });
+        expect(harness.launchedInputs.at(-1)?.modelSelection).toEqual(codexFallback);
+        expect(createdInitialFallback.created).toBe(true);
+
+        // 4. Failed initialPrompt dispatch on a brand-new side chat rolls back workspace.json, chat-hub idempotency, AND deletes the thread!
+        const wsBeforeDispatchFail = Option.getOrThrow(
+          yield* firstWorkspace(assistant, opened.threadId),
+        );
+        failNextSend = true;
+        const failedDispatch = yield* Effect.result(
+          assistant.createSideChatForHub!({
+            callerThreadId: opened.threadId,
+            requestId: "probe5-dispatch-fail",
+            title: "Orphan candidate",
+            spaceId: null,
+            initialPrompt: "This dispatch will fail",
+          }),
+        );
+        failNextSend = false;
+        expect(Result.isFailure(failedDispatch)).toBe(true);
+        const wsAfterDispatchFail = Option.getOrThrow(
+          yield* firstWorkspace(assistant, opened.threadId),
+        );
+        expect(wsAfterDispatchFail.chats.map((c) => c.title)).toEqual(
+          wsBeforeDispatchFail.chats.map((c) => c.title),
+        );
+        expect(wsAfterDispatchFail.chats.some((c) => c.title === "Orphan candidate")).toBe(false);
+        const rolledBackLaunch = harness.launchedInputs.at(-1)!;
+        expect(harness.threadMap.get(rolledBackLaunch.threadId!)?.deletedAt).not.toBeNull();
+        expect(
+          yield* Effect.promise(() =>
+            chatHubStore(stateDir).lookupCreateIdempotency(opened.id, "probe5-dispatch-fail"),
+          ),
+        ).toBeNull();
+
+        // 5. Idempotency persistence failure MUST NOT be swallowed with Effect.ignore — fails cleanly and rolls back!
+        const chatHubDir = NodePath.join(stateDir, "pavra", "chat-hub");
+        const chatHubFile = NodePath.join(chatHubDir, `${opened.id}.json`);
+        // Make chat-hub dir read-only during write while allowing read so lookup succeeds and recordCreateIdempotency fails!
+        yield* Effect.promise(() => NodeFSP.chmod(chatHubDir, 0o500));
+        const failedIdem = yield* Effect.result(
+          assistant.createSideChatForHub!({
+            callerThreadId: opened.threadId,
+            requestId: "probe5-idem-fail",
+            title: "Unpersisted idempotency chat",
+            spaceId: null,
+          }),
+        ).pipe(
+          Effect.ensuring(Effect.promise(() => NodeFSP.chmod(chatHubDir, 0o700).catch(() => {}))),
+        );
+        expect(Result.isFailure(failedIdem)).toBe(true);
+        const wsAfterIdemFail = Option.getOrThrow(
+          yield* firstWorkspace(assistant, opened.threadId),
+        );
+        expect(wsAfterIdemFail.chats.some((c) => c.title === "Unpersisted idempotency chat")).toBe(
+          false,
+        );
+        const rolledBackIdemLaunch = harness.launchedInputs.at(-1)!;
+        expect(harness.threadMap.get(rolledBackIdemLaunch.threadId!)?.deletedAt).not.toBeNull();
+        // Ensure chat-hub file itself remains healthy after chmod restore.
+        expect(yield* Effect.promise(() => NodeFSP.stat(chatHubFile).then(() => true))).toBe(true);
       }),
     ),
 );

@@ -1,3 +1,4 @@
+import type { PavraHeartbeatStatus } from "@t3tools/contracts/pavraJournal";
 import { msg, type M } from "gt-i18n";
 
 export function pavraProactiveCopy(resolve: M) {
@@ -278,6 +279,58 @@ export function pavraProactiveCopy(resolve: M) {
     goalBriefingDoneTasks: resolve(msg("done")),
     goalBriefingFailedTasks: resolve(msg("failed")),
     goalBriefingWaitingTasks: resolve(msg("waiting")),
+
+    // Phase 2A Proactive Outreach & HEARTBEAT.md status/controls
+    proactiveOutreachTitle: resolve(msg("Proactive outreach & Heartbeat")),
+    proactiveOutreachHint: resolve(
+      msg(
+        "Periodic HEARTBEAT.md checks and respectful main-chat updates when something truly needs your attention.",
+      ),
+    ),
+    proactiveEnabledLabel: resolve(msg("Enabled")),
+    proactiveDisabledLabel: resolve(msg("Paused (0/day)")),
+    proactiveDailyBudget: resolve(msg("Daily outreach")),
+    proactiveQuietHours: resolve(msg("Quiet hours")),
+    proactiveRecentActivity: resolve(msg("Recent proactive activity")),
+    heartbeatStatusTitle: resolve(msg("Heartbeat")),
+    heartbeatCheckNow: resolve(msg("Check heartbeat now")),
+    heartbeatChecking: resolve(msg("Checking…")),
+    heartbeatChecked: resolve(msg("Heartbeat checked")),
+    heartbeatCheckFailed: resolve(msg("Could not run heartbeat check")),
+    heartbeatStatusIdle: resolve(msg("Ready")),
+    heartbeatStatusQuiet: resolve(msg("Quiet")),
+    heartbeatStatusActionable: resolve(msg("Actionable")),
+    heartbeatStatusPaused: resolve(msg("Paused")),
+    heartbeatStatusSkipped: resolve(msg("Skipped")),
+    heartbeatStatusError: resolve(msg("Error")),
+    heartbeatLastCheck: resolve(msg("Last check")),
+    heartbeatNextCheck: resolve(msg("Next check")),
+    heartbeatInterval: resolve(msg("Interval")),
+    heartbeatChecklistItems: resolve(msg("Checklist items")),
+    proactiveSettingsSummary: resolve(
+      msg("Autonomous HEARTBEAT.md checks and quiet-hours-aware main-chat outreach."),
+    ),
+    proactiveSettingsActive: resolve(msg("Active on coordinator")),
   };
 }
 export type PavraProactiveCopy = ReturnType<typeof pavraProactiveCopy>;
+
+export function heartbeatStatusLabel(
+  status: PavraHeartbeatStatus | undefined,
+  copy: PavraProactiveCopy,
+): string {
+  switch (status ?? "idle") {
+    case "quiet":
+      return copy.heartbeatStatusQuiet;
+    case "actionable":
+      return copy.heartbeatStatusActionable;
+    case "paused":
+      return copy.heartbeatStatusPaused;
+    case "skipped":
+      return copy.heartbeatStatusSkipped;
+    case "error":
+      return copy.heartbeatStatusError;
+    case "idle":
+      return copy.heartbeatStatusIdle;
+  }
+}

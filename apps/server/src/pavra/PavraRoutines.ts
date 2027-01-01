@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts/pavraAssistant";
 import {
   type PavraRoutineProposal,
+  type PavraRoutineReportMode,
   PavraRoutineSpec,
   PavraRoutineUpdate,
   type PavraRoutinesSnapshot,
@@ -42,6 +43,8 @@ import {
   projectSnapshot,
   proposeRoutine,
   pruneRetiredRoutines,
+  reportModeForProposal,
+  reportModeForRoutine,
   routineDispatchRequestId,
   routineManualDispatchRequestId,
   sameRoutinesSnapshot,
@@ -50,11 +53,14 @@ import {
   routineAutonomyStore,
   routineGoalLinksStore,
   routineManualRunsStore,
+  routineReportModeStore,
   routinesStore,
   type StoredRoutineAutonomy,
   type StoredRoutineGoalLinks,
+  type StoredRoutineReportModes,
   type StoredRoutines,
 } from "./routinesStore.ts";
+import { summarizeTaskTitle } from "./taskProgress.ts";
 
 type Failure = OrchestrationDispatchCommandError;
 
@@ -76,6 +82,7 @@ interface RoutinesBroadcast {
   readonly stored: StoredRoutines;
   readonly goalLinks: StoredRoutineGoalLinks;
   readonly autonomy: StoredRoutineAutonomy;
+  readonly reportModes: StoredRoutineReportModes;
 }
 
 const MAX_DUE_ROUTINES_PER_TICK = 32;
@@ -130,6 +137,7 @@ export const make = Effect.gen(function* () {
   const store = routinesStore(stateDir);
   const goalLinks = routineGoalLinksStore(stateDir);
   const autonomyStore = routineAutonomyStore(stateDir);
+  const reportModeStore = routineReportModeStore(stateDir);
   const manualRuns = routineManualRunsStore(stateDir);
   const workspaceStore = assistantWorkspaceStore(stateDir);
   const serial = yield* Semaphore.make(1);
@@ -190,6 +198,10 @@ export const make = Effect.gen(function* () {
     files(() => autonomyStore.read(binding, stored));
   const writeAutonomy = (binding: Pick<Binding, "id">, next: StoredRoutineAutonomy) =>
     Effect.uninterruptible(files(() => autonomyStore.write(binding, next)));
+  const readReportModes = (binding: Pick<Binding, "id">, stored?: StoredRoutines) =>
+    files(() => reportModeStore.read(binding, stored));
+  const writeReportModes = (binding: Pick<Binding, "id">, next: StoredRoutineReportModes) =>
+    Effect.uninterruptible(files(() => reportModeStore.write(binding, next)));
   const writeGoalLinks = (binding: Pick<Binding, "id">, next: StoredRoutineGoalLinks) =>
     Effect.uninterruptible(files(() => goalLinks.write(binding, next)));
   const writeStoreOnly = (binding: Pick<Binding, "id">, next: StoredRoutines) =>
@@ -212,6 +224,7 @@ export const make = Effect.gen(function* () {
     stored: StoredRoutines,
     links: StoredRoutineGoalLinks,
     autonomy: StoredRoutineAutonomy,
+    reportModes: StoredRoutineReportModes,
     nowMs: number,
   ) {
     yield* dueHint.invalidate;
@@ -223,6 +236,7 @@ export const make = Effect.gen(function* () {
       stored,
       goalLinks: links,
       autonomy,
+      reportModes,
     });
   });
 
@@ -233,12 +247,13 @@ export const make = Effect.gen(function* () {
     linksOverride?: StoredRoutineGoalLinks,
     removedThreadIds?: readonly ThreadId[],
     autonomyOverride?: StoredRoutineAutonomy,
+    reportModesOverride?: StoredRoutineReportModes,
   ) =>
     Effect.uninterruptible(
       Effect.gen(function* () {
-        // Two-phase crash-recoverable commit for both sidecars: stage pending files -> write
+        // Two-phase crash-recoverable commit for all sidecars: stage pending files -> write
         // routine ledger -> promote sidecars -> clear pending markers. A failed ledger write never
-        // mutates either sidecar, and a crash after ledger commit recovers on the next read.
+        // mutates any sidecar, and a crash after ledger commit recovers on the next read.
         if (linksOverride !== undefined) {
           yield* files(() =>
             goalLinks.stagePending(binding, {
@@ -263,6 +278,29 @@ export const make = Effect.gen(function* () {
             ),
           );
         }
+        if (reportModesOverride !== undefined) {
+          yield* files(() =>
+            reportModeStore.stagePending(binding, {
+              expectedRevisions: next.revisions,
+              ...(removedThreadIds?.length ? { removedThreadIds } : {}),
+              reportModes: reportModesOverride,
+            }),
+          ).pipe(
+            Effect.onError(() =>
+              Effect.all(
+                [
+                  linksOverride !== undefined
+                    ? files(() => goalLinks.clearPending(binding)).pipe(Effect.ignore)
+                    : Effect.void,
+                  autonomyOverride !== undefined
+                    ? files(() => autonomyStore.clearPending(binding)).pipe(Effect.ignore)
+                    : Effect.void,
+                ],
+                { discard: true },
+              ),
+            ),
+          );
+        }
         const ledgerResult = yield* writeStoreOnly(binding, next).pipe(Effect.result);
         if (Result.isFailure(ledgerResult)) {
           if (linksOverride !== undefined) {
@@ -270,6 +308,9 @@ export const make = Effect.gen(function* () {
           }
           if (autonomyOverride !== undefined) {
             yield* files(() => autonomyStore.clearPending(binding)).pipe(Effect.ignore);
+          }
+          if (reportModesOverride !== undefined) {
+            yield* files(() => reportModeStore.clearPending(binding)).pipe(Effect.ignore);
           }
           return yield* ledgerResult.failure;
         }
@@ -285,8 +326,23 @@ export const make = Effect.gen(function* () {
         } else {
           effectiveAutonomy = yield* readAutonomy(binding, next);
         }
+        let effectiveReportModes: StoredRoutineReportModes;
+        if (reportModesOverride !== undefined) {
+          yield* writeReportModes(binding, reportModesOverride);
+          yield* files(() => reportModeStore.clearPending(binding)).pipe(Effect.ignore);
+          effectiveReportModes = reportModesOverride;
+        } else {
+          effectiveReportModes = yield* readReportModes(binding, next);
+        }
         const projectedLinks = yield* readGoalLinks(binding, next, { forProjection: true });
-        yield* publish(binding, next, projectedLinks, effectiveAutonomy, nowMs);
+        yield* publish(
+          binding,
+          next,
+          projectedLinks,
+          effectiveAutonomy,
+          effectiveReportModes,
+          nowMs,
+        );
       }),
     );
 
@@ -405,6 +461,7 @@ export const make = Effect.gen(function* () {
             const stored = yield* loadStore(binding);
             const links = yield* readGoalLinks(binding, stored, { forProjection: true });
             const autonomy = yield* readAutonomy(binding, stored);
+            const reportModes = yield* readReportModes(binding, stored);
             return {
               seq: broadcastSeq,
               snapshot: projectSnapshot(
@@ -413,6 +470,7 @@ export const make = Effect.gen(function* () {
                 boundMachinesOf(assistant.network),
                 links,
                 autonomy,
+                reportModes,
               ),
             };
           }),
@@ -437,12 +495,17 @@ export const make = Effect.gen(function* () {
                     event.bindingId === binding.id
                       ? event.autonomy
                       : yield* readAutonomy(binding, stored);
+                  const reportModes =
+                    event.bindingId === binding.id
+                      ? event.reportModes
+                      : yield* readReportModes(binding, stored);
                   return projectSnapshot(
                     stored,
                     validatedThreadId,
                     boundMachinesOf(assistant.network),
                     links,
                     autonomy,
+                    reportModes,
                   );
                 }),
               );
@@ -502,7 +565,15 @@ export const make = Effect.gen(function* () {
           forProjection: true,
         });
         const projectedAutonomy = yield* readAutonomy(caller.binding, stored);
-        return projectSnapshot(stored, input.threadId, machines, projectedLinks, projectedAutonomy);
+        const projectedReportModes = yield* readReportModes(caller.binding, stored);
+        return projectSnapshot(
+          stored,
+          input.threadId,
+          machines,
+          projectedLinks,
+          projectedAutonomy,
+          projectedReportModes,
+        );
       }
       const target = stored.routines.find(
         (row) => row.threadId === input.threadId && row.id === input.change.id,
@@ -584,6 +655,11 @@ export const make = Effect.gen(function* () {
         target.threadId,
         target.id,
       );
+      const manualReportMode = reportModeForRoutine(
+        yield* readReportModes(caller.binding, stored),
+        target.threadId,
+        target.id,
+      );
       const runResult = yield* engine
         .run(target.threadId, {
           action: "notify",
@@ -596,6 +672,11 @@ export const make = Effect.gen(function* () {
             ? { autonomy: manualAutonomy }
             : {}),
           routine: true,
+          routineMeta: {
+            routineId: target.id,
+            routineName: summarizeTaskTitle(target.text),
+            reportMode: manualReportMode,
+          },
         })
         .pipe(Effect.result);
       let resolvedTaskId: string | null = null;
@@ -656,6 +737,7 @@ export const make = Effect.gen(function* () {
         machines,
         projectedLinks,
         yield* readAutonomy(caller.binding, updated),
+        yield* readReportModes(caller.binding, updated),
       );
     }
     if (
@@ -685,6 +767,7 @@ export const make = Effect.gen(function* () {
       yield* validateGoalExists(caller.binding, input.change.goalId);
     }
     const autonomy = yield* readAutonomy(caller.binding, stored);
+    const reportModes = yield* readReportModes(caller.binding, stored);
     const outcome = applyRoutineChange(
       stored,
       input.threadId,
@@ -694,6 +777,7 @@ export const make = Effect.gen(function* () {
       nowIso,
       links,
       autonomy,
+      reportModes,
     );
     if (!outcome.ok) {
       return yield* failed(outcome.message);
@@ -701,6 +785,7 @@ export const make = Effect.gen(function* () {
     let next = outcome.next;
     let nextLinks = links;
     let nextAutonomy = autonomy;
+    let nextReportModes = reportModes;
     if (outcome.changed) {
       const { change, threadId } = input;
       if (change.action === "save") {
@@ -729,6 +814,43 @@ export const make = Effect.gen(function* () {
                 : filteredAutonomy,
           };
         }
+        if (change.reportMode !== undefined) {
+          const existingReportEntry = reportModes.routines.find(
+            (r) => r.threadId === threadId && r.id === change.id,
+          );
+          const filteredReportModes = reportModes.routines.filter(
+            (r) => !(r.threadId === threadId && r.id === change.id),
+          );
+          const keepDigestFields =
+            existingReportEntry !== undefined
+              ? {
+                  ...(existingReportEntry.lastCompletedDigest !== undefined
+                    ? { lastCompletedDigest: existingReportEntry.lastCompletedDigest }
+                    : {}),
+                  ...(existingReportEntry.lastCompletedAt !== undefined
+                    ? { lastCompletedAt: existingReportEntry.lastCompletedAt }
+                    : {}),
+                  ...(existingReportEntry.lastReportedTaskId !== undefined
+                    ? { lastReportedTaskId: existingReportEntry.lastReportedTaskId }
+                    : {}),
+                }
+              : {};
+          nextReportModes = {
+            ...reportModes,
+            routines:
+              change.reportMode !== "notify_changes" || Object.keys(keepDigestFields).length > 0
+                ? [
+                    {
+                      threadId,
+                      id: change.id,
+                      reportMode: change.reportMode,
+                      ...keepDigestFields,
+                    },
+                    ...filteredReportModes,
+                  ]
+                : filteredReportModes,
+          };
+        }
       } else if (change.action === "remove") {
         nextLinks = {
           ...links,
@@ -740,17 +862,28 @@ export const make = Effect.gen(function* () {
             (r) => !(r.threadId === threadId && r.id === change.id),
           ),
         };
+        nextReportModes = {
+          ...reportModes,
+          routines: reportModes.routines.filter(
+            (r) => !(r.threadId === threadId && r.id === change.id),
+          ),
+        };
       } else if (change.action === "decide") {
         const linkedGoalId = goalIdForProposal(links, threadId, change.id);
         const proposalAutonomy = autonomyForProposal(autonomy, threadId, change.id);
+        const proposalReportMode = reportModeForProposal(reportModes, threadId, change.id);
         const remainingProposals = links.proposals.filter(
           (p) => !(p.threadId === threadId && p.id === change.id),
         );
         const remainingAutonomyProposals = autonomy.proposals.filter(
           (p) => !(p.threadId === threadId && p.id === change.id),
         );
+        const remainingReportProposals = reportModes.proposals.filter(
+          (p) => !(p.threadId === threadId && p.id === change.id),
+        );
         let nextRoutineLinks = links.routines;
         let nextRoutineAutonomy = autonomy.routines;
+        let nextRoutineReportModes = reportModes.routines;
         if (change.decision === "accept") {
           const createdRoutine = next.routines[0];
           if (linkedGoalId) {
@@ -783,12 +916,30 @@ export const make = Effect.gen(function* () {
               ),
             ];
           }
+          if (
+            proposalReportMode !== undefined &&
+            proposalReportMode !== "notify_changes" &&
+            createdRoutine &&
+            createdRoutine.threadId === threadId
+          ) {
+            nextRoutineReportModes = [
+              { threadId, id: createdRoutine.id, reportMode: proposalReportMode },
+              ...reportModes.routines.filter(
+                (r) => !(r.threadId === threadId && r.id === createdRoutine.id),
+              ),
+            ];
+          }
         }
         nextLinks = { ...links, routines: nextRoutineLinks, proposals: remainingProposals };
         nextAutonomy = {
           ...autonomy,
           routines: nextRoutineAutonomy,
           proposals: remainingAutonomyProposals,
+        };
+        nextReportModes = {
+          ...reportModes,
+          routines: nextRoutineReportModes,
+          proposals: remainingReportProposals,
         };
       }
       if (change.action === "save" || change.action === "pause") {
@@ -822,6 +973,7 @@ export const make = Effect.gen(function* () {
         nextLinks !== links ? nextLinks : undefined,
         undefined,
         nextAutonomy !== autonomy ? nextAutonomy : undefined,
+        nextReportModes !== reportModes ? nextReportModes : undefined,
       );
       // Explicitly retire any orphaned pending manual run intent when a routine is removed!
       if (change.action === "remove") {
@@ -842,7 +994,15 @@ export const make = Effect.gen(function* () {
     }
     const projectedLinks = yield* readGoalLinks(caller.binding, next, { forProjection: true });
     const projectedAutonomy = yield* readAutonomy(caller.binding, next);
-    return projectSnapshot(next, input.threadId, machines, projectedLinks, projectedAutonomy);
+    const projectedReportModes = yield* readReportModes(caller.binding, next);
+    return projectSnapshot(
+      next,
+      input.threadId,
+      machines,
+      projectedLinks,
+      projectedAutonomy,
+      projectedReportModes,
+    );
   }, lock);
 
   const propose = Effect.fn("PavraRoutines.propose")(function* (
@@ -869,6 +1029,7 @@ export const make = Effect.gen(function* () {
     const stored = yield* loadStore(caller.binding, nowMs);
     const links = yield* readGoalLinks(caller.binding, stored);
     const autonomy = yield* readAutonomy(caller.binding, stored);
+    const reportModes = yield* readReportModes(caller.binding, stored);
     const machines = boundMachinesOf(assistant.network);
     const outcome = proposeRoutine(stored, threadId, input, machines, nowIso);
     if (!outcome.ok) {
@@ -876,6 +1037,7 @@ export const make = Effect.gen(function* () {
     }
     let effectiveLinks = links;
     let effectiveAutonomy = autonomy;
+    let effectiveReportModes = reportModes;
     if (outcome.changed) {
       const nextLinks: StoredRoutineGoalLinks =
         input.goalId !== undefined
@@ -901,8 +1063,21 @@ export const make = Effect.gen(function* () {
               ],
             }
           : autonomy;
+      const nextReportModes: StoredRoutineReportModes =
+        input.reportMode !== undefined && input.reportMode !== "notify_changes"
+          ? {
+              ...reportModes,
+              proposals: [
+                { threadId, id: outcome.proposal.id, reportMode: input.reportMode },
+                ...reportModes.proposals.filter(
+                  (p) => !(p.threadId === threadId && p.id === outcome.proposal.id),
+                ),
+              ],
+            }
+          : reportModes;
       effectiveLinks = nextLinks;
       effectiveAutonomy = nextAutonomy;
+      effectiveReportModes = nextReportModes;
       yield* commitStore(
         caller.binding,
         outcome.next,
@@ -910,15 +1085,24 @@ export const make = Effect.gen(function* () {
         nextLinks,
         undefined,
         nextAutonomy !== autonomy ? nextAutonomy : undefined,
+        nextReportModes !== reportModes ? nextReportModes : undefined,
       );
     }
     const linkedGoalId = goalIdForProposal(effectiveLinks, threadId, outcome.proposal.id);
     const savedAutonomy = autonomyForProposal(effectiveAutonomy, threadId, outcome.proposal.id);
+    const savedReportMode = reportModeForProposal(
+      effectiveReportModes,
+      threadId,
+      outcome.proposal.id,
+    );
     return {
       ...outcome.proposal,
       ...(linkedGoalId ? { goalId: linkedGoalId } : {}),
       ...(savedAutonomy !== undefined && savedAutonomy !== "approval-required"
         ? { autonomy: savedAutonomy }
+        : {}),
+      ...(savedReportMode !== undefined && savedReportMode !== "notify_changes"
+        ? { reportMode: savedReportMode }
         : {}),
     };
   }, lock);
@@ -980,6 +1164,15 @@ export const make = Effect.gen(function* () {
               routines: curAutonomy.routines.filter((r) => !retired.value.has(r.threadId)),
               proposals: curAutonomy.proposals.filter((p) => !retired.value.has(p.threadId)),
             };
+            const curReportModes = yield* readReportModes(binding.value, current);
+            const prunedReportModes: StoredRoutineReportModes = {
+              ...curReportModes,
+              routines: curReportModes.routines.filter((r) => !retired.value.has(r.threadId)),
+              proposals: curReportModes.proposals.filter((p) => !retired.value.has(p.threadId)),
+              taskBindings: (curReportModes.taskBindings ?? []).filter(
+                (b) => !retired.value.has(b.threadId),
+              ),
+            };
             const committed = yield* commitStore(
               binding.value,
               pruned,
@@ -987,6 +1180,7 @@ export const make = Effect.gen(function* () {
               prunedLinks,
               [...retired.value],
               prunedAutonomy,
+              prunedReportModes,
             ).pipe(Effect.result);
             if (Result.isFailure(committed)) {
               yield* dueHint.record(yield* dueHint.version, nowMs + FAILURE_BACKOFF_MS, nowMs);
@@ -1213,6 +1407,11 @@ export const make = Effect.gen(function* () {
             live.threadId,
             live.id,
           );
+          const scheduledReportMode: PavraRoutineReportMode = reportModeForRoutine(
+            yield* readReportModes(binding.value, current),
+            live.threadId,
+            live.id,
+          );
           const runResult = yield* engine
             .run(live.threadId, {
               action: "notify",
@@ -1225,6 +1424,11 @@ export const make = Effect.gen(function* () {
                 ? { autonomy: scheduledAutonomy }
                 : {}),
               routine: true,
+              routineMeta: {
+                routineId: live.id,
+                routineName: summarizeTaskTitle(intent.text),
+                reportMode: scheduledReportMode,
+              },
             })
             .pipe(Effect.result);
           const decodedTaskId = Result.isSuccess(runResult)

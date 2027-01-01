@@ -25,6 +25,7 @@ import {
   type PavraMachineNotesSnapshot,
   type PavraTaskSummary,
 } from "@t3tools/contracts/pavraAssistant";
+import type { PavraJournal } from "@t3tools/contracts/pavraJournal";
 import type { PavraRoutine, PavraRoutineProposal } from "@t3tools/contracts/pavraRoutines";
 import type {
   PavraGoalEvent,
@@ -40,7 +41,7 @@ import type { ThreadListStatusInput } from "@t3tools/client-runtime/state/thread
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
-import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
+import { heartbeatStatusLabel, pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy, staleDaysLabel } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
@@ -88,6 +89,9 @@ import { usePersonalChatTheme } from "./PersonalChatTheme";
 const noTasks: readonly PavraTaskSummary[] = [];
 const noTasksAtom = Atom.make(AsyncResult.success(noTasks));
 const idleRoutinesAtom = Atom.make(AsyncResult.initial<never, never>());
+const idleJournalAtom: Atom.Atom<AsyncResult.AsyncResult<PavraJournal, never>> = Atom.make(
+  AsyncResult.initial(),
+);
 const noRoutineItems: readonly PavraRoutine[] = [];
 const noRoutineProposals: readonly PavraRoutineProposal[] = [];
 
@@ -217,6 +221,41 @@ export function AssistantActivitySheet({
   const canReadWorkOverview = useAtomValue(
     projectEnvironment.pavraWorkOverview.permissionAtom(session.threadRef.environmentId),
   );
+  const isMainChat = session.threadRef.threadId === session.workspace.mainThreadId;
+  const proactiveOutreachEnabled =
+    isMainChat && session.proactiveOutreachSupported === true && session.journalSupported === true;
+  const journalProgress = useAtomValue(
+    proactiveOutreachEnabled
+      ? projectEnvironment.pavraJournalAtom(session.threadRef)
+      : idleJournalAtom,
+  );
+  const journalSnapshot =
+    proactiveOutreachEnabled &&
+    journalProgress._tag === "Success" &&
+    journalProgress.value.threadId === session.threadRef.threadId
+      ? journalProgress.value
+      : null;
+  const updateJournalCommand = useAtomCommand(projectEnvironment.pavraUpdateJournal, {
+    reportFailure: false,
+  });
+  const [heartbeatBusy, setHeartbeatBusy] = useState(false);
+  const [heartbeatFeedback, setHeartbeatFeedback] = useState<"checked" | "failed" | null>(null);
+  const checkHeartbeatNow = async () => {
+    if (heartbeatBusy || !journalSnapshot) return;
+    setHeartbeatBusy(true);
+    setHeartbeatFeedback(null);
+    const outcome = await updateJournalCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        threadId: session.threadRef.threadId,
+        revision: journalSnapshot.revision,
+        change: { action: "checkHeartbeatNow" },
+      },
+    }).catch(() => null);
+    if (!mounted.current) return;
+    setHeartbeatBusy(false);
+    setHeartbeatFeedback(outcome?._tag === "Success" ? "checked" : "failed");
+  };
   const tasks = tasksSupported && progress._tag === "Success" ? progress.value : noTasks;
   const tasksLoading = progress._tag === "Initial";
   const tasksFailed = progress._tag === "Failure";
@@ -699,6 +738,121 @@ export function AssistantActivitySheet({
               </View>
             ) : tab === "activity" ? (
               <View className="gap-5">
+                {proactiveOutreachEnabled && journalSnapshot?.proactiveBudget ? (
+                  <View
+                    className="gap-2.5 rounded-2xl border p-3.5"
+                    style={{
+                      backgroundColor: theme.controlFill,
+                      borderColor: theme.controlBorder,
+                    }}
+                  >
+                    <View className="flex-row flex-wrap items-center justify-between gap-2">
+                      <Text className="font-t3-semibold text-sm text-foreground">
+                        {pCopy.proactiveOutreachTitle}
+                      </Text>
+                      <View className="rounded-full bg-subtle px-2.5 py-0.5">
+                        <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                          {heartbeatStatusLabel(
+                            journalSnapshot.proactiveBudget.heartbeatStatus,
+                            pCopy,
+                          )}
+                        </Text>
+                      </View>
+                    </View>
+                    <Text className="text-xs leading-relaxed text-foreground-secondary">
+                      {pCopy.proactiveOutreachHint}
+                    </Text>
+                    <View className="flex-row flex-wrap gap-2">
+                      <View className="min-w-28 flex-1 rounded-xl bg-subtle px-2.5 py-1.5">
+                        <Text className="text-2xs text-foreground-muted">
+                          {pCopy.proactiveDailyBudget}
+                        </Text>
+                        <Text className="mt-0.5 font-t3-semibold text-xs tabular-nums text-foreground">
+                          {journalSnapshot.proactiveBudget.dailyEditionsMax === 0
+                            ? pCopy.proactiveDisabledLabel
+                            : `${journalSnapshot.proactiveBudget.dailyEditionsUsed} / ${journalSnapshot.proactiveBudget.dailyEditionsMax}`}
+                        </Text>
+                      </View>
+                      {journalSnapshot.proactiveBudget.quietHoursLabel ? (
+                        <View className="min-w-28 flex-1 rounded-xl bg-subtle px-2.5 py-1.5">
+                          <Text className="text-2xs text-foreground-muted">
+                            {pCopy.proactiveQuietHours}
+                          </Text>
+                          <Text className="mt-0.5 font-t3-medium text-xs text-foreground">
+                            {journalSnapshot.proactiveBudget.quietHoursLabel}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+                    {journalSnapshot.proactiveBudget.heartbeatLastRunAt ||
+                    journalSnapshot.proactiveBudget.heartbeatNextRunAt ? (
+                      <Text className="text-xs text-foreground-muted">
+                        {[
+                          journalSnapshot.proactiveBudget.heartbeatLastRunAt
+                            ? `${pCopy.heartbeatLastCheck}: ${format(journalSnapshot.proactiveBudget.heartbeatLastRunAt)}`
+                            : null,
+                          journalSnapshot.proactiveBudget.heartbeatNextRunAt
+                            ? `${pCopy.heartbeatNextCheck}: ${format(journalSnapshot.proactiveBudget.heartbeatNextRunAt)}`
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </Text>
+                    ) : null}
+                    {journalSnapshot.proactiveBudget.heartbeatLastSummary ? (
+                      <Text className="text-xs leading-relaxed text-foreground">
+                        {journalSnapshot.proactiveBudget.heartbeatLastSummary}
+                      </Text>
+                    ) : null}
+                    {journalSnapshot.proactiveBudget.recentOutreachChanges &&
+                    journalSnapshot.proactiveBudget.recentOutreachChanges.length > 0 ? (
+                      <View className="gap-1 border-t border-border-subtle pt-2">
+                        <Text className="text-2xs font-t3-medium text-foreground-muted">
+                          {pCopy.proactiveRecentActivity}
+                        </Text>
+                        {journalSnapshot.proactiveBudget.recentOutreachChanges
+                          .slice(0, 3)
+                          .map((entry) => (
+                            <View
+                              key={`${entry.at}:${entry.summary}`}
+                              className="flex-row items-baseline justify-between gap-2"
+                            >
+                              <Text
+                                numberOfLines={1}
+                                className="min-w-0 flex-1 text-xs text-foreground"
+                              >
+                                {entry.summary}
+                              </Text>
+                              <Text className="shrink-0 text-2xs text-foreground-muted tabular-nums">
+                                {format(entry.at)}
+                              </Text>
+                            </View>
+                          ))}
+                      </View>
+                    ) : null}
+                    <View className="flex-row flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <Button
+                        size="compact"
+                        tone="secondary"
+                        icon="arrow.clockwise"
+                        label={heartbeatBusy ? pCopy.heartbeatChecking : pCopy.heartbeatCheckNow}
+                        loading={heartbeatBusy}
+                        disabled={heartbeatBusy}
+                        onPress={() => void checkHeartbeatNow()}
+                      />
+                      {heartbeatFeedback === "checked" ? (
+                        <Text className="text-xs text-foreground-secondary">
+                          {pCopy.heartbeatChecked}
+                        </Text>
+                      ) : heartbeatFeedback === "failed" ? (
+                        <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
+                          {pCopy.heartbeatCheckFailed}
+                        </Text>
+                      ) : null}
+                    </View>
+                  </View>
+                ) : null}
+
                 {localStatus ? (
                   <Button
                     tone="text"

@@ -4,8 +4,15 @@ import type {
   PavraWorkerAutonomy,
   PavraWorkerHandoffMode,
 } from "@t3tools/contracts/pavraAssistant";
+import type { PavraRoutineReportMode } from "@t3tools/contracts/pavraRoutines";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
+
+export interface PavraRoutineDispatchMeta {
+  readonly routineId: string;
+  readonly routineName: string;
+  readonly reportMode: PavraRoutineReportMode;
+}
 
 export interface PavraTaskInput {
   readonly action:
@@ -38,6 +45,8 @@ export interface PavraTaskInput {
   readonly scope?: "all" | "this_chat" | undefined;
   /** Internal only, supplied by coordinator scheduling services. Never pass from model input. */
   readonly routine?: true | undefined;
+  /** Internal only, supplied by PavraRoutines so handoff reporting uses the sibling sidecar. */
+  readonly routineMeta?: PavraRoutineDispatchMeta | undefined;
 }
 
 export class PavraDispatch extends Context.Service<

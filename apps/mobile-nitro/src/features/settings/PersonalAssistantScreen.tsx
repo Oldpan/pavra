@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { isAtomCommandInterrupted, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { ServerConfig } from "@t3tools/contracts/server";
 import { assistantModelDescription } from "@t3tools/shared/pavra/assistantModelCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import {
   assistantModelScopes,
   assistantProviders,
@@ -69,6 +70,7 @@ export function PersonalAssistantScreen() {
 
 function AssistantSection({ target }: { readonly target: SettingsTarget }) {
   const m = useMessages();
+  const pCopy = pavraProactiveCopy(m);
   const { environmentId } = target;
   const config = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const canEdit = useAtomValue(environmentSession.sessionStateAtom(environmentId), (result) =>
@@ -161,6 +163,14 @@ function AssistantSection({ target }: { readonly target: SettingsTarget }) {
               );
             }
           }}
+        />
+      ) : null}
+      {config?.pavraProactiveOutreach === true ? (
+        <GroupedRow
+          title={pCopy.proactiveOutreachTitle}
+          subtitle={pCopy.proactiveSettingsSummary}
+          detail={pCopy.proactiveSettingsActive}
+          disabled
         />
       ) : null}
     </GroupedSection>

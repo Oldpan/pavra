@@ -25,6 +25,7 @@ import {
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
 import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
+import type { PavraRoutine, PavraRoutinesSnapshot } from "@t3tools/contracts/pavraRoutines";
 import type {
   PavraGoalCheck,
   PavraGoalEvent,
@@ -35,6 +36,11 @@ import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy, staleDaysLabel } from "@t3tools/shared/pavra/trackingCopy";
+import {
+  pavraWorkCopy,
+  routineAutonomyLabel,
+  routineReportModeLabel,
+} from "@t3tools/shared/pavra/workCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react";
 import {
@@ -57,9 +63,11 @@ import {
   PlayIcon,
   PlusIcon,
   RefreshCwIcon,
+  RepeatIcon,
   SquareCheckBigIcon,
   SquareIcon,
   Unlink2Icon,
+  ZapIcon,
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
@@ -80,11 +88,17 @@ import { useNowMinute } from "~/hooks/useNowMinute";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { cn } from "~/lib/utils";
 import { projectEnvironment } from "~/state/projects";
+import { useAtomCommand } from "~/state/use-atom-command";
 import { GoalProgressBadge, GoalScheduleEditor } from "./AssistantGoals";
 import { GoalLinkedTasks } from "./AssistantGoalTasks";
+import { formatRoutineSchedule, keyedRoutineRuns, sortRoutines } from "./AssistantRoutineModel";
+import { RoutineRunOutcomeBadge } from "./AssistantRoutineViews";
 
 const NO_TASKS: readonly PavraTaskSummary[] = [];
 const IDLE_TASKS_ATOM = Atom.make(AsyncResult.success(NO_TASKS));
+const IDLE_ROUTINES_ATOM: Atom.Atom<AsyncResult.AsyncResult<PavraRoutinesSnapshot, never>> =
+  Atom.make(AsyncResult.initial());
+const NO_ROUTINES: readonly PavraRoutine[] = [];
 
 function ResultIcon({ kind }: { readonly kind: PavraWorkResult["kind"] }) {
   if (kind === "report")
@@ -132,6 +146,7 @@ export function AssistantGoalDetailDialog({
   const acopy = pavraActivityCopy(m);
   const pcopy = pavraProactiveCopy(m);
   const tcopy = pavraTrackingCopy(m);
+  const wcopy = pavraWorkCopy(m);
   const locale = useFormattingLocale();
   const nowMs = Date.parse(useNowMinute() + ":00Z");
   const tasksProgress = useAtomValue(
@@ -139,6 +154,23 @@ export function AssistantGoalDetailDialog({
   );
   const tasks =
     session.tasksSupported && tasksProgress._tag === "Success" ? tasksProgress.value : NO_TASKS;
+  const routinesEnabled =
+    session.routinesSupported === true && typeof session.openWork === "function";
+  const canUpdateRoutine = useAtomValue(
+    projectEnvironment.pavraUpdateRoutine.permissionAtom(session.threadRef.environmentId),
+  );
+  const routinesProgress = useAtomValue(
+    routinesEnabled ? projectEnvironment.pavraRoutinesAtom(session.threadRef) : IDLE_ROUTINES_ATOM,
+  );
+  const routinesSnapshot =
+    routinesEnabled &&
+    routinesProgress._tag === "Success" &&
+    routinesProgress.value.threadId === session.threadRef.threadId
+      ? routinesProgress.value
+      : null;
+  const updateRoutineCommand = useAtomCommand(projectEnvironment.pavraUpdateRoutine, {
+    reportFailure: false,
+  });
 
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -184,6 +216,9 @@ export function AssistantGoalDetailDialog({
   const archived = session.workspace.chats.some(
     (chat) => chat.threadId === session.threadRef.threadId && chat.archived,
   );
+  const linkedRoutines = routinesSnapshot
+    ? sortRoutines(routinesSnapshot.items.filter((routine) => routine.goalId === goal.id))
+    : NO_ROUTINES;
   const parent = goal.parentId
     ? (session.workspace.goals.find((row) => row.id === goal.parentId) ?? null)
     : null;
@@ -265,6 +300,37 @@ export function AssistantGoalDetailDialog({
   const unlinkResult = async (resultId: string) => {
     if (archived) return;
     await runMutation(() => session.save({ action: "linkResult", id: resultId, goalId: null }));
+  };
+
+  const runRoutineControl = async (
+    routine: PavraRoutine,
+    action: "runNow" | "pause" | "resume",
+  ) => {
+    if (!routinesSnapshot || !canUpdateRoutine || archived) return;
+    if (action === "runNow" && routine.paused) return;
+    await runMutation(async () => {
+      const outcome = await updateRoutineCommand({
+        environmentId: session.threadRef.environmentId,
+        input: {
+          threadId: session.threadRef.threadId,
+          revision: routinesSnapshot.revision,
+          change: { action, id: routine.id },
+        },
+      });
+      return outcome._tag === "Success";
+    });
+  };
+
+  const openAddLinkedRoutine = () => {
+    if (busy || !session.openWork) return;
+    onClose();
+    session.openWork({ text: "", repeat: "daily", goalId: goal.id });
+  };
+
+  const openRoutineDetail = (routineId: string) => {
+    if (busy || !session.openWork) return;
+    onClose();
+    session.openWork({ text: "", routineId });
   };
 
   const openEditGoal = () => {
@@ -923,6 +989,151 @@ export function AssistantGoalDetailDialog({
                 )}
               </div>
             </section>
+
+            {routinesEnabled && (
+              <section
+                aria-label={wcopy.linkedRoutinesTitle}
+                className="flex min-w-0 flex-col gap-2.5 border-t border-border/70 pt-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <h3 className="text-xs font-medium text-muted-foreground">
+                      {wcopy.linkedRoutinesTitle}
+                    </h3>
+                    {linkedRoutines.length > 0 && (
+                      <span className="text-xs tabular-nums text-muted-foreground">
+                        {linkedRoutines.length}
+                      </span>
+                    )}
+                  </div>
+                  {canUpdateRoutine && !archived && !goal.completed && (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={openAddLinkedRoutine}
+                    >
+                      <PlusIcon aria-hidden />
+                      {wcopy.addRecurringTask}
+                    </Button>
+                  )}
+                </div>
+
+                {linkedRoutines.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">{wcopy.noLinkedRoutines}</p>
+                ) : (
+                  <ul className="m-0 flex list-none flex-col gap-2 p-0">
+                    {linkedRoutines.map((routine) => {
+                      const nextSchedule = formatRoutineSchedule(
+                        routine.schedule,
+                        routine.nextAt,
+                        wcopy,
+                        locale,
+                      );
+                      const latestRun = keyedRoutineRuns(routine.runs)[0]?.run ?? null;
+                      const autonomyLabel = routineAutonomyLabel(routine.autonomy, wcopy);
+                      return (
+                        <li
+                          key={routine.id}
+                          className="flex min-w-0 flex-col gap-2 rounded-xl border border-border/70 bg-muted/20 p-2.5"
+                        >
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => openRoutineDetail(routine.id)}
+                            className="flex min-h-9 w-full min-w-0 cursor-pointer items-start gap-2 rounded-lg p-1 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                          >
+                            <RepeatIcon
+                              aria-hidden
+                              className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
+                            />
+                            <span className="min-w-0 flex-1">
+                              <span
+                                dir="auto"
+                                className="line-clamp-2 block text-sm/5 font-medium text-foreground wrap-anywhere"
+                              >
+                                {routine.text}
+                              </span>
+                              <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                                <span dir="auto" className="truncate">
+                                  {routine.machineName}
+                                </span>
+                                {routine.paused ? (
+                                  <Badge size="sm" variant="secondary">
+                                    {wcopy.paused}
+                                  </Badge>
+                                ) : (
+                                  <span className="wrap-anywhere">
+                                    {nextSchedule.repeatLabel} · {nextSchedule.formattedTime}
+                                  </span>
+                                )}
+                                <Badge size="sm" variant="outline">
+                                  {routineReportModeLabel(routine.reportMode, wcopy)}
+                                </Badge>
+                                {autonomyLabel && (
+                                  <Badge size="sm" variant="secondary">
+                                    {autonomyLabel}
+                                  </Badge>
+                                )}
+                              </span>
+                              {latestRun && (
+                                <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                                  <RoutineRunOutcomeBadge outcome={latestRun.outcome} />
+                                  <TimelineRowTimestamp
+                                    alwaysVisible
+                                    className="me-0"
+                                    createdAt={latestRun.at}
+                                    timestampFormat={timestampFormat}
+                                  />
+                                </span>
+                              )}
+                            </span>
+                            <ChevronRightIcon
+                              aria-hidden
+                              className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
+                            />
+                          </button>
+
+                          {canUpdateRoutine && !archived && (
+                            <div className="flex flex-wrap items-center gap-1.5 ps-1">
+                              {!routine.paused && (
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  disabled={busy}
+                                  onClick={() => void runRoutineControl(routine, "runNow")}
+                                >
+                                  <ZapIcon aria-hidden />
+                                  {pcopy.routineRunNow}
+                                </Button>
+                              )}
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                disabled={busy}
+                                onClick={() =>
+                                  void runRoutineControl(
+                                    routine,
+                                    routine.paused ? "resume" : "pause",
+                                  )
+                                }
+                              >
+                                {routine.paused ? (
+                                  <PlayIcon aria-hidden />
+                                ) : (
+                                  <PauseIcon aria-hidden />
+                                )}
+                                {routine.paused ? wcopy.resume : wcopy.pause}
+                              </Button>
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+            )}
 
             {tracking.links.length > 0 && (
               <div className="border-t border-border/70 pt-4">

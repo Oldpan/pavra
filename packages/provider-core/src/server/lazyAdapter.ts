@@ -165,6 +165,9 @@ export const makeLazyProviderAdapter = Effect.fn("ProviderAdapter.makeLazy")(fun
 export interface LazyProviderTextGenerationOptions<E, R> {
   readonly driver: ProviderDriverKind;
   readonly load: Effect.Effect<ProviderTextGeneration, E, R | Scope.Scope>;
+  readonly assistantDigest?: boolean;
+  readonly familyReply?: boolean;
+  readonly backgroundText?: boolean;
 }
 
 /**
@@ -207,6 +210,51 @@ export const makeLazyProviderTextGeneration = Effect.fn("ProviderTextGeneration.
       );
 
     return {
+      ...(options.assistantDigest
+        ? {
+            generateAssistantDigest: (input) =>
+              Effect.flatMap(resolve("generateAssistantDigest"), (service) =>
+                service.generateAssistantDigest
+                  ? service.generateAssistantDigest(input)
+                  : Effect.fail(
+                      new TextGenerationError({
+                        operation: "generateAssistantDigest",
+                        detail: `${options.driver} does not support generateAssistantDigest.`,
+                      }),
+                    ),
+              ),
+          }
+        : {}),
+      ...(options.familyReply
+        ? {
+            generateFamilyReply: (input) =>
+              Effect.flatMap(resolve("generateFamilyReply"), (service) =>
+                service.generateFamilyReply
+                  ? service.generateFamilyReply(input)
+                  : Effect.fail(
+                      new TextGenerationError({
+                        operation: "generateFamilyReply",
+                        detail: `${options.driver} does not support generateFamilyReply.`,
+                      }),
+                    ),
+              ),
+          }
+        : {}),
+      ...(options.backgroundText
+        ? {
+            generateBackgroundText: (input) =>
+              Effect.flatMap(resolve("generateBackgroundText"), (service) =>
+                service.generateBackgroundText
+                  ? service.generateBackgroundText(input)
+                  : Effect.fail(
+                      new TextGenerationError({
+                        operation: "generateBackgroundText",
+                        detail: `${options.driver} does not support generateBackgroundText.`,
+                      }),
+                    ),
+              ),
+          }
+        : {}),
       generateTranscriptionPostProcessing: (input) =>
         Effect.flatMap(resolve("generateTranscriptionPostProcessing"), (service) =>
           service.generateTranscriptionPostProcessing(input),

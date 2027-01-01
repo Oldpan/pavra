@@ -337,6 +337,6 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
   return TextGenerationOperations.fromRunner(
     "CursorTextGeneration",
     TextGenerationOperations.withoutInvestigation("Cursor", runCursorJson),
-    { assistantDigest: true, familyReply: true },
+    { assistantDigest: true, familyReply: true, backgroundText: true },
   );
 });

@@ -500,19 +500,26 @@ export function createProjectEnvironmentAtoms<R, E>(
               : environmentId,
       },
       execute: (input, registry, environmentId) =>
-        (MUSE_JOURNAL_ACTIONS.has(input.change.action)
+        (input.change.action === "checkHeartbeatNow"
           ? requireCapability(
               registry,
               environmentId,
-              (config) => config.pavraMuse === true && config.pavraJournal === true,
-              "Muse journal capability is unavailable.",
+              (config) => config.pavraProactiveOutreach === true && config.pavraJournal === true,
+              "Proactive heartbeat capability is unavailable.",
             )
-          : requireCapability(
-              registry,
-              environmentId,
-              (config) => config.pavraJournal === true,
-              "Journal capability is unavailable.",
-            )
+          : MUSE_JOURNAL_ACTIONS.has(input.change.action)
+            ? requireCapability(
+                registry,
+                environmentId,
+                (config) => config.pavraMuse === true && config.pavraJournal === true,
+                "Muse journal capability is unavailable.",
+              )
+            : requireCapability(
+                registry,
+                environmentId,
+                (config) => config.pavraJournal === true,
+                "Journal capability is unavailable.",
+              )
         ).pipe(Effect.andThen(() => requestGuarded(WS_METHODS.pavraUpdateJournal, input))),
     }),
     pavraMemoryAtom: ({ environmentId, threadId }: ScopedThreadRef) =>

@@ -1,11 +1,12 @@
 import { scheduleInDeviceTime } from "@t3tools/client-runtime/pavra/planReview";
 import { watchTimeFields, watchTimeInstant } from "@t3tools/client-runtime/pavra/tracking";
-import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
+import type { AssistantGoal, AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
 import {
   PAVRA_ROUTINE_LIMITS,
   PAVRA_ROUTINE_TEXT_MAX,
   type PavraRoutine,
   type PavraRoutineProposal,
+  type PavraRoutineReportMode,
   type PavraRoutineRun,
   type PavraRoutineSchedule,
   type PavraRoutinesSnapshot,
@@ -15,7 +16,13 @@ import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
-import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
+import {
+  PAVRA_ROUTINE_REPORT_MODES,
+  pavraWorkCopy,
+  routineAutonomyLabel,
+  routineReportModeHint,
+  routineReportModeLabel,
+} from "@t3tools/shared/pavra/workCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react";
 import {
@@ -132,7 +139,13 @@ export function RoutineRunOutcomeBadge({
   );
 }
 
-function RoutineRulesNotice({ recurring }: { readonly recurring: boolean }) {
+function RoutineRulesNotice({
+  recurring,
+  reportMode,
+}: {
+  readonly recurring: boolean;
+  readonly reportMode?: PavraRoutineReportMode | undefined;
+}) {
   const wcopy = pavraWorkCopy(useMessages());
   return (
     <div className="flex min-w-0 flex-col gap-1.5 rounded-xl border border-border/80 bg-muted/25 p-3 text-xs leading-relaxed text-muted-foreground">
@@ -143,7 +156,11 @@ function RoutineRulesNotice({ recurring }: { readonly recurring: boolean }) {
         </p>
       </div>
       <p className="ps-5.5 wrap-anywhere">{wcopy.scope}</p>
-      <p className="ps-5.5 wrap-anywhere">{recurring ? wcopy.silent : wcopy.private}</p>
+      <p className="ps-5.5 wrap-anywhere">
+        {recurring
+          ? `${routineReportModeHint(reportMode, wcopy)} ${wcopy.pauseAnyTime}`
+          : wcopy.private}
+      </p>
     </div>
   );
 }
@@ -199,6 +216,7 @@ function RoutineTimeFields({
 
 export function RoutineManagementListView({
   snapshot,
+  goals = [],
   machines,
   overviewReady,
   routinesLoading,
@@ -220,6 +238,7 @@ export function RoutineManagementListView({
   onStopRoutine,
 }: {
   readonly snapshot: PavraRoutinesSnapshot | null;
+  readonly goals?: readonly AssistantGoal[];
   readonly machines: readonly PavraWorkMachine[];
   readonly overviewReady: boolean;
   readonly routinesLoading: boolean;
@@ -433,6 +452,20 @@ export function RoutineManagementListView({
                             {nextSchedule.timeZone}
                           </span>
                         )}
+                        <Badge size="sm" variant="outline">
+                          {routineReportModeLabel(routine.reportMode, wcopy)}
+                        </Badge>
+                        {routineAutonomyLabel(routine.autonomy, wcopy) && (
+                          <Badge size="sm" variant="secondary">
+                            {routineAutonomyLabel(routine.autonomy, wcopy)}
+                          </Badge>
+                        )}
+                        {routine.goalId &&
+                          goals.find((goal) => goal.id === routine.goalId)?.title && (
+                            <Badge size="sm" variant="secondary">
+                              {goals.find((goal) => goal.id === routine.goalId)?.title}
+                            </Badge>
+                          )}
                       </span>
                       {latestRun && (
                         <span className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
@@ -550,6 +583,7 @@ export function RoutineManagementListView({
 
 export function RoutineProposalReviewView({
   proposal,
+  goals = [],
   proposalIndex,
   proposalCount,
   evaluation,
@@ -562,6 +596,7 @@ export function RoutineProposalReviewView({
   onRetryOverview,
 }: {
   readonly proposal: PavraRoutineProposal;
+  readonly goals?: readonly AssistantGoal[];
   readonly proposalIndex: number;
   readonly proposalCount: number;
   readonly evaluation: RoutineProposalEvaluation;
@@ -714,6 +749,28 @@ export function RoutineProposalReviewView({
               </dd>
             </div>
           )}
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+            <dt className="shrink-0 text-muted-foreground">{wcopy.reportModeLabel}</dt>
+            <dd className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere">
+              {routineReportModeLabel(proposal.reportMode, wcopy)}
+            </dd>
+          </div>
+          {proposal.goalId && goals.find((goal) => goal.id === proposal.goalId) && (
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <dt className="shrink-0 text-muted-foreground">{wcopy.linkedGoalLabel}</dt>
+              <dd dir="auto" className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere">
+                {goals.find((goal) => goal.id === proposal.goalId)?.title}
+              </dd>
+            </div>
+          )}
+          {routineAutonomyLabel(proposal.autonomy, wcopy) && (
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <dt className="shrink-0 text-muted-foreground">{wcopy.autonomyLabel}</dt>
+              <dd className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere">
+                {routineAutonomyLabel(proposal.autonomy, wcopy)}
+              </dd>
+            </div>
+          )}
         </dl>
 
         <div className="flex min-w-0 flex-col gap-1.5">
@@ -726,7 +783,7 @@ export function RoutineProposalReviewView({
         </div>
       </div>
 
-      <RoutineRulesNotice recurring />
+      <RoutineRulesNotice recurring reportMode={proposal.reportMode} />
 
       {actionError && (
         <p role="alert" className="text-xs text-destructive-foreground">
@@ -740,6 +797,7 @@ export function RoutineProposalReviewView({
 export function RoutineDetailView({
   session,
   routine,
+  goals = [],
   liveMachine,
   overviewReady,
   archived,
@@ -756,6 +814,7 @@ export function RoutineDetailView({
 }: {
   readonly session: AssistantSession;
   readonly routine: PavraRoutine;
+  readonly goals?: readonly AssistantGoal[];
   readonly liveMachine: PavraWorkMachine | null;
   readonly overviewReady: boolean;
   readonly archived: boolean;
@@ -840,6 +899,28 @@ export function RoutineDetailView({
               {formattedNext.timeZone}
             </dd>
           </div>
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+            <dt className="shrink-0 text-muted-foreground">{wcopy.reportModeLabel}</dt>
+            <dd className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere">
+              {routineReportModeLabel(routine.reportMode, wcopy)}
+            </dd>
+          </div>
+          {routine.goalId && goals.find((goal) => goal.id === routine.goalId) && (
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <dt className="shrink-0 text-muted-foreground">{wcopy.linkedGoalLabel}</dt>
+              <dd dir="auto" className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere">
+                {goals.find((goal) => goal.id === routine.goalId)?.title}
+              </dd>
+            </div>
+          )}
+          {routineAutonomyLabel(routine.autonomy, wcopy) && (
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <dt className="shrink-0 text-muted-foreground">{wcopy.autonomyLabel}</dt>
+              <dd className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere">
+                {routineAutonomyLabel(routine.autonomy, wcopy)}
+              </dd>
+            </div>
+          )}
         </dl>
 
         <div className="flex min-w-0 flex-col gap-1.5">
@@ -852,7 +933,9 @@ export function RoutineDetailView({
         </div>
       </div>
 
-      <p className="text-xs leading-relaxed text-muted-foreground">{wcopy.silent}</p>
+      <p className="text-xs leading-relaxed text-muted-foreground">
+        {routineReportModeHint(routine.reportMode, wcopy)}
+      </p>
 
       {confirmStopBase !== null ? (
         <div className="flex min-w-0 flex-col gap-2.5 rounded-xl border border-border bg-muted/25 p-3">
@@ -967,6 +1050,7 @@ export function RoutineDetailView({
 
 export function RoutineComposeStepView({
   form,
+  goals = [],
   isEditing,
   machines,
   overviewLoading,
@@ -985,6 +1069,7 @@ export function RoutineComposeStepView({
   onReloadRoutine,
 }: {
   readonly form: WorkComposeForm;
+  readonly goals?: readonly AssistantGoal[];
   readonly isEditing: boolean;
   readonly machines: readonly PavraWorkMachine[];
   readonly overviewLoading: boolean;
@@ -1189,7 +1274,7 @@ export function RoutineComposeStepView({
       </div>
 
       {recurring && (
-        <div className="grid min-w-0 grid-cols-1 gap-2 rounded-xl border border-border/70 bg-muted/20 p-3">
+        <div className="grid min-w-0 grid-cols-1 gap-3 rounded-xl border border-border/70 bg-muted/20 p-3">
           <RoutineTimeFields
             key={`${form.schedule.timeZone}:${reloadToken}`}
             schedule={{ ...form.schedule, repeat: form.repeat }}
@@ -1206,6 +1291,68 @@ export function RoutineComposeStepView({
           <p className="text-xs leading-relaxed text-muted-foreground wrap-anywhere">
             {wcopy.tz}: {form.schedule.timeZone}
           </p>
+
+          <div className="grid min-w-0 grid-cols-1 gap-1.5 border-t border-border/60 pt-2.5">
+            <span className="text-xs font-medium text-muted-foreground">
+              {wcopy.reportModeLabel}
+            </span>
+            <div role="group" aria-label={wcopy.reportModeLabel} className="flex flex-wrap gap-1.5">
+              {PAVRA_ROUTINE_REPORT_MODES.map((mode) => (
+                <Button
+                  key={mode}
+                  size="xs"
+                  variant={form.reportMode === mode ? "outline" : "ghost-muted"}
+                  aria-pressed={form.reportMode === mode}
+                  disabled={busy || archived}
+                  onClick={() => onChange({ ...form, reportMode: mode })}
+                >
+                  {routineReportModeLabel(mode, wcopy)}
+                </Button>
+              ))}
+            </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {routineReportModeHint(form.reportMode, wcopy)}
+            </p>
+          </div>
+
+          {goals.length > 0 && (
+            <div className="grid min-w-0 grid-cols-1 gap-1.5 border-t border-border/60 pt-2.5">
+              <span className="text-xs font-medium text-muted-foreground">
+                {wcopy.linkedGoalLabel}
+              </span>
+              <Select
+                value={form.goalId ?? "__none__"}
+                disabled={busy || archived}
+                onValueChange={(value) => {
+                  onChange({
+                    ...form,
+                    goalId: !value || value === "__none__" ? null : value,
+                  });
+                }}
+              >
+                <SelectTrigger aria-label={wcopy.linkedGoalLabel}>
+                  <span dir="auto" className="min-w-0 flex-1 truncate text-start">
+                    {form.goalId
+                      ? (goals.find((goal) => goal.id === form.goalId)?.title ??
+                        wcopy.linkedGoalNone)
+                      : wcopy.linkedGoalNone}
+                  </span>
+                </SelectTrigger>
+                <SelectPopup>
+                  <SelectItem value="__none__">{wcopy.linkedGoalNone}</SelectItem>
+                  {goals
+                    .filter((goal) => !goal.completed || goal.id === form.goalId)
+                    .map((goal) => (
+                      <SelectItem key={goal.id} value={goal.id}>
+                        <span dir="auto" className="truncate">
+                          {goal.title}
+                        </span>
+                      </SelectItem>
+                    ))}
+                </SelectPopup>
+              </Select>
+            </div>
+          )}
         </div>
       )}
 
@@ -1218,6 +1365,7 @@ export function RoutineComposeStepView({
 
 export function RoutineReviewStepView({
   form,
+  goals = [],
   validation,
   archived,
   conflict,
@@ -1229,6 +1377,7 @@ export function RoutineReviewStepView({
   onReloadRoutine,
 }: {
   readonly form: WorkComposeForm;
+  readonly goals?: readonly AssistantGoal[];
   readonly validation: WorkFormValidation;
   readonly archived: boolean;
   readonly conflict: boolean;
@@ -1350,6 +1499,22 @@ export function RoutineReviewStepView({
               </dd>
             </div>
           )}
+          {recurring && (
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <dt className="shrink-0 text-muted-foreground">{wcopy.reportModeLabel}</dt>
+              <dd className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere">
+                {routineReportModeLabel(form.reportMode, wcopy)}
+              </dd>
+            </div>
+          )}
+          {recurring && form.goalId && goals.find((goal) => goal.id === form.goalId) && (
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <dt className="shrink-0 text-muted-foreground">{wcopy.linkedGoalLabel}</dt>
+              <dd dir="auto" className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere">
+                {goals.find((goal) => goal.id === form.goalId)?.title}
+              </dd>
+            </div>
+          )}
         </dl>
 
         <div className="flex min-w-0 flex-col gap-1.5">
@@ -1362,7 +1527,10 @@ export function RoutineReviewStepView({
         </div>
       </div>
 
-      <RoutineRulesNotice recurring={recurring} />
+      <RoutineRulesNotice
+        recurring={recurring}
+        {...(recurring ? { reportMode: form.reportMode } : {})}
+      />
 
       {actionError && (
         <p role="alert" className="text-xs text-destructive-foreground">

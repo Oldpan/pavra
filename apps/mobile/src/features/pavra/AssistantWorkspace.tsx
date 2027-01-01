@@ -577,6 +577,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         ...(canWork ? { routinesSupported: true, openWork } : {}),
         journalSupported: screen.serverConfig?.pavraJournal === true && canUseJournal,
         proactiveSupported: hostCaps.proactive,
+        proactiveOutreachSupported: hostCaps.proactiveOutreach,
         memorySupported: hostCaps.memory,
         museSupported,
         tasksSupported,

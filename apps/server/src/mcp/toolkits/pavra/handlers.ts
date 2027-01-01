@@ -151,6 +151,7 @@ const handlers = {
           ...(normalizedWorkerName !== undefined ? { workerName: normalizedWorkerName } : {}),
           ...(input.goalId !== undefined ? { goalId: input.goalId } : {}),
           ...(input.autonomy !== undefined ? { autonomy: input.autonomy } : {}),
+          ...(input.reportMode !== undefined ? { reportMode: input.reportMode } : {}),
           schedule: { ...checked.schedule, repeat: input.repeat },
         })
         .pipe(

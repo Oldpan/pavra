@@ -168,6 +168,7 @@ export function changeJournal(
     case "ideaFeedback":
     case "activateIdea":
     case "resetIdeas":
+    case "checkHeartbeatNow":
       return unchanged;
   }
 }

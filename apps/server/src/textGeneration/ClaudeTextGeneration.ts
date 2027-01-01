@@ -529,6 +529,6 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     <S extends Schema.Top>(
       request: TextGenerationOperations.Request<S, TextGenerationOperations.Operation>,
     ) => Effect.scoped(runClaudeJson(request)),
-    { enforcesOutputSchema: true, familyReply: true },
+    { enforcesOutputSchema: true, familyReply: true, backgroundText: true },
   );
 });

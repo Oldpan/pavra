@@ -23,8 +23,11 @@ import { AssistantFileError, type Binding } from "./assistantHome.ts";
 import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
 import type { JournalForgetRequest, JournalForgetResult } from "./memoryForget.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
+import { PavraHeartbeatService } from "./PavraHeartbeatService.ts";
+import { PavraProactiveService } from "./PavraProactiveService.ts";
 import { PavraTaskEngine } from "./PavraTaskEngine.ts";
 import * as JournalWriter from "./JournalWriter.ts";
+import { heartbeatStore } from "./heartbeatStore.ts";
 import {
   conversationFile,
   editorChat,
@@ -46,7 +49,7 @@ import { pruneBriefing } from "./briefing.ts";
 import { changeJournal } from "./journalChanges.ts";
 import { completedExchanges, reconcileSources } from "./journalDigest.ts";
 import { readMemoryPaused } from "./memoryVersioning.ts";
-import { proactiveEditionsStore } from "./proactiveEditions.ts";
+import { proactiveEditionsStore, proactiveOutreachStore } from "./proactiveEditions.ts";
 import { changePage, pageProposal, proposePage } from "./spacePage.ts";
 import { makeSchedule } from "./journalSchedule.ts";
 
@@ -91,8 +94,12 @@ export const make = Effect.gen(function* () {
   const tasks = yield* PavraTaskEngine;
   const threads = yield* ThreadManagementService;
   const writer = yield* JournalWriter.JournalWriter;
+  const heartbeatOpt = yield* Effect.serviceOption(PavraHeartbeatService);
+  const proactiveOpt = yield* Effect.serviceOption(PavraProactiveService);
   const random = yield* SecureRandom.SecureRandom;
   const store = assistantWorkspaceStore(stateDir);
+  const hbStore = heartbeatStore(stateDir);
+  const outreachStore = proactiveOutreachStore(stateDir);
   const serial = yield* Semaphore.make(1);
   const lock = serial.withPermits(1);
   // Wake-ups contain no content. Even a slow subscriber always rereads the current
@@ -102,7 +109,15 @@ export const make = Effect.gen(function* () {
   const wake = Stream.unwrap(
     Effect.gen(function* () {
       const subscription = yield* PubSub.subscribe(changed);
-      return Stream.concat(Stream.make(undefined), Stream.fromSubscription(subscription));
+      const localStream = Stream.fromSubscription(subscription);
+      const extraStreams: Stream.Stream<void>[] = [localStream];
+      if (Option.isSome(heartbeatOpt)) extraStreams.push(heartbeatOpt.value.changes);
+      if (Option.isSome(proactiveOpt)) extraStreams.push(proactiveOpt.value.changes);
+      const merged =
+        extraStreams.length === 1
+          ? localStream
+          : Stream.mergeAll(extraStreams, { concurrency: extraStreams.length });
+      return Stream.concat(Stream.make(undefined), merged);
     }),
   );
 
@@ -156,16 +171,47 @@ export const make = Effect.gen(function* () {
             const now = yield* DateTime.now;
             const nowMs = DateTime.toEpochMillis(now);
             const nowIso = DateTime.formatIso(now);
-            const proactiveBudget = yield* files(() =>
+            const baseBudget = yield* files(() =>
               proactiveStore.projectBudget(nowIso, local.sequence),
             );
+            const isMainChat = threadId === caller.binding.threadId;
+            let proactiveBudget = baseBudget;
+            if (isMainChat) {
+              const [hbState, outreachState] = yield* Effect.tryPromise({
+                try: () =>
+                  Promise.all([
+                    hbStore.read(caller.binding.id).catch(() => null),
+                    outreachStore.read(caller.binding.id).catch(() => null),
+                  ]),
+                catch: () => [null, null] as const,
+              }).pipe(Effect.orElseSucceed(() => [null, null] as const));
+              proactiveBudget = {
+                ...baseBudget,
+                ...(hbState
+                  ? {
+                      heartbeatStatus: hbState.lastStatus,
+                      heartbeatLastRunAt: hbState.lastRunAt,
+                      heartbeatNextRunAt: hbState.nextRunAt,
+                      heartbeatIntervalMinutes: hbState.intervalMinutes,
+                      heartbeatChecklistCount: hbState.checklistCount,
+                      heartbeatLastSummary: hbState.lastSummary,
+                    }
+                  : {}),
+                ...(outreachState
+                  ? {
+                      outreachLastAt: outreachState.lastDeliveredAt,
+                      outreachLastDecision: outreachState.lastDecision,
+                    }
+                  : {}),
+              };
+            }
             return journalView(
               reconcileSources(local, current, owned, nowMs),
               common,
               projectFeedBrief(brief, schedule.isGenerating(threadId)),
               {
                 taste,
-                isMainChat: threadId === caller.binding.threadId,
+                isMainChat,
                 nowIso,
                 proactiveBudget,
               },
@@ -191,6 +237,13 @@ export const make = Effect.gen(function* () {
     if (change.action === "visitFeed") {
       if (isMainChat) {
         yield* schedule.notifyFeedVisit(threadId);
+      }
+      return;
+    }
+    if (change.action === "checkHeartbeatNow") {
+      if (Option.isSome(heartbeatOpt)) {
+        yield* heartbeatOpt.value.runNow(threadId);
+        yield* notify;
       }
       return;
     }

@@ -13,7 +13,10 @@ import {
   isPavraTaskSettled,
   type PavraTaskSummary,
 } from "@t3tools/contracts/pavraAssistant";
-import type { PavraRoutinesSnapshot } from "@t3tools/contracts/pavraRoutines";
+import type {
+  PavraRoutineReportMode,
+  PavraRoutinesSnapshot,
+} from "@t3tools/contracts/pavraRoutines";
 import {
   isPavraSideChat,
   type PavraGoalEvent,
@@ -60,6 +63,8 @@ export interface WorkDraft {
   readonly repeat?: "daily" | "weekly";
   readonly proposalId?: string;
   readonly routineId?: string;
+  readonly goalId?: string;
+  readonly reportMode?: PavraRoutineReportMode;
 }
 
 export interface AssistantSession {
@@ -69,6 +74,7 @@ export interface AssistantSession {
   readonly routinesSupported?: boolean;
   readonly deliveriesSupported?: boolean;
   readonly proactiveSupported?: boolean;
+  readonly proactiveOutreachSupported?: boolean;
   readonly memorySupported?: boolean;
   readonly museSupported?: boolean;
   /** Open the separate work review. No work is sent from a draft. */

@@ -200,7 +200,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
       change.action === "reorderFeed" ||
       change.action === "ideaFeedback" ||
       change.action === "activateIdea" ||
-      change.action === "resetIdeas"
+      change.action === "resetIdeas" ||
+      change.action === "checkHeartbeatNow"
     )
       return;
     dirty.add(id);

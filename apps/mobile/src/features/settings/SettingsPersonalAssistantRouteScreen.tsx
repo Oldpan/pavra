@@ -8,6 +8,7 @@ import {
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ServerConfig } from "@t3tools/contracts/server";
 import { assistantModelDescription } from "@t3tools/shared/pavra/assistantModelCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import {
   assistantModelScopes,
   assistantPickerConfig,
@@ -87,6 +88,7 @@ export function SettingsPersonalAssistantRouteScreen() {
 function AssistantSection({ target }: { readonly target: MobilePavraPersonalTarget }) {
   const gt = useGT();
   const m = useMessages();
+  const pCopy = pavraProactiveCopy(m);
   const navigation = useNavigation();
   const { environmentId } = target;
   const config = useEnvironmentServerConfig(environmentId);
@@ -139,6 +141,16 @@ function AssistantSection({ target }: { readonly target: MobilePavraPersonalTarg
           label={gt`Refresh providers`}
           loading={refreshing}
           onPress={() => void refreshModels()}
+        />
+      ) : null}
+      {config?.pavraProactiveOutreach === true ? (
+        <ListActionRow
+          icon="bell.badge"
+          label={pCopy.proactiveOutreachTitle}
+          description={pCopy.proactiveSettingsSummary}
+          detail={pCopy.proactiveSettingsActive}
+          disabled
+          onPress={() => {}}
         />
       ) : null}
     </SettingsSection>

@@ -7,6 +7,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   isPavraMemorySupported,
   isPavraMuseSupported,
+  isPavraProactiveOutreachSupported,
   isPavraProactiveSupported,
   pavraHostCapabilities,
 } from "./capabilities.ts";
@@ -264,6 +265,7 @@ describe("Pavra Phase 4 client helpers", () => {
       journal: true,
       memory: true,
       proactive: true,
+      proactiveOutreach: false,
       muse: true,
     });
 
@@ -386,5 +388,38 @@ describe("Pavra Phase 4 client helpers", () => {
     expect(memoryEvidenceSourceLabel("memory", mcopy)).toBe("Memory notes");
     expect(memoryEvidenceSourceLabel("summary", mcopy)).toBe("Shared summary");
     expect(memoryVersionStatsLabel(12, 420, mcopy)).toBe("12 lines · 420 chars");
+  });
+
+  it("negotiates pavraProactiveOutreach capability cleanly for Phase 2A and legacy 2.18.1 hosts", () => {
+    expect(isPavraProactiveOutreachSupported(null)).toBe(false);
+    expect(isPavraProactiveOutreachSupported({ pavraJournal: true })).toBe(false);
+    expect(isPavraProactiveOutreachSupported({ pavraProactiveOutreach: true })).toBe(true);
+    expect(
+      pavraHostCapabilities({
+        pavraJournal: true,
+        pavraMemory: true,
+        pavraProactive: true,
+        pavraMuse: true,
+        pavraProactiveOutreach: true,
+      }),
+    ).toMatchObject({
+      proactive: true,
+      memory: true,
+      muse: true,
+      proactiveOutreach: true,
+    });
+    expect(
+      pavraHostCapabilities({
+        pavraJournal: true,
+        pavraMemory: true,
+        pavraProactive: true,
+        pavraMuse: true,
+      }),
+    ).toMatchObject({
+      proactive: true,
+      memory: true,
+      muse: true,
+      proactiveOutreach: false,
+    });
   });
 });

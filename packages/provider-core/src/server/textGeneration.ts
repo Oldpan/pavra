@@ -141,6 +141,16 @@ export interface FamilyReplyGenerationResult {
   readonly reply: string;
 }
 
+export interface BackgroundTextGenerationInput {
+  readonly cwd: string;
+  readonly modelSelection: ModelSelection;
+  readonly prompt: string;
+}
+
+export interface BackgroundTextGenerationResult {
+  readonly text: string;
+}
+
 export interface ProviderTextGeneration {
   /** Only implemented by drivers with an isolated, non-interactive text-only path. */
   readonly generateAssistantDigest?: (input: {
@@ -153,6 +163,11 @@ export interface ProviderTextGeneration {
   readonly generateFamilyReply?: (
     input: FamilyReplyGenerationInput,
   ) => Effect.Effect<FamilyReplyGenerationResult, TextGenerationError>;
+
+  /** Isolated, tool-less text-only path for owner-scoped coordinator background evaluation. */
+  readonly generateBackgroundText?: (
+    input: BackgroundTextGenerationInput,
+  ) => Effect.Effect<BackgroundTextGenerationResult, TextGenerationError>;
 
   readonly generateTranscriptionPostProcessing: (
     input: TranscriptionPostProcessingInput,

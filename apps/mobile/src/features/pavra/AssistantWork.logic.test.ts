@@ -119,9 +119,59 @@ function formContext(
 }
 
 describe("AssistantWork.logic", () => {
-  it("never offers a legacy local host as a member, even when identified by its old machine ID", () => {
-    expect(isRoutineMachineUnavailable(MACHINE_SPARK, true, MACHINES)).toBe(true);
+  it("allows both the bound local coordinator host and remote members while rejecting unknown machines", () => {
+    expect(isRoutineMachineUnavailable(MACHINE_SPARK, true, MACHINES)).toBe(false);
     expect(isRoutineMachineUnavailable(MACHINE_MAC, true, MACHINES)).toBe(false);
+    expect(isRoutineMachineUnavailable(MACHINE_STRANGER, true, MACHINES)).toBe(true);
+
+    const localProposal = makeProposal({ machineId: MACHINE_SPARK, machineName: "Spark" });
+    expect(
+      evaluateRoutineProposal(localProposal, {
+        archived: false,
+        canUpdateRoutine: true,
+        canReadOverview: true,
+        overviewLoaded: true,
+        overviewFailed: false,
+        machines: MACHINES,
+        routinesCount: 0,
+        nowMs: NOW_MS,
+      }),
+    ).toMatchObject({ canAccept: true, blockReason: null });
+
+    const localForm = createFormFromDraft(
+      {
+        text: "Check local disk usage",
+        machineId: MACHINE_SPARK,
+        repeat: "daily",
+        goalId: ROUTINE_2,
+        reportMode: "failures_only",
+      },
+      NOW_MS,
+      ROUTINE_1,
+    );
+    const localEval = evaluateWorkForm(localForm, formContext());
+    expect(localEval.valid).toBe(true);
+    expect(localEval.selectedMachine?.state).toBe("local");
+    expect(buildSaveRoutineChange(localForm, localEval)).toEqual({
+      action: "save",
+      id: ROUTINE_1,
+      machineId: MACHINE_SPARK,
+      text: "Check local disk usage",
+      schedule: localForm.schedule,
+      goalId: ROUTINE_2,
+      reportMode: "failures_only",
+      confirmed: true,
+    });
+
+    const pausedLocal = makeRoutine({ paused: true, machineId: MACHINE_SPARK });
+    expect(
+      canResumeRoutine(pausedLocal, {
+        archived: false,
+        canUpdateRoutine: true,
+        overviewLoaded: true,
+        machines: MACHINES,
+      }),
+    ).toBe(true);
   });
   it("isolates snapshots by threadId and prefers the fresher revision", () => {
     const main = makeSnapshot({ threadId: MAIN_THREAD, revision: 2 });

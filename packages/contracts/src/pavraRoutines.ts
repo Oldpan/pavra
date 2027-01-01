@@ -26,6 +26,14 @@ const routineText = TrimmedNonEmptyString.check(
   Schema.isPattern(/^[^\u0000]+$/u),
 );
 
+export const PavraRoutineReportMode = Schema.Literals([
+  "notify_changes",
+  "always",
+  "failures_only",
+  "silent",
+]);
+export type PavraRoutineReportMode = typeof PavraRoutineReportMode.Type;
+
 export const PavraRoutineSchedule = Schema.Struct({
   startAt: PavraGoalSchedule.fields.startAt,
   timeZone: PavraGoalSchedule.fields.timeZone,
@@ -44,6 +52,8 @@ export const PavraRoutineSpec = Schema.Struct({
   autonomy: Schema.optionalKey(PavraWorkerAutonomy),
   // Optional goal link for Muse recurring goal-backed automations (2.16.0-safe).
   goalId: Schema.optionalKey(routineId),
+  // Optional routine reporting mode (defaults to "notify_changes"; stored in 0o600 sidecar).
+  reportMode: Schema.optionalKey(PavraRoutineReportMode),
 });
 export type PavraRoutineSpec = typeof PavraRoutineSpec.Type;
 

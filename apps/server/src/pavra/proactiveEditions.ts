@@ -97,20 +97,21 @@ export function parseProactivePreferencesMarkdown(markdown: string): ParsedProac
   let quietHoursLabel: string | undefined;
 
   const maxMatch =
-    /(?:max(?:imum)?\s+editions?(?:\s+per\s+day)?|每日上限|每天最多)\s*[:：=]?\s*(\d+)/iu.exec(
+    /(?:max(?:imum)?\s+editions?(?:\s+per\s+day)?|daily[\s_]+editions?[\s_]+max|每日上限|每天最多)\s*[:：=]?\s*(\d+)/iu.exec(
       markdown,
     );
   if (maxMatch) {
     const parsed = Number(maxMatch[1]);
     // Muse 07 proactive cadence cap: max 5 regular daily editions + 1 dedicated urgent slot.
+    // Setting 0 disables proactive outreach completely (including urgent slots).
     if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 5) {
       dailyEditionsMax = parsed;
-      urgentEditionsMax = parsed + 1;
+      urgentEditionsMax = parsed === 0 ? 0 : parsed + 1;
     }
   }
 
   const quietMatch =
-    /(?:quiet\s*hours?|免打扰|勿扰)\s*[:：=]?\s*([01]?\d|2[0-3]):([0-5]\d)\s*(?:-|–|—|to|至|~)\s*([01]?\d|2[0-3]):([0-5]\d)/iu.exec(
+    /(?:quiet[\s_]*hours?|免打扰|勿扰)\s*[:：=]?\s*([01]?\d|2[0-3]):([0-5]\d)\s*(?:-|–|—|to|至|~)\s*([01]?\d|2[0-3]):([0-5]\d)/iu.exec(
       markdown,
     );
   if (quietMatch) {
@@ -179,6 +180,20 @@ export function nextScheduledSlotMs(nowIso: string): number {
   }
   const deltaMs = Math.max(60_000, hoursUntil * 3_600_000 - elapsedInHourMs);
   return nowMs + deltaMs;
+}
+
+export function isInProactiveQuietHours(input: {
+  readonly nowIso: string;
+  readonly policy: ParsedProactivePolicy;
+  readonly fallbackQuietFrom?: number | undefined;
+  readonly fallbackQuietUntil?: number | undefined;
+}): boolean {
+  const parts = localPartsForIso(input.nowIso);
+  const minuteOfDay = parts ? parts.hour * 60 + parts.minute : 12 * 60;
+  const qFrom = input.policy.quietFromMinute ?? input.fallbackQuietFrom ?? null;
+  const qUntil = input.policy.quietUntilMinute ?? input.fallbackQuietUntil ?? null;
+  if (qFrom === null || qUntil === null) return false;
+  return isMinuteInQuietWindow(minuteOfDay, qFrom, qUntil);
 }
 
 function isMinuteInQuietWindow(
@@ -443,6 +458,9 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
       ) {
         return { allowed: false, reason: "quiet_hours", policy };
       }
+      if (policy.dailyEditionsMax === 0) {
+        return { allowed: false, reason: "daily_budget_exhausted", policy };
+      }
       const todaySlug = localEditionDateSlug(input.nowIso);
       const todayCount = ledger.editions.filter(
         (e) => localEditionDateSlug(e.at) === todaySlug,
@@ -452,6 +470,16 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
         return { allowed: false, reason: "daily_budget_exhausted", policy };
       }
       return { allowed: true, policy };
+    },
+    async recordDecisionChange(at: string, summary: string): Promise<void> {
+      const clean = summary.replace(/\s+/gu, " ").trim().slice(0, 200);
+      if (!clean) return;
+      const ledger = await readRaw();
+      const next: StoredProactiveEditions = {
+        ...ledger,
+        changes: [{ at, summary: clean }, ...ledger.changes].slice(0, 64),
+      };
+      await write(next);
     },
     async recordEdition(input: {
       readonly at: string;
@@ -497,7 +525,132 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
         urgentEditionsMax: policy.urgentEditionsMax,
         ...(policy.quietHoursLabel ? { quietHoursLabel: policy.quietHoursLabel } : {}),
         lastEditionAt: ledger.editions[0]?.at ?? null,
+        ...(ledger.changes.length > 0
+          ? { recentOutreachChanges: ledger.changes.slice(0, 10) }
+          : {}),
       };
     },
   };
+}
+
+const hex64 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+const PROACTIVE_OUTREACH_NORMAL_DEDUPE_TTL_MS = 24 * 60 * 60_000;
+const PROACTIVE_OUTREACH_URGENT_DEDUPE_TTL_MS = 6 * 60 * 60_000;
+
+export const ProactiveOutreachDecisionSchema = Schema.Literals([
+  "idle",
+  "delivered",
+  "skipped",
+  "deferred_quiet_hours",
+  "deferred_active_chat",
+  "budget_exhausted",
+  "paused",
+  "no_signal",
+  "error",
+]);
+export type ProactiveOutreachDecision = typeof ProactiveOutreachDecisionSchema.Type;
+
+const SentOutreachFingerprintSchema = Schema.Struct({
+  fingerprint: hex64,
+  at: IsoDateTime,
+  kind: Schema.Literals(["morning", "midday", "evening", "adhoc"]),
+  urgent: Schema.Boolean,
+  delivered: Schema.Boolean,
+});
+
+const RecentOutreachDeliverySchema = Schema.Struct({
+  id: uuid,
+  at: IsoDateTime,
+  kind: Schema.Literals(["morning", "midday", "evening", "adhoc"]),
+  urgent: Schema.Boolean,
+  summary: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(280)),
+  reason: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)),
+});
+
+const StoredProactiveOutreachSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  lastRunAt: Schema.NullOr(IsoDateTime),
+  lastDeliveredAt: Schema.NullOr(IsoDateTime),
+  lastDecision: ProactiveOutreachDecisionSchema,
+  lastDecisionReason: Schema.NullOr(Schema.String.check(Schema.isMaxLength(240))),
+  sentFingerprints: Schema.Array(SentOutreachFingerprintSchema).check(Schema.isMaxLength(128)),
+  recentDeliveries: Schema.Array(RecentOutreachDeliverySchema).check(Schema.isMaxLength(20)),
+});
+export type StoredProactiveOutreach = typeof StoredProactiveOutreachSchema.Type;
+
+const outreachCodec = Schema.fromJsonString(StoredProactiveOutreachSchema);
+const decodeOutreach = Schema.decodeUnknownSync(outreachCodec, {
+  errors: "first",
+  onExcessProperty: "error",
+});
+const encodeOutreach = Schema.encodeSync(outreachCodec);
+
+export function proactiveOutreachPaths(stateDir: string, bindingId: string) {
+  const pavraRoot = NodePath.join(stateDir, "pavra");
+  const directory = NodePath.join(pavraRoot, "proactive-outreach");
+  const file = NodePath.join(directory, `${bindingId}.json`);
+  return { pavraRoot, directory, file };
+}
+
+function defaultProactiveOutreachState(bindingId: string): StoredProactiveOutreach {
+  return {
+    version: 1,
+    bindingId,
+    lastRunAt: null,
+    lastDeliveredAt: null,
+    lastDecision: "idle",
+    lastDecisionReason: null,
+    sentFingerprints: [],
+    recentDeliveries: [],
+  };
+}
+
+export function isOutreachFingerprintSuppressed(
+  state: StoredProactiveOutreach,
+  fingerprint: string,
+  urgent: boolean,
+  nowMs: number,
+): boolean {
+  const entry = state.sentFingerprints.find((item) => item.fingerprint === fingerprint);
+  if (!entry) return false;
+  const atMs = Date.parse(entry.at);
+  if (!Number.isFinite(atMs)) return false;
+  const ttlMs = urgent
+    ? PROACTIVE_OUTREACH_URGENT_DEDUPE_TTL_MS
+    : PROACTIVE_OUTREACH_NORMAL_DEDUPE_TTL_MS;
+  return nowMs - atMs < ttlMs;
+}
+
+export function proactiveOutreachStore(stateDir: string) {
+  async function ensureDirs(bindingId: string, create: boolean) {
+    const paths = proactiveOutreachPaths(stateDir, bindingId);
+    await ensureLocalDirectory(paths.pavraRoot, create);
+    await ensureLocalDirectory(paths.directory, create, { privateMode: true });
+    return paths;
+  }
+
+  async function read(bindingId: string): Promise<StoredProactiveOutreach> {
+    const paths = proactiveOutreachPaths(stateDir, bindingId);
+    try {
+      await ensureDirs(bindingId, false);
+      const raw = await readPrivateFile(paths.file, { maxBytes: MAX_BYTES, privateMode: true });
+      const parsed = decodeOutreach(raw);
+      if (parsed.bindingId !== bindingId) throw invalid();
+      return parsed;
+    } catch (cause) {
+      if (isMissingFileError(cause)) return defaultProactiveOutreachState(bindingId);
+      throw invalid();
+    }
+  }
+
+  async function write(bindingId: string, data: StoredProactiveOutreach): Promise<void> {
+    if (data.bindingId !== bindingId) throw invalid();
+    const raw = encodeOutreach(data);
+    if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw invalid();
+    const paths = await ensureDirs(bindingId, true);
+    await replacePrivateFile(paths.file, raw, { syncDir: true });
+  }
+
+  return { read, write };
 }

@@ -14,6 +14,7 @@ import {
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
 import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
+import type { PavraRoutine, PavraRoutinesSnapshot } from "@t3tools/contracts/pavraRoutines";
 import type {
   PavraGoalCheck,
   PavraGoalEvent,
@@ -24,6 +25,11 @@ import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy, staleDaysLabel } from "@t3tools/shared/pavra/trackingCopy";
+import {
+  pavraWorkCopy,
+  routineAutonomyLabel,
+  routineReportModeLabel,
+} from "@t3tools/shared/pavra/workCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react-native";
 import { useContext, useEffect, useRef, useState } from "react";
@@ -39,6 +45,7 @@ import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { useNowMinuteMs } from "../../lib/clock";
 import { cn } from "../../lib/cn";
 import { projectEnvironment } from "../../state/projects";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
 import {
   buildGoalProgressSummary,
@@ -55,11 +62,20 @@ import {
   type WatchScheduleDraft,
 } from "@t3tools/client-runtime/pavra/tracking";
 import { GoalProgressBadge, GoalScheduleEditor } from "./AssistantGoals";
+import { RoutineOutcomeBadge } from "./AssistantRoutineViews";
+import {
+  formatRoutineSchedule,
+  matchingRoutinesSnapshot,
+  sortRoutines,
+} from "./AssistantWork.logic";
 import { PavraTaskStatusBadge } from "./PavraTaskProgressCard";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
 const noTasks: readonly PavraTaskSummary[] = [];
 const noTasksAtom = Atom.make(AsyncResult.success(noTasks));
+const idleRoutinesAtom: Atom.Atom<AsyncResult.AsyncResult<PavraRoutinesSnapshot, never>> =
+  Atom.make(AsyncResult.initial());
+const noRoutines: readonly PavraRoutine[] = [];
 
 function goalEventIcon(action: PavraGoalEvent["action"]): {
   readonly name: AppSymbolName;
@@ -121,6 +137,7 @@ export function AssistantGoalDetailSheet({
   const aCopy = pavraActivityCopy(m);
   const pCopy = pavraProactiveCopy(m);
   const tCopy = pavraTrackingCopy(m);
+  const workCopy = pavraWorkCopy(m);
   const locale = useFormattingLocale();
   const format = useMessageTimeFormatter();
   const theme = usePersonalChatTheme();
@@ -128,6 +145,21 @@ export function AssistantGoalDetailSheet({
   const canUpdateWorkspace = useAtomValue(
     projectEnvironment.pavraUpdateWorkspace.permissionAtom(session.threadRef.environmentId),
   );
+  const canUpdateRoutine = useAtomValue(
+    projectEnvironment.pavraUpdateRoutine.permissionAtom(session.threadRef.environmentId),
+  );
+  const routinesEnabled =
+    session.routinesSupported === true && typeof session.openWork === "function";
+  const routinesProgress = useAtomValue(
+    routinesEnabled ? projectEnvironment.pavraRoutinesAtom(session.threadRef) : idleRoutinesAtom,
+  );
+  const routinesSnapshot =
+    routinesEnabled && routinesProgress._tag === "Success"
+      ? matchingRoutinesSnapshot(routinesProgress.value, session.threadRef.threadId)
+      : null;
+  const updateRoutineCommand = useAtomCommand(projectEnvironment.pavraUpdateRoutine, {
+    reportFailure: false,
+  });
   const tasksAtom = tasksSupported
     ? projectEnvironment.pavraTasksAtom(session.threadRef)
     : noTasksAtom;
@@ -168,6 +200,9 @@ export function AssistantGoalDetailSheet({
   const archived = session.workspace.chats.some(
     (row) => row.threadId === session.threadRef.threadId && row.archived,
   );
+  const linkedRoutines = routinesSnapshot
+    ? sortRoutines(routinesSnapshot.items.filter((routine) => routine.goalId === goal.id))
+    : noRoutines;
   const hasResults = session.workspace.results?.threadId === session.threadRef.threadId;
   const canMutateWatch = canChange && canUpdateWorkspace && !archived;
   const parentGoal = goal.parentId
@@ -251,6 +286,26 @@ export function AssistantGoalDetailSheet({
       id: resultId,
       goalId: null,
     });
+  };
+
+  const runRoutineControl = async (
+    routine: PavraRoutine,
+    action: "runNow" | "pause" | "resume",
+  ) => {
+    if (inFlight.current || !routinesSnapshot || !canUpdateRoutine || archived) return;
+    if (action === "runNow" && routine.paused) return;
+    inFlight.current = true;
+    setBusyKey(`routine:${routine.id}:${action}`);
+    await updateRoutineCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        threadId: session.threadRef.threadId,
+        revision: routinesSnapshot.revision,
+        change: { action, id: routine.id },
+      },
+    }).catch(() => null);
+    inFlight.current = false;
+    if (mounted.current) setBusyKey(null);
   };
 
   const nextScheduleInfo = watch
@@ -860,6 +915,129 @@ export function AssistantGoalDetailSheet({
                 onPress={() => onSelectGoal(child.id)}
               />
             ))}
+          </View>
+        ) : null}
+
+        {routinesEnabled ? (
+          <View className="gap-2.5">
+            <View className="flex-row flex-wrap items-center justify-between gap-2">
+              <DetailSectionHeader
+                title={workCopy.linkedRoutinesTitle}
+                count={linkedRoutines.length}
+              />
+              {canUpdateRoutine && !archived && !goal.completed ? (
+                <Button
+                  size="compact"
+                  tone="secondary"
+                  icon="plus"
+                  label={workCopy.addRecurringTask}
+                  disabled={busy}
+                  onPress={() => {
+                    Keyboard.dismiss();
+                    onClose();
+                    session.openWork?.({ text: "", repeat: "daily", goalId: goal.id });
+                  }}
+                />
+              ) : null}
+            </View>
+            {linkedRoutines.length === 0 ? (
+              <Text className="text-xs leading-relaxed text-foreground-muted">
+                {workCopy.noLinkedRoutines}
+              </Text>
+            ) : (
+              linkedRoutines.map((routine) => {
+                const scheduleInfo = formatRoutineSchedule(
+                  routine.schedule,
+                  workCopy[routine.schedule.repeat],
+                  locale,
+                  routine.nextAt,
+                );
+                const latestRun = routine.runs[0] ?? null;
+                const autonomyLabel = routineAutonomyLabel(routine.autonomy, workCopy);
+                return (
+                  <View
+                    key={routine.id}
+                    className="gap-2.5 rounded-2xl border p-3.5"
+                    style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={routine.text}
+                      disabled={busy}
+                      onPress={() => {
+                        Keyboard.dismiss();
+                        onClose();
+                        session.openWork?.({ text: "", routineId: routine.id });
+                      }}
+                      className="gap-1 active:opacity-70"
+                    >
+                      <Text numberOfLines={2} className="font-t3-medium text-sm text-foreground">
+                        {routine.text}
+                      </Text>
+                      <View className="flex-row flex-wrap items-center gap-1.5">
+                        <Text numberOfLines={1} className="text-xs text-foreground-secondary">
+                          {routine.machineName}
+                        </Text>
+                        <Text className="text-xs text-foreground-muted">
+                          {routine.paused
+                            ? workCopy.paused
+                            : `${scheduleInfo.repeatLabel} · ${scheduleInfo.formattedTime}`}
+                        </Text>
+                        <View className="rounded-full bg-subtle px-2 py-0.5">
+                          <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                            {routineReportModeLabel(routine.reportMode, workCopy)}
+                          </Text>
+                        </View>
+                        {autonomyLabel ? (
+                          <View className="rounded-full bg-subtle px-2 py-0.5">
+                            <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                              {autonomyLabel}
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
+                      {latestRun ? (
+                        <View className="flex-row flex-wrap items-center gap-1.5 pt-0.5">
+                          <RoutineOutcomeBadge outcome={latestRun.outcome} />
+                          <Text className="text-2xs text-foreground-muted tabular-nums">
+                            {format(latestRun.at)}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </Pressable>
+                    {canUpdateRoutine && !archived ? (
+                      <View className="flex-row flex-wrap items-center gap-2">
+                        {!routine.paused ? (
+                          <Button
+                            size="compact"
+                            tone="secondary"
+                            icon="play.fill"
+                            label={pCopy.routineRunNow}
+                            loading={busyKey === `routine:${routine.id}:runNow`}
+                            disabled={busy}
+                            onPress={() => void runRoutineControl(routine, "runNow")}
+                          />
+                        ) : null}
+                        <Button
+                          size="compact"
+                          tone="secondary"
+                          icon={routine.paused ? "play" : "pause"}
+                          label={routine.paused ? workCopy.resume : workCopy.pause}
+                          loading={
+                            busyKey ===
+                            `routine:${routine.id}:${routine.paused ? "resume" : "pause"}`
+                          }
+                          disabled={busy}
+                          onPress={() =>
+                            void runRoutineControl(routine, routine.paused ? "resume" : "pause")
+                          }
+                        />
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })
+            )}
           </View>
         ) : null}
 

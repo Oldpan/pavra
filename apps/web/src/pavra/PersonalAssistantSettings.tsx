@@ -4,6 +4,7 @@ import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
 import { assistantModelDescription } from "@t3tools/shared/pavra/assistantModelCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import {
   assistantModelScopes,
   assistantPickerConfig,
@@ -22,6 +23,7 @@ import {
   SettingsSection,
 } from "~/components/settings/settingsLayout";
 import { useSearchableSetting } from "~/components/settings/settingsSearch";
+import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { toastManager } from "~/components/ui/toast";
 import { useMergedSettings } from "~/hooks/useSettings";
@@ -69,6 +71,7 @@ function AssistantSettingsSection({
 }) {
   const gt = useGT();
   const m = useMessages();
+  const pcopy = pavraProactiveCopy(m);
   const navigate = useNavigate();
   const { environmentId } = target;
   const config = useAtomValue(serverEnvironment.configValueAtom(environmentId));
@@ -209,6 +212,17 @@ function AssistantSettingsSection({
           </div>
         }
       />
+      {config?.pavraProactiveOutreach === true ? (
+        <SettingsRow
+          title={pcopy.proactiveOutreachTitle}
+          description={pcopy.proactiveSettingsSummary}
+          control={
+            <Badge size="sm" variant="secondary">
+              {pcopy.proactiveSettingsActive}
+            </Badge>
+          }
+        />
+      ) : null}
     </SettingsSection>
   );
 }

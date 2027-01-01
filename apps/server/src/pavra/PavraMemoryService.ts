@@ -31,6 +31,7 @@ import { chatPinStore } from "./chatPinStore.ts";
 import { completedExchanges, suitableForDigest } from "./journalDigest.ts";
 import { conversationFile, pageFile } from "./journalStore.ts";
 import * as JournalWriter from "./JournalWriter.ts";
+import { PavraBackgroundRunner } from "./PavraBackgroundRunner.ts";
 import {
   buildDreamingExtractionPrompt,
   buildDreamingSnapshot,
@@ -312,6 +313,7 @@ export const make = Effect.gen(function* () {
   const assistant = yield* PavraAssistant;
   const threads = yield* ThreadManagementService;
   const writer = yield* JournalWriter.JournalWriter;
+  const backgroundRunnerOpt = yield* Effect.serviceOption(PavraBackgroundRunner);
   const journalService = yield* Effect.serviceOption(PavraJournalService);
   const chatService = yield* Effect.serviceOption(PavraChatService);
   const serviceScope = yield* Effect.scope;
@@ -1628,6 +1630,9 @@ export const make = Effect.gen(function* () {
             const manifest = yield* files(() => store.readManifestOrDefault(binding.id));
             if (input.paused) {
               yield* cancelActiveDreamJob(binding.id);
+              if (Option.isSome(backgroundRunnerOpt)) {
+                yield* backgroundRunnerOpt.value.cancelBinding(binding.id).pipe(Effect.ignore);
+              }
             }
             if (manifest.memoryPaused !== input.paused) {
               const transitioned = applyPauseTransition(manifest, input.paused, nowIso);

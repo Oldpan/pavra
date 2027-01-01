@@ -560,6 +560,7 @@ function PersonalWorkspace({
         journalSupported: journalSupported === true && canUseJournal,
         tasksSupported: tasksSupported && canReadTasks,
         proactiveSupported: hostCaps.proactive,
+        proactiveOutreachSupported: hostCaps.proactiveOutreach,
         memorySupported: hostCaps.memory,
         museSupported: hostCaps.muse,
         openQuickSearch: () => setQuickSearchOpen(true),

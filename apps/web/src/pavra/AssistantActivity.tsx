@@ -20,6 +20,7 @@ import {
   type AssistantSession,
   type WorkDraft,
 } from "@t3tools/client-runtime/pavra/workspace";
+import type { PavraJournal } from "@t3tools/contracts/pavraJournal";
 import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
 import type {
   PavraRoutine,
@@ -33,7 +34,7 @@ import type {
 } from "@t3tools/contracts/pavraWorkspace";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
-import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
+import { heartbeatStatusLabel, pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy, staleDaysLabel } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
@@ -54,6 +55,7 @@ import {
   MonitorIcon,
   PencilIcon,
   PlusIcon,
+  RefreshCwIcon,
   RepeatIcon,
   ServerIcon,
   SquareCheckBigIcon,
@@ -77,6 +79,7 @@ import { useNowAfter } from "~/hooks/useDeadline";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { cn } from "~/lib/utils";
 import { projectEnvironment } from "~/state/projects";
+import { useAtomCommand } from "~/state/use-atom-command";
 import { useThreadShell } from "~/state/entities";
 import { textDirection } from "~/textDirection";
 import { AssistantAvatar } from "./AssistantAvatar";
@@ -96,6 +99,9 @@ import { PavraTaskIcon, PavraTaskMetadata } from "./PavraTaskProgress";
 const noTasks: readonly PavraTaskSummary[] = [];
 const noTasksAtom = Atom.make(AsyncResult.success(noTasks));
 const noRoutinesAtom: Atom.Atom<AsyncResult.AsyncResult<PavraRoutinesSnapshot, never>> = Atom.make(
+  AsyncResult.initial(),
+);
+const noJournalAtom: Atom.Atom<AsyncResult.AsyncResult<PavraJournal, never>> = Atom.make(
   AsyncResult.initial(),
 );
 const noRoutines: readonly PavraRoutine[] = [];
@@ -137,6 +143,39 @@ function ActivityDialogView({
   const canReadWorkOverview = useAtomValue(
     projectEnvironment.pavraWorkOverview.permissionAtom(session.threadRef.environmentId),
   );
+  const isMainChat = session.threadRef.threadId === session.workspace.mainThreadId;
+  const proactiveOutreachEnabled =
+    isMainChat && session.proactiveOutreachSupported === true && session.journalSupported === true;
+  const journalAtom = proactiveOutreachEnabled
+    ? projectEnvironment.pavraJournalAtom(session.threadRef)
+    : noJournalAtom;
+  const journalProgress = useAtomValue(journalAtom);
+  const journalSnapshot =
+    proactiveOutreachEnabled &&
+    journalProgress._tag === "Success" &&
+    journalProgress.value.threadId === session.threadRef.threadId
+      ? journalProgress.value
+      : null;
+  const updateJournal = useAtomCommand(projectEnvironment.pavraUpdateJournal, {
+    reportFailure: false,
+  });
+  const [heartbeatBusy, setHeartbeatBusy] = useState(false);
+  const [heartbeatFeedback, setHeartbeatFeedback] = useState<"checked" | "failed" | null>(null);
+  const checkHeartbeatNow = async () => {
+    if (heartbeatBusy || !journalSnapshot) return;
+    setHeartbeatBusy(true);
+    setHeartbeatFeedback(null);
+    const outcome = await updateJournal({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        threadId: session.threadRef.threadId,
+        revision: journalSnapshot.revision,
+        change: { action: "checkHeartbeatNow" },
+      },
+    });
+    setHeartbeatBusy(false);
+    setHeartbeatFeedback(outcome._tag === "Success" ? "checked" : "failed");
+  };
   const routinesEnabled =
     session.routinesSupported === true && typeof session.openWork === "function";
   const routinesAtom = routinesEnabled
@@ -540,6 +579,143 @@ function ActivityDialogView({
               aria-labelledby={activityTabId}
               className="flex min-w-0 flex-col gap-5"
             >
+              {proactiveOutreachEnabled && journalSnapshot?.proactiveBudget && (
+                <section
+                  aria-label={pcopy.proactiveOutreachTitle}
+                  className="flex min-w-0 flex-col gap-2.5 rounded-2xl border border-border/80 bg-muted/20 p-3.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <ActivityIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+                      <h3 className="text-xs font-medium text-foreground">
+                        {pcopy.proactiveOutreachTitle}
+                      </h3>
+                    </div>
+                    <Badge
+                      size="sm"
+                      variant={
+                        journalSnapshot.proactiveBudget.heartbeatStatus === "actionable"
+                          ? "warning"
+                          : journalSnapshot.proactiveBudget.heartbeatStatus === "error"
+                            ? "error"
+                            : "secondary"
+                      }
+                    >
+                      {heartbeatStatusLabel(journalSnapshot.proactiveBudget.heartbeatStatus, pcopy)}
+                    </Badge>
+                  </div>
+
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    {pcopy.proactiveOutreachHint}
+                  </p>
+
+                  <dl className="m-0 grid grid-cols-1 gap-1.5 text-xs sm:grid-cols-2">
+                    <div className="flex items-baseline justify-between gap-2 rounded-lg bg-background/60 px-2.5 py-1.5">
+                      <dt className="text-muted-foreground">{pcopy.proactiveDailyBudget}</dt>
+                      <dd className="m-0 font-medium tabular-nums text-foreground">
+                        {journalSnapshot.proactiveBudget.dailyEditionsMax === 0
+                          ? pcopy.proactiveDisabledLabel
+                          : `${journalSnapshot.proactiveBudget.dailyEditionsUsed} / ${journalSnapshot.proactiveBudget.dailyEditionsMax}`}
+                      </dd>
+                    </div>
+                    {journalSnapshot.proactiveBudget.quietHoursLabel && (
+                      <div className="flex items-baseline justify-between gap-2 rounded-lg bg-background/60 px-2.5 py-1.5">
+                        <dt className="text-muted-foreground">{pcopy.proactiveQuietHours}</dt>
+                        <dd className="m-0 font-medium tabular-nums text-foreground">
+                          {journalSnapshot.proactiveBudget.quietHoursLabel}
+                        </dd>
+                      </div>
+                    )}
+                    {journalSnapshot.proactiveBudget.heartbeatLastRunAt && (
+                      <div className="flex items-baseline justify-between gap-2 rounded-lg bg-background/60 px-2.5 py-1.5">
+                        <dt className="text-muted-foreground">{pcopy.heartbeatLastCheck}</dt>
+                        <dd className="m-0 text-foreground">
+                          <TimelineRowTimestamp
+                            alwaysVisible
+                            className="me-0"
+                            createdAt={journalSnapshot.proactiveBudget.heartbeatLastRunAt}
+                            timestampFormat={timestampFormat}
+                          />
+                        </dd>
+                      </div>
+                    )}
+                    {journalSnapshot.proactiveBudget.heartbeatNextRunAt && (
+                      <div className="flex items-baseline justify-between gap-2 rounded-lg bg-background/60 px-2.5 py-1.5">
+                        <dt className="text-muted-foreground">{pcopy.heartbeatNextCheck}</dt>
+                        <dd className="m-0 text-foreground">
+                          <TimelineRowTimestamp
+                            alwaysVisible
+                            className="me-0"
+                            createdAt={journalSnapshot.proactiveBudget.heartbeatNextRunAt}
+                            timestampFormat={timestampFormat}
+                          />
+                        </dd>
+                      </div>
+                    )}
+                  </dl>
+
+                  {journalSnapshot.proactiveBudget.heartbeatLastSummary && (
+                    <p dir="auto" className="text-xs leading-relaxed text-foreground wrap-anywhere">
+                      {journalSnapshot.proactiveBudget.heartbeatLastSummary}
+                    </p>
+                  )}
+
+                  {journalSnapshot.proactiveBudget.recentOutreachChanges &&
+                    journalSnapshot.proactiveBudget.recentOutreachChanges.length > 0 && (
+                      <div className="flex flex-col gap-1 border-t border-border/60 pt-2">
+                        <span className="text-2xs font-medium text-muted-foreground">
+                          {pcopy.proactiveRecentActivity}
+                        </span>
+                        <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                          {journalSnapshot.proactiveBudget.recentOutreachChanges
+                            .slice(0, 3)
+                            .map((entry) => (
+                              <li
+                                key={`${entry.at}:${entry.summary}`}
+                                className="flex items-baseline justify-between gap-2 text-xs text-muted-foreground"
+                              >
+                                <span
+                                  dir="auto"
+                                  className="min-w-0 flex-1 truncate text-foreground"
+                                >
+                                  {entry.summary}
+                                </span>
+                                <TimelineRowTimestamp
+                                  alwaysVisible
+                                  className="me-0 shrink-0 text-2xs"
+                                  createdAt={entry.at}
+                                  timestampFormat={timestampFormat}
+                                />
+                              </li>
+                            ))}
+                        </ul>
+                      </div>
+                    )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={heartbeatBusy}
+                      onClick={() => void checkHeartbeatNow()}
+                    >
+                      <RefreshCwIcon aria-hidden className={cn(heartbeatBusy && "animate-spin")} />
+                      {heartbeatBusy ? pcopy.heartbeatChecking : pcopy.heartbeatCheckNow}
+                    </Button>
+                    {heartbeatFeedback === "checked" && (
+                      <span role="status" className="text-xs text-muted-foreground">
+                        {pcopy.heartbeatChecked}
+                      </span>
+                    )}
+                    {heartbeatFeedback === "failed" && (
+                      <span role="alert" className="text-xs text-destructive-foreground">
+                        {pcopy.heartbeatCheckFailed}
+                      </span>
+                    )}
+                  </div>
+                </section>
+              )}
+
               {localStatus && (
                 <Button
                   variant="outline"

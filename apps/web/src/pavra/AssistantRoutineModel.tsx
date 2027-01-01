@@ -14,6 +14,7 @@ import {
   type PavraRoutine,
   type PavraRoutineChange,
   type PavraRoutineProposal,
+  type PavraRoutineReportMode,
   type PavraRoutineRun,
   type PavraRoutineSchedule,
   type PavraRoutinesSnapshot,
@@ -39,6 +40,8 @@ export interface WorkComposeForm {
   readonly text: string;
   readonly repeat: RoutineRepeatChoice;
   readonly schedule: PavraRoutineSchedule;
+  readonly goalId: string | null;
+  readonly reportMode: PavraRoutineReportMode;
 }
 
 export type WorkRoute =
@@ -58,6 +61,8 @@ export function workDraftKey(draft: WorkDraft | null): string {
     draft.routineId ?? null,
     draft.machineId ?? null,
     draft.repeat ?? null,
+    draft.goalId ?? null,
+    draft.reportMode ?? null,
     draft.text,
   ]);
 }
@@ -67,7 +72,11 @@ export function resolveInitialWorkRoute(draft: WorkDraft | null): WorkRoute {
   if (draft.proposalId) return { kind: "proposal", proposalId: draft.proposalId };
   if (draft.routineId) {
     const hasPrefillEdits =
-      draft.text.trim().length > 0 || draft.machineId !== undefined || draft.repeat !== undefined;
+      draft.text.trim().length > 0 ||
+      draft.machineId !== undefined ||
+      draft.repeat !== undefined ||
+      draft.goalId !== undefined ||
+      draft.reportMode !== undefined;
     return hasPrefillEdits
       ? { kind: "compose", routineId: draft.routineId, seed: draft }
       : { kind: "routine", routineId: draft.routineId };
@@ -100,14 +109,13 @@ export function isSessionChatArchived(session: AssistantSession): boolean {
 }
 
 // Never fall back to another machine when a selection is empty, unknown, or revoked.
+// Both the bound local coordinator host ("local") and remote members can execute routines.
 export function resolveValidMachine(
   machines: readonly PavraWorkMachine[],
   candidateId: string | undefined,
 ): PavraWorkMachine | null {
   if (!candidateId) return null;
-  return (
-    machines.find((machine) => machine.state !== "local" && machine.id === candidateId) ?? null
-  );
+  return machines.find((machine) => machine.id === candidateId) ?? null;
 }
 
 export function sortRoutines(items: readonly PavraRoutine[]): readonly PavraRoutine[] {
@@ -139,6 +147,8 @@ export function routineSignature(routine: PavraRoutine | null): string {
     routine.schedule.repeat,
     routine.nextAt,
     routine.paused,
+    routine.goalId ?? null,
+    routine.reportMode ?? "notify_changes",
   ]);
 }
 
@@ -153,6 +163,8 @@ export function proposalSignature(proposal: PavraRoutineProposal | null): string
     proposal.schedule.timeZone,
     proposal.schedule.repeat,
     proposal.createdAt,
+    proposal.goalId ?? null,
+    proposal.reportMode ?? "notify_changes",
   ]);
 }
 
@@ -212,6 +224,8 @@ export function createWorkComposeForm(
       text: seed?.text.trim() ? seed.text : editingRoutine.text,
       repeat,
       schedule: defaultRoutineSchedule(nowMs, editingRoutine, repeat),
+      goalId: seed?.goalId ?? editingRoutine.goalId ?? null,
+      reportMode: seed?.reportMode ?? editingRoutine.reportMode ?? "notify_changes",
     };
   }
   const repeat: RoutineRepeatChoice = seed?.repeat ?? "once";
@@ -220,6 +234,8 @@ export function createWorkComposeForm(
     text: seed?.text ?? "",
     repeat,
     schedule: defaultRoutineSchedule(nowMs, null, seed?.repeat ?? "daily"),
+    goalId: seed?.goalId ?? null,
+    reportMode: seed?.reportMode ?? "notify_changes",
   };
 }
 
@@ -380,6 +396,7 @@ export function resolveDispatchRequestId(
 export function buildRoutineSaveChange(
   routineId: string,
   form: WorkComposeForm,
+  editingRoutine?: PavraRoutine | null,
 ): Extract<PavraRoutineChange, { action: "save" }> | null {
   if (form.repeat === "once") return null;
   const schedule: PavraRoutineSchedule = {
@@ -394,12 +411,17 @@ export function buildRoutineSaveChange(
   ) {
     return null;
   }
+  const includeGoalId = form.goalId !== null || editingRoutine?.goalId !== undefined;
+  const includeReportMode =
+    form.reportMode !== "notify_changes" || editingRoutine?.reportMode !== undefined;
   return {
     action: "save",
     id: routineId,
     machineId: form.machineId,
     text: form.text.trim(),
     schedule,
+    ...(includeGoalId ? { goalId: form.goalId } : {}),
+    ...(includeReportMode ? { reportMode: form.reportMode } : {}),
     confirmed: true,
   };
 }

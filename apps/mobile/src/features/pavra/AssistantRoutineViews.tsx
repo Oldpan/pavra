@@ -1,15 +1,23 @@
 import { scheduleInDeviceTime } from "@t3tools/client-runtime/pavra/planReview";
+import type { AssistantGoal } from "@t3tools/client-runtime/pavra/workspace";
 import { DateTimePicker } from "@expo/ui/community/datetime-picker";
 import {
   PAVRA_ROUTINE_TEXT_MAX,
   type PavraRoutine,
   type PavraRoutineProposal,
+  type PavraRoutineReportMode,
   type PavraRoutineRun,
 } from "@t3tools/contracts/pavraRoutines";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
-import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
+import {
+  PAVRA_ROUTINE_REPORT_MODES,
+  pavraWorkCopy,
+  routineAutonomyLabel,
+  routineReportModeHint,
+  routineReportModeLabel,
+} from "@t3tools/shared/pavra/workCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react-native";
 import { useState, type ReactNode } from "react";
@@ -252,7 +260,13 @@ function PreviewMetaRow({
   );
 }
 
-function WorkRulesCard({ isRecurring }: { readonly isRecurring: boolean }) {
+function WorkRulesCard({
+  isRecurring,
+  reportMode,
+}: {
+  readonly isRecurring: boolean;
+  readonly reportMode?: PavraRoutineReportMode | undefined;
+}) {
   const workCopy = pavraWorkCopy(useMessages());
   const theme = usePersonalChatTheme();
   return (
@@ -290,7 +304,7 @@ function WorkRulesCard({ isRecurring }: { readonly isRecurring: boolean }) {
             />
           </View>
           <Text className="min-w-0 flex-1 text-xs leading-relaxed text-foreground-secondary">
-            {workCopy.silent}
+            {`${routineReportModeHint(reportMode, workCopy)} ${workCopy.pauseAnyTime}`}
           </Text>
         </View>
       ) : null}
@@ -339,6 +353,7 @@ function proposalBlockMessage(
 export function RoutineListView({
   routines,
   proposals,
+  goals = [],
   machines,
   overviewLoaded,
   routinesLoading,
@@ -356,6 +371,7 @@ export function RoutineListView({
 }: {
   readonly routines: readonly PavraRoutine[];
   readonly proposals: readonly PavraRoutineProposal[];
+  readonly goals?: readonly AssistantGoal[];
   readonly machines: readonly WorkMachine[];
   readonly overviewLoaded: boolean;
   readonly routinesLoading: boolean;
@@ -598,6 +614,28 @@ export function RoutineListView({
                         {routine.paused ? workCopy.paused : scheduleInfo.repeatLabel}
                       </Text>
                     </View>
+                    <View className="rounded-full bg-subtle px-2 py-0.5">
+                      <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                        {routineReportModeLabel(routine.reportMode, workCopy)}
+                      </Text>
+                    </View>
+                    {routineAutonomyLabel(routine.autonomy, workCopy) ? (
+                      <View className="rounded-full bg-subtle px-2 py-0.5">
+                        <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                          {routineAutonomyLabel(routine.autonomy, workCopy)}
+                        </Text>
+                      </View>
+                    ) : null}
+                    {routine.goalId && goals.find((goal) => goal.id === routine.goalId)?.title ? (
+                      <View className="rounded-full bg-subtle px-2 py-0.5">
+                        <Text
+                          numberOfLines={1}
+                          className="max-w-36 font-t3-medium text-2xs text-foreground-secondary"
+                        >
+                          {goals.find((goal) => goal.id === routine.goalId)?.title}
+                        </Text>
+                      </View>
+                    ) : null}
                   </View>
                   <Text
                     numberOfLines={2}
@@ -646,6 +684,7 @@ export function RoutineListView({
 
 export function WorkComposeView({
   form,
+  goals = [],
   evaluation,
   machines,
   overviewLoading,
@@ -663,6 +702,7 @@ export function WorkComposeView({
   onReview,
 }: {
   readonly form: WorkFormState;
+  readonly goals?: readonly AssistantGoal[];
   readonly evaluation: WorkFormEvaluation;
   readonly machines: readonly WorkMachine[];
   readonly overviewLoading: boolean;
@@ -990,6 +1030,106 @@ export function WorkComposeView({
           <Text className="text-xs text-foreground-secondary">
             {`${workCopy.tz}: ${form.schedule.timeZone}`}
           </Text>
+
+          <View className="gap-2 pt-2">
+            <Text accessibilityRole="header" className="font-t3-medium text-sm text-foreground">
+              {workCopy.reportModeLabel}
+            </Text>
+            <View accessibilityRole="radiogroup" className="flex-row flex-wrap gap-2">
+              {PAVRA_ROUTINE_REPORT_MODES.map((mode) => {
+                const selected = form.reportMode === mode;
+                return (
+                  <Pressable
+                    key={mode}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: selected, disabled: busy }}
+                    disabled={busy}
+                    onPress={() => {
+                      Keyboard.dismiss();
+                      onChangeForm({ ...form, reportMode: mode });
+                    }}
+                    className={cn(
+                      "min-h-10 items-center justify-center rounded-full px-3 active:opacity-70",
+                      selected ? "bg-foreground" : "bg-subtle",
+                    )}
+                  >
+                    <Text
+                      className={cn(
+                        "text-xs",
+                        selected ? "font-t3-medium text-screen" : "text-foreground",
+                      )}
+                    >
+                      {routineReportModeLabel(mode, workCopy)}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <Text className="text-xs leading-relaxed text-foreground-muted">
+              {routineReportModeHint(form.reportMode, workCopy)}
+            </Text>
+          </View>
+
+          {goals.length > 0 ? (
+            <View className="gap-2 pt-2">
+              <Text accessibilityRole="header" className="font-t3-medium text-sm text-foreground">
+                {workCopy.linkedGoalLabel}
+              </Text>
+              <Menu
+                accessibilityLabel={workCopy.linkedGoalLabel}
+                title={workCopy.linkedGoalLabel}
+                actions={[
+                  {
+                    id: "__none__",
+                    title: workCopy.linkedGoalNone,
+                    state: form.goalId === null ? ("on" as const) : ("off" as const),
+                  },
+                  ...goals
+                    .filter((goal) => !goal.completed || goal.id === form.goalId)
+                    .map((goal) => ({
+                      id: goal.id,
+                      title: goal.title,
+                      state: form.goalId === goal.id ? ("on" as const) : ("off" as const),
+                    })),
+                ]}
+                onPressAction={({ nativeEvent: { event } }) => {
+                  if (busy) return;
+                  onChangeForm({
+                    ...form,
+                    goalId: event === "__none__" ? null : event,
+                  });
+                }}
+              >
+                <View
+                  className="min-h-12 flex-row items-center justify-between gap-2.5 rounded-2xl border px-3.5 py-2.5"
+                  style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+                >
+                  <SymbolView
+                    name="target"
+                    size={16}
+                    tintColorClassName="accent-foreground-secondary"
+                  />
+                  <Text
+                    numberOfLines={1}
+                    className={cn(
+                      "min-w-0 flex-1 text-sm",
+                      form.goalId ? "font-t3-medium text-foreground" : "text-foreground-muted",
+                    )}
+                  >
+                    {form.goalId
+                      ? (goals.find((goal) => goal.id === form.goalId)?.title ??
+                        workCopy.linkedGoalNone)
+                      : workCopy.linkedGoalNone}
+                  </Text>
+                  <SymbolView
+                    name="chevron.down"
+                    size={14}
+                    tintColorClassName="accent-foreground-muted"
+                  />
+                </View>
+              </Menu>
+            </View>
+          ) : null}
         </View>
       ) : null}
 
@@ -1018,6 +1158,8 @@ export function WorkComposeView({
 }
 
 export function WorkConfirmView({
+  form,
+  goals = [],
   evaluation,
   busy,
   submitError,
@@ -1026,6 +1168,8 @@ export function WorkConfirmView({
   onReloadConflict,
   onConfirm,
 }: {
+  readonly form?: WorkFormState;
+  readonly goals?: readonly AssistantGoal[];
   readonly evaluation: WorkFormEvaluation;
   readonly busy: boolean;
   readonly submitError: string | null;
@@ -1143,6 +1287,18 @@ export function WorkConfirmView({
             {localTime ? (
               <PreviewMetaRow icon="clock" label={workCopy.deviceTime} value={localTime} />
             ) : null}
+            <PreviewMetaRow
+              icon="bell.badge"
+              label={workCopy.reportModeLabel}
+              value={routineReportModeLabel(form?.reportMode, workCopy)}
+            />
+            {form?.goalId && goals.find((goal) => goal.id === form.goalId) ? (
+              <PreviewMetaRow
+                icon="target"
+                label={workCopy.linkedGoalLabel}
+                value={goals.find((goal) => goal.id === form.goalId)?.title ?? ""}
+              />
+            ) : null}
           </>
         ) : null}
 
@@ -1156,7 +1312,10 @@ export function WorkConfirmView({
         </View>
       </View>
 
-      <WorkRulesCard isRecurring={evaluation.isRecurring} />
+      <WorkRulesCard
+        isRecurring={evaluation.isRecurring}
+        {...(evaluation.isRecurring && form ? { reportMode: form.reportMode } : {})}
+      />
 
       <View className="flex-row flex-wrap justify-end gap-2 pt-1">
         <Button tone="secondary" label={workCopy.back} disabled={busy} onPress={onBack} />
@@ -1175,6 +1334,7 @@ export function WorkConfirmView({
 export function RoutineProposalReviewView({
   proposal,
   allProposals,
+  goals = [],
   evaluation,
   busyDecision,
   submitError,
@@ -1185,6 +1345,7 @@ export function RoutineProposalReviewView({
 }: {
   readonly proposal: PavraRoutineProposal;
   readonly allProposals: readonly PavraRoutineProposal[];
+  readonly goals?: readonly AssistantGoal[];
   readonly evaluation: RoutineProposalEvaluation;
   readonly busyDecision: "accept" | "dismiss" | null;
   readonly submitError: string | null;
@@ -1320,6 +1481,25 @@ export function RoutineProposalReviewView({
         {localTime ? (
           <PreviewMetaRow icon="clock" label={workCopy.deviceTime} value={localTime} />
         ) : null}
+        <PreviewMetaRow
+          icon="bell.badge"
+          label={workCopy.reportModeLabel}
+          value={routineReportModeLabel(proposal.reportMode, workCopy)}
+        />
+        {proposal.goalId && goals.find((goal) => goal.id === proposal.goalId) ? (
+          <PreviewMetaRow
+            icon="target"
+            label={workCopy.linkedGoalLabel}
+            value={goals.find((goal) => goal.id === proposal.goalId)?.title ?? ""}
+          />
+        ) : null}
+        {routineAutonomyLabel(proposal.autonomy, workCopy) ? (
+          <PreviewMetaRow
+            icon="exclamationmark.shield"
+            label={workCopy.autonomyLabel}
+            value={routineAutonomyLabel(proposal.autonomy, workCopy) ?? ""}
+          />
+        ) : null}
 
         <View className="gap-1.5 border-t border-border-subtle pt-3">
           <Text className="font-t3-medium text-xs text-foreground-muted">{workCopy.task}</Text>
@@ -1331,7 +1511,7 @@ export function RoutineProposalReviewView({
         </View>
       </View>
 
-      <WorkRulesCard isRecurring />
+      <WorkRulesCard isRecurring reportMode={proposal.reportMode} />
 
       <View className="flex-row flex-wrap justify-end gap-2 pt-1">
         <Button
@@ -1357,6 +1537,7 @@ export function RoutineProposalReviewView({
 
 export function RoutineDetailView({
   routine,
+  goals = [],
   machines,
   overviewLoaded,
   archived,
@@ -1378,6 +1559,7 @@ export function RoutineDetailView({
   onOpenTask,
 }: {
   readonly routine: PavraRoutine;
+  readonly goals?: readonly AssistantGoal[];
   readonly machines: readonly WorkMachine[];
   readonly overviewLoaded: boolean;
   readonly archived: boolean;
@@ -1519,6 +1701,25 @@ export function RoutineDetailView({
             label={workCopy.repeat}
             value={`${nextSchedule.repeatLabel} · ${routine.schedule.timeZone}`}
           />
+          <PreviewMetaRow
+            icon="bell.badge"
+            label={workCopy.reportModeLabel}
+            value={routineReportModeLabel(routine.reportMode, workCopy)}
+          />
+          {routine.goalId && goals.find((goal) => goal.id === routine.goalId) ? (
+            <PreviewMetaRow
+              icon="target"
+              label={workCopy.linkedGoalLabel}
+              value={goals.find((goal) => goal.id === routine.goalId)?.title ?? ""}
+            />
+          ) : null}
+          {routineAutonomyLabel(routine.autonomy, workCopy) ? (
+            <PreviewMetaRow
+              icon="exclamationmark.shield"
+              label={workCopy.autonomyLabel}
+              value={routineAutonomyLabel(routine.autonomy, workCopy) ?? ""}
+            />
+          ) : null}
           {routine.paused ? (
             <Text className="text-xs leading-relaxed text-foreground-secondary">
               {trackCopy.pauseHint}

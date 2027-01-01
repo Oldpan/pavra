@@ -579,6 +579,7 @@ function AssistantWorkSheetBody({
             <RoutineListView
               routines={routines}
               proposals={proposals}
+              goals={session.workspace.goals}
               machines={machines}
               overviewLoaded={overviewLoaded}
               routinesLoading={routinesLoading}
@@ -616,6 +617,7 @@ function AssistantWorkSheetBody({
         ) : view.kind === "compose" && formEvaluation !== null ? (
           <WorkComposeView
             form={view.form}
+            goals={session.workspace.goals}
             evaluation={formEvaluation}
             machines={machines}
             overviewLoading={overviewLoading}
@@ -669,6 +671,8 @@ function AssistantWorkSheetBody({
           />
         ) : view.kind === "confirm" && formEvaluation !== null ? (
           <WorkConfirmView
+            form={view.form}
+            goals={session.workspace.goals}
             evaluation={formEvaluation}
             busy={busyConfirm}
             submitError={submitError}
@@ -711,6 +715,7 @@ function AssistantWorkSheetBody({
             <RoutineProposalReviewView
               proposal={activeProposal}
               allProposals={proposals}
+              goals={session.workspace.goals}
               evaluation={proposalEvaluation}
               busyDecision={busyDecision}
               submitError={submitError}
@@ -758,6 +763,7 @@ function AssistantWorkSheetBody({
         ) : activeRoutine !== null ? (
           <RoutineDetailView
             routine={activeRoutine}
+            goals={session.workspace.goals}
             machines={machines}
             overviewLoaded={overviewLoaded}
             archived={archived}

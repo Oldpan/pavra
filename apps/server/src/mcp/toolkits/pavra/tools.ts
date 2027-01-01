@@ -5,7 +5,11 @@ import {
   PavraWorkerAutonomy,
   PavraWorkerHandoffMode,
 } from "@t3tools/contracts/pavraAssistant";
-import { PavraRoutineSchedule, PavraRoutineSpec } from "@t3tools/contracts/pavraRoutines";
+import {
+  PavraRoutineReportMode,
+  PavraRoutineSchedule,
+  PavraRoutineSpec,
+} from "@t3tools/contracts/pavraRoutines";
 import * as McpSchema from "effect/ai/McpSchema";
 import * as Tool from "effect/ai/Tool";
 import * as Toolkit from "effect/ai/Toolkit";
@@ -182,6 +186,7 @@ const PavraRoutineTool = Tool.make(PAVRA_ROUTINE_TOOL_NAME, {
     workerName: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))),
     goalId: Schema.optional(Schema.String.check(Schema.isUUID())),
     autonomy: Schema.optional(PavraWorkerAutonomy),
+    reportMode: Schema.optional(PavraRoutineReportMode),
     startAt: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
     timeZone: PavraRoutineSchedule.fields.timeZone,
     repeat: PavraRoutineSchedule.fields.repeat,

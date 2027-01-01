@@ -113,7 +113,7 @@ const codexThreadSourceArgs = (
   snapshot: CodexTextGenerationSnapshot,
   operation: TextGenerationOperations.Operation,
 ) => {
-  if (operation === "generateFamilyReply") return [];
+  if (operation === "generateFamilyReply" || operation === "generateBackgroundText") return [];
   const version =
     snapshot.installedVersion !== undefined ? snapshot.installedVersion : snapshot.version;
   return version != null &&
@@ -629,6 +629,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
   return TextGenerationOperations.fromRunner("CodexTextGeneration", runCodexJson, {
     assistantDigest: true,
     familyReply: true,
+    backgroundText: true,
     enforcesOutputSchema: true,
   });
 });

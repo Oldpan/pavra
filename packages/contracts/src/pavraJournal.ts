@@ -111,12 +111,42 @@ export const PavraIdeaFeedbackReason = Schema.Literals([
 ]);
 export type PavraIdeaFeedbackReason = typeof PavraIdeaFeedbackReason.Type;
 
+export const PavraHeartbeatStatus = Schema.Literals([
+  "idle",
+  "quiet",
+  "actionable",
+  "paused",
+  "skipped",
+  "error",
+]);
+export type PavraHeartbeatStatus = typeof PavraHeartbeatStatus.Type;
+
+export const PavraProactiveChangeEntry = Schema.Struct({
+  at: IsoDateTime,
+  summary: Schema.String.check(Schema.isMaxLength(200)),
+});
+export type PavraProactiveChangeEntry = typeof PavraProactiveChangeEntry.Type;
+
 export const PavraProactiveBudget = Schema.Struct({
   dailyEditionsUsed: NonNegativeInt,
   dailyEditionsMax: NonNegativeInt,
   urgentEditionsMax: NonNegativeInt,
   quietHoursLabel: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(80))),
   lastEditionAt: Schema.NullOr(IsoDateTime),
+  // Additive Phase 2A heartbeat & proactive outreach telemetry (omitted on older 2.18.1 hosts).
+  heartbeatStatus: Schema.optionalKey(PavraHeartbeatStatus),
+  heartbeatLastRunAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  heartbeatNextRunAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  heartbeatIntervalMinutes: Schema.optionalKey(NonNegativeInt),
+  heartbeatChecklistCount: Schema.optionalKey(NonNegativeInt),
+  heartbeatLastSummary: Schema.optionalKey(
+    Schema.NullOr(Schema.String.check(Schema.isMaxLength(280))),
+  ),
+  outreachLastAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  outreachLastDecision: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
+  recentOutreachChanges: Schema.optionalKey(
+    Schema.Array(PavraProactiveChangeEntry).check(Schema.isMaxLength(10)),
+  ),
 });
 export type PavraProactiveBudget = typeof PavraProactiveBudget.Type;
 const briefFocus = Schema.String.check(
@@ -289,6 +319,9 @@ export const PavraJournalChange = Schema.Union([
   }),
   Schema.Struct({
     action: Schema.Literal("resetIdeas"),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("checkHeartbeatNow"),
   }),
 ]);
 export type PavraJournalChange = typeof PavraJournalChange.Type;

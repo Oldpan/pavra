@@ -124,7 +124,7 @@ import {
   type WorkspaceForgetResult,
   type WorkspaceForgetRollback,
 } from "./memoryForget.ts";
-import { routineGoalLinksStore } from "./routinesStore.ts";
+import { routineGoalLinksStore, routineReportModeStore } from "./routinesStore.ts";
 import { sha256Hex, stableSavedExcerptRef } from "./memoryRedaction.ts";
 import { removeSideChatMemoryDir } from "./memoryStandingFiles.ts";
 import { buildExclusionLookup, memoryVersionStore } from "./memoryVersioning.ts";
@@ -148,6 +148,7 @@ export class PavraAssistant extends Context.Service<
       | "pavraJournal"
       | "pavraMemory"
       | "pavraProactive"
+      | "pavraProactiveOutreach"
       | "pavraMuse"
       | "pavraAssistantModelSettings"
       | "pavraPersonalProviderSwitch"
@@ -788,6 +789,12 @@ export const make = Effect.gen(function* () {
       ).pipe(Effect.asVoid, Effect.result),
       files(() =>
         chatHubStore(config.stateDir).pruneRetiredOrigins(binding.id, new Set([targetThreadId])),
+      ).pipe(Effect.asVoid, Effect.result),
+      files(() =>
+        routineReportModeStore(config.stateDir).pruneRetiredThreads(
+          binding,
+          new Set([targetThreadId]),
+        ),
       ).pipe(Effect.asVoid, Effect.result),
     ]);
     for (const step of cleanupSteps) {
@@ -2800,6 +2807,7 @@ export const make = Effect.gen(function* () {
             pavraJournal: true as const,
             pavraMemory: true as const,
             pavraProactive: true as const,
+            pavraProactiveOutreach: true as const,
             pavraMuse: true as const,
             pavraAssistantModelSettings: { projectId: personalProjectId },
             pavraPersonalProviderSwitch: true as const,

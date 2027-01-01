@@ -14,6 +14,7 @@ import {
   type PavraRoutine,
   type PavraRoutineChange,
   type PavraRoutineProposal,
+  type PavraRoutineReportMode,
   type PavraRoutineRun,
   type PavraRoutineSchedule,
   type PavraRoutinesSnapshot,
@@ -76,6 +77,8 @@ export function routineSignature(routine: PavraRoutine | null): string {
     routine.schedule.repeat,
     routine.nextAt,
     routine.paused,
+    routine.goalId ?? null,
+    routine.reportMode ?? "notify_changes",
   ]);
 }
 
@@ -90,6 +93,8 @@ export function proposalSignature(proposal: PavraRoutineProposal | null): string
     proposal.schedule.timeZone,
     proposal.schedule.repeat,
     proposal.createdAt,
+    proposal.goalId ?? null,
+    proposal.reportMode ?? "notify_changes",
   ]);
 }
 
@@ -212,6 +217,8 @@ export interface WorkFormState {
   readonly text: string;
   readonly repeat: WorkRepeatMode;
   readonly schedule: PavraRoutineSchedule;
+  readonly goalId: string | null;
+  readonly reportMode: PavraRoutineReportMode;
 }
 
 export function createFormFromDraft(
@@ -229,6 +236,8 @@ export function createFormFromDraft(
     text: draft?.text ?? "",
     repeat,
     schedule: createDefaultRoutineSchedule(nowMs, null, draft?.repeat ?? "daily"),
+    goalId: draft?.goalId ?? null,
+    reportMode: draft?.reportMode ?? "notify_changes",
   };
 }
 
@@ -241,6 +250,8 @@ export function createFormFromRoutine(routine: PavraRoutine, nowMs: number): Wor
     text: routine.text,
     repeat: routine.schedule.repeat,
     schedule: createDefaultRoutineSchedule(nowMs, routine),
+    goalId: routine.goalId ?? null,
+    reportMode: routine.reportMode ?? "notify_changes",
   };
 }
 
@@ -269,6 +280,8 @@ export function workDraftKey(draft: WorkDraft | null): string {
     draft.repeat ?? null,
     draft.proposalId ?? null,
     draft.routineId ?? null,
+    draft.goalId ?? null,
+    draft.reportMode ?? null,
   ]);
 }
 
@@ -346,11 +359,10 @@ export function evaluateWorkForm(
     form.editingRoutineId !== null
       ? (context.routines.find((item) => item.id === form.editingRoutineId) ?? null)
       : null;
+  // Both the bound local coordinator host ("local") and remote members can execute routines.
   const selectedMachine =
     context.overviewLoaded && form.machineId !== null
-      ? (context.machines.find(
-          (machine) => machine.state !== "local" && machine.id === form.machineId,
-        ) ?? null)
+      ? (context.machines.find((machine) => machine.id === form.machineId) ?? null)
       : null;
 
   let blockReason: WorkFormBlockReason | null = null;
@@ -442,9 +454,7 @@ export function evaluateRoutineProposal(
   context: RoutineProposalEvaluationContext,
 ): RoutineProposalEvaluation {
   const liveMachine = context.overviewLoaded
-    ? (context.machines.find(
-        (machine) => machine.state !== "local" && machine.id === proposal.machineId,
-      ) ?? null)
+    ? (context.machines.find((machine) => machine.id === proposal.machineId) ?? null)
     : null;
 
   let blockReason: RoutineProposalBlockReason | null = null;
@@ -492,9 +502,7 @@ export function canResumeRoutine(
     !context.archived &&
     context.canUpdateRoutine &&
     context.overviewLoaded &&
-    context.machines.some(
-      (machine) => machine.state !== "local" && machine.id === routine.machineId,
-    )
+    context.machines.some((machine) => machine.id === routine.machineId)
   );
 }
 
@@ -511,10 +519,7 @@ export function isRoutineMachineUnavailable(
   overviewLoaded: boolean,
   machines: readonly WorkMachine[],
 ): boolean {
-  return (
-    overviewLoaded &&
-    !machines.some((machine) => machine.state !== "local" && machine.id === machineId)
-  );
+  return overviewLoaded && !machines.some((machine) => machine.id === machineId);
 }
 
 export interface PendingDispatchKey {
@@ -554,6 +559,9 @@ export function buildSaveRoutineChange(
   }
   const startAt = normalizeIsoUtcMs(evaluation.schedule.startAt);
   if (!startAt) return null;
+  const includeGoalId = form.goalId !== null || evaluation.liveRoutine?.goalId !== undefined;
+  const includeReportMode =
+    form.reportMode !== "notify_changes" || evaluation.liveRoutine?.reportMode !== undefined;
   return {
     action: "save",
     id: form.editingRoutineId ?? form.draftRoutineId,
@@ -564,6 +572,8 @@ export function buildSaveRoutineChange(
       startAt,
       timeZone: evaluation.schedule.timeZone,
     },
+    ...(includeGoalId ? { goalId: form.goalId } : {}),
+    ...(includeReportMode ? { reportMode: form.reportMode } : {}),
     confirmed: true,
   };
 }

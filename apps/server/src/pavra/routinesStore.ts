@@ -17,6 +17,7 @@ import {
   PAVRA_ROUTINE_LIMITS,
   PavraRoutine,
   PavraRoutineProposal,
+  PavraRoutineReportMode,
   type PavraRoutineSchedule,
   PavraRoutineSpec,
 } from "@t3tools/contracts/pavraRoutines";
@@ -31,6 +32,7 @@ import {
   workspacePaths,
 } from "./assistantHome.ts";
 import { nextRepeatAt, validInstant, validSchedule } from "./goalTracking.ts";
+import { redactMemorySecrets, sha256Hex } from "./memoryRedaction.ts";
 
 export const MAX_STORED_ROUTINES = 256;
 export const MAX_STORED_PROPOSALS = 128;
@@ -42,29 +44,35 @@ const utf8Encoder = new TextEncoder();
 const dispatchRequestId = TrimmedNonEmptyString.check(Schema.isMaxLength(150));
 const uuid = Schema.String.check(Schema.isUUID());
 
-// Keep disk schemas 100% identical to 2.16.0 (strict onExcessProperty: "error").
-// Wire-only fields like `goalId` and `autonomy` live in private 0o600 sidecars so rolling back never fails.
+// Keep disk schemas 100% identical to 2.16.0/2.18.1 (strict onExcessProperty: "error").
+// Wire-only fields like `goalId`, `autonomy`, and `reportMode` live in private 0o600 sidecars so rolling back never fails.
 const {
   goalId: _wireOnlyRoutineGoalId,
   autonomy: _wireOnlyRoutineAutonomy,
+  reportMode: _wireOnlyRoutineReportMode,
   ...diskRoutineSpecFields
 } = PavraRoutineSpec.fields;
 const {
   goalId: _wireOnlyRoutineField,
   autonomy: _wireOnlyRoutineAutonomyField,
+  reportMode: _wireOnlyRoutineReportModeField,
   ...diskRoutineFields
 } = PavraRoutine.fields;
 const {
   goalId: _wireOnlyProposalField,
   autonomy: _wireOnlyProposalAutonomyField,
+  reportMode: _wireOnlyProposalReportModeField,
   ...diskProposalFields
 } = PavraRoutineProposal.fields;
 void _wireOnlyRoutineGoalId;
 void _wireOnlyRoutineAutonomy;
+void _wireOnlyRoutineReportMode;
 void _wireOnlyRoutineField;
 void _wireOnlyRoutineAutonomyField;
+void _wireOnlyRoutineReportModeField;
 void _wireOnlyProposalField;
 void _wireOnlyProposalAutonomyField;
+void _wireOnlyProposalReportModeField;
 
 export const DiskRoutineProposal = Schema.Struct(diskProposalFields);
 export type DiskRoutineProposal = typeof DiskRoutineProposal.Type;
@@ -217,6 +225,8 @@ export function routinesPaths(stateDir: string, bindingId: string) {
   const goalLinksPendingFile = NodePath.join(directory, `${bindingId}.goal-links.pending.json`);
   const autonomyFile = NodePath.join(directory, `${bindingId}.autonomy.json`);
   const autonomyPendingFile = NodePath.join(directory, `${bindingId}.autonomy.pending.json`);
+  const reportModeFile = NodePath.join(directory, `${bindingId}.report-mode.json`);
+  const reportModePendingFile = NodePath.join(directory, `${bindingId}.report-mode.pending.json`);
   const manualRunsFile = NodePath.join(directory, `${bindingId}.manual-runs.json`);
   return {
     root,
@@ -226,6 +236,8 @@ export function routinesPaths(stateDir: string, bindingId: string) {
     goalLinksPendingFile,
     autonomyFile,
     autonomyPendingFile,
+    reportModeFile,
+    reportModePendingFile,
     manualRunsFile,
   };
 }
@@ -373,6 +385,290 @@ export function routineAutonomyStore(stateDir: string) {
   }
 
   return { read, write, stagePending, clearPending };
+}
+
+const hex64 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+const MAX_STORED_ROUTINE_TASK_BINDINGS = 256;
+
+const RoutineReportModeEntrySchema = Schema.Struct({
+  threadId: ThreadId,
+  id: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
+  reportMode: PavraRoutineReportMode,
+  lastCompletedDigest: Schema.optionalKey(hex64),
+  lastCompletedAt: Schema.optionalKey(IsoDateTime),
+  lastReportedTaskId: Schema.optionalKey(PavraTaskId),
+});
+export type RoutineReportModeEntry = typeof RoutineReportModeEntrySchema.Type;
+
+const RoutineProposalReportModeEntrySchema = Schema.Struct({
+  threadId: ThreadId,
+  id: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
+  reportMode: PavraRoutineReportMode,
+});
+
+const RoutineTaskBindingSchema = Schema.Struct({
+  taskId: PavraTaskId,
+  threadId: ThreadId,
+  routineId: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
+  routineName: TrimmedNonEmptyString.check(Schema.isMaxLength(140)),
+  reportMode: PavraRoutineReportMode,
+  recordedAt: IsoDateTime,
+});
+export type RoutineTaskBinding = typeof RoutineTaskBindingSchema.Type;
+
+const StoredRoutineReportModesSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  routines: Schema.Array(RoutineReportModeEntrySchema).check(
+    Schema.isMaxLength(MAX_STORED_ROUTINES),
+  ),
+  proposals: Schema.Array(RoutineProposalReportModeEntrySchema).check(
+    Schema.isMaxLength(MAX_STORED_PROPOSALS),
+  ),
+  taskBindings: Schema.optionalKey(
+    Schema.Array(RoutineTaskBindingSchema).check(
+      Schema.isMaxLength(MAX_STORED_ROUTINE_TASK_BINDINGS),
+    ),
+  ),
+});
+export type StoredRoutineReportModes = typeof StoredRoutineReportModesSchema.Type;
+
+const PendingRoutineReportModesSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  expectedRevisions: Schema.Record(ThreadId, NonNegativeInt),
+  removedThreadIds: Schema.optionalKey(Schema.Array(ThreadId)),
+  reportModes: StoredRoutineReportModesSchema,
+});
+
+const reportModesJson = Schema.fromJsonString(StoredRoutineReportModesSchema);
+const decodeRoutineReportModes = Schema.decodeUnknownSync(reportModesJson);
+const encodeRoutineReportModes = Schema.encodeSync(reportModesJson);
+const pendingReportModesJson = Schema.fromJsonString(PendingRoutineReportModesSchema);
+const decodePendingRoutineReportModes = Schema.decodeUnknownSync(pendingReportModesJson);
+const encodePendingRoutineReportModes = Schema.encodeSync(pendingReportModesJson);
+
+function defaultRoutineReportModes(bindingId: string): StoredRoutineReportModes {
+  return { version: 1, bindingId, routines: [], proposals: [], taskBindings: [] };
+}
+
+/**
+ * Produces a secret-redacted, timestamp-normalized digest of a routine's reply so
+ * `notify_changes` stays quiet when recurring checks report unchanged OK status.
+ */
+export function normalizeRoutineReplyDigest(rawText: string): {
+  readonly digest: string;
+  readonly substantive: boolean;
+} {
+  const redacted = redactMemorySecrets(rawText).text;
+  const normalized = redacted
+    .replace(
+      /\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?/giu,
+      "",
+    )
+    .replace(/\b\d{2}:\d{2}(?::\d{2})?\b/gu, "")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .toLowerCase();
+  return {
+    digest: sha256Hex(`routine-reply:${normalized}`),
+    substantive: normalized.length > 0,
+  };
+}
+
+export function routineReportModeStore(stateDir: string) {
+  async function clearPending(binding: Pick<Binding, "id">): Promise<void> {
+    const paths = routinesPaths(stateDir, binding.id);
+    await NodeFSP.rm(paths.reportModePendingFile, { force: true }).catch(() => {});
+  }
+
+  async function stagePending(
+    binding: Pick<Binding, "id">,
+    input: {
+      readonly expectedRevisions: Readonly<Record<ThreadId, number>>;
+      readonly removedThreadIds?: readonly ThreadId[];
+      readonly reportModes: StoredRoutineReportModes;
+    },
+  ): Promise<void> {
+    if (input.reportModes.bindingId !== binding.id) throw invalidFile();
+    const raw = encodePendingRoutineReportModes({
+      version: 1,
+      bindingId: binding.id,
+      expectedRevisions: input.expectedRevisions,
+      ...(input.removedThreadIds?.length ? { removedThreadIds: input.removedThreadIds } : {}),
+      reportModes: input.reportModes,
+    });
+    if (utf8Encoder.encode(raw).length > 256 * 1024) throw invalidFile();
+    const paths = routinesPaths(stateDir, binding.id);
+    await ensureLocalDirectory(paths.root, true);
+    await ensureLocalDirectory(paths.directory, true);
+    await replacePrivateFile(paths.reportModePendingFile, raw, { syncDir: true });
+  }
+
+  async function write(
+    binding: Pick<Binding, "id">,
+    data: StoredRoutineReportModes,
+  ): Promise<void> {
+    if (data.bindingId !== binding.id) throw invalidFile();
+    const raw = encodeRoutineReportModes(data);
+    if (utf8Encoder.encode(raw).length > 256 * 1024) throw invalidFile();
+    const paths = routinesPaths(stateDir, binding.id);
+    await ensureLocalDirectory(paths.root, true);
+    await ensureLocalDirectory(paths.directory, true);
+    await replacePrivateFile(paths.reportModeFile, raw, { syncDir: true });
+  }
+
+  async function read(
+    binding: Pick<Binding, "id">,
+    stored?: StoredRoutines,
+  ): Promise<StoredRoutineReportModes> {
+    const paths = routinesPaths(stateDir, binding.id);
+    if (stored) {
+      let pendingRaw: string | null = null;
+      try {
+        await ensureLocalDirectory(paths.root);
+        await ensureLocalDirectory(paths.directory);
+        pendingRaw = await readPrivateFile(paths.reportModePendingFile, {
+          maxBytes: 256 * 1024,
+          privateMode: true,
+        });
+      } catch (cause) {
+        if (!isMissingFileError(cause)) throw invalidFile();
+      }
+      if (pendingRaw !== null) {
+        let pending: typeof PendingRoutineReportModesSchema.Type;
+        try {
+          pending = decodePendingRoutineReportModes(pendingRaw);
+        } catch {
+          await clearPending(binding);
+          pending = undefined as never;
+        }
+        if (pending) {
+          if (pending.bindingId !== binding.id) {
+            await clearPending(binding);
+          } else {
+            const revisionsMet = Object.entries(pending.expectedRevisions).every(
+              ([tid, rev]) => (stored.revisions[tid as ThreadId] ?? 0) >= rev,
+            );
+            const removalsMet =
+              !pending.removedThreadIds ||
+              pending.removedThreadIds.every(
+                (tid) =>
+                  !stored.routines.some((r) => r.threadId === tid) &&
+                  !stored.proposals.some((p) => p.threadId === tid),
+              );
+            if (revisionsMet && removalsMet) {
+              await write(binding, pending.reportModes);
+              await clearPending(binding);
+              return pending.reportModes;
+            }
+            await clearPending(binding);
+          }
+        }
+      }
+    }
+    try {
+      await ensureLocalDirectory(paths.root);
+      await ensureLocalDirectory(paths.directory);
+      const raw = await readPrivateFile(paths.reportModeFile, {
+        maxBytes: 256 * 1024,
+        privateMode: true,
+      });
+      const parsed = decodeRoutineReportModes(raw);
+      if (parsed.bindingId !== binding.id) throw invalidFile();
+      return parsed;
+    } catch (cause) {
+      if (isMissingFileError(cause)) return defaultRoutineReportModes(binding.id);
+      throw invalidFile();
+    }
+  }
+
+  async function recordTaskBinding(
+    binding: Pick<Binding, "id">,
+    entry: RoutineTaskBinding,
+  ): Promise<void> {
+    const current = await read(binding);
+    const safeName =
+      redactMemorySecrets(entry.routineName.replace(/\s+/gu, " ").trim())
+        .text.slice(0, 140)
+        .trim() || "Scheduled routine";
+    const normalized: RoutineTaskBinding = { ...entry, routineName: safeName };
+    const existing = current.taskBindings ?? [];
+    const nextBindings = [
+      normalized,
+      ...existing.filter((item) => item.taskId !== normalized.taskId),
+    ].slice(0, MAX_STORED_ROUTINE_TASK_BINDINGS);
+    await write(binding, { ...current, taskBindings: nextBindings });
+  }
+
+  async function recordCompletedDigest(
+    binding: Pick<Binding, "id">,
+    input: {
+      readonly threadId: ThreadId;
+      readonly routineId: string;
+      readonly reportMode: PavraRoutineReportMode;
+      readonly digest: string;
+      readonly completedAt: IsoDateTime;
+      readonly reportedTaskId?: string;
+    },
+  ): Promise<void> {
+    const current = await read(binding);
+    const existing = current.routines.find(
+      (r) => r.threadId === input.threadId && r.id === input.routineId,
+    );
+    const nextEntry: RoutineReportModeEntry = {
+      threadId: input.threadId,
+      id: input.routineId,
+      reportMode: existing?.reportMode ?? input.reportMode,
+      lastCompletedDigest: input.digest,
+      lastCompletedAt: input.completedAt,
+      ...(input.reportedTaskId !== undefined
+        ? { lastReportedTaskId: input.reportedTaskId }
+        : existing?.lastReportedTaskId !== undefined
+          ? { lastReportedTaskId: existing.lastReportedTaskId }
+          : {}),
+    };
+    const nextRoutines = [
+      nextEntry,
+      ...current.routines.filter(
+        (r) => !(r.threadId === input.threadId && r.id === input.routineId),
+      ),
+    ].slice(0, MAX_STORED_ROUTINES);
+    await write(binding, { ...current, routines: nextRoutines });
+  }
+
+  async function pruneRetiredThreads(
+    binding: Pick<Binding, "id">,
+    retired: ReadonlySet<ThreadId>,
+  ): Promise<void> {
+    if (retired.size === 0) return;
+    const current = await read(binding);
+    const nextRoutines = current.routines.filter((r) => !retired.has(r.threadId));
+    const nextProposals = current.proposals.filter((p) => !retired.has(p.threadId));
+    const nextBindings = (current.taskBindings ?? []).filter((b) => !retired.has(b.threadId));
+    if (
+      nextRoutines.length !== current.routines.length ||
+      nextProposals.length !== current.proposals.length ||
+      nextBindings.length !== (current.taskBindings ?? []).length
+    ) {
+      await write(binding, {
+        ...current,
+        routines: nextRoutines,
+        proposals: nextProposals,
+        taskBindings: nextBindings,
+      });
+    }
+  }
+
+  return {
+    read,
+    write,
+    stagePending,
+    clearPending,
+    recordTaskBinding,
+    recordCompletedDigest,
+    pruneRetiredThreads,
+  };
 }
 
 const RoutineGoalLinkSchema = Schema.Struct({

@@ -24,6 +24,7 @@ import {
 
 export const TranscriptionPostProcessingOutput = Schema.Struct({ transcription: Schema.String });
 const FamilyReplyOutput = Schema.Struct({ reply: Schema.String });
+const BackgroundTextOutput = Schema.Struct({ text: Schema.String });
 const AssistantDigestOutput = Schema.Struct({
   entries: Schema.Array(
     Schema.Struct({
@@ -43,9 +44,14 @@ const TRANSCRIPTION_JSON_REPLY_INSTRUCTION =
   'Return only a JSON object with a single "transcription" string containing the cleaned transcript. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary.';
 const FAMILY_REPLY_JSON_REPLY_INSTRUCTION =
   'Return only a JSON object with a single "reply" string containing your plain-text response. Do not include Markdown fences, extra keys, or tool requests.';
+const BACKGROUND_TEXT_JSON_REPLY_INSTRUCTION =
+  'Return only a JSON object with a single "text" string containing your response payload. Do not include Markdown fences, extra keys, or tool requests.';
 
 export type Operation = keyof ProviderTextGeneration;
-export type StandardOperation = Exclude<Operation, "generateFamilyReply">;
+export type StandardOperation = Exclude<
+  Operation,
+  "generateFamilyReply" | "generateBackgroundText"
+>;
 
 export interface Request<S extends Schema.Top, O extends Operation = StandardOperation> {
   readonly operation: O;
@@ -74,7 +80,8 @@ export function isIsolatedTextOnlyOperation(
   return (
     request.isolatedTextOnly === true ||
     request.operation === "generateAssistantDigest" ||
-    request.operation === "generateFamilyReply"
+    request.operation === "generateFamilyReply" ||
+    request.operation === "generateBackgroundText"
   );
 }
 
@@ -151,6 +158,7 @@ export const generatedThreadTitle = (raw: string) => {
 export interface FromRunnerOptions {
   readonly assistantDigest?: boolean;
   readonly familyReply?: boolean;
+  readonly backgroundText?: boolean;
   readonly timesResponse?: boolean;
   /** The runner makes the model reply in `outputSchema`, so prompts need not ask for JSON. */
   readonly enforcesOutputSchema?: boolean;
@@ -159,12 +167,15 @@ export interface FromRunnerOptions {
 export function fromRunner(
   name: string,
   runner: Runner<Operation>,
-  options: FromRunnerOptions & { readonly familyReply: true },
+  options: FromRunnerOptions & ({ readonly familyReply: true } | { readonly backgroundText: true }),
 ): ProviderTextGeneration;
 export function fromRunner(
   name: string,
   runner: Runner<StandardOperation>,
-  options?: FromRunnerOptions & { readonly familyReply?: false | undefined },
+  options?: FromRunnerOptions & {
+    readonly familyReply?: false | undefined;
+    readonly backgroundText?: false | undefined;
+  },
 ): ProviderTextGeneration;
 export function fromRunner(
   name: string,
@@ -314,6 +325,21 @@ export function fromRunner(
                 ? input.prompt
                 : `${input.prompt}\n\n${FAMILY_REPLY_JSON_REPLY_INSTRUCTION}`,
               outputSchema: FamilyReplyOutput,
+              responseTimeout: "60 seconds",
+            }),
+        }
+      : {}),
+    ...(options?.backgroundText
+      ? {
+          generateBackgroundText: (input) =>
+            run({
+              ...input,
+              operation: "generateBackgroundText",
+              isolatedTextOnly: true,
+              prompt: options.enforcesOutputSchema
+                ? input.prompt
+                : `${input.prompt}\n\n${BACKGROUND_TEXT_JSON_REPLY_INSTRUCTION}`,
+              outputSchema: BackgroundTextOutput,
               responseTimeout: "60 seconds",
             }),
         }

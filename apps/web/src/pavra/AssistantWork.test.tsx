@@ -184,8 +184,11 @@ describe("machine validation, form rules, and dispatch idempotency", () => {
     const blank = createWorkComposeForm(NOW_MS, null, { text: "" });
     expect(blank.repeat).toBe("once");
     expect(blank.machineId).toBe("");
+    expect(blank.goalId).toBeNull();
+    expect(blank.reportMode).toBe("notify_changes");
     expect(resolveValidMachine(MACHINES, "")).toBeNull();
-    expect(resolveValidMachine(MACHINES, MACHINE_A)).toBeNull();
+    // Bound local coordinator host ("local") is valid for routines alongside remote members.
+    expect(resolveValidMachine(MACHINES, MACHINE_A)?.name).toBe("Spark");
     expect(resolveValidMachine(MACHINES, UNKNOWN_MACHINE)).toBeNull();
     expect(resolveValidMachine(MACHINES, MACHINE_B)?.name).toBe("MacBook");
 
@@ -228,9 +231,16 @@ describe("machine validation, form rules, and dispatch idempotency", () => {
       text: "Check status",
       repeat: "daily" as const,
       schedule: { startAt: FUTURE_ISO, timeZone: "Asia/Shanghai", repeat: "daily" as const },
+      goalId: null,
+      reportMode: "notify_changes" as const,
     };
 
     expect(validateWorkComposeForm(validRecurring, MACHINES, baseOptions).canProceed).toBe(true);
+    // Local coordinator machine is also valid for recurring routines.
+    expect(
+      validateWorkComposeForm({ ...validRecurring, machineId: MACHINE_A }, MACHINES, baseOptions)
+        .canProceed,
+    ).toBe(true);
     expect(
       validateWorkComposeForm(
         { ...validRecurring, text: "x".repeat(PAVRA_ROUTINE_TEXT_MAX) },
@@ -336,6 +346,8 @@ describe("machine validation, form rules, and dispatch idempotency", () => {
         text: "  Daily report  ",
         repeat: "daily",
         schedule: { startAt: FUTURE_ISO, timeZone: "Asia/Shanghai", repeat: "daily" },
+        goalId: null,
+        reportMode: "notify_changes",
       }),
     ).toEqual({
       action: "save",
@@ -343,6 +355,52 @@ describe("machine validation, form rules, and dispatch idempotency", () => {
       machineId: MACHINE_B,
       text: "Daily report",
       schedule: { startAt: FUTURE_ISO, timeZone: "Asia/Shanghai", repeat: "daily" },
+      confirmed: true,
+    });
+
+    const GOAL_ID = "33333333-3333-4333-8333-333333333333";
+    expect(
+      buildRoutineSaveChange(ROUTINE_ID_1, {
+        machineId: MACHINE_A,
+        text: "Check local Spark health",
+        repeat: "daily",
+        schedule: { startAt: FUTURE_ISO, timeZone: "Asia/Shanghai", repeat: "daily" },
+        goalId: GOAL_ID,
+        reportMode: "always",
+      }),
+    ).toEqual({
+      action: "save",
+      id: ROUTINE_ID_1,
+      machineId: MACHINE_A,
+      text: "Check local Spark health",
+      schedule: { startAt: FUTURE_ISO, timeZone: "Asia/Shanghai", repeat: "daily" },
+      goalId: GOAL_ID,
+      reportMode: "always",
+      confirmed: true,
+    });
+
+    // Unlinking a previously linked goal and resetting reportMode back to default sends explicit values.
+    expect(
+      buildRoutineSaveChange(
+        ROUTINE_ID_1,
+        {
+          machineId: MACHINE_A,
+          text: "Check local Spark health",
+          repeat: "daily",
+          schedule: { startAt: FUTURE_ISO, timeZone: "Asia/Shanghai", repeat: "daily" },
+          goalId: null,
+          reportMode: "notify_changes",
+        },
+        makeRoutine({ goalId: GOAL_ID, reportMode: "silent" }),
+      ),
+    ).toEqual({
+      action: "save",
+      id: ROUTINE_ID_1,
+      machineId: MACHINE_A,
+      text: "Check local Spark health",
+      schedule: { startAt: FUTURE_ISO, timeZone: "Asia/Shanghai", repeat: "daily" },
+      goalId: null,
+      reportMode: "notify_changes",
       confirmed: true,
     });
   });
@@ -481,6 +539,8 @@ describe("work dialog and review rendering", () => {
       text: "Run one-time diagnostics",
       repeat: "once" as const,
       schedule: { startAt: FUTURE_ISO, timeZone: "Asia/Shanghai", repeat: "daily" as const },
+      goalId: null,
+      reportMode: "notify_changes" as const,
     };
     const reviewValidation = validateWorkComposeForm(reviewForm, MACHINES, {
       isEditing: false,

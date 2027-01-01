@@ -4,6 +4,7 @@ import {
   PAVRA_ROUTINE_LIMITS,
   type PavraRoutineChange,
   type PavraRoutineProposal,
+  type PavraRoutineReportMode,
   type PavraRoutineRun,
   type PavraRoutineSchedule,
   type PavraRoutineSpec,
@@ -22,6 +23,7 @@ import {
   type StoredRoutine,
   type StoredRoutineAutonomy,
   type StoredRoutineGoalLinks,
+  type StoredRoutineReportModes,
   type StoredRoutines,
   validRoutineSchedule,
 } from "./routinesStore.ts";
@@ -110,6 +112,10 @@ function routineSpecFingerprint(spec: PavraRoutineSpec) {
     spec.autonomy !== undefined && spec.autonomy !== "approval-required"
       ? spec.autonomy
       : undefined;
+  const nonDefaultReportMode =
+    spec.reportMode !== undefined && spec.reportMode !== "notify_changes"
+      ? spec.reportMode
+      : undefined;
   return taskKey(
     "routine-spec",
     spec.machineId,
@@ -120,12 +126,14 @@ function routineSpecFingerprint(spec: PavraRoutineSpec) {
     ...(spec.projectId !== undefined ||
     spec.workerName !== undefined ||
     spec.goalId !== undefined ||
-    nonDefaultAutonomy !== undefined
+    nonDefaultAutonomy !== undefined ||
+    nonDefaultReportMode !== undefined
       ? [
           spec.projectId ?? "",
           spec.workerName ?? "",
           ...(spec.goalId ? [spec.goalId] : []),
           ...(nonDefaultAutonomy ? [`autonomy:${nonDefaultAutonomy}`] : []),
+          ...(nonDefaultReportMode ? [`reportMode:${nonDefaultReportMode}`] : []),
         ]
       : []),
   );
@@ -210,12 +218,33 @@ export function autonomyForProposal(
     ?.autonomy;
 }
 
+export function reportModeForRoutine(
+  reportModes: StoredRoutineReportModes | undefined,
+  threadId: ThreadId,
+  routineId: string,
+): PavraRoutineReportMode {
+  return (
+    reportModes?.routines.find((r) => r.threadId === threadId && r.id === routineId)?.reportMode ??
+    "notify_changes"
+  );
+}
+
+export function reportModeForProposal(
+  reportModes: StoredRoutineReportModes | undefined,
+  threadId: ThreadId,
+  proposalId: string,
+): PavraRoutineReportMode | undefined {
+  return reportModes?.proposals.find((p) => p.threadId === threadId && p.id === proposalId)
+    ?.reportMode;
+}
+
 export function projectSnapshot(
   stored: StoredRoutines,
   threadId: ThreadId,
   machines: ReadonlyMap<string, BoundMachine>,
   goalLinks?: StoredRoutineGoalLinks,
   autonomy?: StoredRoutineAutonomy,
+  reportModes?: StoredRoutineReportModes,
 ): PavraRoutinesSnapshot {
   return {
     threadId,
@@ -226,6 +255,7 @@ export function projectSnapshot(
       .map((row) => {
         const goalId = goalIdForRoutine(goalLinks, threadId, row.id);
         const routineAutonomy = autonomyForRoutine(autonomy, threadId, row.id);
+        const routineReportMode = reportModeForRoutine(reportModes, threadId, row.id);
         return {
           id: row.id,
           machineName: machines.get(row.machineId)?.name ?? row.machineName,
@@ -238,6 +268,7 @@ export function projectSnapshot(
             ? { autonomy: routineAutonomy }
             : {}),
           ...(goalId !== undefined ? { goalId } : {}),
+          ...(routineReportMode !== "notify_changes" ? { reportMode: routineReportMode } : {}),
           nextAt: row.nextAt,
           paused: row.paused,
           runs: row.runs,
@@ -249,12 +280,16 @@ export function projectSnapshot(
       .map((entry) => {
         const goalId = goalIdForProposal(goalLinks, threadId, entry.proposal.id);
         const proposalAutonomy = autonomyForProposal(autonomy, threadId, entry.proposal.id);
+        const proposalReportMode = reportModeForProposal(reportModes, threadId, entry.proposal.id);
         return {
           ...entry.proposal,
           ...(proposalAutonomy !== undefined && proposalAutonomy !== "approval-required"
             ? { autonomy: proposalAutonomy }
             : {}),
           ...(goalId !== undefined ? { goalId } : {}),
+          ...(proposalReportMode !== undefined && proposalReportMode !== "notify_changes"
+            ? { reportMode: proposalReportMode }
+            : {}),
           machineName: machines.get(entry.proposal.machineId)?.name ?? entry.proposal.machineName,
         };
       }),
@@ -355,6 +390,9 @@ export function proposeRoutine(
       ? { autonomy: input.autonomy }
       : {}),
     ...(input.goalId !== undefined ? { goalId: input.goalId } : {}),
+    ...(input.reportMode !== undefined && input.reportMode !== "notify_changes"
+      ? { reportMode: input.reportMode }
+      : {}),
   };
   return {
     ok: true,
@@ -377,6 +415,7 @@ export function applyRoutineChange(
   nowIso: IsoDateTime,
   goalLinks?: StoredRoutineGoalLinks,
   autonomy?: StoredRoutineAutonomy,
+  reportModes?: StoredRoutineReportModes,
 ): RoutineChangeOutcome {
   if (change.action === "save") {
     if (archived) {
@@ -405,6 +444,10 @@ export function applyRoutineChange(
       ? (autonomyForRoutine(autonomy, threadId, existing.id) ?? "approval-required")
       : "approval-required";
     const effectiveAutonomy = change.autonomy ?? existingAutonomy;
+    const existingReportMode = existing
+      ? reportModeForRoutine(reportModes, threadId, existing.id)
+      : "notify_changes";
+    const effectiveReportMode = change.reportMode ?? existingReportMode;
     // Omitted `goalId` (legacy 2.16.0 client) preserves existing link; `null` explicitly unlinks.
     const effectiveGoalId =
       change.goalId === undefined ? existingGoalId : (change.goalId ?? undefined);
@@ -419,6 +462,7 @@ export function applyRoutineChange(
       existing.workerName === change.workerName &&
       existingGoalId === effectiveGoalId &&
       existingAutonomy === effectiveAutonomy &&
+      existingReportMode === effectiveReportMode &&
       sameSchedule(existing.schedule, change.schedule) &&
       existing.nextAt === change.schedule.startAt
     ) {

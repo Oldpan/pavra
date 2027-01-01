@@ -400,6 +400,6 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
   return TextGenerationOperations.fromRunner(
     "AntigravityTextGeneration",
     TextGenerationOperations.withoutInvestigation("Antigravity", runAntigravityJson),
-    { assistantDigest: true, familyReply: true, timesResponse: true },
+    { assistantDigest: true, familyReply: true, backgroundText: true, timesResponse: true },
   );
 });

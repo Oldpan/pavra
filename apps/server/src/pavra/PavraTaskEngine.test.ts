@@ -4530,6 +4530,11 @@ it.effect(
           requestId: "nightly-1",
           text: "Run nightly build check",
           routine: true as const,
+          routineMeta: {
+            routineId: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa",
+            routineName: "Run nightly build check",
+            reportMode: "silent" as const,
+          },
         };
         const created = decodeJson(
           (yield* coordinator.engine.run(sideChat, routineNotifyInput)).message,
@@ -4709,6 +4714,11 @@ it.effect(
             requestId: "nightly-fail",
             text: "Will fail",
             routine: true,
+            routineMeta: {
+              routineId: "aaaaaaaa-2222-4222-8222-aaaaaaaaaaaa",
+              routineName: "Will fail",
+              reportMode: "silent",
+            },
           })).message,
         ) as { readonly taskId: string };
         yield* restarted.tick;
@@ -4736,6 +4746,11 @@ it.effect(
             requestId: "nightly-cancel",
             text: "Cancel before sync",
             routine: true,
+            routineMeta: {
+              routineId: "aaaaaaaa-3333-4333-8333-aaaaaaaaaaaa",
+              routineName: "Cancel before sync",
+              reportMode: "silent",
+            },
           })).message,
         ) as { readonly taskId: string };
         yield* restarted.run(sideChat, { action: "cancel", taskId: cancelledRoutine.taskId });
@@ -15853,6 +15868,261 @@ it.effect(
             ),
           ).toBe(true);
         }
+      }),
+    ),
+);
+
+it.effect(
+  "Phase 2A routine reportMode: notify_changes digest diff, always, failures_only, silent, side-chat-to-Main hub handoff, waiting alerts, and redaction",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const projId = ProjectId.make("proj-phase2a-rt");
+        const macSecretHex = "88".repeat(32);
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          projects: [projId],
+          members: [{ name: "Mac", secretHex: macSecretHex }],
+        });
+        const macMember = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecretHex,
+          projects: [projId],
+          coordinatorDigest: sha256Hex(new TextEncoder().encode(macMember.token)),
+        });
+        const wsRoot = yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-p2a-rt-"))),
+          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          supervisorBinding: null,
+          projects: [
+            {
+              id: projId,
+              title: "Ops",
+              workspaceRoot: wsRoot,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [
+            {
+              id: projId,
+              title: "Ops",
+              workspaceRoot: wsRoot,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+          peerSender: (_peer, body) => member.engine.receive(body),
+        });
+        const personal = coordinator.personalBinding!;
+        const sideChat = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`,
+        );
+        coordinator.registerSideChat(
+          sideChat,
+          ProjectId.make(`pavra-home-side-${personal.id}-bbbbbbbb`),
+          { title: "Infra Ops" },
+        );
+
+        const dispatchAndFinish = Effect.fnUntraced(function* (input: {
+          readonly threadId: ThreadId;
+          readonly requestId: string;
+          readonly routineId: string;
+          readonly routineName: string;
+          readonly reportMode: "notify_changes" | "always" | "failures_only" | "silent";
+          readonly outcome: "completed" | "failed";
+          readonly reply: string;
+        }) {
+          const created = decodeJson(
+            (yield* coordinator.engine.run(input.threadId, {
+              action: "notify",
+              machineId: macMember.id,
+              projectId: projId,
+              requestId: input.requestId,
+              text: input.routineName,
+              routine: true,
+              routineMeta: {
+                routineId: input.routineId,
+                routineName: input.routineName,
+                reportMode: input.reportMode,
+              },
+            })).message,
+          ) as { readonly taskId: string };
+          yield* coordinator.engine.tick;
+          const workerThread = ThreadId.make("pavra-worker-" + created.taskId);
+          const workerKey = taskKey("direct-start", created.taskId);
+          member.setRunStatus(workerThread, workerKey, input.outcome, input.reply);
+          yield* member.engine.tick;
+          yield* coordinator.engine.tick;
+          yield* coordinator.engine.tick;
+          return created.taskId;
+        });
+
+        // 1. notify_changes: first substantive completion delivers with provenance + secret redaction;
+        //    second completion with identical normalized content (only timestamp changed) stays quiet;
+        //    third completion with changed content delivers again!
+        const rNotify = "11111111-1111-4111-8111-111111111111";
+        const t1 = yield* dispatchAndFinish({
+          threadId: personal.threadId,
+          requestId: "p2a-nc-1",
+          routineId: rNotify,
+          routineName: "Disk Health Check",
+          reportMode: "notify_changes",
+          outcome: "completed",
+          reply: "2026-12-26T08:00:00Z All disks healthy. Token sk-ant-secret12345678901234567890",
+        });
+        const msg1 = coordinator.sentMessages.find(
+          (m) => m.messageId === MessageId.make("pavra-message-result-" + t1),
+        );
+        expect(msg1).toBeDefined();
+        expect(msg1!.text).toContain('[Scheduled routine "Disk Health Check" (completed)]');
+        expect(msg1!.text).not.toContain("sk-ant-secret12345678901234567890");
+
+        const t2 = yield* dispatchAndFinish({
+          threadId: personal.threadId,
+          requestId: "p2a-nc-2",
+          routineId: rNotify,
+          routineName: "Disk Health Check",
+          reportMode: "notify_changes",
+          outcome: "completed",
+          reply: "2026-12-26T09:00:00Z All disks healthy. Token sk-ant-secret12345678901234567890",
+        });
+        expect(
+          coordinator.sentMessages.some(
+            (m) => m.messageId === MessageId.make("pavra-message-result-" + t2),
+          ),
+        ).toBe(false);
+
+        const t3 = yield* dispatchAndFinish({
+          threadId: personal.threadId,
+          requestId: "p2a-nc-3",
+          routineId: rNotify,
+          routineName: "Disk Health Check",
+          reportMode: "notify_changes",
+          outcome: "completed",
+          reply: "2026-12-26T10:00:00Z Warning: /var at 92% capacity",
+        });
+        const msg3 = coordinator.sentMessages.find(
+          (m) => m.messageId === MessageId.make("pavra-message-result-" + t3),
+        );
+        expect(msg3).toBeDefined();
+        expect(msg3!.text).toContain("/var at 92% capacity");
+
+        // 2. always: delivers EVERY completed run even when output is identical.
+        const rAlways = "22222222-2222-4222-8222-222222222222";
+        const a1 = yield* dispatchAndFinish({
+          threadId: personal.threadId,
+          requestId: "p2a-always-1",
+          routineId: rAlways,
+          routineName: "Morning Digest",
+          reportMode: "always",
+          outcome: "completed",
+          reply: "Everything nominal",
+        });
+        const a2 = yield* dispatchAndFinish({
+          threadId: personal.threadId,
+          requestId: "p2a-always-2",
+          routineId: rAlways,
+          routineName: "Morning Digest",
+          reportMode: "always",
+          outcome: "completed",
+          reply: "Everything nominal",
+        });
+        expect(
+          coordinator.sentMessages.some(
+            (m) => m.messageId === MessageId.make("pavra-message-result-" + a1),
+          ),
+        ).toBe(true);
+        expect(
+          coordinator.sentMessages.some(
+            (m) => m.messageId === MessageId.make("pavra-message-result-" + a2),
+          ),
+        ).toBe(true);
+
+        // 3. failures_only: stays quiet on completion, delivers on failure!
+        const rFailOnly = "33333333-3333-4333-8333-333333333333";
+        const f1 = yield* dispatchAndFinish({
+          threadId: personal.threadId,
+          requestId: "p2a-fo-ok",
+          routineId: rFailOnly,
+          routineName: "Backup Verify",
+          reportMode: "failures_only",
+          outcome: "completed",
+          reply: "Backup checksum OK",
+        });
+        expect(
+          coordinator.sentMessages.some(
+            (m) => m.messageId === MessageId.make("pavra-message-result-" + f1),
+          ),
+        ).toBe(false);
+        const f2 = yield* dispatchAndFinish({
+          threadId: personal.threadId,
+          requestId: "p2a-fo-err",
+          routineId: rFailOnly,
+          routineName: "Backup Verify",
+          reportMode: "failures_only",
+          outcome: "failed",
+          reply: "Checksum mismatch on snapshot #42",
+        });
+        const msgF2 = coordinator.sentMessages.find(
+          (m) => m.messageId === MessageId.make("pavra-message-result-" + f2),
+        );
+        expect(msgF2).toBeDefined();
+        expect(msgF2!.text).toContain('[Scheduled routine "Backup Verify" (failed)]');
+
+        // 4. silent: never notifies even on failure.
+        const rSilent = "44444444-4444-4444-8444-444444444444";
+        const s1 = yield* dispatchAndFinish({
+          threadId: personal.threadId,
+          requestId: "p2a-silent-err",
+          routineId: rSilent,
+          routineName: "Quiet Probe",
+          reportMode: "silent",
+          outcome: "failed",
+          reply: "Silent failure",
+        });
+        expect(
+          coordinator.sentMessages.some(
+            (m) => m.messageId === MessageId.make("pavra-message-result-" + s1),
+          ),
+        ).toBe(false);
+
+        // 5. Side-chat routine delivers to BOTH originating side chat AND Main Chat hub!
+        const rSide = "55555555-5555-4555-8555-555555555555";
+        const sideTask = yield* dispatchAndFinish({
+          threadId: sideChat,
+          requestId: "p2a-side-1",
+          routineId: rSide,
+          routineName: "Side Deploy Check",
+          reportMode: "always",
+          outcome: "completed",
+          reply: "Canary deployment green",
+        });
+        const sideOriginMsg = coordinator.sentMessages.find(
+          (m) =>
+            m.threadId === sideChat &&
+            m.messageId === MessageId.make("pavra-message-result-" + sideTask),
+        );
+        expect(sideOriginMsg).toBeDefined();
+        expect(sideOriginMsg!.text).toContain(
+          '[Scheduled routine "Side Deploy Check" (completed)]',
+        );
+        const mainHubMsg = coordinator.sentMessages.find(
+          (m) =>
+            m.threadId === personal.threadId &&
+            m.text.includes("Side Deploy Check") &&
+            m.text.includes("Infra Ops"),
+        );
+        expect(mainHubMsg).toBeDefined();
       }),
     ),
 );

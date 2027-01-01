@@ -3008,10 +3008,9 @@ export async function executeForgetSweep(input: {
             }
           }
         } else if (storedPlan.scope === "side") {
-          // Best-effort scrub of claims strictly sourced ONLY from THIS side chat (and their
-          // orphan MEMORY.md lines, daily claim anchors, ALIGNMENT_SYNTHESIS.md, and strictly
-          // side-sourced pending conflicts), WITHOUT ever touching `exclusions.json` or bumping
-          // `manifest.exclusionEpoch` or failing if main historical files are corrupt!
+          // Scrub strictly-this-side claims and derived/historical files without touching main
+          // `exclusions.json` or `manifest.exclusionEpoch`. Complete every physical scrub BEFORE
+          // deleting claims so transient I/O errors retain claims for read-time hiding & retry.
           const liveSideClaimsStore = await store.readClaims(binding.id).catch(() => null);
           if (liveSideClaimsStore && liveSideClaimsStore.claims.length > 0) {
             const sideClaimsToRemove = liveSideClaimsStore.claims.filter((c) => {
@@ -3025,35 +3024,18 @@ export async function executeForgetSweep(input: {
             });
             if (sideClaimsToRemove.length > 0) {
               const removeIds = new Set(sideClaimsToRemove.map((c) => c.claimId));
-              const kept = liveSideClaimsStore.claims.filter((c) => !removeIds.has(c.claimId));
-              removedClaims = liveSideClaimsStore.claims.length - kept.length;
-              await store.writeClaims(
-                { ...liveSideClaimsStore, claims: kept },
-                { purgeClaimMetaIds: removeIds },
+              const removeIdsLower = new Set(
+                sideClaimsToRemove.map((c) => c.claimId.toLowerCase()),
               );
+              const kept = liveSideClaimsStore.claims.filter((c) => !removeIds.has(c.claimId));
               const nowMs = Date.parse(nowIso);
               const effectiveNowMs = Number.isFinite(nowMs)
                 ? nowMs
                 : DateTime.toEpochMillis(DateTime.nowUnsafe());
-              const durableLines = kept
-                .filter(
-                  (c) =>
-                    isClaimEffective(c, effectiveNowMs) &&
-                    (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
-                )
-                .slice(0, 24)
-                .map((c) => `- ${c.text}`);
-              await rebuildAlignmentSynthesis({
-                stateDir,
-                binding,
-                nowIso,
-                synthesisLines: durableLines,
-              }).catch(() => {});
 
-              // Remove orphan MEMORY.md lines, dreams/*.md reflection lines, and historical
-              // versions/*.json snapshots introduced ONLY by these removed strictly-this-side
-              // claims — WITHOUT ever touching main `exclusions.json` or bumping
-              // `manifest.exclusionEpoch`!
+              // Collect orphan MEMORY.md bullet keys, content hashes, handle hashes, and summary
+              // scrub terms introduced ONLY by these removed strictly-this-side claims — WITHOUT
+              // touching main `exclusions.json` or bumping `manifest.exclusionEpoch`!
               const activeKeptKeys = new Set<string>();
               for (const k of kept) {
                 if (!isClaimEffective(k, effectiveNowMs)) continue;
@@ -3095,10 +3077,23 @@ export async function executeForgetSweep(input: {
                 sourceHandleHashes: orphanHandleHashes,
               };
               const homeDir = assistantHome(stateDir, "personal").directory(binding);
+              let allSideScrubsSucceeded = true;
+
+              // 1. Scrub orphan lines from live MEMORY.md (capturing pre-scrub revision so
+              //    external drift detection is preserved when MEMORY.md was edited outside Pavra).
+              let preScrubDiskRev: string | undefined;
               let scrubbedSideLiveMemoryRevision: string | undefined;
               if (orphanBulletKeys.size > 0) {
-                const liveDiskMem = await store.readDiskMemory(binding).catch(() => null);
+                let liveDiskMem: Awaited<ReturnType<typeof store.readDiskMemory>> | null = null;
+                try {
+                  liveDiskMem = await store.readDiskMemory(binding);
+                } catch (cause) {
+                  if (!isMissingFileError(cause)) {
+                    allSideScrubsSucceeded = false;
+                  }
+                }
                 if (liveDiskMem && liveDiskMem.content) {
+                  preScrubDiskRev = liveDiskMem.revision;
                   const memLines = liveDiskMem.content.split(/\r\n?|\n/u);
                   const keptMemLines = memLines.filter((line) => {
                     const key = normalizeMemoryBulletKey(line);
@@ -3111,26 +3106,44 @@ export async function executeForgetSweep(input: {
                   const droppedCount = memLines.length - keptMemLines.length;
                   if (droppedCount > 0) {
                     const nextMem = keptMemLines.join("\n");
-                    await replacePrivateFile(NodePath.join(homeDir, "MEMORY.md"), nextMem, {
-                      syncDir: true,
-                    });
-                    removedMemoryLines += droppedCount;
-                    scrubbedSideLiveMemoryRevision = sha256Hex(nextMem);
+                    try {
+                      await replacePrivateFile(NodePath.join(homeDir, "MEMORY.md"), nextMem, {
+                        syncDir: true,
+                      });
+                      removedMemoryLines += droppedCount;
+                      scrubbedSideLiveMemoryRevision = sha256Hex(nextMem);
+                    } catch {
+                      allSideScrubsSucceeded = false;
+                    }
                   }
                 }
               }
 
-              // Scrub matching lines from `dreams/**/*.md` (excluding ALIGNMENT_SYNTHESIS.md which
-              // was already rebuilt above) and delete empty or header-only dream files cleanly.
+              // 2. Scrub matching lines from `dreams/**/*.md` (excluding ALIGNMENT_SYNTHESIS.md
+              //    which is rebuilt below) and delete empty or header-only dream files cleanly.
               const dreamsDir = NodePath.join(homeDir, "dreams");
-              const dreamFiles = await walkPrivateMarkdownFiles(dreamsDir, 4).catch(() => []);
+              let dreamFiles: readonly { readonly relPath: string; readonly fullPath: string }[] =
+                [];
+              try {
+                dreamFiles = await walkPrivateMarkdownFiles(dreamsDir, 4);
+              } catch (cause) {
+                if (!isMissingFileError(cause)) {
+                  allSideScrubsSucceeded = false;
+                }
+              }
               for (const { relPath, fullPath } of dreamFiles) {
                 if (relPath.replace(/\\/gu, "/") === "alignment/derived/ALIGNMENT_SYNTHESIS.md") {
                   continue;
                 }
-                const rawDream = await readPrivateFile(fullPath, { maxBytes: 128 * 1024 }).catch(
-                  () => null,
-                );
+                let rawDream: string | null = null;
+                try {
+                  rawDream = await readPrivateFile(fullPath, { maxBytes: 128 * 1024 });
+                } catch (cause) {
+                  if (!isMissingFileError(cause)) {
+                    allSideScrubsSucceeded = false;
+                  }
+                  continue;
+                }
                 if (!rawDream) continue;
                 const dLines = rawDream.split(/\r\n?|\n/u);
                 const dropIndices = new Set<number>();
@@ -3140,7 +3153,7 @@ export async function executeForgetSweep(input: {
                   if (!trimmed) continue;
                   let matched = false;
                   for (const m of line.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu)) {
-                    if (removeIds.has(m[1]!.toLowerCase()) || removeIds.has(m[1]!)) {
+                    if (removeIdsLower.has(m[1]!.toLowerCase())) {
                       matched = true;
                       break;
                     }
@@ -3179,56 +3192,46 @@ export async function executeForgetSweep(input: {
                     const t = l.trim();
                     return t.length > 0 && !/^#\s+Dreaming\b/iu.test(t);
                   });
-                  if (!preserved.content.trim() || !hasRemainingBody) {
-                    await NodeFSP.rm(fullPath, { force: true }).catch(() => {});
-                  } else {
-                    await replacePrivateFile(fullPath, preserved.content, { syncDir: true }).catch(
-                      () => {},
-                    );
+                  try {
+                    if (!preserved.content.trim() || !hasRemainingBody) {
+                      await NodeFSP.rm(fullPath, { force: true });
+                    } else {
+                      await replacePrivateFile(fullPath, preserved.content, { syncDir: true });
+                    }
+                  } catch {
+                    allSideScrubsSucceeded = false;
                   }
                 }
               }
 
-              // Scrub historical `versions/*.json` snapshots (and keep `versions/<activeVersionId>.json`
-              // and `manifest.versions` / `currentRevision` consistent with `MEMORY.md`) WITHOUT
-              // touching main `exclusions.json` or bumping `manifest.exclusionEpoch`!
-              if (
-                orphanExclLookup.contentHashes.size > 0 ||
-                orphanExclLookup.sourceHandleHashes.size > 0 ||
-                scrubbedSideLiveMemoryRevision !== undefined
-              ) {
-                const liveManifest = await store.readManifestRaw(binding.id).catch(() => null);
-                if (liveManifest) {
-                  await store
-                    .scrubHistoricalVersionsUnlocked({
-                      bindingId: binding.id,
-                      binding,
-                      manifest: liveManifest,
-                      exclusions: orphanExclLookup,
-                      scrubSummaryTerms: Array.from(orphanScrubTerms),
-                      skipConflictPurge: true,
-                      ...(scrubbedSideLiveMemoryRevision !== undefined
-                        ? { liveMemoryRevision: scrubbedSideLiveMemoryRevision }
-                        : {}),
-                    })
-                    .catch(() => {});
+              // 3. Scrub any main daily memory anchor lines carrying `claim:<removedClaimId>`.
+              const dailyDir = NodePath.join(homeDir, "memory");
+              let dailyFiles: readonly { readonly relPath: string; readonly fullPath: string }[] =
+                [];
+              try {
+                dailyFiles = await walkPrivateMarkdownFiles(dailyDir, 1);
+              } catch (cause) {
+                if (!isMissingFileError(cause)) {
+                  allSideScrubsSucceeded = false;
                 }
               }
-
-              // Scrub any main daily memory anchor lines carrying `claim:<removedClaimId>`.
-              const dailyDir = NodePath.join(homeDir, "memory");
-              const dailyFiles = await walkPrivateMarkdownFiles(dailyDir, 1).catch(() => []);
               for (const { fullPath } of dailyFiles) {
-                const rawDaily = await readPrivateFile(fullPath, { maxBytes: 128 * 1024 }).catch(
-                  () => null,
-                );
+                let rawDaily: string | null = null;
+                try {
+                  rawDaily = await readPrivateFile(fullPath, { maxBytes: 128 * 1024 });
+                } catch (cause) {
+                  if (!isMissingFileError(cause)) {
+                    allSideScrubsSucceeded = false;
+                  }
+                  continue;
+                }
                 if (!rawDaily) continue;
                 const dLines = rawDaily.split(/\r\n?|\n/u);
                 const dropIndices = new Set<number>();
                 for (let idx = 0; idx < dLines.length; idx += 1) {
                   const line = dLines[idx]!;
                   for (const m of line.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu)) {
-                    if (removeIds.has(m[1]!.toLowerCase()) || removeIds.has(m[1]!)) {
+                    if (removeIdsLower.has(m[1]!.toLowerCase())) {
                       dropIndices.add(idx);
                       break;
                     }
@@ -3236,14 +3239,88 @@ export async function executeForgetSweep(input: {
                 }
                 if (dropIndices.size > 0) {
                   const preserved = removeSelectedLinesPreservingBytes(rawDaily, dropIndices);
-                  if (!preserved.content.trim()) {
-                    await NodeFSP.rm(fullPath, { force: true }).catch(() => {});
-                  } else {
-                    await replacePrivateFile(fullPath, preserved.content, { syncDir: true }).catch(
-                      () => {},
-                    );
+                  try {
+                    if (!preserved.content.trim()) {
+                      await NodeFSP.rm(fullPath, { force: true });
+                    } else {
+                      await replacePrivateFile(fullPath, preserved.content, { syncDir: true });
+                    }
+                  } catch {
+                    allSideScrubsSucceeded = false;
                   }
                 }
+              }
+
+              // 4. Scrub historical `versions/*.json` snapshots (advancing `currentRevision` ONLY
+              //    when live MEMORY.md matched `manifest.currentRevision` before scrubbing, so
+              //    external drift detection is preserved!) WITHOUT touching main `exclusions.json`
+              //    or bumping `manifest.exclusionEpoch`.
+              if (
+                orphanExclLookup.contentHashes.size > 0 ||
+                orphanExclLookup.sourceHandleHashes.size > 0 ||
+                scrubbedSideLiveMemoryRevision !== undefined
+              ) {
+                let liveManifest: Awaited<ReturnType<typeof store.readManifestRaw>> = null;
+                try {
+                  liveManifest = await store.readManifestRaw(binding.id);
+                } catch {
+                  allSideScrubsSucceeded = false;
+                }
+                if (liveManifest) {
+                  const liveRevOverride =
+                    scrubbedSideLiveMemoryRevision !== undefined &&
+                    preScrubDiskRev !== undefined &&
+                    liveManifest.currentRevision === preScrubDiskRev
+                      ? scrubbedSideLiveMemoryRevision
+                      : undefined;
+                  try {
+                    await store.scrubHistoricalVersionsUnlocked({
+                      bindingId: binding.id,
+                      binding,
+                      manifest: liveManifest,
+                      exclusions: orphanExclLookup,
+                      scrubSummaryTerms: Array.from(orphanScrubTerms),
+                      skipConflictPurge: true,
+                      ...(liveRevOverride !== undefined
+                        ? { liveMemoryRevision: liveRevOverride }
+                        : {}),
+                    });
+                  } catch {
+                    allSideScrubsSucceeded = false;
+                  }
+                }
+              }
+
+              // 5. Rebuild ALIGNMENT_SYNTHESIS.md from kept effective claims.
+              const durableLines = kept
+                .filter(
+                  (c) =>
+                    isClaimEffective(c, effectiveNowMs) &&
+                    (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
+                )
+                .slice(0, 24)
+                .map((c) => `- ${c.text}`);
+              try {
+                await rebuildAlignmentSynthesis({
+                  stateDir,
+                  binding,
+                  nowIso,
+                  synthesisLines: durableLines,
+                });
+              } catch {
+                allSideScrubsSucceeded = false;
+              }
+
+              // 6. ONLY delete the side claims from `claims.json` / `claim-meta.json` once EVERY
+              //    required physical scrub succeeded, so any transient I/O failure leaves the
+              //    claim retained (hidden via `buildOriginExcludedClaimLookup` and retryable via
+              //    `reconcileLiveExclusionsUnlocked`).
+              if (allSideScrubsSucceeded) {
+                await store.writeClaims(
+                  { ...liveSideClaimsStore, claims: kept },
+                  { purgeClaimMetaIds: removeIds },
+                );
+                removedClaims = liveSideClaimsStore.claims.length - kept.length;
               }
             }
           }

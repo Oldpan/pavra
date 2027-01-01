@@ -3496,35 +3496,46 @@ export function memoryVersionStore(stateDir: string) {
 
         const homeDir = home.directory(binding);
         const sideManifest = await readManifestRaw(binding.id);
+        let allOriginScrubsSucceeded = true;
         let preSideDiskRev: string | undefined;
         let scrubbedSideDiskRev: string | undefined;
-        if (sideManifest !== null && originOrphanLookup.contentHashes.size > 0) {
+        if (
+          originOrphanLookup.contentHashes.size > 0 ||
+          originOrphanLookup.sourceHandleHashes.size > 0
+        ) {
           try {
             const disk = await readDiskMemory(binding);
-            if (disk.revision === sideManifest.currentRevision) {
-              const filteredLive = filterExcludedMemoryLines(disk.content, originOrphanLookup);
-              if (filteredLive.removedCount > 0) {
-                preSideDiskRev = disk.revision;
-                for (const line of disk.content.split(/\r\n?|\n/u)) {
-                  if (
-                    line.trim() &&
-                    filterExcludedMemoryLines(line, originOrphanLookup).removedCount > 0
-                  ) {
-                    addTermVariants(originScrubTerms, line);
-                  }
+            // Always scrub orphan side-excluded lines from live MEMORY.md — even when
+            // `disk.revision !== sideManifest.currentRevision` (externally drifted) — while
+            // preserving `manifest.currentRevision` whenever drift was already present so
+            // uncommitted external user edits are still detected and imported on next Main save.
+            const filteredLive = filterExcludedMemoryLines(disk.content, originOrphanLookup);
+            if (filteredLive.removedCount > 0) {
+              preSideDiskRev = disk.revision;
+              for (const line of disk.content.split(/\r\n?|\n/u)) {
+                if (
+                  line.trim() &&
+                  filterExcludedMemoryLines(line, originOrphanLookup).removedCount > 0
+                ) {
+                  addTermVariants(originScrubTerms, line);
                 }
-                await replacePrivateFile(
-                  NodePath.join(homeDir, "MEMORY.md"),
-                  filteredLive.content,
-                  {
-                    syncDir: true,
-                  },
-                );
-                scrubbedSideDiskRev = sha256Hex(filteredLive.content);
               }
+              await replacePrivateFile(NodePath.join(homeDir, "MEMORY.md"), filteredLive.content, {
+                syncDir: true,
+              });
+              scrubbedSideDiskRev = sha256Hex(filteredLive.content);
             }
           } catch (cause) {
-            if (!(isAssistantFileError(cause) && (await isOversizedRegularMemoryFile(binding)))) {
+            if (isMissingFileError(cause)) {
+              // MEMORY.md missing; nothing to scrub.
+            } else if (
+              isAssistantFileError(cause) &&
+              (await isOversizedRegularMemoryFile(binding))
+            ) {
+              // Cannot physically scrub an oversized external MEMORY.md; retain the origin-excluded
+              // side claims so read-time origin filtering continues hiding the forgotten content.
+              allOriginScrubsSucceeded = false;
+            } else {
               throw cause;
             }
           }
@@ -3537,10 +3548,17 @@ export function memoryVersionStore(stateDir: string) {
         ) {
           const walkAndScrubDreams = async (dirPath: string, relPrefix: string, depth: number) => {
             if (depth > 4) return;
-            const entries = await NodeFSP.readdir(dirPath, {
-              withFileTypes: true,
-              encoding: "utf8",
-            }).catch((cause) => (isMissingFileError(cause) ? [] : Promise.reject(cause)));
+            let entries: NodeFS.Dirent<string>[];
+            try {
+              entries = await NodeFSP.readdir(dirPath, {
+                withFileTypes: true,
+                encoding: "utf8",
+              });
+            } catch (cause) {
+              if (isMissingFileError(cause)) return;
+              allOriginScrubsSucceeded = false;
+              return;
+            }
             for (const ent of entries) {
               if (ent.isSymbolicLink() || ent.name.startsWith(".")) continue;
               const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
@@ -3551,41 +3569,56 @@ export function memoryVersionStore(stateDir: string) {
               }
               if (!ent.isFile() || !ent.name.toLowerCase().endsWith(".md")) continue;
               if (rel === "alignment/derived/ALIGNMENT_SYNTHESIS.md") continue;
-              const rawDream = await readPrivateFile(full, { maxBytes: 128 * 1024 }).catch(
-                () => null,
-              );
+              let rawDream: string | null = null;
+              try {
+                rawDream = await readPrivateFile(full, { maxBytes: 128 * 1024 });
+              } catch (cause) {
+                if (!isMissingFileError(cause)) allOriginScrubsSucceeded = false;
+                continue;
+              }
               if (!rawDream) continue;
               const filteredDream = filterExcludedMemoryLines(rawDream, originOrphanLookup);
               if (filteredDream.removedCount > 0) {
                 const hasBody = filteredDream.content
                   .split(/\r\n?|\n/u)
                   .some((l) => l.trim().length > 0 && !/^#\s+Dreaming\b/iu.test(l.trim()));
-                if (!filteredDream.content.trim() || !hasBody) {
-                  await NodeFSP.rm(full, { force: true }).catch(() => {});
-                } else {
-                  await replacePrivateFile(full, filteredDream.content, { syncDir: true }).catch(
-                    () => {},
-                  );
+                try {
+                  if (!filteredDream.content.trim() || !hasBody) {
+                    await NodeFSP.rm(full, { force: true });
+                  } else {
+                    await replacePrivateFile(full, filteredDream.content, { syncDir: true });
+                  }
+                } catch {
+                  allOriginScrubsSucceeded = false;
                 }
               }
             }
           };
-          await walkAndScrubDreams(NodePath.join(homeDir, "dreams"), "", 0).catch(() => {});
+          await walkAndScrubDreams(NodePath.join(homeDir, "dreams"), "", 0);
 
           // Scrub main daily logs referencing `claim:<removedClaimId>`.
           const dailyDir = NodePath.join(homeDir, "memory");
-          const dailyEntries = await NodeFSP.readdir(dailyDir, {
-            withFileTypes: true,
-            encoding: "utf8",
-          }).catch(() => []);
+          let dailyEntries: NodeFS.Dirent<string>[] = [];
+          try {
+            dailyEntries = await NodeFSP.readdir(dailyDir, {
+              withFileTypes: true,
+              encoding: "utf8",
+            });
+          } catch (cause) {
+            if (!isMissingFileError(cause)) allOriginScrubsSucceeded = false;
+          }
           for (const ent of dailyEntries) {
             if (!ent.isFile() || ent.isSymbolicLink() || !ent.name.toLowerCase().endsWith(".md")) {
               continue;
             }
             const full = NodePath.join(dailyDir, ent.name);
-            const rawDaily = await readPrivateFile(full, { maxBytes: 128 * 1024 }).catch(
-              () => null,
-            );
+            let rawDaily: string | null = null;
+            try {
+              rawDaily = await readPrivateFile(full, { maxBytes: 128 * 1024 });
+            } catch (cause) {
+              if (!isMissingFileError(cause)) allOriginScrubsSucceeded = false;
+              continue;
+            }
             if (!rawDaily) continue;
             const tokens = splitLinesPreservingTerminators(rawDaily);
             const keptTokens = tokens.filter((tok) => {
@@ -3596,10 +3629,14 @@ export function memoryVersionStore(stateDir: string) {
             });
             if (keptTokens.length !== tokens.length) {
               const nextDaily = keptTokens.map((t) => t.text + t.eol).join("");
-              if (!nextDaily.trim()) {
-                await NodeFSP.rm(full, { force: true }).catch(() => {});
-              } else {
-                await replacePrivateFile(full, nextDaily, { syncDir: true }).catch(() => {});
+              try {
+                if (!nextDaily.trim()) {
+                  await NodeFSP.rm(full, { force: true });
+                } else {
+                  await replacePrivateFile(full, nextDaily, { syncDir: true });
+                }
+              } catch {
+                allOriginScrubsSucceeded = false;
               }
             }
           }
@@ -3624,10 +3661,6 @@ export function memoryVersionStore(stateDir: string) {
           });
         }
 
-        await writeClaimsUnlocked(
-          { ...liveClaims, claims: keptClaims },
-          { purgeClaimMetaIds: removeIds },
-        );
         const durableLines = keptClaims
           .filter(
             (c) =>
@@ -3636,12 +3669,23 @@ export function memoryVersionStore(stateDir: string) {
           )
           .slice(0, 24)
           .map((c) => `- ${c.text}`);
-        await rebuildAlignmentSynthesis({
-          stateDir,
-          binding,
-          nowIso,
-          synthesisLines: durableLines,
-        }).catch(() => {});
+        try {
+          await rebuildAlignmentSynthesis({
+            stateDir,
+            binding,
+            nowIso,
+            synthesisLines: durableLines,
+          });
+        } catch {
+          allOriginScrubsSucceeded = false;
+        }
+
+        if (allOriginScrubsSucceeded) {
+          await writeClaimsUnlocked(
+            { ...liveClaims, claims: keptClaims },
+            { purgeClaimMetaIds: removeIds },
+          );
+        }
       }
 
       // Also purge any pending conflicts whose origin scope excludes them.
@@ -6381,6 +6425,8 @@ export function memoryVersionStore(stateDir: string) {
     readonly nowIso: string;
   }) {
     return withBindingMemoryLock(stateDir, input.binding.id, async () => {
+      await recoverPendingTxUnlocked(input.binding);
+      await reconcileLiveExclusionsUnlocked(input.binding);
       const target = await readVersionRaw(input.binding.id, input.versionId);
       if (!target) {
         throw new AssistantFileError({

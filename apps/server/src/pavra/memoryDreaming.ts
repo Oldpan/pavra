@@ -1839,19 +1839,40 @@ export async function commitDreamingPlan(input: {
       diskExcluded.removedCount > 0 ||
       diskExpired.removedCount > 0;
 
-    const supersededIds = new Set(
+    const planSupersededIds = new Set(
       input.plan.updatedClaims.filter((c) => c.status === "superseded").map((c) => c.claimId),
     );
-    const supersededBulletKeys = new Set<string>();
-    for (const c of [...input.plan.updatedClaims, ...currentClaimsStore.claims]) {
-      if (!supersededIds.has(c.claimId)) continue;
-      const k1 = normalizeMemoryBulletKey(c.text);
-      if (k1) supersededBulletKeys.add(k1);
-      if (c.memoryLine) {
-        const k2 = normalizeMemoryBulletKey(c.memoryLine);
-        if (k2) supersededBulletKeys.add(k2);
+    const collectBulletKeysForClaimIds = (ids: ReadonlySet<string>): Set<string> => {
+      const keys = new Set<string>();
+      if (ids.size === 0) return keys;
+      for (const c of [...input.plan.updatedClaims, ...currentClaimsStore.claims]) {
+        if (!ids.has(c.claimId)) continue;
+        const k1 = normalizeMemoryBulletKey(c.text);
+        if (k1) keys.add(k1);
+        if (c.memoryLine) {
+          const k2 = normalizeMemoryBulletKey(c.memoryLine);
+          if (k2) keys.add(k2);
+        }
       }
-    }
+      return keys;
+    };
+    const getOwnedSupersededId = (claim: PavraMemoryClaim): string | undefined => {
+      if (
+        claim.speaker !== "user" ||
+        claim.kind !== "correction" ||
+        claim.status !== "active" ||
+        !isClaimEffective(claim, effectiveNowMs) ||
+        !claim.supersedesClaimId ||
+        !planSupersededIds.has(claim.supersedesClaimId)
+      ) {
+        return undefined;
+      }
+      const target =
+        currentClaimsStore.claims.find((c) => c.claimId === claim.supersedesClaimId) ??
+        input.plan.updatedClaims.find((c) => c.claimId === claim.supersedesClaimId);
+      if (target?.speaker === "user") return undefined;
+      return claim.supersedesClaimId;
+    };
 
     const rawCandidateMemory = filterExcludedMemoryLines(
       redactMemorySecrets(input.plan.nextMemoryContent).text,
@@ -1868,10 +1889,9 @@ export async function commitDreamingPlan(input: {
       return key.length > 0 && !snapshotBaseKeys.has(key);
     });
 
-    // Under-lock contradiction check for `side_chat_idle`: side-only Forget can hide Main-visible
-    // claims and MEMORY.md lines from the side snapshot, so ALWAYS verify newly extracted claims
-    // and added bullets against Main-visible `diskExpired.content` and Main-visible active claims
-    // under the commit lock so a side chat can NEVER bypass `pendingConflicts`!
+    // Under-lock contradiction check for `side_chat_idle`: verify against Main-visible claims and
+    // `diskExpired.content` so side-only Forget never bypasses `pendingConflicts`, excluding only
+    // the exact observed claim/bullet owned by an explicit user correction's `supersedesClaimId`.
     const contradictedClaimIds = new Set<string>();
     const contradictedLineKeys = new Set<string>();
     if (isSideDream) {
@@ -1893,11 +1913,15 @@ export async function commitDreamingPlan(input: {
 
       for (const claim of initialAllowedNewClaims) {
         if (claim.status !== "active" || !isClaimEffective(claim, effectiveNowMs)) continue;
+        const ownedSupersededId = getOwnedSupersededId(claim);
+        const ownedSupersededKeys =
+          ownedSupersededId !== undefined
+            ? collectBulletKeysForClaimIds(new Set([ownedSupersededId]))
+            : new Set<string>();
         const existingOverlap = mainVisibleActiveClaims.find(
           (existing) =>
             existing.claimId !== claim.claimId &&
-            existing.claimId !== claim.supersedesClaimId &&
-            !supersededIds.has(existing.claimId) &&
+            existing.claimId !== ownedSupersededId &&
             sharesTopic(existing.text, claim.text) &&
             looksOppositePolarity(existing.text, claim.text) &&
             (existing.kind === claim.kind ||
@@ -1940,9 +1964,13 @@ export async function commitDreamingPlan(input: {
           continue;
         }
         const textToCheck = claim.memoryLine ?? claim.text;
-        const conflictingDiskLine = mainVisibleDiskLines.find(
-          (line) => sharesTopic(line, textToCheck) && looksOppositePolarity(line, textToCheck),
-        );
+        const conflictingDiskLine = mainVisibleDiskLines.find((line) => {
+          if (ownedSupersededKeys.size > 0) {
+            const diskKey = normalizeMemoryBulletKey(line);
+            if (diskKey && ownedSupersededKeys.has(diskKey)) return false;
+          }
+          return sharesTopic(line, textToCheck) && looksOppositePolarity(line, textToCheck);
+        });
         if (conflictingDiskLine) {
           contradictedClaimIds.add(claim.claimId);
           for (const cand of [
@@ -1979,9 +2007,27 @@ export async function commitDreamingPlan(input: {
       for (const line of rawAddedLines) {
         const lineKey = normalizeMemoryBulletKey(line);
         if (!lineKey || contradictedLineKeys.has(lineKey)) continue;
-        const conflictingDiskLine = mainVisibleDiskLines.find(
-          (diskLine) => sharesTopic(diskLine, line) && looksOppositePolarity(diskLine, line),
-        );
+        const lineOwnedSupersededIds = new Set<string>();
+        for (const claim of initialAllowedNewClaims) {
+          if (contradictedClaimIds.has(claim.claimId)) continue;
+          const ownedId = getOwnedSupersededId(claim);
+          if (!ownedId) continue;
+          if (
+            [claim.memoryLine, formatCanonicalMemoryBullet(claim.text), claim.text].some(
+              (cand) => cand !== undefined && normalizeMemoryBulletKey(cand) === lineKey,
+            )
+          ) {
+            lineOwnedSupersededIds.add(ownedId);
+          }
+        }
+        const lineOwnedSupersededKeys = collectBulletKeysForClaimIds(lineOwnedSupersededIds);
+        const conflictingDiskLine = mainVisibleDiskLines.find((diskLine) => {
+          if (lineOwnedSupersededKeys.size > 0) {
+            const diskKey = normalizeMemoryBulletKey(diskLine);
+            if (diskKey && lineOwnedSupersededKeys.has(diskKey)) return false;
+          }
+          return sharesTopic(diskLine, line) && looksOppositePolarity(diskLine, line);
+        });
         if (!conflictingDiskLine) continue;
         contradictedLineKeys.add(lineKey);
         for (const claim of initialAllowedNewClaims) {
@@ -2020,15 +2066,29 @@ export async function commitDreamingPlan(input: {
       return key.length > 0 && !contradictedLineKeys.has(key);
     });
 
-    // Merge side additions and superseded removals onto `diskExpired.content` (never raw
-    // `disk.content`) regardless of revision drift so secrets never leak and Main lines survive.
+    // Recompute effective supersessions AFTER under-lock contradiction detection so a superseded
+    // claim/bullet is NEVER retired when its superseding replacement was contradicted or excluded!
+    const effectiveSupersededIds = new Set<string>();
+    for (const claim of allowedNewClaims) {
+      const ownedId = getOwnedSupersededId(claim);
+      if (ownedId) {
+        effectiveSupersededIds.add(ownedId);
+      }
+    }
+    const effectiveSupersededBulletKeys = collectBulletKeysForClaimIds(effectiveSupersededIds);
+    const effectiveSupersededCount = effectiveSupersededIds.size;
+
+    // Merge side additions and effective superseded removals onto `diskExpired.content` (never
+    // raw `disk.content`) regardless of revision drift so secrets never leak, Main lines survive,
+    // and any superseded line whose replacement was contradicted under lock is restored/preserved.
     let candidateMemoryContent = rawCandidateMemory;
     if (isSideDream) {
       const sideHiddenFromDisk = filterExcludedMemoryLines(
         diskExpired.content,
         liveExclusions,
       ).removedCount;
-      if (sideHiddenFromDisk > 0) {
+      const droppedAnySupersession = effectiveSupersededIds.size < planSupersededIds.size;
+      if (sideHiddenFromDisk > 0 || contradictedLineKeys.size > 0 || droppedAnySupersession) {
         const existingDiskLines = diskExpired.content.trimEnd()
           ? diskExpired.content.trimEnd().split(/\r\n?|\n/u)
           : [];
@@ -2036,7 +2096,7 @@ export async function commitDreamingPlan(input: {
         let mergedChanged = false;
         for (const line of existingDiskLines) {
           const key = normalizeMemoryBulletKey(line);
-          if (key && supersededBulletKeys.has(key)) {
+          if (key && effectiveSupersededBulletKeys.has(key)) {
             mergedChanged = true;
             continue;
           }
@@ -2056,16 +2116,6 @@ export async function commitDreamingPlan(input: {
           mergedChanged = true;
         }
         candidateMemoryContent = mergedChanged ? mergedLines.join("\n") : diskExpired.content;
-      } else if (contradictedLineKeys.size > 0) {
-        const keptCandidateLines = rawCandidateMemory.split(/\r\n?|\n/u).filter((line) => {
-          const key = normalizeMemoryBulletKey(line);
-          return !key || !contradictedLineKeys.has(key);
-        });
-        const rebuilt = keptCandidateLines.join("\n");
-        candidateMemoryContent =
-          rebuilt.trimEnd() === input.snapshot.currentMemory.trimEnd()
-            ? input.snapshot.currentMemory
-            : rebuilt;
       }
     }
     const filteredMemory = candidateMemoryContent;
@@ -2127,7 +2177,7 @@ export async function commitDreamingPlan(input: {
       (c) => c.status === "active" && !isClaimEffective(c, effectiveNowMs),
     );
     const finalNewClaims: PavraMemoryClaim[] = allowedNewClaims.map((c) => {
-      if (supersededIds.has(c.claimId)) {
+      if (effectiveSupersededIds.has(c.claimId)) {
         return { ...c, status: "superseded" as const, updatedAt: input.nowIso };
       }
       if (c.status === "active" && !isClaimEffective(c, effectiveNowMs)) {
@@ -2141,7 +2191,7 @@ export async function commitDreamingPlan(input: {
       ...currentClaimsStore.claims
         .filter((c) => !existingClaimExcluded(c))
         .map((c) => {
-          if (supersededIds.has(c.claimId)) {
+          if (effectiveSupersededIds.has(c.claimId)) {
             return { ...c, status: "superseded" as const, updatedAt: input.nowIso };
           }
           if (c.status === "active" && !isClaimEffective(c, effectiveNowMs)) {
@@ -2166,7 +2216,7 @@ export async function commitDreamingPlan(input: {
         };
       });
 
-    if (finalNewClaims.length > 0 || input.plan.supersededCount > 0 || hasExpiredExisting) {
+    if (finalNewClaims.length > 0 || effectiveSupersededCount > 0 || hasExpiredExisting) {
       nextClaimsStore = { version: 1, bindingId: input.binding.id, claims: mergedClaims };
     }
 
@@ -2198,7 +2248,7 @@ export async function commitDreamingPlan(input: {
     // Rebuild alignment synthesis from ALL effective active durable claims whenever claims or
     // expiration changed so expired/superseded facts disappear from ALIGNMENT_SYNTHESIS.md.
     const shouldRebuildSynthesis =
-      finalNewClaims.length > 0 || input.plan.supersededCount > 0 || hasExpiredExisting;
+      finalNewClaims.length > 0 || effectiveSupersededCount > 0 || hasExpiredExisting;
     const stagedSynthesisLines = shouldRebuildSynthesis
       ? (() => {
           const seenKeys = new Set<string>();
@@ -2244,7 +2294,7 @@ export async function commitDreamingPlan(input: {
       outcome,
       processedSignals: input.snapshot.signals.length,
       claimsAdded: activeNewClaimsCount,
-      claimsSuperseded: input.plan.supersededCount,
+      claimsSuperseded: effectiveSupersededCount,
       conflictsQueued: dedupedQueued.length,
       summary: concurrentEdit
         ? "Queued Dreaming proposal because MEMORY.md changed concurrently."

@@ -6468,4 +6468,1194 @@ describe("Pavra Phase 3 Memory System", () => {
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );
+
+  it.effect(
+    "Probe A (P1-2): side_chat_idle explicit user correction supersedes opposite-polarity observed MEMORY.md bullet without self-contradicting (sideHiddenFromDisk === 0 & > 0), and restores superseded bullet if genuinely contradicted by a separate hidden Main user claim",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-29T12:00:00.000Z"));
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-probe-a-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = {
+            ...(yield* Effect.promise(home.initialize)),
+            launched: true,
+          };
+          yield* Effect.promise(() => home.storeBinding(binding));
+          const store = memoryVersionStore(stateDir);
+          const wsStore = assistantWorkspaceStore(stateDir);
+
+          const sideA = sideChatThreadId("dddddddd-1111-4111-8111-111111111111");
+          yield* Effect.promise(() => sideChatHome(stateDir, binding, sideA, true));
+          yield* Effect.promise(async () => {
+            const ws = await wsStore.read(binding);
+            await wsStore.write(binding, {
+              ...ws,
+              revision: ws.revision + 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side A",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: "2026-12-29T00:00:00.000Z",
+                },
+              ],
+            });
+            const convA = await conversationFile(stateDir, binding, sideA).read();
+            await conversationFile(stateDir, binding, sideA).write({
+              ...convA,
+              preferences: { ...convA.preferences, autoNotes: true },
+            });
+          });
+
+          // A1 (sideHiddenFromDisk === 0): Explicit user correction supersedes observed opposite-polarity
+          // MEMORY.md bullet without self-contradicting!
+          const obsA1Id = "77777777-1111-4111-8111-111111111111";
+          const initDisk = yield* Effect.promise(() => store.readDiskMemory(binding));
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: initDisk.revision,
+              content: "- Always use verbose deployment logs",
+              actor: "dreaming",
+              summary: "Seed observed bullet",
+              nowIso: "2026-12-29T01:00:00.000Z",
+            }),
+          );
+          yield* Effect.promise(() =>
+            store.writeClaims({
+              version: 1,
+              bindingId: binding.id,
+              claims: [
+                {
+                  claimId: obsA1Id,
+                  kind: "preference",
+                  salience: "medium",
+                  confidence: 0.7,
+                  speaker: "observed",
+                  text: "Always use verbose deployment logs",
+                  memoryLine: "- Always use verbose deployment logs",
+                  status: "active",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "note",
+                      threadId: binding.threadId,
+                      noteId: "obs-a1",
+                      observedAt: "2026-12-29T01:00:00.000Z",
+                    },
+                  ],
+                  createdAt: "2026-12-29T01:00:00.000Z",
+                  updatedAt: "2026-12-29T01:00:00.000Z",
+                },
+              ],
+            }),
+          );
+
+          const snapA1 = yield* Effect.promise(() =>
+            buildSideChatDreamingSnapshot({
+              stateDir,
+              binding,
+              sideThreadId: sideA,
+              exchanges: [
+                {
+                  request: {
+                    threadId: sideA,
+                    messageId: "msg-a1-req",
+                    text: "Correction: never use verbose deployment logs.",
+                    updatedAt: "2026-12-29T02:00:00.000Z",
+                  },
+                  answer: {
+                    threadId: sideA,
+                    messageId: "msg-a1-ans",
+                    text: "Updated: never use verbose deployment logs.",
+                    updatedAt: "2026-12-29T02:00:10.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-29T02:05:00.000Z",
+            }),
+          );
+          expect(snapA1).not.toBeNull();
+          const candsA1 = parseDreamCandidates(snapA1!, [
+            {
+              index: 0,
+              note: "Never use verbose deployment logs",
+              headline: "correction|high|0.95|user",
+              update: "Never use verbose deployment logs",
+              idea: "supersedes:Always use verbose deployment logs",
+              reason: "never use verbose deployment logs",
+            },
+          ]);
+          const planA1 = consolidateDreamCandidates(snapA1!, candsA1, "2026-12-29T02:05:00.000Z");
+          expect(planA1.supersededCount).toBe(1);
+          const commitA1 = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot: snapA1!,
+              plan: planA1,
+              startedAt: "2026-12-29T02:05:00.000Z",
+              nowIso: "2026-12-29T02:05:00.000Z",
+              nowDate: "2026-12-29",
+              verifySideChatLive: async () => true,
+            }),
+          );
+          expect(commitA1.summary.outcome).toBe("committed");
+          expect(commitA1.summary.claimsAdded).toBe(1);
+          expect(commitA1.summary.claimsSuperseded).toBe(1);
+          expect(commitA1.summary.conflictsQueued).toBe(0);
+          const memA1 = yield* Effect.promise(() => store.readDiskMemory(binding));
+          expect(memA1.content).toContain("- Never use verbose deployment logs");
+          expect(memA1.content).not.toContain("Always use verbose deployment logs");
+          const claimsA1 = yield* Effect.promise(() => store.readClaims(binding.id));
+          expect(claimsA1.claims.find((c) => c.claimId === obsA1Id)?.status).toBe("superseded");
+          expect(
+            claimsA1.claims.some(
+              (c) => c.status === "active" && c.text === "Never use verbose deployment logs",
+            ),
+          ).toBe(true);
+
+          // A2 (sideHiddenFromDisk > 0): Same opposite-polarity supersession succeeds while a
+          // separate Main bullet is hidden from Side A by side-only Forget!
+          const obsA2Id = "77777777-2222-4222-8222-222222222222";
+          const mainHiddenA2Line = "- Always send morning status digests";
+          yield* Effect.promise(async () => {
+            const disk = await store.readDiskMemory(binding);
+            await store.commitMemoryWrite({
+              binding,
+              baseRevision: disk.revision,
+              content: `${mainHiddenA2Line}\n- Always enable autoplay previews`,
+              actor: "user",
+              summary: "Seed A2 lines",
+              nowIso: "2026-12-29T03:00:00.000Z",
+            });
+            const cur = await store.readClaims(binding.id);
+            await store.writeClaims({
+              ...cur,
+              claims: [
+                ...cur.claims,
+                {
+                  claimId: obsA2Id,
+                  kind: "preference",
+                  salience: "medium",
+                  confidence: 0.7,
+                  speaker: "observed",
+                  text: "Always enable autoplay previews",
+                  memoryLine: "- Always enable autoplay previews",
+                  status: "active",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "note",
+                      threadId: binding.threadId,
+                      noteId: "obs-a2",
+                      observedAt: "2026-12-29T03:00:00.000Z",
+                    },
+                  ],
+                  createdAt: "2026-12-29T03:00:00.000Z",
+                  updatedAt: "2026-12-29T03:00:00.000Z",
+                },
+              ],
+            });
+            await store.writeExclusions(
+              {
+                version: 1,
+                bindingId: binding.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `thread:${sideA}`,
+                    contentHash: fingerprintMemoryContent("Always send morning status digests"),
+                    normalizedV2: true,
+                    createdAt: "2026-12-29T03:05:00.000Z",
+                  },
+                ],
+              },
+              { sideOnly: true, bumpSideEpochThreadIds: [sideA] },
+            );
+          });
+
+          const snapA2 = yield* Effect.promise(() =>
+            buildSideChatDreamingSnapshot({
+              stateDir,
+              binding,
+              sideThreadId: sideA,
+              exchanges: [
+                {
+                  request: {
+                    threadId: sideA,
+                    messageId: "msg-a2-req",
+                    text: "Correction: never enable autoplay previews.",
+                    updatedAt: "2026-12-29T03:10:00.000Z",
+                  },
+                  answer: {
+                    threadId: sideA,
+                    messageId: "msg-a2-ans",
+                    text: "Updated: never enable autoplay previews.",
+                    updatedAt: "2026-12-29T03:10:10.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-29T03:15:00.000Z",
+            }),
+          );
+          expect(snapA2).not.toBeNull();
+          expect(snapA2!.currentMemory).not.toContain("morning status digests");
+          const candsA2 = parseDreamCandidates(snapA2!, [
+            {
+              index: 0,
+              note: "Never enable autoplay previews",
+              headline: "correction|high|0.95|user",
+              update: "Never enable autoplay previews",
+              idea: "supersedes:Always enable autoplay previews",
+              reason: "never enable autoplay previews",
+            },
+          ]);
+          const planA2 = consolidateDreamCandidates(snapA2!, candsA2, "2026-12-29T03:15:00.000Z");
+          expect(planA2.supersededCount).toBe(1);
+          const commitA2 = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot: snapA2!,
+              plan: planA2,
+              startedAt: "2026-12-29T03:15:00.000Z",
+              nowIso: "2026-12-29T03:15:00.000Z",
+              nowDate: "2026-12-29",
+              verifySideChatLive: async () => true,
+            }),
+          );
+          expect(commitA2.summary.outcome).toBe("committed");
+          expect(commitA2.summary.claimsAdded).toBe(1);
+          expect(commitA2.summary.claimsSuperseded).toBe(1);
+          expect(commitA2.summary.conflictsQueued).toBe(0);
+          const memA2 = yield* Effect.promise(() => store.readDiskMemory(binding));
+          expect(memA2.content).toContain(mainHiddenA2Line);
+          expect(memA2.content).toContain("- Never enable autoplay previews");
+          expect(memA2.content).not.toContain("Always enable autoplay previews");
+          const claimsA2 = yield* Effect.promise(() => store.readClaims(binding.id));
+          expect(claimsA2.claims.find((c) => c.claimId === obsA2Id)?.status).toBe("superseded");
+
+          // A3a (sideHiddenFromDisk === 0 + genuine contradiction with a separate hidden Main user claim):
+          // Must queue contradiction, keep obsA3a ACTIVE, and restore/preserve its MEMORY.md bullet!
+          const obsA3aId = "77777777-3333-4333-8333-333333333333";
+          const hiddenMainUserA3aId = "77777777-4444-4444-8444-444444444444";
+          yield* Effect.promise(async () => {
+            const disk = await store.readDiskMemory(binding);
+            await store.commitMemoryWrite({
+              binding,
+              baseRevision: disk.revision,
+              content: "- Always use light editor theme",
+              actor: "user",
+              summary: "Seed A3a observed line only",
+              nowIso: "2026-12-29T04:00:00.000Z",
+            });
+            await store.writeClaims({
+              version: 1,
+              bindingId: binding.id,
+              claims: [
+                {
+                  claimId: obsA3aId,
+                  kind: "preference",
+                  salience: "medium",
+                  confidence: 0.7,
+                  speaker: "observed",
+                  text: "Always use light editor theme",
+                  memoryLine: "- Always use light editor theme",
+                  status: "active",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "note",
+                      threadId: binding.threadId,
+                      noteId: "obs-a3a",
+                      observedAt: "2026-12-29T04:00:00.000Z",
+                    },
+                  ],
+                  createdAt: "2026-12-29T04:00:00.000Z",
+                  updatedAt: "2026-12-29T04:00:00.000Z",
+                },
+                {
+                  claimId: hiddenMainUserA3aId,
+                  kind: "preference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Always prefer light editor theme in IDE",
+                  status: "active",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: binding.threadId,
+                      messageId: "msg-main-a3a",
+                      observedAt: "2026-12-29T04:01:00.000Z",
+                    },
+                  ],
+                  createdAt: "2026-12-29T04:01:00.000Z",
+                  updatedAt: "2026-12-29T04:01:00.000Z",
+                },
+              ],
+            });
+            // Hide ONLY hiddenMainUserA3aId (not in MEMORY.md -> sideHiddenFromDisk === 0!).
+            await store.writeExclusions(
+              {
+                version: 1,
+                bindingId: binding.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `thread:${sideA}`,
+                    contentHash: fingerprintMemoryContent(
+                      "Always prefer light editor theme in IDE",
+                    ),
+                    normalizedV2: true,
+                    createdAt: "2026-12-29T04:02:00.000Z",
+                  },
+                ],
+              },
+              { sideOnly: true, bumpSideEpochThreadIds: [sideA] },
+            );
+          });
+
+          const snapA3a = yield* Effect.promise(() =>
+            buildSideChatDreamingSnapshot({
+              stateDir,
+              binding,
+              sideThreadId: sideA,
+              exchanges: [
+                {
+                  request: {
+                    threadId: sideA,
+                    messageId: "msg-a3a-req",
+                    text: "Correction: never use light editor theme.",
+                    updatedAt: "2026-12-29T04:10:00.000Z",
+                  },
+                  answer: {
+                    threadId: sideA,
+                    messageId: "msg-a3a-ans",
+                    text: "Updated: never use light editor theme.",
+                    updatedAt: "2026-12-29T04:10:10.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-29T04:15:00.000Z",
+            }),
+          );
+          expect(snapA3a).not.toBeNull();
+          const candsA3a = parseDreamCandidates(snapA3a!, [
+            {
+              index: 0,
+              note: "Never use light editor theme",
+              headline: "correction|high|0.95|user",
+              update: "Never use light editor theme",
+              idea: "supersedes:Always use light editor theme",
+              reason: "never use light editor theme",
+            },
+          ]);
+          const planA3a = consolidateDreamCandidates(
+            snapA3a!,
+            candsA3a,
+            "2026-12-29T04:15:00.000Z",
+          );
+          expect(planA3a.supersededCount).toBe(1);
+          const commitA3a = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot: snapA3a!,
+              plan: planA3a,
+              startedAt: "2026-12-29T04:15:00.000Z",
+              nowIso: "2026-12-29T04:15:00.000Z",
+              nowDate: "2026-12-29",
+              verifySideChatLive: async () => true,
+            }),
+          );
+          expect(commitA3a.summary.outcome).toBe("conflict_queued");
+          expect(commitA3a.summary.claimsAdded).toBe(0);
+          expect(commitA3a.summary.claimsSuperseded).toBe(0);
+          expect(
+            commitA3a.manifest.pendingConflicts.some(
+              (c) =>
+                c.reason === "contradiction" &&
+                c.existingClaimId === hiddenMainUserA3aId &&
+                c.candidateText.includes("Never use light editor theme"),
+            ),
+          ).toBe(true);
+          const memA3a = yield* Effect.promise(() => store.readDiskMemory(binding));
+          expect(memA3a.content).toContain("- Always use light editor theme");
+          expect(memA3a.content).not.toContain("Never use light editor theme");
+          const claimsA3a = yield* Effect.promise(() => store.readClaims(binding.id));
+          expect(claimsA3a.claims.find((c) => c.claimId === obsA3aId)?.status).toBe("active");
+          expect(
+            claimsA3a.claims.some((c) => c.text.includes("Never use light editor theme")),
+          ).toBe(false);
+
+          // A3b (sideHiddenFromDisk > 0 + genuine contradiction with a separate hidden Main user claim):
+          const obsA3bId = "77777777-5555-4555-8555-555555555555";
+          const hiddenMainUserA3bId = "77777777-6666-4666-8666-666666666666";
+          yield* Effect.promise(async () => {
+            const disk = await store.readDiskMemory(binding);
+            await store.commitMemoryWrite({
+              binding,
+              baseRevision: disk.revision,
+              content:
+                "- Always prefer tabs indentation style\n- Always use tabs indentation style",
+              actor: "user",
+              summary: "Seed A3b lines",
+              nowIso: "2026-12-29T05:00:00.000Z",
+            });
+            await store.writeClaims({
+              version: 1,
+              bindingId: binding.id,
+              claims: [
+                {
+                  claimId: obsA3bId,
+                  kind: "preference",
+                  salience: "medium",
+                  confidence: 0.7,
+                  speaker: "observed",
+                  text: "Always use tabs indentation style",
+                  memoryLine: "- Always use tabs indentation style",
+                  status: "active",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "note",
+                      threadId: binding.threadId,
+                      noteId: "obs-a3b",
+                      observedAt: "2026-12-29T05:00:00.000Z",
+                    },
+                  ],
+                  createdAt: "2026-12-29T05:00:00.000Z",
+                  updatedAt: "2026-12-29T05:00:00.000Z",
+                },
+                {
+                  claimId: hiddenMainUserA3bId,
+                  kind: "preference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Always prefer tabs indentation style",
+                  memoryLine: "- Always prefer tabs indentation style",
+                  status: "active",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: binding.threadId,
+                      messageId: "msg-main-a3b",
+                      observedAt: "2026-12-29T05:01:00.000Z",
+                    },
+                  ],
+                  createdAt: "2026-12-29T05:01:00.000Z",
+                  updatedAt: "2026-12-29T05:01:00.000Z",
+                },
+              ],
+            });
+            await store.writeExclusions(
+              {
+                version: 1,
+                bindingId: binding.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `thread:${sideA}`,
+                    contentHash: fingerprintMemoryContent("Always prefer tabs indentation style"),
+                    normalizedV2: true,
+                    createdAt: "2026-12-29T05:02:00.000Z",
+                  },
+                ],
+              },
+              { sideOnly: true, bumpSideEpochThreadIds: [sideA] },
+            );
+          });
+
+          const snapA3b = yield* Effect.promise(() =>
+            buildSideChatDreamingSnapshot({
+              stateDir,
+              binding,
+              sideThreadId: sideA,
+              exchanges: [
+                {
+                  request: {
+                    threadId: sideA,
+                    messageId: "msg-a3b-req",
+                    text: "Correction: never use tabs indentation style.",
+                    updatedAt: "2026-12-29T05:10:00.000Z",
+                  },
+                  answer: {
+                    threadId: sideA,
+                    messageId: "msg-a3b-ans",
+                    text: "Updated: never use tabs indentation style.",
+                    updatedAt: "2026-12-29T05:10:10.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-29T05:15:00.000Z",
+            }),
+          );
+          expect(snapA3b).not.toBeNull();
+          expect(snapA3b!.currentMemory).not.toContain("Always prefer tabs indentation style");
+          const candsA3b = parseDreamCandidates(snapA3b!, [
+            {
+              index: 0,
+              note: "Never use tabs indentation style",
+              headline: "correction|high|0.95|user",
+              update: "Never use tabs indentation style",
+              idea: "supersedes:Always use tabs indentation style",
+              reason: "never use tabs indentation style",
+            },
+          ]);
+          const planA3b = consolidateDreamCandidates(
+            snapA3b!,
+            candsA3b,
+            "2026-12-29T05:15:00.000Z",
+          );
+          expect(planA3b.supersededCount).toBe(1);
+          const commitA3b = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot: snapA3b!,
+              plan: planA3b,
+              startedAt: "2026-12-29T05:15:00.000Z",
+              nowIso: "2026-12-29T05:15:00.000Z",
+              nowDate: "2026-12-29",
+              verifySideChatLive: async () => true,
+            }),
+          );
+          expect(commitA3b.summary.outcome).toBe("conflict_queued");
+          expect(commitA3b.summary.claimsAdded).toBe(0);
+          expect(commitA3b.summary.claimsSuperseded).toBe(0);
+          const memA3b = yield* Effect.promise(() => store.readDiskMemory(binding));
+          expect(memA3b.content).toContain("- Always prefer tabs indentation style");
+          expect(memA3b.content).toContain("- Always use tabs indentation style");
+          expect(memA3b.content).not.toContain("Never use tabs indentation style");
+          const claimsA3b = yield* Effect.promise(() => store.readClaims(binding.id));
+          expect(claimsA3b.claims.find((c) => c.claimId === obsA3bId)?.status).toBe("active");
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Probe B (P2-5): side-chat Forget on externally drifted MEMORY.md removes the side bullet without advancing manifest.currentRevision so next Main commit preserves uncommitted external edits in version history",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-29T12:00:00.000Z"));
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-probe-b-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = {
+            ...(yield* Effect.promise(home.initialize)),
+            launched: true,
+          };
+          yield* Effect.promise(() => home.storeBinding(binding));
+          const store = memoryVersionStore(stateDir);
+          const paths = memoryStatePaths(stateDir, binding.id);
+          const wsStore = assistantWorkspaceStore(stateDir);
+
+          const sideA = sideChatThreadId("eeeeeeee-1111-4111-8111-111111111111");
+          yield* Effect.promise(() => sideChatHome(stateDir, binding, sideA, true));
+          yield* Effect.promise(async () => {
+            const ws = await wsStore.read(binding);
+            await wsStore.write(binding, {
+              ...ws,
+              revision: ws.revision + 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side A",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: "2026-12-29T00:00:00.000Z",
+                },
+              ],
+            });
+            const convA = await conversationFile(stateDir, binding, sideA).read();
+            await conversationFile(stateDir, binding, sideA).write({
+              ...convA,
+              preferences: { ...convA.preferences, autoNotes: true },
+            });
+          });
+
+          const initDisk = yield* Effect.promise(() => store.readDiskMemory(binding));
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: initDisk.revision,
+              content: "- Main baseline: keep answers concise",
+              actor: "user",
+              summary: "Main baseline",
+              nowIso: "2026-12-29T01:00:00.000Z",
+            }),
+          );
+
+          const snap = yield* Effect.promise(() =>
+            buildSideChatDreamingSnapshot({
+              stateDir,
+              binding,
+              sideThreadId: sideA,
+              exchanges: [
+                {
+                  request: {
+                    threadId: sideA,
+                    messageId: "msg-b-req",
+                    text: "Remember I prefer Geisha pour-over coffee on Sundays.",
+                    updatedAt: "2026-12-29T02:00:00.000Z",
+                  },
+                  answer: {
+                    threadId: sideA,
+                    messageId: "msg-b-ans",
+                    text: "Noted: prefer Geisha pour-over coffee on Sundays.",
+                    updatedAt: "2026-12-29T02:00:10.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-29T02:05:00.000Z",
+            }),
+          );
+          expect(snap).not.toBeNull();
+          const cands = parseDreamCandidates(snap!, [
+            {
+              index: 0,
+              note: "Prefer Geisha pour-over coffee on Sundays",
+              headline: "preference|high|0.95|user",
+              update: "Prefer Geisha pour-over coffee on Sundays",
+              idea: "",
+              reason: "Geisha pour-over",
+            },
+          ]);
+          const plan = consolidateDreamCandidates(snap!, cands, "2026-12-29T02:05:00.000Z");
+          const committed = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot: snap!,
+              plan,
+              startedAt: "2026-12-29T02:05:00.000Z",
+              nowIso: "2026-12-29T02:05:00.000Z",
+              nowDate: "2026-12-29",
+              verifySideChatLive: async () => true,
+            }),
+          );
+          expect(committed.summary.outcome).toBe("committed");
+          const manifestBeforeDrift = yield* Effect.promise(() =>
+            store.readManifestOrDefault(binding.id),
+          );
+          const diskBeforeDrift = yield* Effect.promise(() => store.readDiskMemory(binding));
+          expect(manifestBeforeDrift.currentRevision).toBe(diskBeforeDrift.revision);
+
+          // Externally edit MEMORY.md directly on disk (bypassing commitMemoryWrite)!
+          const externalEditLine = "- External uncommitted edit: call dentist on Friday";
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(home.directory(binding), "MEMORY.md"),
+              `${diskBeforeDrift.content}\n${externalEditLine}`,
+              { mode: 0o600 },
+            ),
+          );
+
+          // Side A runs Forget for "Geisha pour-over".
+          const forgetPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: "Geisha pour-over",
+              nowIso: "2026-12-29T03:00:00.000Z",
+            }),
+          );
+          expect(forgetPlan.plan.targets.length).toBeGreaterThan(0);
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding,
+              storedPlan: forgetPlan,
+              targetIds: forgetPlan.plan.targets.map((t) => t.targetId),
+              nowIso: "2026-12-29T03:00:00.000Z",
+            }),
+          );
+
+          // MEMORY.md scrubbed the side bullet while keeping the uncommitted external edit,
+          // and manifest.currentRevision was NOT advanced to mask external drift!
+          const diskAfterForget = yield* Effect.promise(() => store.readDiskMemory(binding));
+          expect(diskAfterForget.content).toContain("Main baseline: keep answers concise");
+          expect(diskAfterForget.content).toContain(externalEditLine);
+          expect(diskAfterForget.content).not.toContain("Geisha pour-over");
+          const manifestAfterForget = yield* Effect.promise(() =>
+            store.readManifestOrDefault(binding.id),
+          );
+          expect(manifestAfterForget.currentRevision).toBe(manifestBeforeDrift.currentRevision);
+          expect(manifestAfterForget.currentRevision).not.toBe(diskAfterForget.revision);
+
+          // Next Main commitMemoryWrite MUST still detect external drift and import the external
+          // edit into version history before saving the new Main edit!
+          const nextMainSave = yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: diskAfterForget.revision,
+              content: `${diskAfterForget.content}\n- Main next commit: ship Tuesday`,
+              actor: "user",
+              summary: "Main follow-up after external edit",
+              nowIso: "2026-12-29T04:00:00.000Z",
+            }),
+          );
+          expect(nextMainSave.conflict).toBe(false);
+          const externalVersion = nextMainSave.manifest.versions.find(
+            (v) => v.actor === "import" && v.revision === diskAfterForget.revision,
+          );
+          expect(externalVersion).toBeDefined();
+          const externalVersionRaw = yield* Effect.promise(() =>
+            NodeFSP.readFile(paths.versionFile(externalVersion!.versionId), "utf8"),
+          );
+          expect(externalVersionRaw).toContain("call dentist on Friday");
+          expect(externalVersionRaw).not.toContain("Geisha pour-over");
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Probe C (P1-3): side-chat Forget retains side claim on transient versionsDir scrub failure so read-time hiding holds and recovery + Main Chat rollback cannot resurrect",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-29T12:00:00.000Z"));
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-probe-c-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = {
+            ...(yield* Effect.promise(home.initialize)),
+            launched: true,
+          };
+          yield* Effect.promise(() => home.storeBinding(binding));
+          const store = memoryVersionStore(stateDir);
+          const paths = memoryStatePaths(stateDir, binding.id);
+          const wsStore = assistantWorkspaceStore(stateDir);
+
+          const sideA = sideChatThreadId("ffffffff-1111-4111-8111-111111111111");
+          yield* Effect.promise(() => sideChatHome(stateDir, binding, sideA, true));
+          yield* Effect.promise(async () => {
+            const ws = await wsStore.read(binding);
+            await wsStore.write(binding, {
+              ...ws,
+              revision: ws.revision + 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side A",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: "2026-12-29T00:00:00.000Z",
+                },
+              ],
+            });
+            const convA = await conversationFile(stateDir, binding, sideA).read();
+            await conversationFile(stateDir, binding, sideA).write({
+              ...convA,
+              preferences: { ...convA.preferences, autoNotes: true },
+            });
+          });
+
+          const initDisk = yield* Effect.promise(() => store.readDiskMemory(binding));
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: initDisk.revision,
+              content: "- Main baseline: keep reports short",
+              actor: "user",
+              summary: "Main baseline",
+              nowIso: "2026-12-29T01:00:00.000Z",
+            }),
+          );
+
+          // Side A dreams a strictly Side-A-sourced fact (v2).
+          const snap = yield* Effect.promise(() =>
+            buildSideChatDreamingSnapshot({
+              stateDir,
+              binding,
+              sideThreadId: sideA,
+              exchanges: [
+                {
+                  request: {
+                    threadId: sideA,
+                    messageId: "msg-c-req",
+                    text: "Remember my secret vault codename is sapphire-falcon-99.",
+                    updatedAt: "2026-12-29T02:00:00.000Z",
+                  },
+                  answer: {
+                    threadId: sideA,
+                    messageId: "msg-c-ans",
+                    text: "Noted: secret vault codename is sapphire-falcon-99.",
+                    updatedAt: "2026-12-29T02:00:10.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-29T02:05:00.000Z",
+            }),
+          );
+          expect(snap).not.toBeNull();
+          const cands = parseDreamCandidates(snap!, [
+            {
+              index: 0,
+              note: "Secret vault codename is sapphire-falcon-99",
+              headline: "preference|high|0.95|user",
+              update: "Secret vault codename is sapphire-falcon-99",
+              idea: "",
+              reason: "sapphire-falcon-99",
+            },
+          ]);
+          const plan = consolidateDreamCandidates(snap!, cands, "2026-12-29T02:05:00.000Z");
+          const dreamCommit = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot: snap!,
+              plan,
+              startedAt: "2026-12-29T02:05:00.000Z",
+              nowIso: "2026-12-29T02:05:00.000Z",
+              nowDate: "2026-12-29",
+              verifySideChatLive: async () => true,
+            }),
+          );
+          expect(dreamCommit.summary.outcome).toBe("committed");
+          const v2VersionId = dreamCommit.manifest.activeVersionId!;
+
+          // Main commits v3 so v2 is a historical snapshot.
+          const diskAfterV2 = yield* Effect.promise(() => store.readDiskMemory(binding));
+          const v3Res = yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: diskAfterV2.revision,
+              content: `${diskAfterV2.content}\n- Main follow-up: sync Fridays`,
+              actor: "user",
+              summary: "Main follow-up",
+              nowIso: "2026-12-29T03:00:00.000Z",
+            }),
+          );
+          expect(v3Res.conflict).toBe(false);
+          const v3VersionId = v3Res.versionId!;
+
+          // Simulate a transient write error in versionsDir during Side A Forget!
+          yield* Effect.promise(async () => {
+            await NodeFSP.chmod(paths.versionsDir, 0o500);
+            try {
+              const forgetPlan = await buildForgetPlan({
+                stateDir,
+                binding,
+                threadId: sideA,
+                query: "sapphire-falcon-99",
+                nowIso: "2026-12-29T04:00:00.000Z",
+              });
+              expect(forgetPlan.plan.targets.length).toBeGreaterThan(0);
+              const sweepRes = await executeForgetSweep({
+                stateDir,
+                binding,
+                storedPlan: forgetPlan,
+                targetIds: forgetPlan.plan.targets.map((t) => t.targetId),
+                nowIso: "2026-12-29T04:00:00.000Z",
+              });
+              // Because versionsDir scrub failed, the side claim MUST be retained in claims.json!
+              expect(sweepRes.removedClaims).toBe(0);
+              const claimsAfterFailedScrub = await store.readClaims(binding.id);
+              expect(
+                claimsAfterFailedScrub.claims.some((c) => c.text.includes("sapphire-falcon-99")),
+              ).toBe(true);
+            } finally {
+              await NodeFSP.chmod(paths.versionsDir, 0o700);
+            }
+          });
+
+          // Before recovery finishes, read-time origin filtering MUST still hide the retained claim!
+          const preRecoverSearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "sapphire-falcon-99",
+              nowIso: "2026-12-29T04:05:00.000Z",
+            }),
+          );
+          expect(preRecoverSearch.results).toHaveLength(0);
+
+          // Now permissions are restored: recovery retries historical scrub and deletes the claim!
+          yield* Effect.promise(() => store.recoverPendingOnly(binding));
+          const claimsAfterRecover = yield* Effect.promise(() => store.readClaims(binding.id));
+          expect(claimsAfterRecover.claims.some((c) => c.text.includes("sapphire-falcon-99"))).toBe(
+            false,
+          );
+          const rawV2After = yield* Effect.promise(() =>
+            NodeFSP.readFile(paths.versionFile(v2VersionId), "utf8"),
+          );
+          const rawV3After = yield* Effect.promise(() =>
+            NodeFSP.readFile(paths.versionFile(v3VersionId), "utf8"),
+          );
+          expect(rawV2After).not.toContain("sapphire-falcon-99");
+          expect(rawV3After).not.toContain("sapphire-falcon-99");
+
+          // Main Chat rollback to historical v2 MUST NOT resurrect the forgotten side fact!
+          const diskAfterRecover = yield* Effect.promise(() => store.readDiskMemory(binding));
+          const rollbackRes = yield* Effect.promise(() =>
+            store.rollbackMemoryVersion({
+              binding,
+              versionId: v2VersionId,
+              baseRevision: diskAfterRecover.revision,
+              operator: "owner",
+              nowIso: "2026-12-29T05:00:00.000Z",
+            }),
+          );
+          expect(rollbackRes.conflict).toBe(false);
+          const diskAfterRollback = yield* Effect.promise(() => store.readDiskMemory(binding));
+          expect(diskAfterRollback.content).toContain("Main baseline: keep reports short");
+          expect(diskAfterRollback.content).not.toContain("sapphire-falcon-99");
+          const mainTurn = yield* assistantTurnContextDelivery({
+            stateDir,
+            cwd: home.directory(binding),
+            thread: { id: binding.threadId, projectId: binding.projectId, worktreePath: null },
+          });
+          expect(mainTurn.text).not.toContain("sapphire-falcon-99");
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Probe D (P1-4): reconcileLiveExclusionsUnlocked scrubs orphan side lines from externally drifted MEMORY.md without advancing manifest.currentRevision, preserves external uncommitted edit, and leaves zero leak across retrieval and turnContext",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-29T12:00:00.000Z"));
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-probe-d-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = {
+            ...(yield* Effect.promise(home.initialize)),
+            launched: true,
+          };
+          yield* Effect.promise(() => home.storeBinding(binding));
+          const store = memoryVersionStore(stateDir);
+          const paths = memoryStatePaths(stateDir, binding.id);
+          const wsStore = assistantWorkspaceStore(stateDir);
+
+          const sideA = sideChatThreadId("12121212-1111-4111-8111-111111111111");
+          const sideB = sideChatThreadId("12121212-2222-4222-8222-222222222222");
+          yield* Effect.promise(() => sideChatHome(stateDir, binding, sideA, true));
+          yield* Effect.promise(() => sideChatHome(stateDir, binding, sideB, true));
+          yield* Effect.promise(async () => {
+            const ws = await wsStore.read(binding);
+            await wsStore.write(binding, {
+              ...ws,
+              revision: ws.revision + 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side A",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: "2026-12-29T00:00:00.000Z",
+                },
+                {
+                  threadId: sideB,
+                  title: "Side B",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: "2026-12-29T00:00:00.000Z",
+                },
+              ],
+            });
+            const convA = await conversationFile(stateDir, binding, sideA).read();
+            await conversationFile(stateDir, binding, sideA).write({
+              ...convA,
+              preferences: { ...convA.preferences, autoNotes: true },
+            });
+          });
+
+          const initDisk = yield* Effect.promise(() => store.readDiskMemory(binding));
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: initDisk.revision,
+              content: "- Main baseline: weekly reviews",
+              actor: "user",
+              summary: "Main baseline",
+              nowIso: "2026-12-29T01:00:00.000Z",
+            }),
+          );
+
+          // Side A dreams a strictly Side-A-sourced fact into MEMORY.md, claims.json, dreams/, versions/.
+          const snap = yield* Effect.promise(() =>
+            buildSideChatDreamingSnapshot({
+              stateDir,
+              binding,
+              sideThreadId: sideA,
+              exchanges: [
+                {
+                  request: {
+                    threadId: sideA,
+                    messageId: "msg-d-req",
+                    text: "Remember my private route codename is obsidian-comet-77.",
+                    updatedAt: "2026-12-29T02:00:00.000Z",
+                  },
+                  answer: {
+                    threadId: sideA,
+                    messageId: "msg-d-ans",
+                    text: "Noted: private route codename is obsidian-comet-77.",
+                    updatedAt: "2026-12-29T02:00:10.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-29T02:05:00.000Z",
+            }),
+          );
+          expect(snap).not.toBeNull();
+          const cands = parseDreamCandidates(snap!, [
+            {
+              index: 0,
+              note: "Private route codename is obsidian-comet-77",
+              headline: "preference|high|0.95|user",
+              update: "Private route codename is obsidian-comet-77",
+              idea: "",
+              reason: "obsidian-comet-77",
+            },
+          ]);
+          const plan = consolidateDreamCandidates(snap!, cands, "2026-12-29T02:05:00.000Z");
+          const dreamCommit = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot: snap!,
+              plan,
+              startedAt: "2026-12-29T02:05:00.000Z",
+              nowIso: "2026-12-29T02:05:00.000Z",
+              nowDate: "2026-12-29",
+              verifySideChatLive: async () => true,
+            }),
+          );
+          expect(dreamCommit.summary.outcome).toBe("committed");
+          const manifestBeforeDrift = yield* Effect.promise(() =>
+            store.readManifestOrDefault(binding.id),
+          );
+          const diskBeforeDrift = yield* Effect.promise(() => store.readDiskMemory(binding));
+
+          // Externally edit MEMORY.md directly on disk AND record a thread:<sideA> side exclusion
+          // (simulating recovery when MEMORY.md drifted before reconciliation ran!).
+          const externalEditLine = "- External uncommitted edit: book flights for Kyoto";
+          yield* Effect.promise(async () => {
+            await NodeFSP.writeFile(
+              NodePath.join(home.directory(binding), "MEMORY.md"),
+              `${diskBeforeDrift.content}\n${externalEditLine}`,
+              { mode: 0o600 },
+            );
+            await store.writeExclusions(
+              {
+                version: 1,
+                bindingId: binding.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `thread:${sideA}`,
+                    contentHash: fingerprintMemoryContent(
+                      "Private route codename is obsidian-comet-77",
+                    ),
+                    normalizedV2: true,
+                    createdAt: "2026-12-29T03:00:00.000Z",
+                  },
+                ],
+              },
+              { sideOnly: true, bumpSideEpochThreadIds: [sideA] },
+            );
+          });
+
+          // Run recovery (reconcileLiveExclusionsUnlocked)!
+          yield* Effect.promise(() => store.recoverPendingOnly(binding));
+
+          // 1. MEMORY.md scrubbed the side fact while preserving the external uncommitted edit!
+          const diskAfterRecover = yield* Effect.promise(() => store.readDiskMemory(binding));
+          expect(diskAfterRecover.content).toContain("Main baseline: weekly reviews");
+          expect(diskAfterRecover.content).toContain(externalEditLine);
+          expect(diskAfterRecover.content).not.toContain("obsidian-comet-77");
+
+          // 2. manifest.currentRevision was NOT advanced, preserving external drift detection!
+          const manifestAfterRecover = yield* Effect.promise(() =>
+            store.readManifestOrDefault(binding.id),
+          );
+          expect(manifestAfterRecover.currentRevision).toBe(manifestBeforeDrift.currentRevision);
+          expect(manifestAfterRecover.currentRevision).not.toBe(diskAfterRecover.revision);
+
+          // 3. Origin-excluded side claim removed cleanly after scrubbing succeeded!
+          const claimsAfterRecover = yield* Effect.promise(() => store.readClaims(binding.id));
+          expect(claimsAfterRecover.claims.some((c) => c.text.includes("obsidian-comet-77"))).toBe(
+            false,
+          );
+
+          // 4. ZERO leak across searchScopedMemory, getScopedMemoryRef, and assistantTurnContext!
+          for (const tid of [binding.threadId, sideB]) {
+            const searchRes = yield* Effect.promise(() =>
+              searchScopedMemory({
+                stateDir,
+                binding,
+                threadId: tid,
+                query: "obsidian-comet-77",
+                nowIso: "2026-12-29T03:10:00.000Z",
+              }),
+            );
+            expect(searchRes.results).toHaveLength(0);
+            const memRef = yield* Effect.promise(() =>
+              getScopedMemoryRef({
+                stateDir,
+                binding,
+                threadId: tid,
+                ref: "memory",
+                nowMs: Date.parse("2026-12-29T03:10:00.000Z"),
+              }),
+            );
+            expect(memRef.content).toContain("book flights for Kyoto");
+            expect(memRef.content).not.toContain("obsidian-comet-77");
+            const synRef = yield* Effect.promise(() =>
+              getScopedMemoryRef({
+                stateDir,
+                binding,
+                threadId: tid,
+                ref: "dream:ALIGNMENT_SYNTHESIS.md",
+                nowMs: Date.parse("2026-12-29T03:10:00.000Z"),
+              }),
+            );
+            expect(synRef.content).not.toContain("obsidian-comet-77");
+          }
+          const mainTurn = yield* assistantTurnContextDelivery({
+            stateDir,
+            cwd: home.directory(binding),
+            thread: { id: binding.threadId, projectId: binding.projectId, worktreePath: null },
+          });
+          expect(mainTurn.text).toContain("book flights for Kyoto");
+          expect(mainTurn.text).not.toContain("obsidian-comet-77");
+          const sideBTurn = yield* assistantTurnContextDelivery({
+            stateDir,
+            cwd: yield* Effect.promise(() => sideChatHome(stateDir, binding, sideB)),
+            thread: { id: sideB, projectId: sideChatProjectId(binding, sideB), worktreePath: null },
+          });
+          expect(sideBTurn.text).toContain("book flights for Kyoto");
+          expect(sideBTurn.text).not.toContain("obsidian-comet-77");
+
+          // 5. Next Main save detects external drift and imports the uncommitted external edit!
+          const nextMainSave = yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: diskAfterRecover.revision,
+              content: `${diskAfterRecover.content}\n- Main next save: confirm hotel`,
+              actor: "user",
+              summary: "Main save after drifted recovery",
+              nowIso: "2026-12-29T04:00:00.000Z",
+            }),
+          );
+          expect(nextMainSave.conflict).toBe(false);
+          const externalVersion = nextMainSave.manifest.versions.find(
+            (v) => v.actor === "import" && v.revision === diskAfterRecover.revision,
+          );
+          expect(externalVersion).toBeDefined();
+          const externalVersionRaw = yield* Effect.promise(() =>
+            NodeFSP.readFile(paths.versionFile(externalVersion!.versionId), "utf8"),
+          );
+          expect(externalVersionRaw).toContain("book flights for Kyoto");
+          expect(externalVersionRaw).not.toContain("obsidian-comet-77");
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
 });

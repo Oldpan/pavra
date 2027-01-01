@@ -974,16 +974,13 @@ export function PavraTaskDialog({
     if (submitting || !confirming) return;
     setSubmitting(true);
     setFailed(false);
-    try {
-      const result = await cancel({
-        environmentId: threadRef.environmentId,
-        input: { threadId: threadRef.threadId, taskId: task.id },
-      });
-      if (result._tag === "Failure") {
-        setFailed(true);
-      }
-    } finally {
-      setSubmitting(false);
+    const result = await cancel({
+      environmentId: threadRef.environmentId,
+      input: { threadId: threadRef.threadId, taskId: task.id },
+    }).catch(() => null);
+    setSubmitting(false);
+    if (result === null || result._tag === "Failure") {
+      setFailed(true);
     }
   };
   return (

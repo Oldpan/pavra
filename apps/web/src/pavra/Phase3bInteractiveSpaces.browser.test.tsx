@@ -33,6 +33,7 @@ import type { ServerConfig } from "@t3tools/contracts/server";
 import {
   buildSandboxedSpaceDocument,
   decodeHtmlEntities,
+  extractParsedHtmlInspectableSegments,
   sanitizeInteractiveSpaceHtml,
 } from "@t3tools/shared/pavra/interactiveSpace";
 import * as Context from "effect/Context";
@@ -1137,5 +1138,179 @@ describe("Phase 3B Web UI: Interactive Live Spaces, Sandboxed Iframe Bridge & Sp
       tplIntact: true,
     });
     await r3Screen.unmount();
+  });
+
+  it("Round 4 sign-off verification in real Chromium: foreign-namespace AST inspection, deep-nesting iterative safety (zero RangeError), and k=3,4,8 foster-parenting mXSS onion fixed-point idempotence", async () => {
+    const parser = new DOMParser();
+
+    // P1: Foreign-namespace <style>/<script>/<xmp> subtrees (SVG/MathML) MUST walk full subtrees
+    // including <template>.content, block breaks, CJK inline spans, and decoded &ensp; attributes.
+    const foreignExpectations: ReadonlyArray<{
+      readonly html: string;
+      readonly bucket: "visibleTexts" | "attributeValues";
+      readonly match: RegExp;
+    }> = [
+      {
+        html: `<svg><style><foreignObject><template><p>sk-<span>ant-</span>secret1234567890</p></template></foreignObject></style></svg>`,
+        bucket: "visibleTexts",
+        match: /sk-ant-secret1234567890/u,
+      },
+      {
+        html: `<svg><script><foreignObject><template><p>sk-<span>ant-</span>secret1234567890</p></template></foreignObject></script></svg>`,
+        bucket: "visibleTexts",
+        match: /sk-ant-secret1234567890/u,
+      },
+      {
+        html: `<math><style><mtext><p>Project</p><p>Apollo</p></mtext></style></math>`,
+        bucket: "visibleTexts",
+        match: /Project Apollo/u,
+      },
+      {
+        html: `<svg><style><foreignObject><p>Project</p><p>Apollo</p></foreignObject></style></svg>`,
+        bucket: "visibleTexts",
+        match: /Project Apollo/u,
+      },
+      {
+        html: `<svg><xmp><foreignObject><p>Project</p><p>Apollo</p></foreignObject></xmp></svg>`,
+        bucket: "visibleTexts",
+        match: /Project Apollo/u,
+      },
+      {
+        html: `<svg><style><foreignObject><template><p>Pro<span>ject</span> <span>A</span>pollo</p></template></foreignObject></style></svg>`,
+        bucket: "visibleTexts",
+        match: /Project Apollo/u,
+      },
+      {
+        html: `<svg><style><foreignObject><template><p>秘密<span>项目</span>代号</p></template></foreignObject></style></svg>`,
+        bucket: "visibleTexts",
+        match: /秘密项目代号/u,
+      },
+      {
+        html: `<svg><style><g data-x="Project&ensp;Apollo"></g></style></svg>`,
+        bucket: "attributeValues",
+        match: /Project\s+Apollo/u,
+      },
+    ];
+
+    for (const item of foreignExpectations) {
+      const segments = extractParsedHtmlInspectableSegments(item.html);
+      expect(segments[item.bucket].some((entry) => item.match.test(entry))).toBe(true);
+    }
+
+    // P2-1: Deep nesting (<template>×2000, <div>×6000, <svg><g>×3000 & ×6000) MUST NEVER throw
+    // RangeError in Chromium; inspection extracts leaf text and sanitizer/sandbox fail closed cleanly.
+    const deepPayloads = [
+      {
+        html: `${"<template>".repeat(2000)}<p>sk-ant-secret1234567890</p>${"</template>".repeat(2000)}`,
+        leaf: "sk-ant-secret1234567890",
+      },
+      {
+        html: `${"<div>".repeat(6000)}<p>Project Apollo</p>${"</div>".repeat(6000)}`,
+        leaf: "Project Apollo",
+      },
+      {
+        html: `<svg>${"<g>".repeat(3000)}<text>Project Apollo</text>${"</g>".repeat(3000)}</svg>`,
+        leaf: "Project Apollo",
+      },
+      {
+        html: `<svg>${"<g>".repeat(6000)}<text>Project Apollo</text>${"</g>".repeat(6000)}</svg>`,
+        leaf: "Project Apollo",
+      },
+    ];
+
+    for (const item of deepPayloads) {
+      const inspected = extractParsedHtmlInspectableSegments(item.html);
+      expect(inspected.visibleTexts.some((t) => t.includes(item.leaf))).toBe(true);
+      expect(sanitizeInteractiveSpaceHtml(item.html)).toBe("");
+
+      const docHtml = buildSandboxedSpaceDocument({
+        html: item.html,
+        bridgeToken: "tok-r4-deep-chromium",
+        initialContext: makeHostContext(),
+        platform: "web",
+      });
+      const parsedDoc = parser.parseFromString(docHtml, "text/html");
+      expect(parsedDoc.body.children.length).toBe(0);
+      const httpEquivMetas = Array.from(parsedDoc.querySelectorAll("meta[http-equiv]"));
+      expect(httpEquivMetas.length).toBe(1);
+      expect(parsedDoc.head.firstElementChild).toBe(httpEquivMetas[0]);
+    }
+
+    // P2-2: Multi-stage foster-parenting mXSS onions (k = 3, 4, 8) MUST leave zero <meta refresh>
+    // or <iframe> surviving or emerging across repeated Chromium DOMParser re-parse rounds!
+    const makeOnion = (k: number, inner: string) =>
+      `${"<math><mtext><table><mglyph><style>".repeat(k)}${inner}${"</style></mglyph></table></mtext></math>".repeat(k)}`;
+
+    for (const k of [3, 4, 8]) {
+      for (const inner of [
+        `<meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+        `<iframe src="https://evil.test/"></iframe>`,
+      ]) {
+        const onion = makeOnion(k, inner);
+        const sanitized = sanitizeInteractiveSpaceHtml(onion);
+        expect(sanitized.toLowerCase()).not.toContain("evil.test");
+        let curSanitized = sanitized;
+        for (let round = 0; round < 6; round += 1) {
+          const parsed = parser.parseFromString(curSanitized, "text/html");
+          expect(parsed.querySelectorAll("meta, iframe").length).toBe(0);
+          curSanitized = parsed.body.innerHTML;
+        }
+
+        const docHtml = buildSandboxedSpaceDocument({
+          html: onion,
+          bridgeToken: `tok-r4-onion-${k}`,
+          initialContext: makeHostContext(),
+          platform: "web",
+        });
+        expect(docHtml.toLowerCase()).not.toContain("evil.test");
+        let curDoc = docHtml;
+        for (let round = 0; round < 6; round += 1) {
+          const parsed = parser.parseFromString(curDoc, "text/html");
+          const httpEquivMetas = Array.from(parsed.querySelectorAll("meta[http-equiv]"));
+          expect(httpEquivMetas.length).toBe(1);
+          expect(httpEquivMetas[0]?.getAttribute("http-equiv")?.toLowerCase()).toBe(
+            "content-security-policy",
+          );
+          expect(parsed.head.firstElementChild).toBe(httpEquivMetas[0]);
+          expect(parsed.querySelectorAll("iframe").length).toBe(0);
+          curDoc = `<!doctype html>${parsed.documentElement.outerHTML}`;
+        }
+      }
+    }
+
+    // Normal interactive Space app continues to render & communicate with host bridge cleanly.
+    const r4PatchCalls: Array<Record<string, unknown>> = [];
+    const normalInteractiveHtml = `<!doctype html>
+<html>
+<head><style>.badge { font-weight: 600; }</style></head>
+<body>
+  <main><svg width="12" height="12"><circle cx="6" cy="6" r="5"></circle></svg><button id="btn" class="badge">Go</button></main>
+  <script>
+    (async () => {
+      await window.pavraSpace.patchState({ normalOk: true, hasButton: Boolean(document.getElementById("btn")) });
+    })();
+  </script>
+</body>
+</html>`;
+    const r4Screen = await render(
+      <InteractiveSpaceFrame
+        title="Round 4 Normal Interactive App"
+        html={normalInteractiveHtml}
+        state={{}}
+        context={makeHostContext()}
+        onPatchState={async (patch) => {
+          r4PatchCalls.push(patch);
+          return patch;
+        }}
+      />,
+    );
+    await vi.waitFor(
+      () => {
+        expect(r4PatchCalls.length).toBeGreaterThanOrEqual(1);
+      },
+      { timeout: 5_000 },
+    );
+    expect(r4PatchCalls[0]).toEqual({ normalOk: true, hasButton: true });
+    await r4Screen.unmount();
   });
 });

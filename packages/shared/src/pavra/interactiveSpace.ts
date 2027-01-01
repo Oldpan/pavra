@@ -237,6 +237,7 @@ const HTML_BLOCK_BREAK_TAGS: ReadonlySet<string> = new Set([
 ]);
 
 const MAX_PARSE5_SANITIZE_PASSES = 4;
+const MAX_PARSE5_AST_DEPTH = 256;
 
 function isTemplateElement(node: Parse5Element): node is Parse5Template {
   return (
@@ -322,13 +323,43 @@ const UNESCAPED_RAWTEXT_TAGS: ReadonlySet<string> = new Set([
   "plaintext",
 ]);
 
+function exceedsMaxParse5AstDepth(root: Parse5ParentNode, maxDepth: number): boolean {
+  const stack: Array<{
+    readonly node: Parse5ParentNode | Parse5ChildNode;
+    readonly depth: number;
+  }> = [{ node: root, depth: 0 }];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (current.depth > maxDepth) return true;
+    const node = current.node;
+    if (parse5.defaultTreeAdapter.isElementNode(node) && isTemplateElement(node)) {
+      const contentDepth = current.depth + 1;
+      if (contentDepth > maxDepth) return true;
+      stack.push({ node: node.content, depth: contentDepth });
+    }
+    if ("childNodes" in node && Array.isArray(node.childNodes)) {
+      const nextDepth = current.depth + 1;
+      for (let i = node.childNodes.length - 1; i >= 0; i -= 1) {
+        const child = node.childNodes[i]!;
+        if (nextDepth > maxDepth) return true;
+        if (parse5.defaultTreeAdapter.isElementNode(child)) {
+          stack.push({ node: child, depth: nextDepth });
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function isSafeSerializedRawtextElement(node: Parse5Element): boolean {
   if (node.namespaceURI !== parse5.html.NS.HTML) return true;
   if (!UNESCAPED_RAWTEXT_TAGS.has(node.tagName.toLowerCase())) return true;
+  if (exceedsMaxParse5AstDepth(node, MAX_PARSE5_AST_DEPTH)) return false;
   const outer = parse5.serializeOuter(node, { scriptingEnabled: true });
   const probe = parse5.parseFragment(`${outer}<span data-pavra-sentinel=""></span>`, {
     scriptingEnabled: true,
   });
+  if (exceedsMaxParse5AstDepth(probe, MAX_PARSE5_AST_DEPTH)) return false;
   const tail = probe.childNodes[probe.childNodes.length - 1];
   return (
     probe.childNodes.length === 2 &&
@@ -339,77 +370,121 @@ function isSafeSerializedRawtextElement(node: Parse5Element): boolean {
   );
 }
 
-function pruneAstContainer(parent: Parse5ParentNode): number {
+function pruneAstContainer(root: Parse5ParentNode): number {
   let pruned = 0;
-  const kept: Parse5ChildNode[] = [];
-  for (const child of parent.childNodes) {
-    if (parse5.defaultTreeAdapter.isCommentNode(child)) {
-      pruned += 1;
-      continue;
-    }
-    if (parse5.defaultTreeAdapter.isElementNode(child)) {
-      if (isBlockedElement(child) || !isSafeSerializedRawtextElement(child)) {
-        pruned += 1;
-        continue;
+  const stack: Array<{ readonly parent: Parse5ParentNode; readonly phase: "enter" | "exit" }> = [
+    { parent: root, phase: "enter" },
+  ];
+
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    const { parent } = frame;
+
+    if (frame.phase === "enter") {
+      // Pre-order pass: drop comments, blocked elements, and unsafe rawtext elements first,
+      // then schedule an "exit" pass to unwrap any malformed tag-in-tag wrappers after their
+      // descendants have been pruned bottom-up.
+      const surviving: Parse5ChildNode[] = [];
+      let needsUnwrap = false;
+      for (const child of parent.childNodes) {
+        if (parse5.defaultTreeAdapter.isCommentNode(child)) {
+          pruned += 1;
+          continue;
+        }
+        if (parse5.defaultTreeAdapter.isElementNode(child)) {
+          if (isBlockedElement(child) || !isSafeSerializedRawtextElement(child)) {
+            pruned += 1;
+            continue;
+          }
+          if (hasMalformedTagName(child)) {
+            needsUnwrap = true;
+          }
+        }
+        surviving.push(child);
       }
-      pruned += pruneAstContainer(child);
-      if (isTemplateElement(child)) {
-        pruned += pruneAstContainer(child.content);
+      parent.childNodes = surviving;
+
+      if (needsUnwrap) {
+        stack.push({ parent, phase: "exit" });
       }
+      for (let i = surviving.length - 1; i >= 0; i -= 1) {
+        const child = surviving[i]!;
+        if (parse5.defaultTreeAdapter.isElementNode(child)) {
+          if (isTemplateElement(child)) {
+            stack.push({ parent: child.content, phase: "enter" });
+          }
+          stack.push({ parent: child, phase: "enter" });
+        }
+      }
+    } else {
       // Unwrap malformed tag-in-tag elements (e.g. `<m<html>`, `<m<!doctype>`, `<div<script>`,
       // `<me<base>`): drop the malformed element wrapper & attributes while keeping any pruned
       // descendants intact so an unclosed malformed tag never swallows legitimate body content.
-      if (hasMalformedTagName(child)) {
-        pruned += 1;
-        for (const grand of child.childNodes) {
-          grand.parentNode = parent;
-          kept.push(grand);
+      const kept: Parse5ChildNode[] = [];
+      for (const child of parent.childNodes) {
+        if (parse5.defaultTreeAdapter.isElementNode(child) && hasMalformedTagName(child)) {
+          pruned += 1;
+          for (const grand of child.childNodes) {
+            grand.parentNode = parent;
+            kept.push(grand);
+          }
+          continue;
         }
-        continue;
+        kept.push(child);
       }
+      parent.childNodes = kept;
     }
-    kept.push(child);
   }
-  parent.childNodes = kept;
+
   return pruned;
 }
 
 function hasBlockedOrCommentNode(
-  parent: Parse5ParentNode,
+  root: Parse5ParentNode,
   options?: { readonly allowExactHostCspMeta?: boolean },
 ): boolean {
-  for (const child of parent.childNodes) {
-    if (parse5.defaultTreeAdapter.isCommentNode(child)) return true;
-    if (parse5.defaultTreeAdapter.isElementNode(child)) {
-      if (
-        isBlockedElement(child, options) ||
-        hasMalformedTagName(child) ||
-        !isSafeSerializedRawtextElement(child)
-      ) {
-        return true;
-      }
-      if (hasBlockedOrCommentNode(child, options)) return true;
-      if (isTemplateElement(child) && hasBlockedOrCommentNode(child.content, options)) {
-        return true;
+  const stack: Parse5ParentNode[] = [root];
+  while (stack.length > 0) {
+    const parent = stack.pop()!;
+    for (let i = parent.childNodes.length - 1; i >= 0; i -= 1) {
+      const child = parent.childNodes[i]!;
+      if (parse5.defaultTreeAdapter.isCommentNode(child)) return true;
+      if (parse5.defaultTreeAdapter.isElementNode(child)) {
+        if (
+          isBlockedElement(child, options) ||
+          hasMalformedTagName(child) ||
+          !isSafeSerializedRawtextElement(child)
+        ) {
+          return true;
+        }
+        if (isTemplateElement(child)) {
+          stack.push(child.content);
+        }
+        stack.push(child);
       }
     }
   }
   return false;
 }
 
-function countHttpEquivMetaNodes(parent: Parse5ParentNode): number {
+function countHttpEquivMetaNodes(root: Parse5ParentNode): number {
   let count = 0;
-  for (const child of parent.childNodes) {
-    if (parse5.defaultTreeAdapter.isElementNode(child)) {
-      if (
-        child.tagName.toLowerCase() === "meta" &&
-        child.attrs.some((attr) => attr.name.toLowerCase() === "http-equiv")
-      ) {
-        count += 1;
-      }
-      count += countHttpEquivMetaNodes(child);
-      if (isTemplateElement(child)) {
-        count += countHttpEquivMetaNodes(child.content);
+  const stack: Parse5ParentNode[] = [root];
+  while (stack.length > 0) {
+    const parent = stack.pop()!;
+    for (let i = parent.childNodes.length - 1; i >= 0; i -= 1) {
+      const child = parent.childNodes[i]!;
+      if (parse5.defaultTreeAdapter.isElementNode(child)) {
+        if (
+          child.tagName.toLowerCase() === "meta" &&
+          child.attrs.some((attr) => attr.name.toLowerCase() === "http-equiv")
+        ) {
+          count += 1;
+        }
+        if (isTemplateElement(child)) {
+          stack.push(child.content);
+        }
+        stack.push(child);
       }
     }
   }
@@ -511,7 +586,8 @@ function verifyAssembledSandboxedDocument(
 
 /**
  * WHATWG HTML5 (`parse5`) AST sanitizer that strips blocked elements, swallowing rawtext blocks,
- * and comments across all namespaces and `<template>.content`, then re-verifies on re-parse.
+ * and comments across all namespaces and `<template>.content`, enforces a max AST depth guard
+ * before serialization, and requires strict re-parse fixed-point idempotence.
  */
 export function sanitizeInteractiveSpaceHtml(rawHtml: string): string {
   if (!rawHtml) return "";
@@ -522,12 +598,18 @@ export function sanitizeInteractiveSpaceHtml(rawHtml: string): string {
     sourceCodeLocationInfo: true,
     scriptingEnabled: true,
   });
+  if (exceedsMaxParse5AstDepth(initialProbe, MAX_PARSE5_AST_DEPTH)) {
+    return "";
+  }
   const isFullDoc = isExplicitFullDocument(initialProbe);
 
   for (let pass = 0; pass < MAX_PARSE5_SANITIZE_PASSES; pass += 1) {
     const ast: Parse5ParentNode = isFullDoc
       ? parse5.parse(current, { scriptingEnabled: true })
       : parse5.parseFragment(current, { scriptingEnabled: true });
+    if (exceedsMaxParse5AstDepth(ast, MAX_PARSE5_AST_DEPTH)) {
+      return "";
+    }
 
     pruneAstContainer(ast);
 
@@ -544,27 +626,75 @@ export function sanitizeInteractiveSpaceHtml(rawHtml: string): string {
     const reparsedSame: Parse5ParentNode = isFullDoc
       ? parse5.parse(serialized, { scriptingEnabled: true })
       : parse5.parseFragment(serialized, { scriptingEnabled: true });
+    if (exceedsMaxParse5AstDepth(reparsedSame, MAX_PARSE5_AST_DEPTH)) {
+      return "";
+    }
+
     const reparsedDocTrue = parse5.parse(serialized, { scriptingEnabled: true });
+    if (exceedsMaxParse5AstDepth(reparsedDocTrue, MAX_PARSE5_AST_DEPTH)) {
+      return "";
+    }
+
     const reparsedDocFalse = parse5.parse(serialized, { scriptingEnabled: false });
-    const roundTripDoc = parse5.parse(
-      parse5.serialize(reparsedDocTrue, { scriptingEnabled: true }),
-      { scriptingEnabled: true },
-    );
+    if (exceedsMaxParse5AstDepth(reparsedDocFalse, MAX_PARSE5_AST_DEPTH)) {
+      return "";
+    }
+
+    const reserializedTrue = parse5.serialize(reparsedDocTrue, { scriptingEnabled: true });
+    const reparsedRoundTrip = parse5.parse(reserializedTrue, { scriptingEnabled: true });
+    if (exceedsMaxParse5AstDepth(reparsedRoundTrip, MAX_PARSE5_AST_DEPTH)) {
+      return "";
+    }
+    const reserializedRoundTrip = parse5.serialize(reparsedRoundTrip, {
+      scriptingEnabled: true,
+    });
+
+    const reserializedFalse = parse5.serialize(reparsedDocFalse, { scriptingEnabled: false });
+    const reparsedFalseRoundTrip = parse5.parse(reserializedFalse, { scriptingEnabled: false });
+    if (exceedsMaxParse5AstDepth(reparsedFalseRoundTrip, MAX_PARSE5_AST_DEPTH)) {
+      return "";
+    }
+    const reserializedFalseRoundTrip = parse5.serialize(reparsedFalseRoundTrip, {
+      scriptingEnabled: false,
+    });
+
+    let sameCleanAndFixed = true;
+    let canonicalResult = reserializedTrue;
+    if (!isFullDoc) {
+      const reserializedSame = parse5.serialize(reparsedSame, { scriptingEnabled: true });
+      const reparsedSameRoundTrip = parse5.parseFragment(reserializedSame, {
+        scriptingEnabled: true,
+      });
+      if (exceedsMaxParse5AstDepth(reparsedSameRoundTrip, MAX_PARSE5_AST_DEPTH)) {
+        return "";
+      }
+      const reserializedSameRoundTrip = parse5.serialize(reparsedSameRoundTrip, {
+        scriptingEnabled: true,
+      });
+      sameCleanAndFixed =
+        !hasBlockedOrCommentNode(reparsedSameRoundTrip) &&
+        reserializedSame === reserializedSameRoundTrip;
+      canonicalResult = reserializedSame;
+    }
 
     const clean =
       !hasBlockedOrCommentNode(reparsedSame) &&
       !hasBlockedOrCommentNode(reparsedDocTrue) &&
       !hasBlockedOrCommentNode(reparsedDocFalse) &&
-      !hasBlockedOrCommentNode(roundTripDoc);
+      !hasBlockedOrCommentNode(reparsedRoundTrip) &&
+      !hasBlockedOrCommentNode(reparsedFalseRoundTrip) &&
+      sameCleanAndFixed &&
+      reserializedTrue === reserializedRoundTrip &&
+      reserializedFalse === reserializedFalseRoundTrip;
 
     if (clean) {
-      return serialized;
+      return canonicalResult.trim() ? canonicalResult : "";
     }
 
     current = serialized;
   }
 
-  // Fail closed if markup failed to stabilize cleanly without blocked elements.
+  // Fail closed if markup failed to stabilize cleanly and idempotently without blocked elements.
   return "";
 }
 
@@ -575,22 +705,35 @@ export interface ParsedHtmlInspectableSegments {
   readonly comments: readonly string[];
 }
 
-function collectRawTextContent(node: Parse5ParentNode): string {
-  let out = "";
-  for (const child of node.childNodes) {
-    if (parse5.defaultTreeAdapter.isTextNode(child)) {
-      out += child.value;
-    } else if (parse5.defaultTreeAdapter.isElementNode(child)) {
-      out += collectRawTextContent(child);
+function collectRawTextContent(root: Parse5ParentNode): string {
+  const parts: string[] = [];
+  const stack: Array<Parse5ParentNode | Parse5ChildNode> = [root];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (parse5.defaultTreeAdapter.isTextNode(current)) {
+      parts.push(current.value);
+      continue;
+    }
+    if ("childNodes" in current && Array.isArray(current.childNodes)) {
+      for (let i = current.childNodes.length - 1; i >= 0; i -= 1) {
+        const child = current.childNodes[i]!;
+        if (
+          parse5.defaultTreeAdapter.isTextNode(child) ||
+          parse5.defaultTreeAdapter.isElementNode(child)
+        ) {
+          stack.push(child);
+        }
+      }
     }
   }
-  return out;
+  return parts.join("");
 }
 
 /**
- * Walks a WHATWG HTML5 (`parse5`) AST (including `<template>.content`, `<noscript>`, and `srcdoc`
- * payloads across all namespaces) to collect decoded visible text, `<script>`/`<style>` rawtext,
- * decoded attribute values, and `#comment` data for secret and Forget exclusion inspection.
+ * Iteratively walks a WHATWG HTML5 (`parse5`) AST (including `<template>.content`, foreign-namespace
+ * subtrees, `<noscript>`, and `srcdoc` payloads across all namespaces) to collect decoded visible
+ * text, `<script>`/`<style>` rawtext, decoded attribute values, and `#comment` data for secret
+ * and Forget exclusion inspection without recursion.
  */
 export function extractParsedHtmlInspectableSegments(html: string): ParsedHtmlInspectableSegments {
   if (!html) {
@@ -607,81 +750,126 @@ export function extractParsedHtmlInspectableSegments(html: string): ParsedHtmlIn
     if (normalized) visibleTexts.add(normalized);
   };
 
-  const walkScope = (root: Parse5ParentNode, nestedDepth: number): void => {
+  type ScopeItem = {
+    readonly root: Parse5ParentNode;
+    readonly nestedDepth: number;
+  };
+  type WalkItem =
+    | { readonly kind: "node"; readonly node: Parse5ChildNode }
+    | { readonly kind: "close"; readonly isBlock: boolean; readonly isForeignCode: boolean };
+
+  const scopeStack: ScopeItem[] = [
+    { root: parse5.parse(html, { scriptingEnabled: true }), nestedDepth: 0 },
+  ];
+
+  while (scopeStack.length > 0) {
+    const { root, nestedDepth } = scopeStack.pop()!;
     const blockSpaced: string[] = [];
     const tagSpaced: string[] = [];
+    const walkStack: WalkItem[] = [];
+    let foreignCodeDepth = 0;
 
-    const visit = (parent: Parse5ParentNode): void => {
-      for (const child of parent.childNodes) {
-        if (parse5.defaultTreeAdapter.isCommentNode(child)) {
-          const data = child.data.trim();
-          if (data) comments.add(data);
-          continue;
-        }
-        if (parse5.defaultTreeAdapter.isTextNode(child)) {
-          blockSpaced.push(child.value);
-          tagSpaced.push(child.value);
-          continue;
-        }
-        if (!parse5.defaultTreeAdapter.isElementNode(child)) continue;
+    for (let i = root.childNodes.length - 1; i >= 0; i -= 1) {
+      walkStack.push({ kind: "node", node: root.childNodes[i]! });
+    }
 
-        const tag = child.tagName.toLowerCase();
-        for (const attr of child.attrs) {
-          const trimmed = attr.value.trim();
-          if (!trimmed) continue;
-          attributeValues.add(trimmed);
-          if (
-            nestedDepth < 2 &&
-            tag === "iframe" &&
-            attr.name.toLowerCase() === "srcdoc" &&
-            trimmed.includes("<")
-          ) {
-            walkScope(parse5.parseFragment(trimmed, { scriptingEnabled: true }), nestedDepth + 1);
-          }
-        }
+    while (walkStack.length > 0) {
+      const item = walkStack.pop()!;
+      if (item.kind === "close") {
+        if (item.isBlock) blockSpaced.push(" ");
+        tagSpaced.push(" ");
+        if (item.isForeignCode) foreignCodeDepth -= 1;
+        continue;
+      }
 
-        if (CODE_CONTAINER_TAGS.has(tag)) {
+      const child = item.node;
+      if (parse5.defaultTreeAdapter.isCommentNode(child)) {
+        const data = child.data.trim();
+        if (data) comments.add(data);
+        continue;
+      }
+      if (parse5.defaultTreeAdapter.isTextNode(child)) {
+        blockSpaced.push(child.value);
+        tagSpaced.push(child.value);
+        continue;
+      }
+      if (!parse5.defaultTreeAdapter.isElementNode(child)) continue;
+
+      const tag = child.tagName.toLowerCase();
+      const isHtmlNamespace = child.namespaceURI === parse5.html.NS.HTML;
+      const hasOnlyTextChildren = child.childNodes.every((n) =>
+        parse5.defaultTreeAdapter.isTextNode(n),
+      );
+
+      for (const attr of child.attrs) {
+        const trimmed = attr.value.trim();
+        if (!trimmed) continue;
+        attributeValues.add(trimmed);
+        if (
+          nestedDepth < 2 &&
+          tag === "iframe" &&
+          attr.name.toLowerCase() === "srcdoc" &&
+          trimmed.includes("<")
+        ) {
+          scopeStack.push({
+            root: parse5.parseFragment(trimmed, { scriptingEnabled: true }),
+            nestedDepth: nestedDepth + 1,
+          });
+        }
+      }
+
+      if (CODE_CONTAINER_TAGS.has(tag)) {
+        if (isHtmlNamespace && hasOnlyTextChildren) {
           const rawCode = collectRawTextContent(child).trim();
           if (rawCode) codeBlocks.add(rawCode);
           continue;
         }
-
-        if (isTemplateElement(child)) {
-          walkScope(child.content, nestedDepth);
-          continue;
+        // Foreign-namespace `<script>` / `<style>` (SVG / MathML) stays in normal foreign-content
+        // parsing mode and can contain arbitrary descendant elements, attributes, comments, and
+        // `<template>.content`. Capture its raw text once at the outermost foreign code container
+        // AND ALWAYS walk its full subtree!
+        if (foreignCodeDepth === 0) {
+          const rawCode = collectRawTextContent(child).trim();
+          if (rawCode) codeBlocks.add(rawCode);
         }
-
-        if (RAWTEXT_INSPECTABLE_TAGS.has(tag)) {
-          const rawText = collectRawTextContent(child);
-          if (rawText.trim()) {
-            addVisible(rawText);
-            const decodedRaw = decodeHtmlEntities(rawText);
-            if (decodedRaw !== rawText) addVisible(decodedRaw);
-            if (nestedDepth < 2 && (tag === "noscript" || tag === "iframe")) {
-              walkScope(
-                parse5.parseFragment(rawText, { scriptingEnabled: false }),
-                nestedDepth + 1,
-              );
-            }
-          }
-          continue;
-        }
-
-        const isBlock = HTML_BLOCK_BREAK_TAGS.has(tag);
-        if (isBlock) blockSpaced.push(" ");
-        tagSpaced.push(" ");
-        visit(child);
-        if (isBlock) blockSpaced.push(" ");
-        tagSpaced.push(" ");
       }
-    };
 
-    visit(root);
+      if (isTemplateElement(child)) {
+        scopeStack.push({ root: child.content, nestedDepth });
+        continue;
+      }
+
+      if (isHtmlNamespace && RAWTEXT_INSPECTABLE_TAGS.has(tag) && hasOnlyTextChildren) {
+        const rawText = collectRawTextContent(child);
+        if (rawText.trim()) {
+          addVisible(rawText);
+          const decodedRaw = decodeHtmlEntities(rawText);
+          if (decodedRaw !== rawText) addVisible(decodedRaw);
+          if (nestedDepth < 2 && (tag === "noscript" || tag === "iframe")) {
+            scopeStack.push({
+              root: parse5.parseFragment(rawText, { scriptingEnabled: false }),
+              nestedDepth: nestedDepth + 1,
+            });
+          }
+        }
+        continue;
+      }
+
+      const isBlock = HTML_BLOCK_BREAK_TAGS.has(tag);
+      const isForeignCode = CODE_CONTAINER_TAGS.has(tag);
+      if (isBlock) blockSpaced.push(" ");
+      tagSpaced.push(" ");
+      if (isForeignCode) foreignCodeDepth += 1;
+
+      walkStack.push({ kind: "close", isBlock, isForeignCode });
+      for (let i = child.childNodes.length - 1; i >= 0; i -= 1) {
+        walkStack.push({ kind: "node", node: child.childNodes[i]! });
+      }
+    }
+
     addVisible(blockSpaced.join(""));
     addVisible(tagSpaced.join(""));
-  };
-
-  walkScope(parse5.parse(html, { scriptingEnabled: true }), 0);
+  }
 
   return {
     visibleTexts: Array.from(visibleTexts),
@@ -980,6 +1168,9 @@ html, body {
 
   for (let pass = 0; pass < MAX_PARSE5_SANITIZE_PASSES; pass += 1) {
     const userDoc = parse5.parse(currentHtml, { scriptingEnabled: true });
+    if (exceedsMaxParse5AstDepth(userDoc, MAX_PARSE5_AST_DEPTH)) {
+      return assembleDocument("", "");
+    }
     pruneAstContainer(userDoc);
     const { headNode, bodyNode } = findDocumentSections(userDoc);
     const userHeadHtml = headNode ? parse5.serialize(headNode, { scriptingEnabled: true }) : "";
@@ -987,16 +1178,39 @@ html, body {
 
     const candidateDoc = assembleDocument(userHeadHtml, userBodyHtml);
     const reparsedTrue = parse5.parse(candidateDoc, { scriptingEnabled: true });
+    if (exceedsMaxParse5AstDepth(reparsedTrue, MAX_PARSE5_AST_DEPTH)) {
+      return assembleDocument("", "");
+    }
     const reparsedFalse = parse5.parse(candidateDoc, { scriptingEnabled: false });
-    const reparsedRoundTrip = parse5.parse(
-      parse5.serialize(reparsedTrue, { scriptingEnabled: true }),
-      { scriptingEnabled: true },
-    );
+    if (exceedsMaxParse5AstDepth(reparsedFalse, MAX_PARSE5_AST_DEPTH)) {
+      return assembleDocument("", "");
+    }
+
+    const reserializedTrue = parse5.serialize(reparsedTrue, { scriptingEnabled: true });
+    const reparsedRoundTrip = parse5.parse(reserializedTrue, { scriptingEnabled: true });
+    if (exceedsMaxParse5AstDepth(reparsedRoundTrip, MAX_PARSE5_AST_DEPTH)) {
+      return assembleDocument("", "");
+    }
+    const reserializedRoundTrip = parse5.serialize(reparsedRoundTrip, {
+      scriptingEnabled: true,
+    });
+
+    const reserializedFalse = parse5.serialize(reparsedFalse, { scriptingEnabled: false });
+    const reparsedFalseRoundTrip = parse5.parse(reserializedFalse, { scriptingEnabled: false });
+    if (exceedsMaxParse5AstDepth(reparsedFalseRoundTrip, MAX_PARSE5_AST_DEPTH)) {
+      return assembleDocument("", "");
+    }
+    const reserializedFalseRoundTrip = parse5.serialize(reparsedFalseRoundTrip, {
+      scriptingEnabled: false,
+    });
 
     if (
       verifyAssembledSandboxedDocument(reparsedTrue, bridgeScript) &&
       verifyAssembledSandboxedDocument(reparsedFalse, bridgeScript) &&
-      verifyAssembledSandboxedDocument(reparsedRoundTrip, bridgeScript)
+      verifyAssembledSandboxedDocument(reparsedRoundTrip, bridgeScript) &&
+      verifyAssembledSandboxedDocument(reparsedFalseRoundTrip, bridgeScript) &&
+      reserializedTrue === reserializedRoundTrip &&
+      reserializedFalse === reserializedFalseRoundTrip
     ) {
       return candidateDoc;
     }

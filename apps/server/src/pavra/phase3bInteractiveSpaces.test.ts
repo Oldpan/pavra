@@ -21,6 +21,7 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   buildSandboxedSpaceDocument,
   decodeHtmlEntities,
+  extractParsedHtmlInspectableSegments,
   extractPavraAppBlock,
   PAVRA_SPACE_BRIDGE_PROTOCOL,
   PAVRA_SPACE_STRICT_CSP,
@@ -3698,6 +3699,228 @@ describe("Phase 3B Interactive Live Spaces", () => {
             reason: "excluded",
           });
         }
+      });
+    });
+
+    describe("10. Round 4 Sign-Off surgical fixes (foreign-namespace AST walk, iterative AST depth guard, fixed-point mXSS onions)", () => {
+      it("P1: walks full subtrees of foreign-namespace <style>/<script>/<xmp> elements (SVG/MathML) without taking HTML rawtext fast-paths, catching all 8 secret & EN/CJK/&ensp; Forget payloads", () => {
+        const lookup = {
+          contentHashes: new Set([
+            fingerprintMemoryContent("Project Apollo"),
+            fingerprintMemoryContent("秘密项目代号"),
+          ]),
+          sourceHandleHashes: new Set<string>(),
+        };
+
+        const foreignSecretPayloads = [
+          `<svg><style><foreignObject><template><p>sk-<span>ant-</span>secret1234567890</p></template></foreignObject></style></svg>`,
+          `<svg><script><foreignObject><template><p>sk-<span>ant-</span>secret1234567890</p></template></foreignObject></script></svg>`,
+          `<svg><style>body { content: "sk-ant-secret1234567890"; }</style></svg>`,
+        ];
+        for (const payload of foreignSecretPayloads) {
+          expect(htmlMatchesSecretOrExclusion(payload, lookup)).toEqual({
+            matched: true,
+            reason: "secret",
+          });
+        }
+
+        const foreignExcludedPayloads = [
+          `<math><style><mtext><p>Project</p><p>Apollo</p></mtext></style></math>`,
+          `<svg><style><foreignObject><p>Project</p><p>Apollo</p></foreignObject></style></svg>`,
+          `<svg><xmp><foreignObject><p>Project</p><p>Apollo</p></foreignObject></xmp></svg>`,
+          `<svg><style><foreignObject><template><p>Pro<span>ject</span> <span>A</span>pollo</p></template></foreignObject></style></svg>`,
+          `<svg><style><foreignObject><template><p>秘密<span>项目</span>代号</p></template></foreignObject></style></svg>`,
+          `<svg><style><g data-x="Project&ensp;Apollo"></g></style></svg>`,
+        ];
+        for (const payload of foreignExcludedPayloads) {
+          expect(htmlMatchesSecretOrExclusion(payload, lookup)).toEqual({
+            matched: true,
+            reason: "excluded",
+          });
+        }
+      });
+
+      it.live(
+        "P2-1: iterative AST walkers & max AST depth guard handle <template>×2000, <div>×6000, and <svg><g>×3000/×6000 with zero RangeError and fail closed cleanly in sanitizer, sandbox doc, and PavraSpaceService",
+        () =>
+          Effect.gen(function* () {
+            const lookup = {
+              contentHashes: new Set([fingerprintMemoryContent("Project Apollo")]),
+              sourceHandleHashes: new Set<string>(),
+            };
+
+            const deepCases = [
+              {
+                name: "template x2000",
+                html: `${"<template>".repeat(2000)}<p>sk-ant-secret1234567890</p>${"</template>".repeat(2000)}`,
+                expectedReason: "secret" as const,
+                expectedToken: "sk-ant-secret1234567890",
+              },
+              {
+                name: "div x6000",
+                html: `${"<div>".repeat(6000)}<p>Project Apollo</p>${"</div>".repeat(6000)}`,
+                expectedReason: "excluded" as const,
+                expectedToken: "Project Apollo",
+              },
+              {
+                name: "svg g x3000",
+                html: `<svg>${"<g>".repeat(3000)}<text>Project Apollo</text>${"</g>".repeat(3000)}</svg>`,
+                expectedReason: "excluded" as const,
+                expectedToken: "Project Apollo",
+              },
+              {
+                name: "svg g x6000",
+                html: `<svg>${"<g>".repeat(6000)}<text>Project Apollo</text>${"</g>".repeat(6000)}</svg>`,
+                expectedReason: "excluded" as const,
+                expectedToken: "Project Apollo",
+              },
+              {
+                name: "svg style x3000",
+                html: `<svg>${"<style>".repeat(3000)}<text>Project Apollo</text>${"</style>".repeat(3000)}</svg>`,
+                expectedReason: "excluded" as const,
+                expectedToken: "Project Apollo",
+              },
+            ];
+
+            for (const c of deepCases) {
+              const segments = extractParsedHtmlInspectableSegments(c.html);
+              expect(segments.visibleTexts.some((t) => t.includes(c.expectedToken))).toBe(true);
+              expect(htmlMatchesSecretOrExclusion(c.html, lookup)).toEqual({
+                matched: true,
+                reason: c.expectedReason,
+              });
+              // Exceeds MAX_PARSE5_AST_DEPTH (256): fails closed cleanly BEFORE parse5.serialize!
+              expect(sanitizeInteractiveSpaceHtml(c.html)).toBe("");
+              const doc = buildSandboxedSpaceDocument({
+                html: c.html,
+                bridgeToken: `tok-deep-${c.name}`,
+                initialContext: makeSpaceContext(),
+                platform: "web",
+              });
+              expect(doc).toContain(
+                `<head><meta http-equiv="Content-Security-Policy" content="${PAVRA_SPACE_STRICT_CSP}">`,
+              );
+              expect(doc).toContain("<body></body>");
+            }
+
+            // PavraSpaceService.updateApp("publishApp") rejects >256-deep HTML cleanly as a typed
+            // error (never an uncaught RangeError defect!).
+            const stateDir = yield* Effect.promise(() => makeTempStateDir());
+            yield* Effect.addFinalizer(() =>
+              Effect.promise(() => NodeFSP.rm(stateDir, { recursive: true, force: true })),
+            );
+            const { binding, secretsDir } = yield* Effect.promise(() =>
+              setupCoordinatorBinding(stateDir),
+            );
+            const wsStore = assistantWorkspaceStore(stateDir);
+            const ws = yield* Effect.promise(() => wsStore.read(binding));
+            yield* Effect.promise(() =>
+              wsStore.write(binding, {
+                ...ws,
+                revision: ws.revision + 1,
+                spaces: [{ id: SPACE_1, title: "Deep Space", projectId: null, updatedAt: ISO_1 }],
+              }),
+            );
+            const harness = buildServiceHarness({
+              stateDir,
+              secretsDir,
+              binding,
+              networkRole: "coordinator",
+            });
+            const deepBenign = `${"<div>".repeat(3000)}<p>Deep benign</p>${"</div>".repeat(3000)}`;
+            const publishExit = yield* Effect.gen(function* () {
+              const svc = yield* PavraSpaceService.PavraSpaceService;
+              return yield* svc.updateApp({
+                threadId: binding.threadId,
+                spaceId: SPACE_1,
+                change: { action: "publishApp", html: deepBenign },
+              });
+            }).pipe(Effect.provide(harness.layer), Effect.exit);
+            expect(Exit.isFailure(publishExit)).toBe(true);
+            expect(String(publishExit)).not.toContain("RangeError");
+          }),
+      );
+
+      it("P2-2: enforces serialization fixed-point idempotence against k=3,4,6,8,10 foster-parenting mXSS onions while keeping normal Interactive Space apps intact", () => {
+        const makeOnion = (k: number, inner: string) =>
+          `${"<math><mtext><table><mglyph><style>".repeat(k)}${inner}${"</style></mglyph></table></mtext></math>".repeat(k)}`;
+
+        const innerPayloads = [
+          `<meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<iframe src="https://evil.test/"></iframe>`,
+        ];
+
+        for (const k of [3, 4, 6, 8, 10]) {
+          for (const inner of innerPayloads) {
+            const onion = makeOnion(k, inner);
+            for (const candidate of [onion, `<main>Safe</main>${onion}`]) {
+              const sanitized = sanitizeInteractiveSpaceHtml(candidate);
+              expect(sanitized.toLowerCase()).not.toContain("evil.test");
+              expect(sanitized.toLowerCase()).not.toContain("<meta");
+              expect(sanitized.toLowerCase()).not.toContain("<iframe");
+              if (k >= 4) {
+                expect(sanitized).toBe("");
+              }
+
+              // Re-sanitizing an already sanitized output MUST stay idempotent and clean!
+              expect(sanitizeInteractiveSpaceHtml(sanitized)).toBe(sanitized);
+
+              const doc = buildSandboxedSpaceDocument({
+                html: candidate,
+                bridgeToken: `tok-onion-${k}`,
+                initialContext: makeSpaceContext(),
+                platform: "web",
+              });
+              expect(doc).toContain(
+                `<head><meta http-equiv="Content-Security-Policy" content="${PAVRA_SPACE_STRICT_CSP}">`,
+              );
+              expect(doc.toLowerCase()).not.toContain("evil.test");
+              expect(doc.toLowerCase()).not.toContain('http-equiv="refresh"');
+              expect(doc.toLowerCase()).not.toContain("<iframe");
+              expect(doc.match(/<meta\b[^>]*http-equiv/giu)?.length).toBe(1);
+              if (k >= 4) {
+                expect(doc).toContain("<body></body>");
+              }
+            }
+          }
+        }
+
+        // Normal Interactive Space app (<!doctype html>, <style>, <script>, <svg>, <button>,
+        // window.pavraSpace) converges cleanly on pass 1 and stays intact!
+        const normalSpaceApp = `<!doctype html>
+<html>
+<head>
+  <title>Habit Tracker</title>
+  <style>button { border-radius: 8px; }</style>
+</head>
+<body>
+  <main>
+    <svg width="16" height="16"><circle cx="8" cy="8" r="6"></circle></svg>
+    <button id="inc">+1</button>
+  </main>
+  <script>document.getElementById("inc").addEventListener("click", () => window.pavraSpace.patchState({ count: 1 }));</script>
+</body>
+</html>`;
+        const sanitizedNormal = sanitizeInteractiveSpaceHtml(normalSpaceApp);
+        expect(sanitizedNormal).toContain("<title>Habit Tracker</title>");
+        expect(sanitizedNormal).toContain("button { border-radius: 8px; }");
+        expect(sanitizedNormal).toContain('<circle cx="8" cy="8" r="6"></circle>');
+        expect(sanitizedNormal).toContain('<button id="inc">+1</button>');
+        expect(sanitizedNormal).toContain("window.pavraSpace.patchState");
+        expect(sanitizeInteractiveSpaceHtml(sanitizedNormal)).toBe(sanitizedNormal);
+
+        const normalDoc = buildSandboxedSpaceDocument({
+          html: normalSpaceApp,
+          bridgeToken: "tok-normal-app",
+          initialContext: makeSpaceContext(),
+          platform: "web",
+        });
+        expect(normalDoc).toContain(
+          `<head><meta http-equiv="Content-Security-Policy" content="${PAVRA_SPACE_STRICT_CSP}">`,
+        );
+        expect(normalDoc).toContain('<button id="inc">+1</button>');
+        expect(normalDoc).toContain("window.pavraSpace.patchState");
+        expect(normalDoc.match(/<meta\b[^>]*http-equiv/giu)?.length).toBe(1);
       });
     });
   });

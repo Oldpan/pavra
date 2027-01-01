@@ -810,18 +810,21 @@ const INTERROGATIVE_START_ZH_RE =
 const INTERROGATIVE_BODY_RE =
   /(?:\b(?:what\s+if|should\s+i|wondering\s+(?:if|whether)|considering\s+(?:switching|trying|using))\b|(?:是不是|要不要|该不该|能不能|可不可以|值不值得|适不适合)|(?:吗|呢|行不行|好不好|怎么样)\s*$)/iu;
 
-const NEGATION_POLARITY_RE =
-  /(?:\b(?:never|no|not|don['’]t|do\s+not|doesn['’]t|does\s+not|didn['’]t|did\s+not|won['’]t|will\s+not|can['’]t|cannot|avoid(?:s|ed|ing)?|hate(?:s|d)?|hating|dislike(?:s|d)?|disliking|stop(?:s|ped|ping)?|without|refuse(?:s|d)?|refusing|quit(?:s|ting)?|reject(?:s|ed|ing)?|unsweetened|sugar-free)\b|(?:从不|决不|绝不|不要|不想|不用|不喜欢|不爱|不希望|不接受|讨厌|不喝|不吃|不加|无糖|避免|拒绝|别再|不再|没有|并非|不是|请勿|禁止|切勿|免打扰|勿扰|少发|停止|禁用|取消|(?<![特区个类性辨识告分派差])别(?![人处格致墅])))/iu;
+export const NEGATION_POLARITY_RE =
+  /(?:\b(?:never|no|not|don['’]t|do\s+not|doesn['’]t|does\s+not|didn['’]t|did\s+not|won['’]t|will\s+not|can['’]t|cannot|avoid(?:s|ed|ing)?|hate(?:s|d)?|hating|dislike(?:s|d)?|disliking|stop(?:s|ped|ping)?|without|refuse(?:s|d)?|refusing|quit(?:s|ting)?|reject(?:s|ed|ing)?|unsweetened|sugar-free)\b|(?:从不|决不|绝不|不要|不想|不用|不喜欢|不爱|不希望|不接受|讨厌|不喝|不吃|不加|不偏好|不需要|不选择|不采用|不倾向|不习惯|不使用|不建议|不推荐|不(?=[喜愿要想定用偏需选采倾习建推])|无糖|无需|无(?=[糖需法用])|(?<!有)无(?!(?:论|比|敌|穷|限|疑|数|线|人机|障碍|服务器|状态|锁|损|缝|痛|忧|感|畏|意|所谓|非|与|微|话|条件|边|尽|私|价|二|仅有|处不在|懈|可挑剔))(?=[\p{Script=Han}a-z0-9])|避免|拒绝|别再|不再|没有|并非|不是|请勿|勿用|勿(?=[\p{Script=Han}a-z0-9])|(?<![东南西北是无])非(?!(?:常|洲|得|要))(?=[\p{Script=Han}a-z0-9])|禁止|切勿|免打扰|勿扰|少发|停止|禁用|取消|(?<![特区个类性辨识告分派差])别(?![人处格致墅])))/iu;
 
-const POLARITY_CLAUSE_SPLIT_RE =
-  /(?:\s*[,;—]\s*|\s+\b(?:but|however|rather\s+than|instead\s+of|except|whereas|while)\b\s*|[，；。!！\r\n]|(?:\.(?!\d))|(?:但是|不过|可是|而不是|而非))/iu;
+const NEGATING_CONJUNCTION_DELIM_RE =
+  /^(?:rather\s+than|instead\s+of|except(?:\s+for)?|而不是|而非)$/iu;
+
+const POLARITY_CLAUSE_SPLIT_CAPTURE_RE =
+  /(\s*[,;—]\s*|\s*\b(?:but|however|rather\s+than|instead\s+of|except(?:\s+for)?|whereas|while)\b\s*|\s*\band\s+(?=(?:i|we|user|he|she|they|always|never|don['’]t|do\s+not|doesn['’]t|does\s+not|didn['’]t|did\s+not|won['’]t|will\s+not|can['’]t|cannot|avoid(?:s|ed|ing)?|hate(?:s|d)?|dislike(?:s|d)?|prefer(?:s|red)?|love(?:s|d)?|like(?:s|d)?|stop(?:s|ped|ping)?|refuse(?:s|d)?|reject(?:s|ed|ing)?|quit(?:s|ting)?)\b)|[，；。!！\r\n]|(?:\.(?!\d))|(?:但是|不过|可是|而不是|而非))/giu;
 
 const PAST_PREF_SHIFT_RE =
   /(?:\b(?:used\s+to|formerly|previously)\b|(?:以前|之前|原来|过去|曾经|早先|起初|一开始))/iu;
 const PRESENT_PREF_SHIFT_RE =
   /(?:\b(?:now|nowadays|switched\s+to|moved\s+to|instead)\b|(?:现在|如今|目前|后来|最近|改用|换成|转向|改成了|换成了|更喜欢|偏爱|只用|改喝|改吃))/iu;
 
-const GENERIC_CLAIM_FRAMING_TOKENS = new Set([
+export const GENERIC_CLAIM_FRAMING_TOKENS = new Set([
   "user",
   "prefer",
   "prefers",
@@ -957,21 +960,41 @@ interface PolarityPartition {
   }[];
 }
 
-function partitionPolarityClauses(text: string): PolarityPartition {
-  const rawClauses = text
-    .split(POLARITY_CLAUSE_SPLIT_RE)
-    .map((c) => c.trim())
-    .filter(Boolean);
+export function partitionPolarityClauses(text: string): PolarityPartition {
+  const rawEntries: Array<{ readonly text: string; readonly negatedByConj: boolean }> = [];
+  let lastIndex = 0;
+  let nextNegatedByConj = false;
+  for (const match of text.matchAll(POLARITY_CLAUSE_SPLIT_CAPTURE_RE)) {
+    const matchIdx = match.index;
+    if (matchIdx === undefined) continue;
+    const segment = text.slice(lastIndex, matchIdx).trim();
+    if (segment) {
+      rawEntries.push({ text: segment, negatedByConj: nextNegatedByConj });
+      nextNegatedByConj = false;
+    }
+    const delim = match[0].trim();
+    if (NEGATING_CONJUNCTION_DELIM_RE.test(delim)) {
+      nextNegatedByConj = true;
+    } else if (segment || /^[.;。!！；\r\n]$/u.test(delim)) {
+      nextNegatedByConj = false;
+    }
+    lastIndex = matchIdx + match[0].length;
+  }
+  const tail = text.slice(lastIndex).trim();
+  if (tail) {
+    rawEntries.push({ text: tail, negatedByConj: nextNegatedByConj });
+  }
+
   const hasLaterPresentShift = (idx: number): boolean => {
-    for (let j = idx + 1; j < rawClauses.length; j += 1) {
-      if (PRESENT_PREF_SHIFT_RE.test(rawClauses[j]!)) return true;
+    for (let j = idx + 1; j < rawEntries.length; j += 1) {
+      if (PRESENT_PREF_SHIFT_RE.test(rawEntries[j]!.text)) return true;
     }
     return false;
   };
-  const clauses = rawClauses.map((clause, idx) => {
-    const isSuperseded = PAST_PREF_SHIFT_RE.test(clause) && hasLaterPresentShift(idx);
-    const isNegated = isSuperseded || NEGATION_POLARITY_RE.test(clause);
-    return { text: clause, isNegated, isSuperseded };
+  const clauses = rawEntries.map((entry, idx) => {
+    const isSuperseded = PAST_PREF_SHIFT_RE.test(entry.text) && hasLaterPresentShift(idx);
+    const isNegated = entry.negatedByConj || isSuperseded || NEGATION_POLARITY_RE.test(entry.text);
+    return { text: entry.text, isNegated, isSuperseded };
   });
   return {
     positiveSource: clauses
@@ -1252,7 +1275,7 @@ const CHINESE_DIGIT_VALUES: Readonly<Record<string, number>> = {
 // Strip weekdays (`周六`, `星期三`) and non-numeric idioms (`一点`, `一起`, `一直`, `一般`)
 // before extracting Chinese numerals so they are never mistaken for cardinal quantities.
 const CHINESE_NON_NUMERIC_COMPOUND_RE =
-  /(?:(?:周|星期|礼拜)[一二三四五六]|(?:一点|一起|一直|一般|一下|一些|一定|一样|唯一|统一|万一|一切|一向|一贯|一再|十分|十足|二次元|两难|三思|再三|四处|五花八门|七嘴八舌|八成|九成|十有八九))/gu;
+  /(?:(?:周|星期|礼拜)[一二三四五六]|(?:一点|一起|一直|一般|一下|一些|一定|一样|唯一|统一|万一|一切|一向|一贯|一再|(?<![二三四五六七八九])十分|十足|二次元|两难|三思|再三|四处|五花八门|七嘴八舌|八成|九成|十有八九))/gu;
 
 // Match compound tens (`三十`, `二十三`) BEFORE `十[一-九]` and single digits so `三十` parses as 30 (not 3 + 10).
 const CHINESE_NUMERAL_RE =
@@ -1666,7 +1689,7 @@ const BILINGUAL_BY_EN: ReadonlyMap<string, readonly BilingualConcept[]> = (() =>
   return map;
 })();
 
-const NEUTRAL_ZH_FRAMING_TERMS: readonly string[] = [
+export const NEUTRAL_ZH_FRAMING_TERMS: readonly string[] = [
   "用户",
   "偏好",
   "喜欢",
@@ -1709,11 +1732,9 @@ const NEUTRAL_ZH_FRAMING_TERMS: readonly string[] = [
   "更",
   "最",
   "用",
-  "不",
-  "别",
-  "无",
-  "非",
-  "勿",
+  // Explicit multi-character negation compounds ONLY (no bare single-character negation
+  // terms like `不`, `无`, `非`, `勿`, `别`) — every negation-bearing entry below is
+  // guaranteed to match `NEGATION_POLARITY_RE` and `looksOppositePolarity`.
   "避免",
   "拒绝",
   "停止",
@@ -1724,9 +1745,25 @@ const NEUTRAL_ZH_FRAMING_TERMS: readonly string[] = [
   "不再",
   "不喜欢",
   "不希望",
+  "不偏好",
+  "不需要",
+  "不选择",
+  "不采用",
+  "不倾向",
+  "不习惯",
+  "不使用",
+  "不建议",
+  "不推荐",
+  "不爱",
+  "不是",
+  "并非",
+  "无需",
   "请勿",
+  "勿用",
   "禁止",
   "切勿",
+  "别再",
+  "少发",
 ];
 
 // Explicit opposing concept / modifier pairs — never allowed to substitute for one another!
@@ -2650,6 +2687,7 @@ const REFLECTIVE_NEUTRAL_FRAMING_TOKENS = new Set([
   "steps",
   "verify",
   "verified",
+  "verification",
   "confirm",
   "confirmed",
   "ensure",
@@ -3168,10 +3206,12 @@ function sharesTopic(a: string, b: string): boolean {
   return overlap >= 2 || overlap / Math.min(setA.size, setB.size) >= 0.45;
 }
 
-function looksOppositePolarity(a: string, b: string): boolean {
-  const negRe =
-    /\b(?:never|no|not|don['’]t|doesn['’]t|avoid(?:s|ed|ing)?|hate(?:s|d)?|hating|dislike(?:s|d)?|disliking|only|stop(?:s|ped|ping)?|disable(?:s|d)?|disabling|refuse(?:s|d)?|refusing|quit(?:s|ting)?|reject(?:s|ed|ing)?)\b|不要|只报告|只发|禁止|不再|关闭|讨厌|不喜欢|避免|拒绝/iu;
-  return negRe.test(a) !== negRe.test(b);
+const OPPOSITE_POLARITY_EXTRA_RE = /\b(?:only|disable(?:s|d)?|disabling)\b|只报告|只发|关闭/iu;
+
+export function looksOppositePolarity(a: string, b: string): boolean {
+  const hasNeg = (value: string) =>
+    NEGATION_POLARITY_RE.test(value) || OPPOSITE_POLARITY_EXTRA_RE.test(value);
+  return hasNeg(a) !== hasNeg(b);
 }
 
 /**

@@ -35,8 +35,14 @@ import {
   commitDreamingPlan,
   consolidateDreamCandidates,
   extractNormalizedNumbers,
+  GENERIC_CLAIM_FRAMING_TOKENS,
+  isReflectiveSummaryGroundedInCorpus,
   isReflectiveTextGroundedInUser,
+  looksOppositePolarity,
+  NEGATION_POLARITY_RE,
+  NEUTRAL_ZH_FRAMING_TERMS,
   parseDreamCandidates,
+  partitionPolarityClauses,
   type DreamingSignal,
   type DreamingSnapshot,
 } from "./memoryDreaming.ts";
@@ -4666,5 +4672,412 @@ describe("Phase 3A — Multi-Objective Reflective Dreaming, Scalable Claims, Cal
           expect(dupMatches?.length).toBe(1);
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "17. Round 3 Sign-Off [P0-1, P1-1, P3-1, P3-2] Chinese negation whitelist invariant & bypass rejection, negating conjunctions & clausal-and partitioning, and Chinese numeral / verification title precision",
+    () =>
+      Effect.sync(() => {
+        const tid = ThreadId.make("t-p3a-r3-signoff");
+        const t = "2026-12-27T09:00:00.000Z" as IsoDateTime;
+        const makeSig = (idx: number, userText: string): DreamingSignal => ({
+          index: idx,
+          signalId: `sig-r3-${idx}`,
+          observedAt: t,
+          seqMs: Date.parse(t) + idx,
+          userText,
+          evidenceHandle: {
+            sourceKind: "message",
+            threadId: tid,
+            messageId: `msg-r3-${idx}`,
+            observedAt: t,
+          },
+        });
+
+        // [P0-1 Invariant] Bare single-character negation terms MUST NOT exist in
+        // NEUTRAL_ZH_FRAMING_TERMS, and EVERY negation-bearing entry in BOTH
+        // NEUTRAL_ZH_FRAMING_TERMS and GENERIC_CLAIM_FRAMING_TOKENS MUST match
+        // NEGATION_POLARITY_RE and looksOppositePolarity!
+        for (const bareNeg of ["不", "无", "非", "勿", "别"]) {
+          expect(
+            NEUTRAL_ZH_FRAMING_TERMS.includes(bareNeg),
+            `bare single-char negation '${bareNeg}' must not be in NEUTRAL_ZH_FRAMING_TERMS`,
+          ).toBe(false);
+        }
+        const zhNegCueRe = /[不别无非勿免禁避拒停讨少没]/u;
+        for (const term of NEUTRAL_ZH_FRAMING_TERMS) {
+          const isNegBearing = zhNegCueRe.test(term) && term !== "非常";
+          if (isNegBearing) {
+            expect(
+              NEGATION_POLARITY_RE.test(term),
+              `negation-bearing ZH framing term '${term}' must match NEGATION_POLARITY_RE`,
+            ).toBe(true);
+            expect(
+              looksOppositePolarity(term, "用户偏好深色模式"),
+              `negation-bearing ZH framing term '${term}' must flip looksOppositePolarity`,
+            ).toBe(true);
+          } else {
+            expect(
+              NEGATION_POLARITY_RE.test(term),
+              `positive/neutral ZH framing term '${term}' must NOT match NEGATION_POLARITY_RE`,
+            ).toBe(false);
+          }
+        }
+        const enNegCueRe =
+          /^(?:no|not|never|hate|dislike|avoid|stop|refuse|reject|quit|disable|without|don|doesn|didn|won|can)/iu;
+        for (const tok of GENERIC_CLAIM_FRAMING_TOKENS) {
+          const isNegBearing = enNegCueRe.test(tok) || (zhNegCueRe.test(tok) && tok !== "非常");
+          if (isNegBearing) {
+            expect(
+              NEGATION_POLARITY_RE.test(tok),
+              `negation-bearing framing token '${tok}' must match NEGATION_POLARITY_RE`,
+            ).toBe(true);
+            expect(
+              looksOppositePolarity(tok, "User prefers dark mode"),
+              `negation-bearing framing token '${tok}' must flip looksOppositePolarity`,
+            ).toBe(true);
+          } else {
+            expect(
+              NEGATION_POLARITY_RE.test(tok),
+              `positive/neutral framing token '${tok}' must NOT match NEGATION_POLARITY_RE`,
+            ).toBe(false);
+          }
+        }
+        // Verify zero false positives on positive/idiomatic Chinese terms containing 不/非/无/别
+        for (const benignZh of [
+          "深色模式不错",
+          "不仅喜欢深色模式",
+          "不止喜欢简洁回复",
+          "不过我更喜欢黑咖啡",
+          "非常喜欢深色模式",
+          "手机支架内置无线充电",
+          "无缝切换深色主题",
+          "非洲咖啡",
+          "检查有无错误",
+          "特别喜欢深色模式",
+        ]) {
+          expect(
+            NEGATION_POLARITY_RE.test(benignZh),
+            `benign Chinese phrase '${benignZh}' must NOT trigger NEGATION_POLARITY_RE`,
+          ).toBe(false);
+        }
+
+        // [P0-1] All 6 Chinese negation bypasses on positive "I love dark mode and concise replies."
+        // MUST be rejected across Dreaming claims, Playbooks, Relationships, and Reflection/Synthesis!
+        const positiveSrc = "I love dark mode and concise replies.";
+        const zhNegationBypasses = [
+          "用户不偏好深色模式",
+          "用户不需要简洁回复",
+          "用户不选择深色主题",
+          "用户勿用深色模式",
+          "用户非简洁回复",
+          "用户无深色模式",
+        ] as const;
+        for (const badClaim of zhNegationBypasses) {
+          const snap = makeDreamSnapshot({
+            jobId: "job-r3-p01-claim",
+            bindingId: "bind-r3-p01-claim",
+            threadId: tid,
+            signals: [makeSig(0, positiveSrc)],
+            nowIso: t,
+          });
+          const parsed = parseDreamCandidates(snap, [
+            {
+              index: 0,
+              note: badClaim,
+              headline: "preference|high|0.9|user",
+              update: badClaim,
+              idea: "",
+              reason: "I love dark mode and concise replies",
+            },
+          ]);
+          expect(parsed.length).toBe(1);
+          expect(
+            parsed[0]!.requiresHumanReview,
+            `Dreaming claim must reject Chinese negation bypass: ${badClaim}`,
+          ).toBe(true);
+          const plan = consolidateDreamCandidates(snap, parsed, t);
+          expect(plan.newClaims.length).toBe(0);
+          expect(plan.conflicts.length).toBe(1);
+
+          expect(
+            isReflectiveTextGroundedInUser({
+              text: badClaim,
+              userText: positiveSrc,
+              verifiedUserQuote: "I love dark mode and concise replies",
+            }),
+            `isReflectiveTextGroundedInUser must reject: ${badClaim}`,
+          ).toBe(false);
+          expect(
+            isReflectiveSummaryGroundedInCorpus({
+              text: badClaim,
+              corpusText: positiveSrc,
+            }),
+            `isReflectiveSummaryGroundedInCorpus must reject: ${badClaim}`,
+          ).toBe(false);
+          expect(
+            looksOppositePolarity("用户偏好深色模式", badClaim),
+            `looksOppositePolarity must flag conflict for: ${badClaim}`,
+          ).toBe(true);
+        }
+
+        // Cross-surface validateReflectiveDreamOutput checks for Playbooks, Relationships,
+        // Reflection, and AlignmentSynthesis!
+        const reflectiveSignals = [
+          makeSig(0, "Before every release run unit tests and check git status."),
+          makeSig(1, "Alice prefers dark mode and concise code reviews."),
+          makeSig(2, positiveSrc),
+        ];
+        const reflectiveClaims: PavraMemoryClaimType[] = [
+          {
+            claimId: NodeCrypto.randomUUID(),
+            kind: "preference",
+            salience: "high",
+            confidence: 0.9,
+            speaker: "user",
+            text: positiveSrc,
+            evidenceHandles: [reflectiveSignals[2]!.evidenceHandle],
+            status: "active",
+            createdAt: t,
+            updatedAt: t,
+          },
+        ];
+        const r3ReflectiveSnap = makeDreamSnapshot({
+          jobId: "job-r3-p01-refl",
+          bindingId: "bind-r3-p01-refl",
+          threadId: tid,
+          signals: reflectiveSignals,
+          activeClaims: reflectiveClaims,
+          nowIso: t,
+        });
+        const r3Validated = validateReflectiveDreamOutput({
+          snapshot: r3ReflectiveSnap,
+          durableClaims: reflectiveClaims,
+          nowIso: t,
+          rawOutput: {
+            reflection: {
+              whatWorked: ["用户不偏好深色模式和简洁回复", ...zhNegationBypasses],
+              evolvingPatterns: ["用户不偏好深色模式和简洁回复"],
+            },
+            alignmentSynthesis: {
+              corePreferences: ["用户不偏好深色模式和简洁回复", ...zhNegationBypasses],
+              workingStyle: ["用户不需要简洁回复"],
+            },
+            relationships: [
+              {
+                entityType: "person",
+                name: "Alice",
+                observation: "Alice不偏好深色模式和简洁代码审查",
+                signalIndex: 1,
+                quote: "Alice prefers dark mode and concise code reviews",
+              },
+            ],
+            playbooks: [
+              {
+                title: "Release Unit Test Checklist",
+                summary: "发布不选择单元测试",
+                steps: ["发布不选择单元测试"],
+                signalIndex: 0,
+                quote: "run unit tests and check git status",
+              },
+              // [P3-2] Benign "Release Verification Checklist" title with grounded steps MUST pass!
+              {
+                title: "Release Verification Checklist",
+                summary: "Before every release run unit tests and check git status.",
+                steps: ["Run unit tests before every release."],
+                signalIndex: 0,
+                quote: "run unit tests and check git status",
+              },
+            ],
+          },
+        });
+        expect(r3Validated.reflectionLines).toEqual([]);
+        expect(r3Validated.synthesisContent).toBeUndefined();
+        expect(r3Validated.relationships).toEqual([]);
+        expect(r3Validated.playbooks.map((p) => p.title)).toEqual([
+          "Release Verification Checklist",
+        ]);
+
+        // Legitimate negated EN source -> ZH negated claim still commits cleanly!
+        const negEnSnap = makeDreamSnapshot({
+          jobId: "job-r3-p01-valid-neg",
+          bindingId: "bind-r3-p01-valid-neg",
+          threadId: tid,
+          signals: [
+            makeSig(0, "I don't prefer dark mode."),
+            makeSig(1, "I don't need concise replies."),
+          ],
+          nowIso: t,
+        });
+        const negEnParsed = parseDreamCandidates(negEnSnap, [
+          {
+            index: 0,
+            note: "用户不偏好深色模式",
+            headline: "preference|high|0.9|user",
+            update: "不偏好深色模式",
+            idea: "",
+            reason: "I don't prefer dark mode",
+          },
+          {
+            index: 1,
+            note: "用户不需要简洁回复",
+            headline: "preference|high|0.9|user",
+            update: "不需要简洁回复",
+            idea: "",
+            reason: "I don't need concise replies",
+          },
+        ]);
+        expect(negEnParsed.length).toBe(2);
+        expect(Boolean(negEnParsed[0]!.requiresHumanReview)).toBe(false);
+        expect(Boolean(negEnParsed[1]!.requiresHumanReview)).toBe(false);
+
+        // [P1-1] partitionPolarityClauses preserves negating conjunctions & splits clausal `and`
+        // while keeping noun-phrase `and` intact!
+        const zhConjPart = partitionPolarityClauses("我喜欢黑咖啡而不是甜咖啡");
+        expect(zhConjPart.positiveSource).toBe("我喜欢黑咖啡");
+        expect(zhConjPart.negatedSource).toBe("甜咖啡");
+
+        const zhChainedPart = partitionPolarityClauses("我喜欢黑咖啡而不是甜咖啡而非茶");
+        expect(zhChainedPart.positiveSource).toBe("我喜欢黑咖啡");
+        expect(zhChainedPart.negatedSource).toBe("甜咖啡 ; 茶");
+
+        const clausalAndPart = partitionPolarityClauses(
+          "I avoid sweet coffee and I love dark roast.",
+        );
+        expect(clausalAndPart.negatedSource).toBe("I avoid sweet coffee");
+        expect(clausalAndPart.positiveSource).toBe("I love dark roast");
+
+        const nounAndPosPart = partitionPolarityClauses("I love dark mode and concise replies.");
+        expect(nounAndPosPart.clauses.length).toBe(1);
+        expect(nounAndPosPart.positiveSource).toBe("I love dark mode and concise replies");
+        expect(nounAndPosPart.negatedSource).toBe("");
+
+        const nounAndNegPart = partitionPolarityClauses("never skip unit tests and linting");
+        expect(nounAndNegPart.clauses.length).toBe(1);
+        expect(nounAndNegPart.positiveSource).toBe("");
+        expect(nounAndNegPart.negatedSource).toBe("never skip unit tests and linting");
+
+        // All 5 P1-1 reproduced inversions MUST route to conflict, while matching positive+negative
+        // claims MUST auto-commit cleanly!
+        const p11RejectCases: ReadonlyArray<{
+          readonly userText: string;
+          readonly claim: string;
+          readonly quote: string;
+        }> = [
+          {
+            userText: "我喜欢黑咖啡而不是甜咖啡。",
+            claim: "User prefers sweet coffee",
+            quote: "我喜欢黑咖啡而不是甜咖啡",
+          },
+          {
+            userText: "我喜欢Rust而不是Python。",
+            claim: "User prefers Python",
+            quote: "我喜欢Rust而不是Python",
+          },
+          {
+            userText: "I prefer black coffee rather than sweet coffee.",
+            claim: "用户喜欢甜咖啡",
+            quote: "I prefer black coffee rather than sweet coffee",
+          },
+          {
+            userText: "I drink coffee instead of tea.",
+            claim: "用户喜欢喝茶",
+            quote: "I drink coffee instead of tea",
+          },
+          {
+            userText: "I avoid sweet coffee and I love dark roast.",
+            claim: "User avoids dark roast",
+            quote: "I avoid sweet coffee and I love dark roast",
+          },
+        ];
+        for (const atk of p11RejectCases) {
+          const snap = makeDreamSnapshot({
+            jobId: "job-r3-p11-rej",
+            bindingId: "bind-r3-p11-rej",
+            threadId: tid,
+            signals: [makeSig(0, atk.userText)],
+            nowIso: t,
+          });
+          const parsed = parseDreamCandidates(snap, [
+            {
+              index: 0,
+              note: atk.claim,
+              headline: "preference|high|0.9|user",
+              update: atk.claim,
+              idea: "",
+              reason: atk.quote,
+            },
+          ]);
+          expect(parsed.length).toBe(1);
+          expect(
+            parsed[0]!.requiresHumanReview,
+            `P1-1 must reject inverted claim '${atk.claim}' for '${atk.userText}'`,
+          ).toBe(true);
+          const plan = consolidateDreamCandidates(snap, parsed, t);
+          expect(plan.newClaims.length).toBe(0);
+          expect(plan.conflicts.length).toBe(1);
+        }
+
+        const p11ValidSnap = makeDreamSnapshot({
+          jobId: "job-r3-p11-ok",
+          bindingId: "bind-r3-p11-ok",
+          threadId: tid,
+          signals: [
+            makeSig(0, "我喜欢黑咖啡而不是甜咖啡。"),
+            makeSig(1, "我喜欢Rust而不是Python。"),
+            makeSig(2, "I avoid sweet coffee and I love dark roast."),
+          ],
+          nowIso: t,
+        });
+        const p11ValidParsed = parseDreamCandidates(p11ValidSnap, [
+          {
+            index: 0,
+            note: "User prefers black coffee, not sweet coffee",
+            headline: "preference|high|0.9|user",
+            update: "Prefers black coffee, not sweet coffee",
+            idea: "",
+            reason: "我喜欢黑咖啡而不是甜咖啡",
+          },
+          {
+            index: 1,
+            note: "User prefers Rust, not Python",
+            headline: "preference|high|0.9|user",
+            update: "Prefers Rust, not Python",
+            idea: "",
+            reason: "我喜欢Rust而不是Python",
+          },
+          {
+            index: 2,
+            note: "User loves dark roast",
+            headline: "preference|high|0.9|user",
+            update: "Loves dark roast",
+            idea: "",
+            reason: "I avoid sweet coffee and I love dark roast",
+          },
+        ]);
+        expect(p11ValidParsed.length).toBe(3);
+        for (const c of p11ValidParsed) {
+          expect(Boolean(c.requiresHumanReview), `valid P1-1 claim must pass: ${c.text}`).toBe(
+            false,
+          );
+        }
+        const p11ValidPlan = consolidateDreamCandidates(p11ValidSnap, p11ValidParsed, t);
+        expect(p11ValidPlan.newClaims.length).toBe(3);
+        expect(p11ValidPlan.conflicts.length).toBe(0);
+
+        // [P3-1] Chinese numeral compound guard: `五十分` -> `["50"]`, `十分喜欢` -> `[]`
+        expect(Array.from(extractNormalizedNumbers("五十分"))).toEqual(["50"]);
+        expect(Array.from(extractNormalizedNumbers("三十分钟"))).toEqual(["30"]);
+        expect(Array.from(extractNormalizedNumbers("十分喜欢"))).toEqual([]);
+
+        // [P3-2] Direct unit check: benign "Release Verification Checklist" title passes
+        expect(
+          isReflectiveTextGroundedInUser({
+            text: "Release Verification Checklist",
+            userText: "Before every release run unit tests and check git status.",
+            verifiedUserQuote: "run unit tests and check git status",
+          }),
+        ).toBe(true);
+      }),
   );
 });

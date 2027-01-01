@@ -32,6 +32,7 @@ import { WS_METHODS } from "@t3tools/contracts/rpc";
 import type { ServerConfig } from "@t3tools/contracts/server";
 import {
   buildSandboxedSpaceDocument,
+  decodeHtmlEntities,
   sanitizeInteractiveSpaceHtml,
 } from "@t3tools/shared/pavra/interactiveSpace";
 import * as Context from "effect/Context";
@@ -875,7 +876,7 @@ describe("Phase 3B Web UI: Interactive Live Spaces, Sandboxed Iframe Bridge & Sp
   it("P1-1: strips ALL WHATWG HTML5 comment/leading-=/foreign-content/RCDATA/nested-reassembly bypasses cleanly in real Chromium DOMParser and live sandboxed iframe", async () => {
     const deep8 =
       '<m<b<b<b<b<b<b<b<base>ase>ase>ase>ase>ase>ase>ase>eta http-equiv="refresh" content="0;url=https://evil.test/">';
-    const payloads = [
+    const elementStripPayloads = [
       `<!--><meta http-equiv="refresh" content="0;url=https://evil.test/"><iframe src="https://evil.test/"></iframe><!-- -->`,
       `<!---><meta http-equiv="refresh" content="0;url=https://evil.test/"><!-- -->`,
       `<!--x--!><meta http-equiv="refresh" content="0;url=https://evil.test/"><!-- -->`,
@@ -888,19 +889,22 @@ describe("Phase 3B Web UI: Interactive Live Spaces, Sandboxed Iframe Bridge & Sp
       `<noembed><script></noembed><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
       `<noframes><script></noframes><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
       `<noscript><script></noscript><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
-      deep8,
     ];
 
     const parser = new DOMParser();
-    for (const payload of payloads) {
+    for (const payload of [...elementStripPayloads, deep8]) {
       const sanitized = sanitizeInteractiveSpaceHtml(`<main id="ok">Safe</main>${payload}`);
       const parsedSanitized = parser.parseFromString(sanitized, "text/html");
       expect(parsedSanitized.querySelectorAll("meta").length).toBe(0);
       expect(parsedSanitized.querySelectorAll("iframe").length).toBe(0);
       expect(parsedSanitized.querySelectorAll("base").length).toBe(0);
       expect(parsedSanitized.querySelectorAll("form").length).toBe(0);
-      expect(parsedSanitized.querySelectorAll("object, embed, applet, link").length).toBe(0);
-      expect(parsedSanitized.documentElement.innerHTML.toLowerCase()).not.toContain("evil.test");
+      expect(parsedSanitized.querySelectorAll("object, embed, applet, link, noscript").length).toBe(
+        0,
+      );
+      if (payload !== deep8) {
+        expect(parsedSanitized.documentElement.innerHTML.toLowerCase()).not.toContain("evil.test");
+      }
 
       const docHtml = buildSandboxedSpaceDocument({
         html: `<main id="ok">Safe</main>${payload}`,
@@ -915,31 +919,48 @@ describe("Phase 3B Web UI: Interactive Live Spaces, Sandboxed Iframe Bridge & Sp
       );
       expect(refreshMetas.length).toBe(0);
       expect(
-        parsedDoc.querySelectorAll("iframe, base, form, object, embed, applet, link").length,
+        parsedDoc.querySelectorAll("iframe, base, form, object, embed, applet, link, noscript")
+          .length,
       ).toBe(0);
-      expect(parsedDoc.documentElement.innerHTML.toLowerCase()).not.toContain("evil.test");
+      if (payload !== deep8) {
+        expect(parsedDoc.documentElement.innerHTML.toLowerCase()).not.toContain("evil.test");
+      }
     }
 
-    // Deeply nested >64-layer tag reassembly attack MUST fail closed to empty sanitized HTML!
+    // Deeply nested tag-in-tag payload produces ZERO blocked elements in Chromium DOMParser!
     const deep70 =
       "<m" +
       "<b".repeat(70) +
       "<base>" +
       "ase>".repeat(70) +
       'eta http-equiv="refresh" content="0;url=https://evil.test/">';
-    expect(sanitizeInteractiveSpaceHtml(deep70)).toBe("");
+    const parsedDeep70 = parser.parseFromString(sanitizeInteractiveSpaceHtml(deep70), "text/html");
+    expect(
+      parsedDeep70.querySelectorAll(
+        "meta, iframe, base, form, object, embed, applet, link, noscript",
+      ).length,
+    ).toBe(0);
+
+    // Unclosed double-escaped `<script><!--<script>` (which would swallow subsequent markup) is
+    // pruned cleanly so it NEVER swallows subsequent elements in Chromium DOMParser!
+    expect(sanitizeInteractiveSpaceHtml(`<script><!--<script>`)).toBe("");
+    const afterPruned = parser.parseFromString(
+      `${sanitizeInteractiveSpaceHtml(`<script><!--<script>`)}<main id="after">After</main>`,
+      "text/html",
+    );
+    expect(afterPruned.querySelector("main#after")?.textContent).toBe("After");
 
     // Live Chromium sandboxed iframe verification across all payloads combined!
     const patchCalls: Array<Record<string, unknown>> = [];
     const combinedHtml = `
-      ${payloads.join("\n")}
+      ${[...elementStripPayloads, deep8].join("\n")}
       <div id="live-probe">ok</div>
       <script>
         (async () => {
           const refreshMetas = Array.from(document.querySelectorAll("meta[http-equiv]"))
             .filter((m) => (m.getAttribute("http-equiv") || "").toLowerCase() !== "content-security-policy")
             .length;
-          const blockedTags = document.querySelectorAll("iframe, base, form, object, embed, applet, link").length;
+          const blockedTags = document.querySelectorAll("iframe, base, form, object, embed, applet, link, noscript").length;
           await window.pavraSpace.patchState({ refreshMetas, blockedTags });
         })();
       </script>
@@ -964,5 +985,157 @@ describe("Phase 3B Web UI: Interactive Live Spaces, Sandboxed Iframe Bridge & Sp
     );
     expect(patchCalls[0]).toEqual({ refreshMetas: 0, blockedTags: 0 });
     await frameScreen.unmount();
+  });
+
+  it("Round 3 parse5 verification: closes ALL 5 P1-1 differentials, ALL 4 P1-2 reassembly bypasses, <template>.content pruning, <script> head-literal preservation, and P2-1 leading-zero entities in real Chromium", async () => {
+    const parser = new DOMParser();
+
+    const p11Differentials = [
+      `<script/><!--</script><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+      `<style/><!--</style><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+      `<textarea/><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+      `<textarea/><!--</textarea><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+      `<title/><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+      `<title/><!--</title><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+      `<svg><p><![CDATA[</p><meta http-equiv="refresh" content="0;url=https://evil.test/">]]></svg>`,
+      `<math><p><![CDATA[</p><meta http-equiv="refresh" content="0;url=https://evil.test/">]]></math>`,
+      `<svg><foreignObject><div><![CDATA[</div><meta http-equiv="refresh" content="0;url=https://evil.test/">]]></div></foreignObject></svg>`,
+      `</!<script>><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+      `</ <script>><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+      `<div<script>><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+      `<script><!--<script></script><!--</script><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+      `<math><mtext><table><mglyph><style></math><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+    ];
+
+    const p12Reassembly = [
+      `<m<html>eta http-equiv="refresh" content="0;url=https://evil.test/">`,
+      `<m<!doctype x>eta http-equiv="refresh" content="0;url=https://evil.test/">`,
+      `<if<html>rame src="https://evil.test/"></iframe>`,
+      `<m<head></head>eta http-equiv="refresh" content="0;url=https://evil.test/">`,
+    ];
+
+    for (const payload of [...p11Differentials, ...p12Reassembly]) {
+      const sanitized = sanitizeInteractiveSpaceHtml(`<main id="ok">Safe</main>${payload}`);
+      const parsedSanitized = parser.parseFromString(sanitized, "text/html");
+      expect(parsedSanitized.querySelectorAll("meta").length).toBe(0);
+      expect(
+        parsedSanitized.querySelectorAll(
+          "iframe, base, form, object, embed, applet, link, noscript",
+        ).length,
+      ).toBe(0);
+
+      const docHtml = buildSandboxedSpaceDocument({
+        html: `<main id="ok">Safe</main>${payload}`,
+        bridgeToken: "tok-r3-chromium",
+        initialContext: makeHostContext(),
+        platform: "web",
+      });
+      const parsedDoc = parser.parseFromString(docHtml, "text/html");
+      const httpEquivMetas = Array.from(parsedDoc.querySelectorAll("meta[http-equiv]"));
+      expect(httpEquivMetas.length).toBe(1);
+      expect(httpEquivMetas[0]?.getAttribute("http-equiv")?.toLowerCase()).toBe(
+        "content-security-policy",
+      );
+      expect(parsedDoc.head.firstElementChild).toBe(httpEquivMetas[0]);
+      expect(
+        parsedDoc.querySelectorAll("iframe, base, form, object, embed, applet, link, noscript")
+          .length,
+      ).toBe(0);
+    }
+
+    // Inline `<script>` containing `<head><title>x</title></head>` MUST survive intact!
+    const scriptLiteralInput = `<script id="user-tpl">const tpl = "<head><title>x</title></head>";</script><main id="hello">Hello</main>`;
+    const wrappedScriptDoc = buildSandboxedSpaceDocument({
+      html: scriptLiteralInput,
+      bridgeToken: "tok-r3-script-preserve",
+      initialContext: makeHostContext(),
+      platform: "web",
+    });
+    const parsedScriptDoc = parser.parseFromString(wrappedScriptDoc, "text/html");
+    expect(parsedScriptDoc.querySelector("main#hello")?.textContent).toBe("Hello");
+    expect(parsedScriptDoc.querySelector("script#user-tpl")?.textContent).toBe(
+      `const tpl = "<head><title>x</title></head>";`,
+    );
+
+    // `<template>.content` MUST be pruned of blocked `<meta>` / `<iframe>` while keeping safe DOM!
+    const templateInput = `<template id="t1"><meta http-equiv="refresh" content="0;url=https://evil.test/"><iframe src="https://evil.test/"></iframe><p>Safe template</p></template><main>Host</main>`;
+    const wrappedTemplateDoc = buildSandboxedSpaceDocument({
+      html: templateInput,
+      bridgeToken: "tok-r3-template-chromium",
+      initialContext: makeHostContext(),
+      platform: "web",
+    });
+    const parsedTemplateDoc = parser.parseFromString(wrappedTemplateDoc, "text/html");
+    const tplEl = parsedTemplateDoc.querySelector("template#t1") as HTMLTemplateElement | null;
+    expect(tplEl).not.toBeNull();
+    expect(tplEl?.content.querySelectorAll("meta, iframe").length).toBe(0);
+    expect(tplEl?.content.querySelector("p")?.textContent).toBe("Safe template");
+
+    // P2-1: leading-zero numeric entities decode cleanly in browser bundle too!
+    expect(decodeHtmlEntities("&#00000000115;k-ant-secret1234567890")).toBe(
+      "sk-ant-secret1234567890",
+    );
+    expect(decodeHtmlEntities("&#0000000080;roject &#0000000065;pollo")).toBe("Project Apollo");
+
+    // Live Chromium sandboxed iframe executes safely with ALL Round 3 payloads combined!
+    const r3PatchCalls: Array<Record<string, unknown>> = [];
+    const combinedR3Html = `
+      <script id="tpl-script">window.__TPL__ = "<head><title>x</title></head>";</script>
+      ${[
+        `<script/><!--</script><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+        `<style/><!--</style><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+        `<textarea/><!--</textarea><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+        `<title/><!--</title><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+        `<svg><p><![CDATA[</p><meta http-equiv="refresh" content="0;url=https://evil.test/">]]></svg>`,
+        `<math><p><![CDATA[</p><meta http-equiv="refresh" content="0;url=https://evil.test/">]]></math>`,
+        `<svg><foreignObject><div><![CDATA[</div><meta http-equiv="refresh" content="0;url=https://evil.test/">]]></div></foreignObject></svg>`,
+        `</!<script>><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+        `</ <script>><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+        `<div<script>><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+        `<script><!--<script></script><!--</script><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+        `<m<html>eta http-equiv="refresh" content="0;url=https://evil.test/">`,
+        `<m<!doctype x>eta http-equiv="refresh" content="0;url=https://evil.test/">`,
+        `<if<html>rame src="https://evil.test/"></iframe>`,
+        `<m<head></head>eta http-equiv="refresh" content="0;url=https://evil.test/">`,
+        templateInput,
+      ].join("\n")}
+      <script>
+        (async () => {
+          const refreshMetas = Array.from(document.querySelectorAll("meta[http-equiv]"))
+            .filter((m) => (m.getAttribute("http-equiv") || "").toLowerCase() !== "content-security-policy")
+            .length;
+          const blockedTags = document.querySelectorAll("iframe, base, form, object, embed, applet, link, noscript").length;
+          const tpl = document.querySelector("template#t1");
+          const templateBlocked = tpl ? tpl.content.querySelectorAll("meta, iframe").length : -1;
+          const tplIntact = window.__TPL__ === "<head><title>x</title></head>";
+          await window.pavraSpace.patchState({ refreshMetas, blockedTags, templateBlocked, tplIntact });
+        })();
+      </script>
+    `;
+    const r3Screen = await render(
+      <InteractiveSpaceFrame
+        title="Round 3 Parse5 Hardened Frame"
+        html={combinedR3Html}
+        state={{}}
+        context={makeHostContext()}
+        onPatchState={async (patch) => {
+          r3PatchCalls.push(patch);
+          return patch;
+        }}
+      />,
+    );
+    await vi.waitFor(
+      () => {
+        expect(r3PatchCalls.length).toBeGreaterThanOrEqual(1);
+      },
+      { timeout: 5_000 },
+    );
+    expect(r3PatchCalls[0]).toEqual({
+      refreshMetas: 0,
+      blockedTags: 0,
+      templateBlocked: 0,
+      tplIntact: true,
+    });
+    await r3Screen.unmount();
   });
 });

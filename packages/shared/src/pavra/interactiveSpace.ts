@@ -2,6 +2,7 @@ import {
   PAVRA_SPACE_APP_MAX_BYTES,
   type PavraSpaceHostContext,
 } from "@t3tools/contracts/pavraSpace";
+import * as parse5 from "parse5";
 
 export const PAVRA_SPACE_BRIDGE_PROTOCOL = "pavra-space-v1" as const;
 
@@ -111,18 +112,22 @@ const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
 };
 
 /**
- * Decodes numeric (`&#114;`, `&#x72;`, with optional trailing semicolon) and common named HTML
- * character references so entity-obfuscated attribute names/values cannot evade inspection.
+ * Decodes numeric (`&#114;`, `&#00000000115;`, `&#x72;`, `&#X00000072;`, with optional trailing
+ * semicolon) and common named HTML character references so entity-obfuscated secrets, forgotten
+ * phrases, or attribute values cannot evade inspection.
  */
 export function decodeHtmlEntities(input: string): string {
   if (!input.includes("&")) return input;
   return input
     .replace(
-      /&(?:#x([0-9a-fA-F]{1,6})|#([0-9]{1,7})|([a-zA-Z][a-zA-Z0-9]{1,31}));?/gu,
+      /&(?:#[xX]([0-9a-fA-F]+)|#([0-9]+)|([a-zA-Z][a-zA-Z0-9]{1,31}));?/gu,
       (full, hex: string | undefined, dec: string | undefined, named: string | undefined) => {
         if (hex !== undefined || dec !== undefined) {
-          const codePoint =
-            hex !== undefined ? Number.parseInt(hex, 16) : Number.parseInt(dec!, 10);
+          const digits = (hex ?? dec!).replace(/^0+/u, "");
+          if (digits.length === 0) return "\ufffd";
+          const maxDigits = hex !== undefined ? 6 : 7;
+          if (digits.length > maxDigits) return "\ufffd";
+          const codePoint = Number.parseInt(digits, hex !== undefined ? 16 : 10);
           if (
             !Number.isFinite(codePoint) ||
             codePoint <= 0 ||
@@ -147,210 +152,11 @@ export function decodeHtmlEntities(input: string): string {
     .replaceAll("\u0000", "");
 }
 
-export interface ParsedHtmlAttribute {
-  readonly name: string;
-  readonly value: string;
-  readonly hasValue: boolean;
-}
-
-export interface ParsedHtmlTag {
-  readonly tagName: string;
-  readonly isClosing: boolean;
-  readonly selfClosing: boolean;
-  readonly attrs: readonly ParsedHtmlAttribute[];
-  readonly endPos: number;
-}
-
-function isAsciiWhitespace(code: number): boolean {
-  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
-}
-
-function isAsciiLetter(code: number): boolean {
-  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
-}
-
-/**
- * Finds the exclusive end index of an HTML5 comment starting at `lt` (`<!--`) per
- * WHATWG HTML5 13.2.5.45/46/50: handles abrupt closures `<!-->` and `<!--->`, normal `-->`,
- * and bang-closed `--!>`, whichever closes earliest.
- */
-export function findHtmlCommentEnd(html: string, lt: number): number {
-  const len = html.length;
-  const bodyStart = lt + 4;
-  if (bodyStart >= len) return len;
-  // 13.2.5.45 Comment start state: `<!-->`
-  if (html.charCodeAt(bodyStart) === 62 /* > */) {
-    return bodyStart + 1;
-  }
-  // 13.2.5.46 Comment start dash state: `<!--->`
-  if (
-    html.charCodeAt(bodyStart) === 45 /* - */ &&
-    bodyStart + 1 < len &&
-    html.charCodeAt(bodyStart + 1) === 62 /* > */
-  ) {
-    return bodyStart + 2;
-  }
-  const endNormal = html.indexOf("-->", bodyStart);
-  const endBang = html.indexOf("--!>", bodyStart);
-  if (endNormal >= 0 && (endBang < 0 || endNormal < endBang)) {
-    return endNormal + 3;
-  }
-  if (endBang >= 0) {
-    return endBang + 4;
-  }
-  return len;
-}
-
-/**
- * WHATWG-aligned quote- and entity-aware HTML tag & attribute parser. Correctly keeps `>` inside
- * single- or double-quoted attribute values inside the tag, handles `/` attribute separators and
- * self-closing flags, treats a leading `=` as the first character of the attribute name per
- * WHATWG HTML5 13.2.5.32, and decodes HTML entities in attribute names and values.
- */
-export function parseHtmlTagAt(html: string, start: number): ParsedHtmlTag | null {
-  const len = html.length;
-  if (start >= len || html.charCodeAt(start) !== 60 /* < */) return null;
-  let pos = start + 1;
-  let isClosing = false;
-  if (pos < len && html.charCodeAt(pos) === 47 /* / */) {
-    isClosing = true;
-    pos += 1;
-  }
-  if (pos >= len || !isAsciiLetter(html.charCodeAt(pos))) return null;
-
-  const nameStart = pos;
-  while (pos < len) {
-    const ch = html.charCodeAt(pos);
-    if (ch === 60 /* < */) return null;
-    if (isAsciiWhitespace(ch) || ch === 62 /* > */ || ch === 47 /* / */) break;
-    pos += 1;
-  }
-  const tagName = html.slice(nameStart, pos).toLowerCase();
-  const attrs: ParsedHtmlAttribute[] = [];
-  let selfClosing = false;
-
-  while (pos < len) {
-    let sawSlash = false;
-    while (pos < len) {
-      const ch = html.charCodeAt(pos);
-      if (isAsciiWhitespace(ch)) {
-        sawSlash = false;
-        pos += 1;
-        continue;
-      }
-      if (ch === 47 /* / */) {
-        sawSlash = true;
-        pos += 1;
-        continue;
-      }
-      break;
-    }
-    if (pos >= len) break;
-    if (html.charCodeAt(pos) === 62 /* > */) {
-      selfClosing = sawSlash;
-      pos += 1;
-      break;
-    }
-    const attrNameStart = pos;
-    // WHATWG HTML5 13.2.5.32: a leading `=` is consumed as the first character of the attribute
-    // name rather than acting as an empty-name value delimiter.
-    if (html.charCodeAt(pos) === 61 /* = */) {
-      pos += 1;
-    }
-    while (pos < len) {
-      const ch = html.charCodeAt(pos);
-      if (isAsciiWhitespace(ch) || ch === 61 /* = */ || ch === 62 /* > */ || ch === 47 /* / */) {
-        break;
-      }
-      pos += 1;
-    }
-    const rawAttrName = html.slice(attrNameStart, pos);
-    const attrName = decodeHtmlEntities(rawAttrName).trim().toLowerCase();
-
-    while (pos < len && isAsciiWhitespace(html.charCodeAt(pos))) pos += 1;
-
-    if (pos < len && html.charCodeAt(pos) === 61 /* = */) {
-      pos += 1;
-      while (pos < len && isAsciiWhitespace(html.charCodeAt(pos))) pos += 1;
-      let rawVal = "";
-      if (
-        pos < len &&
-        (html.charCodeAt(pos) === 34 /* " */ || html.charCodeAt(pos) === 39) /* ' */
-      ) {
-        const quote = html.charCodeAt(pos);
-        pos += 1;
-        const valStart = pos;
-        while (pos < len && html.charCodeAt(pos) !== quote) pos += 1;
-        rawVal = html.slice(valStart, pos);
-        if (pos < len && html.charCodeAt(pos) === quote) pos += 1;
-      } else {
-        const valStart = pos;
-        while (pos < len) {
-          const ch = html.charCodeAt(pos);
-          if (isAsciiWhitespace(ch) || ch === 62 /* > */) break;
-          pos += 1;
-        }
-        rawVal = html.slice(valStart, pos);
-      }
-      if (attrName) {
-        attrs.push({ name: attrName, value: decodeHtmlEntities(rawVal), hasValue: true });
-      }
-    } else if (attrName) {
-      attrs.push({ name: attrName, value: "", hasValue: false });
-    }
-  }
-
-  return { tagName, isClosing, selfClosing, attrs, endPos: pos };
-}
-
-function matchesAsciiCaseInsensitiveAt(
-  haystack: string,
-  offset: number,
-  lowerNeedle: string,
-): boolean {
-  if (offset + lowerNeedle.length > haystack.length) return false;
-  for (let i = 0; i < lowerNeedle.length; i += 1) {
-    let ch = haystack.charCodeAt(offset + i);
-    if (ch >= 65 && ch <= 90) ch += 32;
-    if (ch !== lowerNeedle.charCodeAt(i)) return false;
-  }
-  return true;
-}
-
-function findRawTextCloseEnd(html: string, from: number, tagName: string): number {
-  const len = html.length;
-  const target = `</${tagName}`;
-  let search = from;
-  while (search < len) {
-    const idx = html.indexOf("<", search);
-    if (idx < 0) return len;
-    if (matchesAsciiCaseInsensitiveAt(html, idx, target)) {
-      const after = idx + target.length;
-      if (after >= len) return len;
-      const ch = html.charCodeAt(after);
-      if (isAsciiWhitespace(ch) || ch === 62 /* > */ || ch === 47 /* / */) {
-        const parsedClose = parseHtmlTagAt(html, idx);
-        if (parsedClose) return parsedClose.endPos;
-        const gt = html.indexOf(">", after);
-        return gt >= 0 ? gt + 1 : len;
-      }
-    }
-    search = idx + 1;
-  }
-  return len;
-}
-
-const FOREIGN_CONTENT_TAGS: ReadonlySet<string> = new Set(["svg", "math"]);
-
-const RCDATA_OR_RAWTEXT_CONTAINER_TAGS: ReadonlySet<string> = new Set([
-  "textarea",
-  "title",
-  "xmp",
-  "noembed",
-  "noframes",
-]);
-
-const STRIPPED_RAWTEXT_BLOCK_TAGS: ReadonlySet<string> = new Set(["iframe", "noscript"]);
+type Parse5Document = parse5.DefaultTreeAdapterTypes.Document;
+type Parse5ParentNode = parse5.DefaultTreeAdapterTypes.ParentNode;
+type Parse5ChildNode = parse5.DefaultTreeAdapterTypes.ChildNode;
+type Parse5Element = parse5.DefaultTreeAdapterTypes.Element;
+type Parse5Template = parse5.DefaultTreeAdapterTypes.Template;
 
 const ALWAYS_STRIPPED_TAGS: ReadonlySet<string> = new Set([
   "base",
@@ -361,6 +167,8 @@ const ALWAYS_STRIPPED_TAGS: ReadonlySet<string> = new Set([
   "form",
   "link",
   "noscript",
+  "frame",
+  "frameset",
 ]);
 
 const SAFE_META_NAMES: ReadonlySet<string> = new Set([
@@ -370,159 +178,517 @@ const SAFE_META_NAMES: ReadonlySet<string> = new Set([
   "theme-color",
 ]);
 
-function isAllowedMetaTag(tag: ParsedHtmlTag): boolean {
-  if (tag.isClosing || tag.attrs.length === 0) return false;
-  // Never allow any http-equiv attribute (even alongside safe or data-* attributes).
-  for (const attr of tag.attrs) {
-    if (attr.name === "http-equiv") return false;
+const CODE_CONTAINER_TAGS: ReadonlySet<string> = new Set(["script", "style"]);
+
+const RAWTEXT_INSPECTABLE_TAGS: ReadonlySet<string> = new Set([
+  "noscript",
+  "iframe",
+  "xmp",
+  "noembed",
+  "noframes",
+  "plaintext",
+]);
+
+const HTML_BLOCK_BREAK_TAGS: ReadonlySet<string> = new Set([
+  "address",
+  "article",
+  "aside",
+  "blockquote",
+  "br",
+  "caption",
+  "dd",
+  "details",
+  "dialog",
+  "div",
+  "dl",
+  "dt",
+  "fieldset",
+  "figcaption",
+  "figure",
+  "footer",
+  "form",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "head",
+  "header",
+  "hgroup",
+  "hr",
+  "li",
+  "main",
+  "nav",
+  "ol",
+  "p",
+  "pre",
+  "section",
+  "summary",
+  "table",
+  "tbody",
+  "td",
+  "tfoot",
+  "th",
+  "thead",
+  "title",
+  "tr",
+  "ul",
+]);
+
+const MAX_PARSE5_SANITIZE_PASSES = 4;
+
+function isTemplateElement(node: Parse5Element): node is Parse5Template {
+  return (
+    node.namespaceURI === parse5.html.NS.HTML &&
+    node.tagName === "template" &&
+    "content" in node &&
+    node.content !== null &&
+    typeof node.content === "object"
+  );
+}
+
+function isExactHostCspMeta(node: Parse5Element): boolean {
+  if (node.namespaceURI !== parse5.html.NS.HTML || node.tagName.toLowerCase() !== "meta") {
+    return false;
+  }
+  if (node.attrs.length !== 2) return false;
+  let hasHttpEquiv = false;
+  let hasContent = false;
+  for (const attr of node.attrs) {
+    if (attr.namespace) return false;
+    const name = attr.name.toLowerCase();
+    if (name === "http-equiv" && attr.value === "Content-Security-Policy") {
+      hasHttpEquiv = true;
+    } else if (name === "content" && attr.value === PAVRA_SPACE_STRICT_CSP) {
+      hasContent = true;
+    } else {
+      return false;
+    }
+  }
+  return hasHttpEquiv && hasContent;
+}
+
+function isAllowedUserMetaElement(node: Parse5Element): boolean {
+  if (node.namespaceURI !== parse5.html.NS.HTML) return false;
+  if (node.attrs.length === 0) return false;
+  // Never allow any http-equiv attribute or namespaced attribute on user `<meta>`.
+  for (const attr of node.attrs) {
+    if (attr.namespace) return false;
+    if (attr.name.toLowerCase() === "http-equiv") return false;
   }
   // Allow `<meta charset="...">` only when charset is the sole attribute.
-  if (tag.attrs.length === 1 && tag.attrs[0]?.name === "charset") {
+  if (node.attrs.length === 1 && node.attrs[0]!.name.toLowerCase() === "charset") {
     return true;
   }
   // Otherwise allow only tiny safe metadata names with ONLY `name` and `content` attributes.
   let hasSafeName = false;
-  for (const attr of tag.attrs) {
-    if (attr.name !== "name" && attr.name !== "content") return false;
-    if (attr.name === "name") {
-      const normalized = attr.value.trim().toLowerCase();
-      if (!SAFE_META_NAMES.has(normalized)) return false;
+  for (const attr of node.attrs) {
+    const name = attr.name.toLowerCase();
+    if (name !== "name" && name !== "content") return false;
+    if (name === "name") {
+      if (!SAFE_META_NAMES.has(attr.value.trim().toLowerCase())) return false;
       hasSafeName = true;
     }
   }
   return hasSafeName;
 }
 
-function sanitizeInteractiveSpaceHtmlPass(input: string): string {
-  const len = input.length;
-  let out = "";
-  let cursor = 0;
-  let foreignDepth = 0;
-
-  while (cursor < len) {
-    const lt = input.indexOf("<", cursor);
-    if (lt < 0) {
-      out += input.slice(cursor);
-      break;
-    }
-    if (lt > cursor) {
-      out += input.slice(cursor, lt);
-    }
-
-    // HTML5 comments (13.2.5.45/46/50): `<!-->`, `<!--->`, `-->`, `--!>`
-    if (input.startsWith("<!--", lt)) {
-      const nextPos = findHtmlCommentEnd(input, lt);
-      out += input.slice(lt, nextPos);
-      cursor = nextPos;
-      continue;
-    }
-
-    // Foreign-content CDATA sections (`<![CDATA[ ... ]]>`) inside `<svg>`/`<math>`.
-    if (foreignDepth > 0 && input.startsWith("<![CDATA[", lt)) {
-      const endCdata = input.indexOf("]]>", lt + 9);
-      const nextPos = endCdata >= 0 ? endCdata + 3 : len;
-      out += input.slice(lt, nextPos);
-      cursor = nextPos;
-      continue;
-    }
-
-    // Declarations / processing instructions (`<!DOCTYPE ...>`, `<?...?>`, bogus comments `<!...>`)
-    const nextCode = lt + 1 < len ? input.charCodeAt(lt + 1) : -1;
-    if (nextCode === 33 /* ! */ || nextCode === 63 /* ? */) {
-      const gt = input.indexOf(">", lt + 2);
-      const nextPos = gt >= 0 ? gt + 1 : len;
-      out += input.slice(lt, nextPos);
-      cursor = nextPos;
-      continue;
-    }
-
-    const parsed = parseHtmlTagAt(input, lt);
-    if (!parsed) {
-      out += "<";
-      cursor = lt + 1;
-      continue;
-    }
-
-    // Track foreign-content nesting (`<svg>`/`<math>`) so `<script>`/`<style>` inside foreign
-    // content never enters HTML rawtext skip.
-    if (FOREIGN_CONTENT_TAGS.has(parsed.tagName)) {
-      if (parsed.isClosing) {
-        foreignDepth = Math.max(0, foreignDepth - 1);
-      } else if (!parsed.selfClosing) {
-        foreignDepth += 1;
-      }
-      out += input.slice(lt, parsed.endPos);
-      cursor = parsed.endPos;
-      continue;
-    }
-
-    // Preserve HTML rawtext/RCDATA blocks (`<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>`,
-    // `<noembed>`, `<noframes>`) in HTML namespace only — NEVER inside foreign content and NEVER
-    // when self-closing (`<script/>`/`<style/>`).
-    if (
-      foreignDepth === 0 &&
-      !parsed.isClosing &&
-      !parsed.selfClosing &&
-      (parsed.tagName === "script" ||
-        parsed.tagName === "style" ||
-        RCDATA_OR_RAWTEXT_CONTAINER_TAGS.has(parsed.tagName))
-    ) {
-      const rawEnd = findRawTextCloseEnd(input, parsed.endPos, parsed.tagName);
-      out += input.slice(lt, rawEnd);
-      cursor = rawEnd;
-      continue;
-    }
-
-    // Strip blocked rawtext containers (`<iframe>`, `<noscript>`) along with their rawtext bodies
-    // in HTML namespace so `<script>` inside them cannot desync downstream parsing.
-    if (
-      foreignDepth === 0 &&
-      !parsed.isClosing &&
-      !parsed.selfClosing &&
-      STRIPPED_RAWTEXT_BLOCK_TAGS.has(parsed.tagName)
-    ) {
-      cursor = findRawTextCloseEnd(input, parsed.endPos, parsed.tagName);
-      continue;
-    }
-
-    if (ALWAYS_STRIPPED_TAGS.has(parsed.tagName)) {
-      cursor = parsed.endPos;
-      continue;
-    }
-
-    if (parsed.tagName === "meta") {
-      if (isAllowedMetaTag(parsed)) {
-        out += input.slice(lt, parsed.endPos);
-      }
-      cursor = parsed.endPos;
-      continue;
-    }
-
-    out += input.slice(lt, parsed.endPos);
-    cursor = parsed.endPos;
-  }
-
-  return out;
+function hasMalformedTagName(node: Parse5Element): boolean {
+  return node.tagName.includes("<");
 }
 
-const MAX_HTML_SANITIZE_PASSES = 64;
+function isBlockedElement(
+  node: Parse5Element,
+  options?: { readonly allowExactHostCspMeta?: boolean },
+): boolean {
+  const tagName = node.tagName.toLowerCase();
+  if (ALWAYS_STRIPPED_TAGS.has(tagName)) return true;
+  if (tagName === "meta") {
+    if (options?.allowExactHostCspMeta === true && isExactHostCspMeta(node)) {
+      return false;
+    }
+    return !isAllowedUserMetaElement(node);
+  }
+  return false;
+}
+
+const UNESCAPED_RAWTEXT_TAGS: ReadonlySet<string> = new Set([
+  "script",
+  "style",
+  "xmp",
+  "noembed",
+  "noframes",
+  "plaintext",
+]);
+
+function isSafeSerializedRawtextElement(node: Parse5Element): boolean {
+  if (node.namespaceURI !== parse5.html.NS.HTML) return true;
+  if (!UNESCAPED_RAWTEXT_TAGS.has(node.tagName.toLowerCase())) return true;
+  const outer = parse5.serializeOuter(node, { scriptingEnabled: true });
+  const probe = parse5.parseFragment(`${outer}<span data-pavra-sentinel=""></span>`, {
+    scriptingEnabled: true,
+  });
+  const tail = probe.childNodes[probe.childNodes.length - 1];
+  return (
+    probe.childNodes.length === 2 &&
+    tail !== undefined &&
+    parse5.defaultTreeAdapter.isElementNode(tail) &&
+    tail.tagName === "span" &&
+    tail.attrs.some((attr) => attr.name === "data-pavra-sentinel")
+  );
+}
+
+function pruneAstContainer(parent: Parse5ParentNode): number {
+  let pruned = 0;
+  const kept: Parse5ChildNode[] = [];
+  for (const child of parent.childNodes) {
+    if (parse5.defaultTreeAdapter.isCommentNode(child)) {
+      pruned += 1;
+      continue;
+    }
+    if (parse5.defaultTreeAdapter.isElementNode(child)) {
+      if (isBlockedElement(child) || !isSafeSerializedRawtextElement(child)) {
+        pruned += 1;
+        continue;
+      }
+      pruned += pruneAstContainer(child);
+      if (isTemplateElement(child)) {
+        pruned += pruneAstContainer(child.content);
+      }
+      // Unwrap malformed tag-in-tag elements (e.g. `<m<html>`, `<m<!doctype>`, `<div<script>`,
+      // `<me<base>`): drop the malformed element wrapper & attributes while keeping any pruned
+      // descendants intact so an unclosed malformed tag never swallows legitimate body content.
+      if (hasMalformedTagName(child)) {
+        pruned += 1;
+        for (const grand of child.childNodes) {
+          grand.parentNode = parent;
+          kept.push(grand);
+        }
+        continue;
+      }
+    }
+    kept.push(child);
+  }
+  parent.childNodes = kept;
+  return pruned;
+}
+
+function hasBlockedOrCommentNode(
+  parent: Parse5ParentNode,
+  options?: { readonly allowExactHostCspMeta?: boolean },
+): boolean {
+  for (const child of parent.childNodes) {
+    if (parse5.defaultTreeAdapter.isCommentNode(child)) return true;
+    if (parse5.defaultTreeAdapter.isElementNode(child)) {
+      if (
+        isBlockedElement(child, options) ||
+        hasMalformedTagName(child) ||
+        !isSafeSerializedRawtextElement(child)
+      ) {
+        return true;
+      }
+      if (hasBlockedOrCommentNode(child, options)) return true;
+      if (isTemplateElement(child) && hasBlockedOrCommentNode(child.content, options)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function countHttpEquivMetaNodes(parent: Parse5ParentNode): number {
+  let count = 0;
+  for (const child of parent.childNodes) {
+    if (parse5.defaultTreeAdapter.isElementNode(child)) {
+      if (
+        child.tagName.toLowerCase() === "meta" &&
+        child.attrs.some((attr) => attr.name.toLowerCase() === "http-equiv")
+      ) {
+        count += 1;
+      }
+      count += countHttpEquivMetaNodes(child);
+      if (isTemplateElement(child)) {
+        count += countHttpEquivMetaNodes(child.content);
+      }
+    }
+  }
+  return count;
+}
+
+function findDocumentSections(doc: Parse5Document): {
+  readonly htmlNode: Parse5Element | null;
+  readonly headNode: Parse5Element | null;
+  readonly bodyNode: Parse5Element | null;
+} {
+  let htmlNode: Parse5Element | null = null;
+  for (const child of doc.childNodes) {
+    if (
+      parse5.defaultTreeAdapter.isElementNode(child) &&
+      child.namespaceURI === parse5.html.NS.HTML &&
+      child.tagName === "html"
+    ) {
+      htmlNode = child;
+      break;
+    }
+  }
+  if (!htmlNode) return { htmlNode: null, headNode: null, bodyNode: null };
+  let headNode: Parse5Element | null = null;
+  let bodyNode: Parse5Element | null = null;
+  for (const child of htmlNode.childNodes) {
+    if (!parse5.defaultTreeAdapter.isElementNode(child)) continue;
+    if (child.namespaceURI !== parse5.html.NS.HTML) continue;
+    if (!headNode && child.tagName === "head") headNode = child;
+    else if (!bodyNode && child.tagName === "body") bodyNode = child;
+  }
+  return { htmlNode, headNode, bodyNode };
+}
+
+function hasMeaningfulChildren(parent: Parse5ParentNode | null): boolean {
+  if (!parent) return false;
+  for (const child of parent.childNodes) {
+    if (parse5.defaultTreeAdapter.isTextNode(child)) {
+      if (child.value.trim().length > 0) return true;
+      continue;
+    }
+    if (parse5.defaultTreeAdapter.isElementNode(child)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isExplicitFullDocument(doc: Parse5Document): boolean {
+  if (doc.childNodes.some((child) => parse5.defaultTreeAdapter.isDocumentTypeNode(child))) {
+    return true;
+  }
+  const { htmlNode, headNode, bodyNode } = findDocumentSections(doc);
+  return Boolean(
+    htmlNode?.sourceCodeLocation?.startTag ||
+    headNode?.sourceCodeLocation?.startTag ||
+    bodyNode?.sourceCodeLocation?.startTag,
+  );
+}
+
+function verifyAssembledSandboxedDocument(
+  doc: Parse5Document,
+  expectedBridgeScript: string,
+): boolean {
+  const { htmlNode, headNode, bodyNode } = findDocumentSections(doc);
+  if (!htmlNode || !headNode || !bodyNode) return false;
+  // Strict CSP meta MUST be the very first child of `<head>`, followed by host charset,
+  // viewport, base style, and exact bootstrap script.
+  const firstChild = headNode.childNodes[0];
+  if (
+    !firstChild ||
+    !parse5.defaultTreeAdapter.isElementNode(firstChild) ||
+    !isExactHostCspMeta(firstChild)
+  ) {
+    return false;
+  }
+  const styleChild = headNode.childNodes[3];
+  const scriptChild = headNode.childNodes[4];
+  if (
+    !styleChild ||
+    !parse5.defaultTreeAdapter.isElementNode(styleChild) ||
+    styleChild.tagName !== "style" ||
+    !styleChild.attrs.some((attr) => attr.name === "id" && attr.value === "pavra-space-base-style")
+  ) {
+    return false;
+  }
+  if (
+    !scriptChild ||
+    !parse5.defaultTreeAdapter.isElementNode(scriptChild) ||
+    scriptChild.tagName !== "script" ||
+    collectRawTextContent(scriptChild) !== expectedBridgeScript
+  ) {
+    return false;
+  }
+  if (hasBlockedOrCommentNode(doc, { allowExactHostCspMeta: true })) return false;
+  if (countHttpEquivMetaNodes(doc) !== 1) return false;
+  return true;
+}
 
 /**
- * WHATWG-aligned quote- and entity-aware HTML sanitizer that strips blocked tags (`base`,
- * `iframe`, `object`, `embed`, `applet`, `form`, `link`, `noscript`, and non-allowlisted `meta`)
- * to a true fixed point. Fails closed (`""`) if obfuscated nested markup has not converged within
- * the safety iteration cap.
+ * WHATWG HTML5 (`parse5`) AST sanitizer that strips blocked elements, swallowing rawtext blocks,
+ * and comments across all namespaces and `<template>.content`, then re-verifies on re-parse.
  */
 export function sanitizeInteractiveSpaceHtml(rawHtml: string): string {
   if (!rawHtml) return "";
   let current = rawHtml.replaceAll("\u0000", "");
-  for (let pass = 0; pass < MAX_HTML_SANITIZE_PASSES; pass += 1) {
-    const next = sanitizeInteractiveSpaceHtmlPass(current);
-    if (next === current) return next;
-    current = next;
+  if (!current.trim()) return "";
+
+  const initialProbe = parse5.parse(current, {
+    sourceCodeLocationInfo: true,
+    scriptingEnabled: true,
+  });
+  const isFullDoc = isExplicitFullDocument(initialProbe);
+
+  for (let pass = 0; pass < MAX_PARSE5_SANITIZE_PASSES; pass += 1) {
+    const ast: Parse5ParentNode = isFullDoc
+      ? parse5.parse(current, { scriptingEnabled: true })
+      : parse5.parseFragment(current, { scriptingEnabled: true });
+
+    pruneAstContainer(ast);
+
+    if (isFullDoc) {
+      const { headNode, bodyNode } = findDocumentSections(ast as Parse5Document);
+      if (!hasMeaningfulChildren(headNode) && !hasMeaningfulChildren(bodyNode)) {
+        return "";
+      }
+    }
+
+    const serialized = parse5.serialize(ast, { scriptingEnabled: true });
+    if (!serialized.trim()) return "";
+
+    const reparsedSame: Parse5ParentNode = isFullDoc
+      ? parse5.parse(serialized, { scriptingEnabled: true })
+      : parse5.parseFragment(serialized, { scriptingEnabled: true });
+    const reparsedDocTrue = parse5.parse(serialized, { scriptingEnabled: true });
+    const reparsedDocFalse = parse5.parse(serialized, { scriptingEnabled: false });
+    const roundTripDoc = parse5.parse(
+      parse5.serialize(reparsedDocTrue, { scriptingEnabled: true }),
+      { scriptingEnabled: true },
+    );
+
+    const clean =
+      !hasBlockedOrCommentNode(reparsedSame) &&
+      !hasBlockedOrCommentNode(reparsedDocTrue) &&
+      !hasBlockedOrCommentNode(reparsedDocFalse) &&
+      !hasBlockedOrCommentNode(roundTripDoc);
+
+    if (clean) {
+      return serialized;
+    }
+
+    current = serialized;
   }
-  // Fail closed when deeply nested tag-reassembly markup fails to converge.
+
+  // Fail closed if markup failed to stabilize cleanly without blocked elements.
   return "";
+}
+
+export interface ParsedHtmlInspectableSegments {
+  readonly visibleTexts: readonly string[];
+  readonly codeBlocks: readonly string[];
+  readonly attributeValues: readonly string[];
+  readonly comments: readonly string[];
+}
+
+function collectRawTextContent(node: Parse5ParentNode): string {
+  let out = "";
+  for (const child of node.childNodes) {
+    if (parse5.defaultTreeAdapter.isTextNode(child)) {
+      out += child.value;
+    } else if (parse5.defaultTreeAdapter.isElementNode(child)) {
+      out += collectRawTextContent(child);
+    }
+  }
+  return out;
+}
+
+/**
+ * Walks a WHATWG HTML5 (`parse5`) AST (including `<template>.content`, `<noscript>`, and `srcdoc`
+ * payloads across all namespaces) to collect decoded visible text, `<script>`/`<style>` rawtext,
+ * decoded attribute values, and `#comment` data for secret and Forget exclusion inspection.
+ */
+export function extractParsedHtmlInspectableSegments(html: string): ParsedHtmlInspectableSegments {
+  if (!html) {
+    return { visibleTexts: [], codeBlocks: [], attributeValues: [], comments: [] };
+  }
+
+  const visibleTexts = new Set<string>();
+  const codeBlocks = new Set<string>();
+  const attributeValues = new Set<string>();
+  const comments = new Set<string>();
+
+  const addVisible = (value: string) => {
+    const normalized = value.replace(/\s+/gu, " ").trim();
+    if (normalized) visibleTexts.add(normalized);
+  };
+
+  const walkScope = (root: Parse5ParentNode, nestedDepth: number): void => {
+    const blockSpaced: string[] = [];
+    const tagSpaced: string[] = [];
+
+    const visit = (parent: Parse5ParentNode): void => {
+      for (const child of parent.childNodes) {
+        if (parse5.defaultTreeAdapter.isCommentNode(child)) {
+          const data = child.data.trim();
+          if (data) comments.add(data);
+          continue;
+        }
+        if (parse5.defaultTreeAdapter.isTextNode(child)) {
+          blockSpaced.push(child.value);
+          tagSpaced.push(child.value);
+          continue;
+        }
+        if (!parse5.defaultTreeAdapter.isElementNode(child)) continue;
+
+        const tag = child.tagName.toLowerCase();
+        for (const attr of child.attrs) {
+          const trimmed = attr.value.trim();
+          if (!trimmed) continue;
+          attributeValues.add(trimmed);
+          if (
+            nestedDepth < 2 &&
+            tag === "iframe" &&
+            attr.name.toLowerCase() === "srcdoc" &&
+            trimmed.includes("<")
+          ) {
+            walkScope(parse5.parseFragment(trimmed, { scriptingEnabled: true }), nestedDepth + 1);
+          }
+        }
+
+        if (CODE_CONTAINER_TAGS.has(tag)) {
+          const rawCode = collectRawTextContent(child).trim();
+          if (rawCode) codeBlocks.add(rawCode);
+          continue;
+        }
+
+        if (isTemplateElement(child)) {
+          walkScope(child.content, nestedDepth);
+          continue;
+        }
+
+        if (RAWTEXT_INSPECTABLE_TAGS.has(tag)) {
+          const rawText = collectRawTextContent(child);
+          if (rawText.trim()) {
+            addVisible(rawText);
+            const decodedRaw = decodeHtmlEntities(rawText);
+            if (decodedRaw !== rawText) addVisible(decodedRaw);
+            if (nestedDepth < 2 && (tag === "noscript" || tag === "iframe")) {
+              walkScope(
+                parse5.parseFragment(rawText, { scriptingEnabled: false }),
+                nestedDepth + 1,
+              );
+            }
+          }
+          continue;
+        }
+
+        const isBlock = HTML_BLOCK_BREAK_TAGS.has(tag);
+        if (isBlock) blockSpaced.push(" ");
+        tagSpaced.push(" ");
+        visit(child);
+        if (isBlock) blockSpaced.push(" ");
+        tagSpaced.push(" ");
+      }
+    };
+
+    visit(root);
+    addVisible(blockSpaced.join(""));
+    addVisible(tagSpaced.join(""));
+  };
+
+  walkScope(parse5.parse(html, { scriptingEnabled: true }), 0);
+
+  return {
+    visibleTexts: Array.from(visibleTexts),
+    codeBlocks: Array.from(codeBlocks),
+    attributeValues: Array.from(attributeValues),
+    comments: Array.from(comments),
+  };
 }
 
 function utf8ByteLength(text: string): number {
@@ -572,44 +738,11 @@ export function extractPavraAppBlock(text: string): {
   return summary ? { html, summary } : { html };
 }
 
-function splitUserHtmlDocument(sanitizedHtml: string): {
-  readonly headContent: string;
-  readonly bodyContent: string;
-  readonly bodyAttrs: string;
-} {
-  const headMatch = /<\s*head\b[^>]*>([\s\S]*?)<\s*\/\s*head\s*>/iu.exec(sanitizedHtml);
-  const bodyMatch = /<\s*body\b([^>]*)>([\s\S]*?)<\s*\/\s*body\s*>/iu.exec(sanitizedHtml);
-  if (headMatch || bodyMatch) {
-    let bodyContent = bodyMatch?.[2] ?? sanitizedHtml;
-    if (!bodyMatch && headMatch) {
-      bodyContent = sanitizedHtml
-        .replace(/<!doctype\b[^>]*>/giu, "")
-        .replace(/<\s*\/?\s*html\b[^>]*>/giu, "")
-        .replace(headMatch[0], "");
-    }
-    return {
-      headContent: headMatch?.[1] ?? "",
-      bodyContent,
-      bodyAttrs: bodyMatch?.[1]?.trim() ?? "",
-    };
-  }
-  const strippedOuter = sanitizedHtml
-    .replace(/<!doctype\b[^>]*>/giu, "")
-    .replace(/<\s*\/?\s*html\b[^>]*>/giu, "");
-  return {
-    headContent: "",
-    bodyContent: strippedOuter,
-    bodyAttrs: "",
-  };
-}
-
 /**
- * Wraps untrusted Interactive Live Space HTML inside a strict-CSP document with a frozen
- * `window.pavraSpace` SDK bridged via per-mount `bridgeToken` and `pavra-space-v1` protocol.
+ * Wraps Interactive Live Space HTML in a strict-CSP document with a frozen `window.pavraSpace`
+ * bridge, extracting `<head>`/`<body>` via `parse5` and failing closed on re-parse anomalies.
  */
 export function buildSandboxedSpaceDocument(input: BuildSandboxedSpaceDocumentInput): string {
-  const sanitized = sanitizeInteractiveSpaceHtml(input.html);
-  const { headContent, bodyContent } = splitUserHtmlDocument(sanitized);
   const safeVars = sanitizeThemeCssVars(input.themeCssVars);
   const bootstrapPayload = serializeInlineBootstrapJson({
     protocol: PAVRA_SPACE_BRIDGE_PROTOCOL,
@@ -833,11 +966,46 @@ html, body {
 *, *::before, *::after { box-sizing: inherit; }`;
 
   // IMPORTANT: The strict CSP meta tag MUST be the very first tag inside <head>.
-  return `<!doctype html>
+  const assembleDocument = (userHeadHtml: string, userBodyHtml: string): string =>
+    `<!doctype html>
 <html>
-<head><meta http-equiv="Content-Security-Policy" content="${PAVRA_SPACE_STRICT_CSP}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1"><style id="pavra-space-base-style">${baseStyle}</style><script>${bridgeScript}</script>${headContent}</head>
-<body>${bodyContent}</body>
+<head><meta http-equiv="Content-Security-Policy" content="${PAVRA_SPACE_STRICT_CSP}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1"><style id="pavra-space-base-style">${baseStyle}</style><script>${bridgeScript}</script>${userHeadHtml}</head>
+<body>${userBodyHtml}</body>
 </html>`;
+
+  let currentHtml = input.html ? input.html.replaceAll("\u0000", "") : "";
+  if (!currentHtml.trim()) {
+    return assembleDocument("", "");
+  }
+
+  for (let pass = 0; pass < MAX_PARSE5_SANITIZE_PASSES; pass += 1) {
+    const userDoc = parse5.parse(currentHtml, { scriptingEnabled: true });
+    pruneAstContainer(userDoc);
+    const { headNode, bodyNode } = findDocumentSections(userDoc);
+    const userHeadHtml = headNode ? parse5.serialize(headNode, { scriptingEnabled: true }) : "";
+    const userBodyHtml = bodyNode ? parse5.serialize(bodyNode, { scriptingEnabled: true }) : "";
+
+    const candidateDoc = assembleDocument(userHeadHtml, userBodyHtml);
+    const reparsedTrue = parse5.parse(candidateDoc, { scriptingEnabled: true });
+    const reparsedFalse = parse5.parse(candidateDoc, { scriptingEnabled: false });
+    const reparsedRoundTrip = parse5.parse(
+      parse5.serialize(reparsedTrue, { scriptingEnabled: true }),
+      { scriptingEnabled: true },
+    );
+
+    if (
+      verifyAssembledSandboxedDocument(reparsedTrue, bridgeScript) &&
+      verifyAssembledSandboxedDocument(reparsedFalse, bridgeScript) &&
+      verifyAssembledSandboxedDocument(reparsedRoundTrip, bridgeScript)
+    ) {
+      return candidateDoc;
+    }
+
+    currentHtml = parse5.serialize(userDoc, { scriptingEnabled: true });
+  }
+
+  // Fail closed to a safe empty body while preserving strict CSP and frozen host bridge.
+  return assembleDocument("", "");
 }
 
 const VALID_GUEST_KINDS = new Set([

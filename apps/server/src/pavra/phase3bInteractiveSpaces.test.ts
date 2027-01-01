@@ -20,6 +20,7 @@ import type { PavraSpaceHostContext } from "@t3tools/contracts/pavraSpace";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   buildSandboxedSpaceDocument,
+  decodeHtmlEntities,
   extractPavraAppBlock,
   PAVRA_SPACE_BRIDGE_PROTOCOL,
   PAVRA_SPACE_STRICT_CSP,
@@ -1595,7 +1596,6 @@ describe("Phase 3B Interactive Live Spaces", () => {
           `<iframe srcdoc="<script>alert(1)</script>"></iframe>`,
           `<meta/http-equiv="refresh"/content="0;url=https://evil.test/">`,
           `<meta name="viewport" content="width=device-width" http-equiv="refresh">`,
-          `<me<base href="https://evil.test/">ta http-equiv="refresh" content="0;url=https://evil.test/">`,
           `<object data="https://evil.test/x.swf"></object>`,
           `<embed src="https://evil.test/x.swf">`,
           `<applet code="Evil.class"></applet>`,
@@ -1628,6 +1628,15 @@ describe("Phase 3B Interactive Live Spaces", () => {
         expect(sanitized.toLowerCase()).not.toContain("<link");
         expect(sanitized.toLowerCase()).not.toContain("<base");
         expect(sanitized.toLowerCase()).not.toContain("alert(1)");
+
+        // Malformed tag-in-tag `<me<base ...>ta ...>` unwraps the bogus `<me<base>` wrapper
+        // without manufacturing a `<meta>` or `<base>` tag and preserves `<main>Safe Body</main>`.
+        const malformedTagInTag = sanitizeInteractiveSpaceHtml(
+          `<!doctype html><html><head><me<base href="https://evil.test/">ta http-equiv="refresh" content="0;url=https://evil.test/"></head><body><main>Safe Body</main></body></html>`,
+        );
+        expect(malformedTagInTag).toContain("<main>Safe Body</main>");
+        expect(malformedTagInTag.toLowerCase()).not.toContain("<base");
+        expect(malformedTagInTag.toLowerCase()).not.toContain("<meta");
 
         const doc = buildSandboxedSpaceDocument({
           html,
@@ -2793,9 +2802,7 @@ describe("Phase 3B Interactive Live Spaces", () => {
     });
 
     describe("8. Round 2 Re-Review security, rollback fencing, CJK chunking, Side Chat isolation & bonus cleanups", () => {
-      it("P1-1: closes WHATWG HTML5 comment/leading-=/foreign-content/RCDATA parser differentials, converges 8+ layer tag reassembly, fails closed above cap, and catches entity-encoded comment differentials", () => {
-        const deep8 =
-          '<m<b<b<b<b<b<b<b<base>ase>ase>ase>ase>ase>ase>ase>eta http-equiv="refresh" content="0;url=https://evil.test/">';
+      it("P1-1: closes WHATWG HTML5 comment/leading-=/foreign-content/RCDATA parser differentials, prevents tag reassembly, fails closed on non-stabilizing markup, and catches entity-encoded comment differentials", () => {
         const payloads = [
           `<!--><meta http-equiv="refresh" content="0;url=https://evil.test/"><iframe src="https://evil.test/"></iframe><!-- -->`,
           `<!---><meta http-equiv="refresh" content="0;url=https://evil.test/"><!-- -->`,
@@ -2810,7 +2817,6 @@ describe("Phase 3B Interactive Live Spaces", () => {
           `<noembed><script></noembed><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
           `<noframes><script></noframes><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
           `<noscript><script></noscript><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
-          deep8,
         ];
 
         for (const payload of payloads) {
@@ -2831,14 +2837,38 @@ describe("Phase 3B Interactive Live Spaces", () => {
           expect(doc.toLowerCase()).not.toContain("evil.test");
         }
 
-        // Unconverged 70-layer nested tag-reassembly attack (> 64 pass cap) MUST fail closed!
+        // Nested tag-in-tag payloads (`deep8`, `deep70`) NEVER manufacture `<meta>` or `<base>`
+        // tags in WHATWG HTML5 (`parse5`): malformed tag wrappers are unwrapped into inert text!
+        const deep8 =
+          '<m<b<b<b<b<b<b<b<base>ase>ase>ase>ase>ase>ase>ase>eta http-equiv="refresh" content="0;url=https://evil.test/">';
         const deep70 =
           "<m" +
           "<b".repeat(70) +
           "<base>" +
           "ase>".repeat(70) +
           'eta http-equiv="refresh" content="0;url=https://evil.test/">';
-        expect(sanitizeInteractiveSpaceHtml(deep70)).toBe("");
+        for (const nestedPayload of [deep8, deep70]) {
+          const sanitizedNested = sanitizeInteractiveSpaceHtml(`<main>Safe</main>${nestedPayload}`);
+          expect(sanitizedNested).toContain("<main>Safe</main>");
+          expect(sanitizedNested.toLowerCase()).not.toContain("<meta");
+          expect(sanitizedNested.toLowerCase()).not.toContain("<base");
+        }
+
+        // Unclosed double-escaped `<script><!--<script>` (which would swallow subsequent
+        // `</head><body>` markup!) is pruned cleanly, while benign multi-newline `<pre>` survives!
+        expect(sanitizeInteractiveSpaceHtml(`<script><!--<script>`)).toBe("");
+        expect(sanitizeInteractiveSpaceHtml(`<pre>\n\n\n\n\nhello</pre>`)).toContain("hello");
+        const prunedScriptDoc = buildSandboxedSpaceDocument({
+          html: `<script><!--<script>`,
+          bridgeToken: "tok-pruned-script",
+          initialContext: makeSpaceContext(),
+          platform: "web",
+        });
+        expect(prunedScriptDoc).toContain(
+          `<head><meta http-equiv="Content-Security-Policy" content="${PAVRA_SPACE_STRICT_CSP}">`,
+        );
+        expect(prunedScriptDoc).not.toContain(`<!--<script>`);
+        expect(prunedScriptDoc).toContain("<body></body>");
 
         // Entity-encoded secrets & hash-only forgotten phrases after HTML5 abrupt/bang comments
         // MUST be caught by htmlMatchesSecretOrExclusion!
@@ -3482,6 +3512,191 @@ describe("Phase 3B Interactive Live Spaces", () => {
           ).rejects.toThrow(/requestId/u);
         } finally {
           await NodeFSP.rm(stateDir, { recursive: true, force: true });
+        }
+      });
+    });
+
+    describe("9. Round 3 parse5 WHATWG HTML5 root-cause fixes (P1-1, P1-2, P2-1 & <template>)", () => {
+      it("P1-1: strips ALL 5 HTML5 parser differentials (self-closing rawtext/RCDATA, foreign HTML breakout CDATA, bogus close comments, tag-in-tag, double-escaped script, and classic mXSS) via parse5 AST", () => {
+        const closedRawtextAndDifferentialPayloads = [
+          `<script/><!--</script><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<style/><!--</style><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<textarea/><!--</textarea><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<title/><!--</title><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<svg><p><![CDATA[</p><meta http-equiv="refresh" content="0;url=https://evil.test/">]]></svg>`,
+          `<math><p><![CDATA[</p><meta http-equiv="refresh" content="0;url=https://evil.test/">]]></math>`,
+          `<svg><foreignObject><div><![CDATA[</div><meta http-equiv="refresh" content="0;url=https://evil.test/">]]></div></foreignObject></svg>`,
+          `</!<script>><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `</ <script>><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<div<script>><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<script><!--<script></script><!--</script><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<math><mtext><table><mglyph><style></math><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+        ];
+
+        for (const payload of closedRawtextAndDifferentialPayloads) {
+          const sanitized = sanitizeInteractiveSpaceHtml(`<main>Safe</main>${payload}`);
+          expect(sanitized).toContain("<main>Safe</main>");
+          expect(sanitized.toLowerCase()).not.toContain("evil.test");
+          expect(sanitized.toLowerCase()).not.toContain("http-equiv");
+          expect(sanitized.toLowerCase()).not.toContain("<meta");
+
+          const doc = buildSandboxedSpaceDocument({
+            html: `<main>Safe</main>${payload}`,
+            bridgeToken: "tok-r3-p1-1",
+            initialContext: makeSpaceContext(),
+            platform: "web",
+          });
+          expect(doc).toContain(
+            `<head><meta http-equiv="Content-Security-Policy" content="${PAVRA_SPACE_STRICT_CSP}">`,
+          );
+          expect(doc.toLowerCase()).not.toContain("evil.test");
+          expect(doc.toLowerCase()).not.toContain('http-equiv="refresh"');
+        }
+
+        // Unclosed `<textarea/>` / `<title/>` treat trailing markup as HTML-escaped RCDATA text
+        // (NEVER a live `<meta>` element!).
+        for (const unclosedRcdata of [
+          `<textarea/><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<title/><meta http-equiv="refresh" content="0;url=https://evil.test/">`,
+        ]) {
+          const sanitized = sanitizeInteractiveSpaceHtml(unclosedRcdata);
+          expect(sanitized).toContain("&lt;meta");
+          expect(sanitized.toLowerCase()).not.toContain("<meta");
+
+          const doc = buildSandboxedSpaceDocument({
+            html: unclosedRcdata,
+            bridgeToken: "tok-r3-rcdata",
+            initialContext: makeSpaceContext(),
+            platform: "web",
+          });
+          expect(doc).toContain("&lt;meta");
+          expect(doc.match(/<meta\b[^>]*http-equiv/giu)?.length).toBe(1);
+        }
+      });
+
+      it("P1-2: eliminates splitUserHtmlDocument reassembly bypasses (<m<html>eta>, <m<!doctype>, <if<html>rame>, <m<head></head>eta>), prunes <template>.content, and preserves inline <script> containing <head><title>", () => {
+        const reassemblyPayloads = [
+          `<m<html>eta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<m<!doctype x>eta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<if<html>rame src="https://evil.test/"></iframe>`,
+          `<m<head></head>eta http-equiv="refresh" content="0;url=https://evil.test/">`,
+        ];
+
+        for (const payload of reassemblyPayloads) {
+          const sanitized = sanitizeInteractiveSpaceHtml(`<main>Safe</main>${payload}`);
+          expect(sanitized).toContain("<main>Safe</main>");
+          expect(sanitized.toLowerCase()).not.toContain("<meta");
+          expect(sanitized.toLowerCase()).not.toContain("<iframe");
+
+          const doc = buildSandboxedSpaceDocument({
+            html: `<main>Safe</main>${payload}`,
+            bridgeToken: "tok-r3-p1-2",
+            initialContext: makeSpaceContext(),
+            platform: "web",
+          });
+          expect(doc).toContain(
+            `<head><meta http-equiv="Content-Security-Policy" content="${PAVRA_SPACE_STRICT_CSP}">`,
+          );
+          expect(doc).toContain("<main>Safe</main>");
+          expect(doc.toLowerCase()).not.toContain('<meta http-equiv="refresh"');
+          expect(doc.toLowerCase()).not.toContain("<iframe");
+          // Verify exactly ONE http-equiv meta (our host CSP) exists across the whole document!
+          expect(doc.match(/<meta\b[^>]*http-equiv/giu)?.length).toBe(1);
+        }
+
+        // Inline `<script>` containing `<head><title>x</title></head>` MUST stay intact!
+        const scriptWithHeadLiteral = `<script>const tpl = "<head><title>x</title></head>";</script><main>Hello</main>`;
+        const sanitizedScript = sanitizeInteractiveSpaceHtml(scriptWithHeadLiteral);
+        expect(sanitizedScript).toContain(`const tpl = "<head><title>x</title></head>";`);
+        expect(sanitizedScript).toContain("<main>Hello</main>");
+
+        const wrappedScriptDoc = buildSandboxedSpaceDocument({
+          html: scriptWithHeadLiteral,
+          bridgeToken: "tok-r3-script-literal",
+          initialContext: makeSpaceContext(),
+          platform: "web",
+        });
+        expect(wrappedScriptDoc).toContain(
+          `<script>const tpl = "<head><title>x</title></head>";</script>`,
+        );
+        expect(wrappedScriptDoc).toContain("<body><main>Hello</main></body>");
+
+        // `<template>.content` MUST be recursively pruned across all blocked elements and comments!
+        const templatePayload = `<template><meta http-equiv="refresh" content="0;url=https://evil.test/"><iframe src="https://evil.test/"></iframe><!-- secret comment --><p>Allowed inside template</p></template><main>Host</main>`;
+        const sanitizedTemplate = sanitizeInteractiveSpaceHtml(templatePayload);
+        expect(sanitizedTemplate).toContain("<template><p>Allowed inside template</p></template>");
+        expect(sanitizedTemplate.toLowerCase()).not.toContain("evil.test");
+        expect(sanitizedTemplate.toLowerCase()).not.toContain("<meta");
+        expect(sanitizedTemplate.toLowerCase()).not.toContain("<iframe");
+        expect(sanitizedTemplate).not.toContain("secret comment");
+
+        const wrappedTemplateDoc = buildSandboxedSpaceDocument({
+          html: templatePayload,
+          bridgeToken: "tok-r3-template",
+          initialContext: makeSpaceContext(),
+          platform: "web",
+        });
+        expect(wrappedTemplateDoc).toContain("<template><p>Allowed inside template</p></template>");
+        expect(wrappedTemplateDoc.toLowerCase()).not.toContain("evil.test");
+      });
+
+      it("P2-1: decodes arbitrary leading-zero numeric entities and catches entity/comment/CDATA/script-escape/template/split-tag secrets and forgotten phrases via parse5 AST extraction", () => {
+        // decodeHtmlEntities handles arbitrary leading zeros (decimal & hex/HEX) and clamps > 0x10ffff
+        expect(decodeHtmlEntities("&#00000000115;k-ant-secret1234567890")).toBe(
+          "sk-ant-secret1234567890",
+        );
+        expect(decodeHtmlEntities("&#0000000080;roject &#0000000065;pollo")).toBe("Project Apollo");
+        expect(decodeHtmlEntities("&#x0000000073;k-ant-secret1234567890")).toBe(
+          "sk-ant-secret1234567890",
+        );
+        expect(decodeHtmlEntities("&#X0000000050;roject &#X0000000041;pollo")).toBe(
+          "Project Apollo",
+        );
+        expect(decodeHtmlEntities("&#00000000;")).toBe("\ufffd");
+        expect(decodeHtmlEntities("&#00001114112;")).toBe("\ufffd");
+        expect(decodeHtmlEntities("&#999999999999999999;")).toBe("\ufffd");
+        expect(decodeHtmlEntities("&#x0000110000;")).toBe("\ufffd");
+
+        const apolloLookup = {
+          contentHashes: new Set([fingerprintMemoryContent("Project Apollo")]),
+          sourceHandleHashes: new Set<string>(),
+        };
+
+        // Secrets across leading-zero entities, comments, CDATA, script-escape, template, split spans, noscript
+        for (const secretHtml of [
+          `<p>&#00000000115;k-ant-secret1234567890</p>`,
+          `<p>&#x0000000073;k-ant-secret1234567890</p>`,
+          `<!--><p>&#00000000115;k-ant-secret1234567890</p>`,
+          `<svg><p><![CDATA[</p>&#00000000115;k-ant-secret1234567890]]></svg>`,
+          `<script><!--<script></script><!--</script><p>&#00000000115;k-ant-secret1234567890</p>`,
+          `<template><p>&#00000000115;k-ant-secret1234567890</p></template>`,
+          `<template><script>const k = "sk-ant-secret1234567890";</script></template>`,
+          `<span>sk-</span><span>ant-secret1234567890</span>`,
+          `<noscript><p>&#00000000115;k-ant-secret1234567890</p></noscript>`,
+          `<iframe srcdoc="<p>&#00000000115;k-ant-secret1234567890</p>"></iframe>`,
+        ]) {
+          expect(htmlMatchesSecretOrExclusion(secretHtml, apolloLookup)).toEqual({
+            matched: true,
+            reason: "secret",
+          });
+        }
+
+        // Hash-only forgotten phrases across leading-zero entities, comments, CDATA, script-escape, template, split comments
+        for (const excludedHtml of [
+          `<p>&#0000000080;roject &#0000000065;pollo</p>`,
+          `<p>&#X0000000050;roject &#X0000000041;pollo</p>`,
+          `<!--x--!><p>&#0000000080;roject &#0000000065;pollo</p>`,
+          `<svg><foreignObject><div><![CDATA[</div>&#0000000080;roject &#0000000065;pollo]]></div></foreignObject></svg>`,
+          `<script><!--<script></script><!--</script><p>&#0000000080;roject &#0000000065;pollo</p>`,
+          `<template><p>&#0000000080;roject &#0000000065;pollo</p></template>`,
+          `<p>Pro<!-- split -->ject <!-- split -->Apollo</p>`,
+          `<div data-title="&#0000000080;roject &#0000000065;pollo">ok</div>`,
+          `<iframe srcdoc="<p>&#0000000080;roject &#0000000065;pollo</p>"></iframe>`,
+        ]) {
+          expect(htmlMatchesSecretOrExclusion(excludedHtml, apolloLookup)).toEqual({
+            matched: true,
+            reason: "excluded",
+          });
         }
       });
     });

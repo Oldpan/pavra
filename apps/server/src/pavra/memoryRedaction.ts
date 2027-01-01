@@ -3,8 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import type { PavraMemoryEvidenceHandle } from "@t3tools/contracts/pavraMemory";
 import {
   decodeHtmlEntities,
-  findHtmlCommentEnd,
-  parseHtmlTagAt,
+  extractParsedHtmlInspectableSegments,
 } from "@t3tools/shared/pavra/interactiveSpace";
 
 export interface RedactionResult {
@@ -733,72 +732,6 @@ export function textMatchesExclusionLookupChunked(
   return false;
 }
 
-function stripHtmlTagsQuoteAware(html: string): string {
-  const len = html.length;
-  let out = "";
-  let pos = 0;
-  while (pos < len) {
-    const lt = html.indexOf("<", pos);
-    if (lt < 0) {
-      out += html.slice(pos);
-      break;
-    }
-    if (lt > pos) out += html.slice(pos, lt);
-    if (html.startsWith("<!--", lt)) {
-      out += " ";
-      pos = findHtmlCommentEnd(html, lt);
-      continue;
-    }
-    const nextCode = lt + 1 < len ? html.charCodeAt(lt + 1) : -1;
-    if (nextCode === 33 /* ! */ || nextCode === 63 /* ? */) {
-      const gt = html.indexOf(">", lt + 2);
-      out += " ";
-      pos = gt >= 0 ? gt + 1 : len;
-      continue;
-    }
-    const parsed = parseHtmlTagAt(html, lt);
-    if (!parsed) {
-      out += "<";
-      pos = lt + 1;
-      continue;
-    }
-    out += " ";
-    pos = parsed.endPos;
-  }
-  return out;
-}
-
-function extractHtmlTagAttributeValues(html: string, out: Set<string>): void {
-  const len = html.length;
-  let pos = 0;
-  while (pos < len) {
-    const lt = html.indexOf("<", pos);
-    if (lt < 0) break;
-    if (html.startsWith("<!--", lt)) {
-      pos = findHtmlCommentEnd(html, lt);
-      continue;
-    }
-    const nextCode = lt + 1 < len ? html.charCodeAt(lt + 1) : -1;
-    if (nextCode === 33 /* ! */ || nextCode === 63 /* ? */) {
-      const gt = html.indexOf(">", lt + 2);
-      pos = gt >= 0 ? gt + 1 : len;
-      continue;
-    }
-    const parsed = parseHtmlTagAt(html, lt);
-    if (!parsed) {
-      pos = lt + 1;
-      continue;
-    }
-    if (!parsed.isClosing) {
-      for (const attr of parsed.attrs) {
-        const trimmed = attr.value.trim();
-        if (trimmed) out.add(trimmed);
-      }
-    }
-    pos = parsed.endPos;
-  }
-}
-
 function extractCodeStringsAndComments(source: string, out: Set<string>): void {
   const len = source.length;
   let pos = 0;
@@ -808,7 +741,7 @@ function extractCodeStringsAndComments(source: string, out: Set<string>): void {
     if (ch === 47 /* / */ && pos + 1 < len && source.charCodeAt(pos + 1) === 47 /* / */) {
       const nl = source.indexOf("\n", pos + 2);
       const end = nl >= 0 ? nl : len;
-      const body = source.slice(pos + 2, end).trim();
+      const body = decodeHtmlEntities(source.slice(pos + 2, end)).trim();
       if (body) out.add(body);
       pos = nl >= 0 ? nl + 1 : len;
       continue;
@@ -817,7 +750,7 @@ function extractCodeStringsAndComments(source: string, out: Set<string>): void {
     if (ch === 47 /* / */ && pos + 1 < len && source.charCodeAt(pos + 1) === 42 /* * */) {
       const close = source.indexOf("*/", pos + 2);
       const end = close >= 0 ? close : len;
-      const body = source.slice(pos + 2, end).trim();
+      const body = decodeHtmlEntities(source.slice(pos + 2, end)).trim();
       if (body) out.add(body);
       pos = close >= 0 ? close + 2 : len;
       continue;
@@ -853,10 +786,8 @@ function extractCodeStringsAndComments(source: string, out: Set<string>): void {
 }
 
 /**
- * Extracts inspectable text segments from an HTML document: visible tag-stripped text (with
- * `<script>`/`<style>` separated so long style sheets never pad away body text), HTML comment
- * bodies, inline `<script>`/`<style>` bodies, HTML attribute values, and quoted JS/CSS string
- * literals.
+ * Extracts inspectable text segments via `parse5` (visible text, comments, `<script>`/`<style>`
+ * code + string literals, attribute values, `<template>.content`, plus entity-decoded raw HTML).
  */
 export function extractHtmlInspectableSegments(html: string): readonly string[] {
   if (!html) return [];
@@ -866,55 +797,28 @@ export function extractHtmlInspectableSegments(html: string): readonly string[] 
     if (trimmed) segments.add(trimmed);
   };
 
-  // Always inspect entity-decoded raw HTML so HTML comment/parser differentials can never hide
-  // entity-encoded secrets (`&#115;k-ant-...`) or forgotten phrases (`&#80;roject &#65;pollo`).
+  // Always inspect entity-decoded raw HTML (handling arbitrary leading-zero numeric entities)
+  // alongside the full WHATWG `parse5` AST walk.
   add(decodeHtmlEntities(html));
 
-  // Extract HTML5 comment bodies per WHATWG 13.2.5.45/46/50 (`<!-->`, `<!--->`, `-->`, `--!>`).
-  for (let pos = 0; pos < html.length;) {
-    const lt = html.indexOf("<!--", pos);
-    if (lt < 0) break;
-    const end = findHtmlCommentEnd(html, lt);
-    const bodyStart = lt + 4;
-    let bodyEnd = end;
-    if (end === lt + 5 && html.charCodeAt(bodyStart) === 62 /* > */) {
-      bodyEnd = bodyStart;
-    } else if (
-      end === lt + 6 &&
-      html.charCodeAt(bodyStart) === 45 /* - */ &&
-      html.charCodeAt(bodyStart + 1) === 62 /* > */
-    ) {
-      bodyEnd = bodyStart;
-    } else if (end >= bodyStart + 4 && html.endsWith("--!>", end)) {
-      bodyEnd = end - 4;
-    } else if (end >= bodyStart + 3 && html.endsWith("-->", end)) {
-      bodyEnd = end - 3;
-    }
-    if (bodyEnd > bodyStart) {
-      add(decodeHtmlEntities(html.slice(bodyStart, bodyEnd)));
-    }
-    pos = end;
+  const parsed = extractParsedHtmlInspectableSegments(html);
+  for (const visible of parsed.visibleTexts) {
+    add(visible);
+    add(decodeHtmlEntities(visible));
   }
-  for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/giu)) {
-    const body = match[1] ?? "";
-    add(body);
-    extractCodeStringsAndComments(body, segments);
+  for (const comment of parsed.comments) {
+    add(comment);
+    add(decodeHtmlEntities(comment));
   }
-  for (const match of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/giu)) {
-    const body = match[1] ?? "";
-    add(body);
-    extractCodeStringsAndComments(body, segments);
+  for (const attrValue of parsed.attributeValues) {
+    add(attrValue);
+    add(decodeHtmlEntities(attrValue));
   }
-
-  const withoutScriptStyle = html
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/giu, " ")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/giu, " ");
-  extractHtmlTagAttributeValues(withoutScriptStyle, segments);
-
-  const visibleText = decodeHtmlEntities(stripHtmlTagsQuoteAware(withoutScriptStyle))
-    .replace(/\s+/gu, " ")
-    .trim();
-  add(visibleText);
+  for (const code of parsed.codeBlocks) {
+    add(code);
+    add(decodeHtmlEntities(code));
+    extractCodeStringsAndComments(code, segments);
+  }
 
   return Array.from(segments);
 }

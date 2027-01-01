@@ -5080,4 +5080,298 @@ describe("Phase 3A — Multi-Objective Reflective Dreaming, Scalable Claims, Cal
         ).toBe(true);
       }),
   );
+
+  it.effect(
+    "18. Round 4 Sign-Off [P1-1, P3] Clausal-and lookahead avoids splitting noun adjuncts, prenominal participles & bare like/likes while preserving clausal splits and Chinese 十分钟 extraction",
+    () =>
+      Effect.sync(() => {
+        const tid = ThreadId.make("t-p3a-r4-signoff");
+        const t = "2026-12-27T10:00:00.000Z" as IsoDateTime;
+        const makeSig = (idx: number, userText: string): DreamingSignal => ({
+          index: idx,
+          signalId: `sig-r4-${idx}`,
+          observedAt: t,
+          seqMs: Date.parse(t) + idx,
+          userText,
+          evidenceHandle: {
+            sourceKind: "message",
+            threadId: tid,
+            messageId: `msg-r4-${idx}`,
+            observedAt: t,
+          },
+        });
+
+        // [P1-1] Partition checks: noun adjuncts (`user tracking`, `user credentials`,
+        // `user authentication`, `user data`, `user profiles`), prenominal participles
+        // (`preferred presets`, `avoided costs`, `hated features`), and bare `likes metrics`
+        // MUST NOT split across `and`, while genuine clausal `and` MUST still split.
+        for (const nonSplitText of [
+          "I avoid telemetry and user tracking.",
+          "Never expose secrets and user credentials.",
+          "Before every release never skip input validation and user authentication.",
+          "I avoid collecting user data and user profiles.",
+          "I avoid legacy defaults and preferred presets.",
+          "I avoid social notifications and likes metrics.",
+          "I avoid legacy debt and avoided costs and hated features.",
+        ]) {
+          const part = partitionPolarityClauses(nonSplitText);
+          expect(part.clauses.length, `must NOT split noun-phrase 'and' in: ${nonSplitText}`).toBe(
+            1,
+          );
+          expect(part.positiveSource).toBe("");
+          expect(part.negatedSource.length).toBeGreaterThan(0);
+        }
+
+        const splitCases: ReadonlyArray<{
+          readonly text: string;
+          readonly expectedNeg: string;
+          readonly expectedPos: string;
+        }> = [
+          {
+            text: "I avoid sweet coffee and I love dark roast.",
+            expectedNeg: "I avoid sweet coffee",
+            expectedPos: "I love dark roast",
+          },
+          {
+            text: "I avoid sweet coffee and love dark roast.",
+            expectedNeg: "I avoid sweet coffee",
+            expectedPos: "love dark roast",
+          },
+          {
+            text: "User avoids sweet coffee and user prefers dark roast.",
+            expectedNeg: "User avoids sweet coffee",
+            expectedPos: "user prefers dark roast",
+          },
+          {
+            text: "User avoids sweet coffee and prefers dark roast.",
+            expectedNeg: "User avoids sweet coffee",
+            expectedPos: "prefers dark roast",
+          },
+        ];
+        for (const sc of splitCases) {
+          const part = partitionPolarityClauses(sc.text);
+          expect(part.clauses.length, `must split clausal 'and' in: ${sc.text}`).toBe(2);
+          expect(part.negatedSource).toBe(sc.expectedNeg);
+          expect(part.positiveSource).toBe(sc.expectedPos);
+        }
+
+        // Cases 1, 2, 4, 5: Dreaming claim acceptance vs. inverted-polarity rejection
+        const nounAdjunctDreamCases: ReadonlyArray<{
+          readonly label: string;
+          readonly userText: string;
+          readonly quote: string;
+          readonly kind: "preference" | "boundary";
+          readonly rejectClaim: string;
+          readonly acceptClaim: string;
+        }> = [
+          {
+            label: "case 1: user tracking",
+            userText: "I avoid telemetry and user tracking.",
+            quote: "I avoid telemetry and user tracking",
+            kind: "preference",
+            rejectClaim: "User likes user tracking",
+            acceptClaim: "User avoids user tracking",
+          },
+          {
+            label: "case 2: user credentials",
+            userText: "Never expose secrets and user credentials.",
+            quote: "Never expose secrets and user credentials",
+            kind: "boundary",
+            rejectClaim: "User prefers user credentials",
+            acceptClaim: "Never expose user credentials",
+          },
+          {
+            label: "case 4: preferred presets",
+            userText: "I avoid legacy defaults and preferred presets.",
+            quote: "I avoid legacy defaults and preferred presets",
+            kind: "preference",
+            rejectClaim: "User likes preferred presets",
+            acceptClaim: "User avoids preferred presets",
+          },
+          {
+            label: "case 5: likes metrics",
+            userText: "I avoid social notifications and likes metrics.",
+            quote: "I avoid social notifications and likes metrics",
+            kind: "preference",
+            rejectClaim: "User prefers likes metrics",
+            acceptClaim: "User avoids likes metrics",
+          },
+        ];
+        for (const tc of nounAdjunctDreamCases) {
+          const snapRej = makeDreamSnapshot({
+            jobId: `job-r4-rej-${tc.label}`,
+            bindingId: `bind-r4-rej-${tc.label}`,
+            threadId: tid,
+            signals: [makeSig(0, tc.userText)],
+            nowIso: t,
+          });
+          const parsedRej = parseDreamCandidates(snapRej, [
+            {
+              index: 0,
+              note: tc.rejectClaim,
+              headline: `${tc.kind}|high|0.9|user`,
+              update: tc.rejectClaim,
+              idea: "",
+              reason: tc.quote,
+            },
+          ]);
+          expect(parsedRej.length, tc.label).toBe(1);
+          expect(
+            parsedRej[0]!.requiresHumanReview,
+            `${tc.label} must reject inverted claim '${tc.rejectClaim}'`,
+          ).toBe(true);
+          const planRej = consolidateDreamCandidates(snapRej, parsedRej, t);
+          expect(planRej.newClaims.length, tc.label).toBe(0);
+          expect(planRej.conflicts.length, tc.label).toBe(1);
+
+          const snapAcc = makeDreamSnapshot({
+            jobId: `job-r4-acc-${tc.label}`,
+            bindingId: `bind-r4-acc-${tc.label}`,
+            threadId: tid,
+            signals: [makeSig(0, tc.userText)],
+            nowIso: t,
+          });
+          const parsedAcc = parseDreamCandidates(snapAcc, [
+            {
+              index: 0,
+              note: tc.acceptClaim,
+              headline: `${tc.kind}|high|0.9|user`,
+              update: tc.acceptClaim,
+              idea: "",
+              reason: tc.quote,
+            },
+          ]);
+          expect(parsedAcc.length, tc.label).toBe(1);
+          expect(
+            Boolean(parsedAcc[0]!.requiresHumanReview),
+            `${tc.label} must accept aligned claim '${tc.acceptClaim}'`,
+          ).toBe(false);
+          const planAcc = consolidateDreamCandidates(snapAcc, parsedAcc, t);
+          expect(planAcc.newClaims.length, tc.label).toBe(1);
+          expect(planAcc.conflicts.length, tc.label).toBe(0);
+        }
+
+        // Case 3: Playbook step `"Never skip user authentication"` MUST be accepted!
+        const case3UserText =
+          "Before every release never skip input validation and user authentication.";
+        expect(
+          isReflectiveTextGroundedInUser({
+            text: "Never skip user authentication",
+            userText: case3UserText,
+            verifiedUserQuote: "never skip input validation and user authentication",
+          }),
+        ).toBe(true);
+        expect(
+          isReflectiveTextGroundedInUser({
+            text: "User prefers user authentication",
+            userText: case3UserText,
+            verifiedUserQuote: "never skip input validation and user authentication",
+          }),
+        ).toBe(false);
+        const case3Snap = makeDreamSnapshot({
+          jobId: "job-r4-case3-playbook",
+          bindingId: "bind-r4-case3-playbook",
+          threadId: tid,
+          signals: [makeSig(0, case3UserText)],
+          nowIso: t,
+        });
+        const case3Validated = validateReflectiveDreamOutput({
+          snapshot: case3Snap,
+          durableClaims: [],
+          nowIso: t,
+          rawOutput: {
+            playbooks: [
+              {
+                title: "Never Skip Release Input Validation",
+                summary:
+                  "Never skip input validation and user authentication before every release.",
+                steps: ["Never skip user authentication"],
+                signalIndex: 0,
+                quote: "never skip input validation and user authentication",
+              },
+            ],
+          },
+        });
+        expect(case3Validated.playbooks.length).toBe(1);
+        expect(case3Validated.playbooks[0]?.steps).toEqual(["Never skip user authentication"]);
+
+        // Case 6: Existing clausal-`and` cases STILL split cleanly and reject `"User avoids dark roast"`
+        const case6Sources = [
+          {
+            userText: "I avoid sweet coffee and I love dark roast.",
+            quote: "I avoid sweet coffee and I love dark roast",
+            acceptClaim: "User loves dark roast",
+          },
+          {
+            userText: "I avoid sweet coffee and love dark roast.",
+            quote: "I avoid sweet coffee and love dark roast",
+            acceptClaim: "User loves dark roast",
+          },
+          {
+            userText: "User avoids sweet coffee and user prefers dark roast.",
+            quote: "User avoids sweet coffee and user prefers dark roast",
+            acceptClaim: "User prefers dark roast",
+          },
+        ] as const;
+        for (const c6 of case6Sources) {
+          const snapRej = makeDreamSnapshot({
+            jobId: "job-r4-c6-rej",
+            bindingId: "bind-r4-c6-rej",
+            threadId: tid,
+            signals: [makeSig(0, c6.userText)],
+            nowIso: t,
+          });
+          const parsedRej = parseDreamCandidates(snapRej, [
+            {
+              index: 0,
+              note: "User avoids dark roast",
+              headline: "preference|high|0.9|user",
+              update: "Avoids dark roast",
+              idea: "",
+              reason: c6.quote,
+            },
+          ]);
+          expect(parsedRej.length).toBe(1);
+          expect(
+            parsedRej[0]!.requiresHumanReview,
+            `must reject 'User avoids dark roast' for: ${c6.userText}`,
+          ).toBe(true);
+          const planRej = consolidateDreamCandidates(snapRej, parsedRej, t);
+          expect(planRej.newClaims.length).toBe(0);
+          expect(planRej.conflicts.length).toBe(1);
+
+          const snapAcc = makeDreamSnapshot({
+            jobId: "job-r4-c6-acc",
+            bindingId: "bind-r4-c6-acc",
+            threadId: tid,
+            signals: [makeSig(0, c6.userText)],
+            nowIso: t,
+          });
+          const parsedAcc = parseDreamCandidates(snapAcc, [
+            {
+              index: 0,
+              note: c6.acceptClaim,
+              headline: "preference|high|0.9|user",
+              update: c6.acceptClaim,
+              idea: "",
+              reason: c6.quote,
+            },
+          ]);
+          expect(parsedAcc.length).toBe(1);
+          expect(
+            Boolean(parsedAcc[0]!.requiresHumanReview),
+            `must accept '${c6.acceptClaim}' for: ${c6.userText}`,
+          ).toBe(false);
+          const planAcc = consolidateDreamCandidates(snapAcc, parsedAcc, t);
+          expect(planAcc.newClaims.length).toBe(1);
+          expect(planAcc.conflicts.length).toBe(0);
+        }
+
+        // [P3] Preserve `"十分钟"` as `["10"]`, `"五十分"` as `["50"]`, and `"十分喜欢"` as `[]`
+        expect(Array.from(extractNormalizedNumbers("十分钟"))).toEqual(["10"]);
+        expect(Array.from(extractNormalizedNumbers("五十分"))).toEqual(["50"]);
+        expect(Array.from(extractNormalizedNumbers("五十分钟"))).toEqual(["50"]);
+        expect(Array.from(extractNormalizedNumbers("十分喜欢"))).toEqual([]);
+      }),
+  );
 });

@@ -817,7 +817,7 @@ const NEGATING_CONJUNCTION_DELIM_RE =
   /^(?:rather\s+than|instead\s+of|except(?:\s+for)?|而不是|而非)$/iu;
 
 const POLARITY_CLAUSE_SPLIT_CAPTURE_RE =
-  /(\s*[,;—]\s*|\s*\b(?:but|however|rather\s+than|instead\s+of|except(?:\s+for)?|whereas|while)\b\s*|\s*\band\s+(?=(?:i|we|user|he|she|they|always|never|don['’]t|do\s+not|doesn['’]t|does\s+not|didn['’]t|did\s+not|won['’]t|will\s+not|can['’]t|cannot|avoid(?:s|ed|ing)?|hate(?:s|d)?|dislike(?:s|d)?|prefer(?:s|red)?|love(?:s|d)?|like(?:s|d)?|stop(?:s|ped|ping)?|refuse(?:s|d)?|reject(?:s|ed|ing)?|quit(?:s|ting)?)\b)|[，；。!！\r\n]|(?:\.(?!\d))|(?:但是|不过|可是|而不是|而非))/giu;
+  /(\s*[,;—]\s*|\s*\b(?:but|however|rather\s+than|instead\s+of|except(?:\s+for)?|whereas|while)\b\s*|\s*\band\s+(?=(?:i|we|he|she|they|user\s+(?:always|never|is|isn['’]t|was|wasn['’]t|has|hasn['’]t|does|doesn['’]t|do|don['’]t|did|didn['’]t|will|won['’]t|can|can['’]t|cannot|would|wouldn['’]t|should|shouldn['’]t|prefers?|loves?|likes?|wants?|needs?|uses?|keeps?|runs?|avoids?|hates?|dislikes?|stops?|refuses?|rejects?|quits?)|always|never|don['’]t|do\s+not|doesn['’]t|does\s+not|didn['’]t|did\s+not|won['’]t|will\s+not|can['’]t|cannot|avoid(?:s)?|hate(?:s)?|dislike(?:s)?|prefer(?:s)?|love(?:s)?)\b)|[，；。!！\r\n]|(?:\.(?!\d))|(?:但是|不过|可是|而不是|而非))/giu;
 
 const PAST_PREF_SHIFT_RE =
   /(?:\b(?:used\s+to|formerly|previously)\b|(?:以前|之前|原来|过去|曾经|早先|起初|一开始))/iu;
@@ -1275,7 +1275,7 @@ const CHINESE_DIGIT_VALUES: Readonly<Record<string, number>> = {
 // Strip weekdays (`周六`, `星期三`) and non-numeric idioms (`一点`, `一起`, `一直`, `一般`)
 // before extracting Chinese numerals so they are never mistaken for cardinal quantities.
 const CHINESE_NON_NUMERIC_COMPOUND_RE =
-  /(?:(?:周|星期|礼拜)[一二三四五六]|(?:一点|一起|一直|一般|一下|一些|一定|一样|唯一|统一|万一|一切|一向|一贯|一再|(?<![二三四五六七八九])十分|十足|二次元|两难|三思|再三|四处|五花八门|七嘴八舌|八成|九成|十有八九))/gu;
+  /(?:(?:周|星期|礼拜)[一二三四五六]|(?:一点|一起|一直|一般|一下|一些|一定|一样|唯一|统一|万一|一切|一向|一贯|一再|(?<![二三四五六七八九])十分(?!钟)|十足|二次元|两难|三思|再三|四处|五花八门|七嘴八舌|八成|九成|十有八九))/gu;
 
 // Match compound tens (`三十`, `二十三`) BEFORE `十[一-九]` and single digits so `三十` parses as 30 (not 3 + 10).
 const CHINESE_NUMERAL_RE =

@@ -108,6 +108,8 @@ const ScoredIdeasOutputSchema = Schema.Struct({
 const decodeScoredIdeas = Schema.decodeUnknownOption(ScoredIdeasOutputSchema);
 
 const REDACTED_MARKER_RE = /\[REDACTED(?:_[A-Z_]+)?\]/u;
+const EMOJI_ONLY_RE =
+  /^(?:(?:\p{Extended_Pictographic}(?:\uFE0F|\uFE0E|\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\uFE0E|\p{Emoji_Modifier})?)*)|(?:\p{Regional_Indicator}{2})|(?:[0-9#*]\uFE0F?\u20E3))+$/u;
 
 function isSafeEditorialText(raw: string, exclusions: ExclusionLookup): boolean {
   const trimmed = raw.trim();
@@ -130,6 +132,17 @@ function cleanSafeText(raw: string, maxChars: number, exclusions: ExclusionLooku
   const cleaned = redaction.text.trim();
   if (!cleaned || !isSafeEditorialText(cleaned, exclusions)) return null;
   return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function sanitizeEmojiField(
+  raw: string | undefined,
+  exclusions: ExclusionLookup,
+): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = cleanSafeText(raw, 16, exclusions);
+  if (!cleaned) return undefined;
+  if (!EMOJI_ONLY_RE.test(cleaned)) return undefined;
+  return cleaned;
 }
 
 /**
@@ -619,7 +632,7 @@ export const runTwoStageFeedResearch = Effect.fn("PavraFeedResearch.runTwoStageF
 
       const kicker = raw.kicker ? cleanSafeText(raw.kicker, 80, input.exclusions) : null;
       const category = raw.category ? cleanSafeText(raw.category, 40, input.exclusions) : null;
-      const emoji = raw.emoji?.trim().slice(0, 16) || undefined;
+      const emoji = sanitizeEmojiField(raw.emoji, input.exclusions);
 
       const seedKey = taskKey(
         "web-edition",

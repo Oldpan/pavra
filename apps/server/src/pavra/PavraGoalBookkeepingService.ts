@@ -1,5 +1,6 @@
 import type { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import type { PavraMemoryClaim } from "@t3tools/contracts/pavraMemory";
 import {
   PavraDecideGoalSuggestionInput,
   type PavraDecideGoalSuggestionResult,
@@ -268,6 +269,21 @@ interface GoalContextBundle {
   };
   readonly reminderDue: boolean;
   readonly relevantClaims: readonly string[];
+  readonly contributingSideThreads: ReadonlySet<ThreadId>;
+  readonly contributingSubgoals: readonly StoredWorkspace["goals"][number][];
+  readonly contributingTasks: readonly {
+    readonly id: string;
+    readonly assistant: ThreadId;
+    readonly text: string;
+    readonly result?: string;
+    readonly workerName?: string;
+  }[];
+  readonly contributingRoutines: readonly {
+    readonly id: string;
+    readonly threadId: ThreadId;
+    readonly text: string;
+  }[];
+  readonly contributingClaims: readonly PavraMemoryClaim[];
   readonly hasCoordinatorMachine: boolean;
   readonly defaultMachineId?: string;
 }
@@ -337,7 +353,7 @@ function buildDeterministicBookkeeping(
     ctx.latestCheck?.progress === "behind" ||
     ctx.latestCheck?.progress === "atRisk"
   ) {
-    const chatTitle = `Unblock: ${ctx.safeTitle}`.slice(0, 120);
+    const chatTitle = sanitizeGoalText(`Unblock: ${ctx.safeTitle}`, exclusions, 120);
     const prompt =
       failedTasks.length > 0
         ? `Review the failed task(s) on goal "${ctx.safeTitle}" (${failedTasks[0]!.title}) and plan concrete recovery steps.`
@@ -351,7 +367,7 @@ function buildDeterministicBookkeeping(
       280,
     );
     const safePrompt = sanitizeGoalText(prompt, exclusions, 2000);
-    if (safeTitle && safeReason && safePrompt) {
+    if (safeTitle && safeReason && safePrompt && chatTitle) {
       suggestions.push(
         buildSuggestionFromPayload({
           goalId: ctx.goal.id,
@@ -564,12 +580,20 @@ export const make = Effect.gen(function* () {
       workspace.chats.filter((c) => c.archived).map((c) => c.threadId),
     );
     const inactiveSideChats = archivedOrDeletedSideChats(workspace, pinState, binding);
+    const contributingSideThreads = new Set<ThreadId>();
+    const recordContributingSideThread = (tid: ThreadId | undefined) => {
+      if (tid && tid !== binding.threadId) {
+        contributingSideThreads.add(tid);
+      }
+    };
 
     let goalCombinedLookup = lookupFor(binding.threadId);
     for (const tid of goalOriginScopes(goal, binding)) {
       goalCombinedLookup = mergeExclusionLookups(goalCombinedLookup, lookupFor(tid));
     }
     if (isGoalExcluded(goal, lookupFor, binding, inactiveSideChats)) return null;
+    if (goal.source?.kind === "message") recordContributingSideThread(goal.source.threadId);
+    if (goal.followUp) recordContributingSideThread(goal.followUp.threadId);
     const safeTitle = sanitizeGoalText(goal.title, goalCombinedLookup, 120);
     if (!safeTitle) return null;
     const safeDetail = goal.detail
@@ -577,6 +601,7 @@ export const make = Effect.gen(function* () {
       : "";
 
     const subgoals: Array<{ readonly title: string; readonly completed: boolean }> = [];
+    const contributingSubgoals: Array<StoredWorkspace["goals"][number]> = [];
     for (const child of workspace.goals) {
       if (child.parentId !== goal.id) continue;
       if (isGoalExcluded(child, lookupFor, binding, inactiveSideChats)) continue;
@@ -587,6 +612,9 @@ export const make = Effect.gen(function* () {
       const safeChildTitle = sanitizeGoalText(child.title, childLookup, 120);
       if (!safeChildTitle) continue;
       subgoals.push({ title: safeChildTitle, completed: child.completed });
+      contributingSubgoals.push(child);
+      if (child.source?.kind === "message") recordContributingSideThread(child.source.threadId);
+      if (child.followUp) recordContributingSideThread(child.followUp.threadId);
     }
 
     const [storedRoutines, routineLinks, ledger, claimsStore] = yield* Effect.tryPromise({
@@ -620,6 +648,13 @@ export const make = Effect.gen(function* () {
       readonly workerName?: string;
       readonly resultSnippet?: string;
     }> = [];
+    const contributingTasks: Array<{
+      readonly id: string;
+      readonly assistant: ThreadId;
+      readonly text: string;
+      readonly result?: string;
+      readonly workerName?: string;
+    }> = [];
     if (ledger && linkedTaskIds.size > 0) {
       const outbox = pruneCoordinatorLocalTasks(ledger).outbox;
       for (const row of outbox) {
@@ -645,6 +680,14 @@ export const make = Effect.gen(function* () {
           ...(safeWorkerName ? { workerName: safeWorkerName } : {}),
           ...(safeSnippet ? { resultSnippet: safeSnippet } : {}),
         });
+        contributingTasks.push({
+          id: row.id,
+          assistant: row.assistant,
+          text: row.text,
+          ...(row.result ? { result: row.result } : {}),
+          ...(row.workerName ? { workerName: row.workerName } : {}),
+        });
+        recordContributingSideThread(row.assistant);
       }
     }
 
@@ -659,6 +702,11 @@ export const make = Effect.gen(function* () {
       readonly paused: boolean;
       readonly latestOutcome?: string;
       readonly latestRunAt?: string;
+    }> = [];
+    const contributingRoutines: Array<{
+      readonly id: string;
+      readonly threadId: ThreadId;
+      readonly text: string;
     }> = [];
     if (storedRoutines && linkedRoutineIds.size > 0) {
       for (const routine of storedRoutines.routines) {
@@ -680,6 +728,12 @@ export const make = Effect.gen(function* () {
           paused: routine.paused,
           ...(latestRun ? { latestOutcome: latestRun.outcome, latestRunAt: latestRun.at } : {}),
         });
+        contributingRoutines.push({
+          id: routine.id,
+          threadId: routine.threadId,
+          text: routine.text,
+        });
+        recordContributingSideThread(routine.threadId);
       }
     }
 
@@ -689,6 +743,9 @@ export const make = Effect.gen(function* () {
           c.goalId === goal.id && !deletedThreads.has(c.threadId) && !archivedChats.has(c.threadId),
       )
       .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0];
+    if (latestCheck) {
+      recordContributingSideThread(latestCheck.threadId);
+    }
 
     const reminderDue =
       goal.followUp?.state === "due" &&
@@ -699,6 +756,7 @@ export const make = Effect.gen(function* () {
     // honoring origin-aware side-chat Forget exclusions (`buildClaimExclusionFilter`), token/CJK
     // spans, AND excluding claims sourced from archived or deleted side chats.
     const relevantClaims: string[] = [];
+    const contributingClaims: PavraMemoryClaim[] = [];
     if (claimsStore) {
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
       const claimExcluded = buildClaimExclusionFilter(exclusionsStore, binding.threadId);
@@ -731,6 +789,10 @@ export const make = Effect.gen(function* () {
           const safeClaim = sanitizeGoalText(claim.text, claimLookup, 180);
           if (!safeClaim) continue;
           relevantClaims.push(safeClaim);
+          contributingClaims.push(claim);
+          for (const h of claim.evidenceHandles) {
+            recordContributingSideThread(h.threadId);
+          }
           if (relevantClaims.length >= 4) break;
         }
       }
@@ -760,6 +822,11 @@ export const make = Effect.gen(function* () {
         : {}),
       reminderDue,
       relevantClaims,
+      contributingSideThreads,
+      contributingSubgoals,
+      contributingTasks,
+      contributingRoutines,
+      contributingClaims,
       hasCoordinatorMachine: assistant.network?.role === "coordinator",
       ...(assistant.network?.role === "coordinator"
         ? { defaultMachineId: assistant.network.id }
@@ -844,8 +911,9 @@ export const make = Effect.gen(function* () {
       return { kind: "paused" };
     }
 
-    // Re-read live exclusions, workspace, and chat pins right before persisting so mid-run
-    // origin-aware Forget, side-chat archive/delete, or goal deletion/completion never leaks!
+    // Re-read live exclusions, workspace, chat pins, AND goal-meta right before persisting so
+    // mid-run origin-aware Forget, contributing side-chat archive/delete, goal pause/archive/
+    // completion, or corrupt goal-meta never leaks!
     const postLive = yield* Effect.tryPromise({
       try: () =>
         Promise.all([
@@ -859,6 +927,22 @@ export const make = Effect.gen(function* () {
     const [postExclStore, postWs, postPinState] = postLive;
     const liveGoal = postWs.goals.find((g) => g.id === input.goal.id);
     if (!liveGoal || liveGoal.completed) return { kind: "skipped" };
+
+    // Fail closed on goal-meta: if unreadable OR paused/archived/completed mid-flight, skip!
+    const postGoalMeta = yield* Effect.tryPromise({
+      try: () => metaStore.read(input.binding.id, postWs.revision),
+      catch: () => null,
+    }).pipe(Effect.orElseSucceed(() => null));
+    if (!postGoalMeta) return { kind: "skipped" };
+    const postGoalStatus = postGoalMeta.entries.find((e) => e.goalId === liveGoal.id)?.status;
+    if (
+      postGoalStatus === "paused" ||
+      postGoalStatus === "archived" ||
+      postGoalStatus === "completed"
+    ) {
+      return { kind: "skipped" };
+    }
+
     const postLookupCache = new Map<string, ExclusionLookup>();
     const postLookupFor = (originThreadId?: ThreadId): ExclusionLookup => {
       const key = originThreadId ?? input.binding.threadId;
@@ -873,13 +957,74 @@ export const make = Effect.gen(function* () {
     if (isGoalExcluded(liveGoal, postLookupFor, input.binding, postInactiveSideChats)) {
       return { kind: "skipped" };
     }
+    // Abort immediately if ANY contributing side chat was archived or deleted mid-flight!
+    for (const tid of ctx.contributingSideThreads) {
+      if (postInactiveSideChats.has(tid)) {
+        return { kind: "skipped" };
+      }
+    }
+
     let postLookup = postLookupFor(input.binding.threadId);
     for (const tid of goalOriginScopes(liveGoal, input.binding)) {
       postLookup = mergeExclusionLookups(postLookup, postLookupFor(tid));
     }
+    for (const tid of ctx.contributingSideThreads) {
+      postLookup = mergeExclusionLookups(postLookup, postLookupFor(tid));
+    }
+
+    // Abort if ANY contributing subgoal, task, routine, or claim used in the LLM prompt was
+    // forgotten mid-flight (globally or in its originating side chat, by content or source handle).
+    if (
+      ctx.contributingSubgoals.some((child) =>
+        isGoalExcluded(child, postLookupFor, input.binding, postInactiveSideChats),
+      )
+    ) {
+      return { kind: "skipped" };
+    }
+    for (const task of ctx.contributingTasks) {
+      const originLookup = postLookupFor(task.assistant);
+      if (
+        isAnyHandleExcluded(originLookup, [`task:${task.id}`]) ||
+        isTextExcluded(task.text, originLookup) ||
+        (task.result && isTextExcluded(task.result, originLookup)) ||
+        (task.workerName && isTextExcluded(task.workerName, originLookup))
+      ) {
+        return { kind: "skipped" };
+      }
+    }
+    for (const routine of ctx.contributingRoutines) {
+      const originLookup = postLookupFor(routine.threadId);
+      if (
+        isAnyHandleExcluded(originLookup, [`routine:${routine.id}`]) ||
+        isTextExcluded(routine.text, originLookup)
+      ) {
+        return { kind: "skipped" };
+      }
+    }
+    if (ctx.contributingClaims.length > 0) {
+      const postClaimExcluded = buildClaimExclusionFilter(postExclStore, input.binding.threadId);
+      for (const claim of ctx.contributingClaims) {
+        if (postClaimExcluded(claim)) return { kind: "skipped" };
+        let claimLookup = postLookup;
+        for (const h of claim.evidenceHandles) {
+          if (h.threadId) {
+            claimLookup = mergeExclusionLookups(claimLookup, postLookupFor(h.threadId));
+          }
+        }
+        if (
+          isTextExcluded(claim.text, claimLookup) ||
+          (claim.quote && isTextExcluded(claim.quote, claimLookup))
+        ) {
+          return { kind: "skipped" };
+        }
+      }
+    }
 
     let candidateEntry: PavraGoalBookkeepingEntry;
     if (llmRun.ok) {
+      if (isTextExcluded(llmRun.value.briefingSummary, postLookup)) {
+        return { kind: "skipped" };
+      }
       const safeBriefing =
         sanitizeGoalText(llmRun.value.briefingSummary, postLookup, 500) ??
         buildDeterministicBookkeeping(ctx, postLookup, input.nowIso).briefingSummary;
@@ -905,6 +1050,7 @@ export const make = Effect.gen(function* () {
             payload = { actionKind: "start_side_chat", chatTitle, initialPrompt };
           }
         } else if (raw.actionKind === "add_subgoal" && ctx.isTopLevel) {
+          if (raw.subgoalDetail && isTextExcluded(raw.subgoalDetail, postLookup)) continue;
           const subgoalTitle = sanitizeGoalText(raw.subgoalTitle, postLookup, 120);
           const subgoalDetail = raw.subgoalDetail
             ? sanitizeGoalText(raw.subgoalDetail, postLookup, 500)

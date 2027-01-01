@@ -437,6 +437,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           link: StoredEditorialProvenance,
           exclStore: MemoryExclusionsStore,
           baseLookup: ExclusionLookup,
+          extraScopes?: ReadonlySet<ThreadId>,
         ): boolean => {
           const itemHandle =
             link.kind === "idea" ? `idea:${id}:${link.itemId}` : `feed:${id}:${link.itemId}`;
@@ -447,6 +448,9 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
             ...(link.extraMessageIds ?? []),
           ];
           const scopeIds = new Set<ThreadId>([id, binding.threadId]);
+          if (extraScopes) {
+            for (const s of extraScopes) scopeIds.add(s);
+          }
           let mergedLookup = baseLookup;
           for (const scopeTid of scopeIds) {
             if (scopeTid !== id) {
@@ -479,6 +483,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
         ): boolean => {
           if (
             textMatchesExclusionLookup(enrichment.kicker, lookup) ||
+            textMatchesExclusionLookup(enrichment.emoji, lookup) ||
             textMatchesExclusionLookup(enrichment.whyDidISeeThis, lookup) ||
             textMatchesExclusionLookup(enrichment.category, lookup)
           ) {
@@ -520,6 +525,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           readonly kind: "feed" | "idea";
           readonly exclStore: MemoryExclusionsStore;
           readonly lookup: ExclusionLookup;
+          readonly extraScopes?: ReadonlySet<ThreadId>;
           readonly provenanceByItemId: ReadonlyMap<string, StoredEditorialProvenance>;
           readonly enrichmentByItemId?: ReadonlyMap<string, StoredFeedEnrichment>;
           readonly ideaMetaByItemId?: ReadonlyMap<string, StoredIdeaExecutionEntry>;
@@ -554,7 +560,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
             return true;
           }
           const prov = params.provenanceByItemId.get(item.id);
-          if (prov && isProvenanceLinkExcluded(prov, exclStore, itemLookup)) {
+          if (prov && isProvenanceLinkExcluded(prov, exclStore, itemLookup, params.extraScopes)) {
             return true;
           }
           if (kind === "feed") {
@@ -571,6 +577,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           readonly projected: StoredPreferencesProjection;
           readonly preExclRevKey: string;
           readonly preExclusionEpoch: number;
+          readonly contributingSideThreads?: ReadonlySet<ThreadId>;
+          readonly contributingSourceHandles?: ReadonlySet<string>;
           readonly isPausedNow: Effect.Effect<boolean>;
           readonly updatedAt: IsoDateTime;
         }): Effect.fn.Return<boolean> {
@@ -590,7 +598,41 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               if (liveManifest && (liveManifest.exclusionEpoch ?? 0) !== params.preExclusionEpoch) {
                 return false;
               }
-              const liveLookup = buildExclusionLookup(liveExclStore, id);
+              let liveLookup = buildExclusionLookup(liveExclStore, id);
+              if (params.contributingSideThreads && params.contributingSideThreads.size > 0) {
+                const liveGuardOutcome = yield* Effect.all([
+                  file(() => assistantWorkspaceStore(stateDir).read(binding)),
+                  file(() => chatPinStore(stateDir).read(binding.id)),
+                ]).pipe(Effect.result);
+                if (Result.isFailure(liveGuardOutcome)) {
+                  return false;
+                }
+                const [liveWsForGuard, livePinsForGuard] = liveGuardOutcome.success;
+                const liveInactiveSideChats = new Set<ThreadId>(
+                  livePinsForGuard.deletedThreadIds.filter((tid) => tid !== binding.threadId),
+                );
+                for (const chat of liveWsForGuard.chats) {
+                  if (chat.archived && chat.threadId !== binding.threadId) {
+                    liveInactiveSideChats.add(chat.threadId);
+                  }
+                }
+                for (const sideTid of params.contributingSideThreads) {
+                  if (liveInactiveSideChats.has(sideTid)) {
+                    return false;
+                  }
+                  liveLookup = mergeExclusionLookups(
+                    liveLookup,
+                    buildExclusionLookup(liveExclStore, sideTid),
+                  );
+                }
+                if (params.contributingSourceHandles && params.contributingSourceHandles.size > 0) {
+                  for (const handle of params.contributingSourceHandles) {
+                    if (liveLookup.sourceHandleHashes.has(fingerprintSourceHandle(handle))) {
+                      return false;
+                    }
+                  }
+                }
+              }
               if (
                 isSensitivePersonalClause(params.projected.summary) ||
                 textMatchesExclusionLookup(params.projected.summary, liveLookup)
@@ -670,10 +712,30 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
             }
             return false;
           };
-          const safeSavedExcerpts = ws.saved
-            .filter((entry) => !isSavedEntryExcluded(entry))
-            .map((entry) => sanitizeSavedExcerptForEditorial(entry.text))
-            .filter((text): text is string => text !== null);
+          const contributingSideThreads = new Set<ThreadId>();
+          const contributingSideSourceHandles = new Set<string>();
+          const recordContributingSideThread = (tid: ThreadId | undefined) => {
+            if (tid && tid !== binding.threadId) {
+              contributingSideThreads.add(tid);
+            }
+          };
+          const safeSavedExcerpts: string[] = [];
+          for (const entry of ws.saved) {
+            if (isSavedEntryExcluded(entry)) continue;
+            const safeText = sanitizeSavedExcerptForEditorial(entry.text);
+            if (safeText === null) continue;
+            safeSavedExcerpts.push(safeText);
+            if (entry.source.kind === "message" && entry.source.threadId !== binding.threadId) {
+              recordContributingSideThread(entry.source.threadId);
+              contributingSideSourceHandles.add(stableSavedExcerptRef(entry.source, entry.text));
+              contributingSideSourceHandles.add(
+                `message:${entry.source.threadId}:${entry.source.messageId}`,
+              );
+              contributingSideSourceHandles.add(
+                `chat:${entry.source.threadId}:${entry.source.messageId}`,
+              );
+            }
+          }
           const liveActiveGoals = goalMetaAvailableFlag
             ? ws.goals.filter((g) => {
                 if (g.completed) return false;
@@ -719,11 +781,42 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 return status !== "paused" && status !== "archived" && status !== "completed";
               })
             : [];
-          const liveActiveGoalTitles = liveActiveGoals
+          const includedTitleGoals = liveActiveGoals
             .filter((g) => !g.detail || !isSensitivePersonalClause(g.detail))
-            .map((g) => sanitizeSavedExcerptForEditorial(g.title))
-            .filter((title): title is string => title !== null)
+            .map((g) => ({ goal: g, title: sanitizeSavedExcerptForEditorial(g.title) }))
+            .filter(
+              (row): row is { readonly goal: (typeof ws.goals)[number]; readonly title: string } =>
+                row.title !== null,
+            )
             .slice(0, 6);
+          const liveActiveGoalTitles = includedTitleGoals.map((row) => row.title);
+          const recordContributingGoal = (g: (typeof ws.goals)[number]) => {
+            const hasSideOrigin =
+              (g.source?.kind === "message" && g.source.threadId !== binding.threadId) ||
+              (g.followUp !== undefined && g.followUp.threadId !== binding.threadId);
+            if (!hasSideOrigin) return;
+            if (g.source?.kind === "message") {
+              recordContributingSideThread(g.source.threadId);
+              contributingSideSourceHandles.add(
+                `message:${g.source.threadId}:${g.source.messageId}`,
+              );
+              contributingSideSourceHandles.add(`chat:${g.source.threadId}:${g.source.messageId}`);
+            } else if (g.source?.kind === "task") {
+              contributingSideSourceHandles.add(`task:${g.source.taskId}`);
+            }
+            if (g.followUp) {
+              recordContributingSideThread(g.followUp.threadId);
+            }
+            contributingSideSourceHandles.add(`goal:${g.id}`);
+          };
+          for (const row of includedTitleGoals) {
+            recordContributingGoal(row.goal);
+          }
+          for (const g of liveActiveGoals) {
+            if (g.followUp?.threadId === id && g.followUp.state === "due") {
+              recordContributingGoal(g);
+            }
+          }
           const liveGuidance = buildFeedGuidanceBlock({
             feedBriefText: briefState.text,
             briefing: before.briefing,
@@ -735,6 +828,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
             activeGoalTitles: liveActiveGoalTitles,
             safeSavedExcerpts,
             guidance: liveGuidance,
+            contributingSideThreads,
+            contributingSideSourceHandles,
           };
         };
 
@@ -1118,6 +1213,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
             readonly checkPaused?: boolean;
             readonly proactivePublish?: boolean;
             readonly urgent?: boolean;
+            readonly contributingSideThreads?: ReadonlySet<ThreadId>;
+            readonly contributingSourceHandles?: ReadonlySet<string>;
             readonly editorialLinks?: readonly StoredEditorialProvenance[];
             readonly feedEnrichments?: readonly StoredFeedEnrichment[];
             readonly ideaExecMeta?: readonly StoredIdeaExecutionEntry[];
@@ -1151,11 +1248,65 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               }
               // Re-read live exclusions, live active due goals, AND live regular/urgent cadence
               // policy INSIDE the journal lock right before publication so mid-synthesis Forget,
-              // goal pausing, or cadence tightening (e.g. dailyEditionsMax -> 0) is never bypassed!
+              // contributing side-chat archive/delete, goal pausing, or cadence tightening is never bypassed!
               const liveExclusionsStore = yield* file(() =>
                 versionStore.readExclusions(binding.id),
               );
-              const liveExclusions = buildExclusionLookup(liveExclusionsStore, id);
+              const baseLiveExclusions = buildExclusionLookup(liveExclusionsStore, id);
+              let liveExclusions = baseLiveExclusions;
+              const contributingSideThreads = options.contributingSideThreads;
+              if (contributingSideThreads && contributingSideThreads.size > 0) {
+                const liveGuardOutcome = yield* Effect.all([
+                  file(() => assistantWorkspaceStore(stateDir).read(binding)),
+                  file(() => chatPinStore(stateDir).read(binding.id)),
+                ]).pipe(Effect.result);
+                if (Result.isFailure(liveGuardOutcome)) {
+                  return {
+                    next: latest,
+                    feedChanged: false,
+                    blockedByCadence: false,
+                    abortedByOriginChange: true,
+                  } as const;
+                }
+                const [liveWsForGuard, livePinsForGuard] = liveGuardOutcome.success;
+                const liveInactiveSideChats = new Set<ThreadId>(
+                  livePinsForGuard.deletedThreadIds.filter((tid) => tid !== binding.threadId),
+                );
+                for (const chat of liveWsForGuard.chats) {
+                  if (chat.archived && chat.threadId !== binding.threadId) {
+                    liveInactiveSideChats.add(chat.threadId);
+                  }
+                }
+                for (const sideTid of contributingSideThreads) {
+                  if (liveInactiveSideChats.has(sideTid)) {
+                    return {
+                      next: latest,
+                      feedChanged: false,
+                      blockedByCadence: false,
+                      abortedByOriginChange: true,
+                    } as const;
+                  }
+                  liveExclusions = mergeExclusionLookups(
+                    liveExclusions,
+                    buildExclusionLookup(liveExclusionsStore, sideTid),
+                  );
+                }
+                if (
+                  options.contributingSourceHandles &&
+                  options.contributingSourceHandles.size > 0
+                ) {
+                  for (const handle of options.contributingSourceHandles) {
+                    if (liveExclusions.sourceHandleHashes.has(fingerprintSourceHandle(handle))) {
+                      return {
+                        next: latest,
+                        feedChanged: false,
+                        blockedByCadence: false,
+                        abortedByOriginChange: true,
+                      } as const;
+                    }
+                  }
+                }
+              }
               const commitNowIso = DateTime.formatIso(yield* DateTime.now);
               const isUrgentRequested = Boolean(options.urgent);
               let isUrgent = false;
@@ -1165,7 +1316,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               if (options.proactivePublish) {
                 const liveEditorialState = yield* loadLiveEditorialContext(
                   liveExclusionsStore,
-                  liveExclusions,
+                  baseLiveExclusions,
                 );
                 liveDueActiveGoals = liveEditorialState.activeGoals.filter(
                   (g) => g.followUp?.threadId === id && g.followUp.state === "due",
@@ -1194,14 +1345,24 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 ]);
                 livePolicy = liveCadence.policy;
                 if (!liveCadence.allowed) {
-                  return { next: latest, feedChanged: false, blockedByCadence: true } as const;
+                  return {
+                    next: latest,
+                    feedChanged: false,
+                    blockedByCadence: true,
+                    abortedByOriginChange: false,
+                  } as const;
                 }
                 liveUrgentOnlyMode =
                   !manualRegenerate && !liveRegularCadence.allowed && liveCadence.allowed;
               }
               const rawNext = apply(latest, liveExclusions, livePolicy, liveExclusionsStore);
               if (rawNext === latest) {
-                return { next: latest, feedChanged: false, blockedByCadence: false } as const;
+                return {
+                  next: latest,
+                  feedChanged: false,
+                  blockedByCadence: false,
+                  abortedByOriginChange: false,
+                } as const;
               }
 
               const priorFeedIds = new Set(latest.feed.map((item) => item.id));
@@ -1209,6 +1370,58 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               let next = rawNext;
               let addedFeedItems = next.feed.filter((item) => !priorFeedIds.has(item.id));
               let addedIdeaItems = next.ideas.filter((item) => !priorIdeaIds.has(item.id));
+              // Defense-in-depth post-filter across ALL proactive publish paths (including offline
+              // JournalWriter fallback) using merged `liveExclusions` (token + CJK spans + side scopes).
+              if (options.proactivePublish && addedFeedItems.length + addedIdeaItems.length > 0) {
+                const safeAddedFeed = addedFeedItems.filter(
+                  (item) =>
+                    !textMatchesExclusionLookup(item.title, liveExclusions) &&
+                    !textMatchesExclusionLookup(item.detail, liveExclusions),
+                );
+                const safeAddedIdeas = addedIdeaItems.filter(
+                  (item) =>
+                    !textMatchesExclusionLookup(item.title, liveExclusions) &&
+                    !textMatchesExclusionLookup(item.detail, liveExclusions),
+                );
+                if (
+                  safeAddedFeed.length !== addedFeedItems.length ||
+                  safeAddedIdeas.length !== addedIdeaItems.length
+                ) {
+                  const keptFeedIdSet = new Set(safeAddedFeed.map((item) => item.id));
+                  const keptIdeaIdSet = new Set(safeAddedIdeas.map((item) => item.id));
+                  const filteredFeed = next.feed.filter(
+                    (item) => priorFeedIds.has(item.id) || keptFeedIdSet.has(item.id),
+                  );
+                  const filteredIdeas = next.ideas.filter(
+                    (item) => priorIdeaIds.has(item.id) || keptIdeaIdSet.has(item.id),
+                  );
+                  addedFeedItems = safeAddedFeed;
+                  addedIdeaItems = safeAddedIdeas;
+                  if (
+                    addedFeedItems.length === 0 &&
+                    addedIdeaItems.length === 0 &&
+                    next.notes === latest.notes &&
+                    next.processedAt === latest.processedAt &&
+                    next.topics === latest.topics &&
+                    next.ignored === latest.ignored
+                  ) {
+                    return {
+                      next: latest,
+                      feedChanged: false,
+                      blockedByCadence: false,
+                      abortedByOriginChange: false,
+                    } as const;
+                  }
+                  next = {
+                    ...next,
+                    feed: filteredFeed,
+                    ideas: filteredIdeas,
+                    reminders: next.reminders.filter((rid) =>
+                      filteredFeed.some((item) => item.id === rid),
+                    ),
+                  };
+                }
+              }
               // When regular edition budget is exhausted (at start OR tightened mid-synthesis),
               // allow ONLY newly added Feed items that genuinely address a LIVE urgent signal
               // (dropping unrelated cards even in a mixed batch, and never publishing Ideas)!
@@ -1222,12 +1435,17 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                   itemMatchesUrgentSignal(item, liveDueActiveGoals),
                 );
                 if (urgentAddedFeed.length === 0) {
-                  return { next: latest, feedChanged: false, blockedByCadence: true } as const;
+                  return {
+                    next: latest,
+                    feedChanged: false,
+                    blockedByCadence: true,
+                    abortedByOriginChange: false,
+                  } as const;
                 }
                 const urgentIds = new Set(urgentAddedFeed.map((item) => item.id));
                 next = {
-                  ...rawNext,
-                  feed: rawNext.feed.filter(
+                  ...next,
+                  feed: next.feed.filter(
                     (item) => priorFeedIds.has(item.id) || urgentIds.has(item.id),
                   ),
                   ideas: latest.ideas,
@@ -1247,7 +1465,12 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               const incomingLinks = (options.editorialLinks ?? []).filter(
                 (link) =>
                   keptDeliveredIds.has(link.itemId) &&
-                  !isProvenanceLinkExcluded(link, liveExclusionsStore, liveExclusions),
+                  !isProvenanceLinkExcluded(
+                    link,
+                    liveExclusionsStore,
+                    liveExclusions,
+                    contributingSideThreads,
+                  ),
               );
               const incomingEnrichments = (options.feedEnrichments ?? []).filter(
                 (row) =>
@@ -1349,7 +1572,12 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 yield* file(() => proactiveStore.clearPendingEdition());
                 yield* input.notify;
               }
-              return { next, feedChanged, blockedByCadence: false } as const;
+              return {
+                next,
+                feedChanged,
+                blockedByCadence: false,
+                abortedByOriginChange: false,
+              } as const;
             }),
           );
 
@@ -1537,6 +1765,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                         projected: projectedTaste,
                         preExclRevKey: preProjExclRevKey,
                         preExclusionEpoch: preProjEpoch,
+                        contributingSideThreads: liveEditCtx.contributingSideThreads,
+                        contributingSourceHandles: liveEditCtx.contributingSideSourceHandles,
                         isPausedNow,
                         updatedAt: stage2NowIso,
                       });
@@ -1659,6 +1889,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                           checkPaused: true,
                           proactivePublish: true,
                           urgent: liveUrgentNow,
+                          contributingSideThreads: liveEditCtx.contributingSideThreads,
+                          contributingSourceHandles: liveEditCtx.contributingSideSourceHandles,
                           editorialLinks: combinedLinks,
                           feedEnrichments: webRes.enrichments,
                           ...(pendingScoredIdeas
@@ -1674,6 +1906,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                                   kind: "feed",
                                   exclStore: liveExclusionsStore,
                                   lookup: liveExclusions,
+                                  extraScopes: liveEditCtx.contributingSideThreads,
                                   provenanceByItemId,
                                   enrichmentByItemId,
                                 }),
@@ -1691,6 +1924,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                                   kind: "idea",
                                   exclStore: liveExclusionsStore,
                                   lookup: liveExclusions,
+                                  extraScopes: liveEditCtx.contributingSideThreads,
                                   provenanceByItemId,
                                   ideaMetaByItemId,
                                 }),
@@ -1738,6 +1972,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                       pendingScoredIdeas = null;
                       if (webCommitted.feedChanged) updatedAnything = true;
                       if (
+                        !webCommitted.abortedByOriginChange &&
                         !manualRegenerate &&
                         !pausedMidFlight &&
                         storedBrief.text.trim().length > 0 &&
@@ -1793,6 +2028,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                           checkPaused: true,
                           proactivePublish: true,
                           urgent: liveUrgentNow,
+                          contributingSideThreads: liveEditCtx.contributingSideThreads,
+                          contributingSourceHandles: liveEditCtx.contributingSideSourceHandles,
                           editorialLinks: collectedLinks,
                           ...(ideasToAttach ? { ideaExecMeta: ideasToAttach.metadata } : {}),
                         },
@@ -1826,6 +2063,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                                 kind: "idea",
                                 exclStore: liveExclusionsStore,
                                 lookup: liveExclusions,
+                                extraScopes: liveEditCtx.contributingSideThreads,
                                 provenanceByItemId: ideaProvByItemId,
                                 ideaMetaByItemId,
                               }),
@@ -1868,6 +2106,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                       pendingScoredIdeas = null;
                       if (editorialCommitted.feedChanged) updatedAnything = true;
                       if (
+                        !editorialCommitted.abortedByOriginChange &&
                         !manualRegenerate &&
                         !pausedMidFlight &&
                         storedBrief.text.trim().length > 0 &&
@@ -1901,6 +2140,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                         checkPaused: true,
                         proactivePublish: true,
                         urgent: false,
+                        contributingSideThreads: liveEditCtx.contributingSideThreads,
+                        contributingSourceHandles: liveEditCtx.contributingSideSourceHandles,
                         editorialLinks: standaloneIdeas.provenanceLinks,
                         ideaExecMeta: standaloneIdeas.metadata,
                       },
@@ -1918,6 +2159,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                               kind: "idea",
                               exclStore: liveExclusionsStore,
                               lookup: liveExclusions,
+                              extraScopes: liveEditCtx.contributingSideThreads,
                               provenanceByItemId: ideaProvByItemId,
                               ideaMetaByItemId,
                             }),
@@ -2010,6 +2252,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                     projected: projectedTaste,
                     preExclRevKey: preProjExclRevKey,
                     preExclusionEpoch: preProjEpoch,
+                    contributingSideThreads: liveRegenCtx.contributingSideThreads,
+                    contributingSourceHandles: liveRegenCtx.contributingSideSourceHandles,
                     isPausedNow,
                     updatedAt: preRegenNowIso,
                   });
@@ -2133,6 +2377,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                       checkPaused: true,
                       proactivePublish: true,
                       urgent: false,
+                      contributingSideThreads: liveRegenCtx.contributingSideThreads,
+                      contributingSourceHandles: liveRegenCtx.contributingSideSourceHandles,
                       editorialLinks: combinedLinks,
                       feedEnrichments: webRes.enrichments,
                       ...(regenScoredIdeas ? { ideaExecMeta: regenScoredIdeas.metadata } : {}),
@@ -2146,6 +2392,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                               kind: "feed",
                               exclStore: liveExclusionsStore,
                               lookup: liveExclusions,
+                              extraScopes: liveRegenCtx.contributingSideThreads,
                               provenanceByItemId,
                               enrichmentByItemId,
                             }),
@@ -2163,6 +2410,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                               kind: "idea",
                               exclStore: liveExclusionsStore,
                               lookup: liveExclusions,
+                              extraScopes: liveRegenCtx.contributingSideThreads,
                               provenanceByItemId,
                               ideaMetaByItemId,
                             }),
@@ -2202,7 +2450,11 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                   } else if (yield* isPausedNow) {
                     pausedMidFlight = true;
                   }
-                  if (scheduledSlotDue && !pausedMidFlight) {
+                  if (
+                    scheduledSlotDue &&
+                    !pausedMidFlight &&
+                    !(committed && committed.abortedByOriginChange)
+                  ) {
                     yield* lock(
                       Effect.gen(function* () {
                         const latestBrief = yield* file(briefStore.read);
@@ -2248,6 +2500,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                       checkPaused: true,
                       proactivePublish: true,
                       urgent: false,
+                      contributingSideThreads: liveRegenCtx.contributingSideThreads,
+                      contributingSourceHandles: liveRegenCtx.contributingSideSourceHandles,
                       editorialLinks: collectedLinks,
                       ...(ideasToAttach ? { ideaExecMeta: ideasToAttach.metadata } : {}),
                     },
@@ -2293,6 +2547,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                             kind: "idea",
                             exclStore: liveExclusionsStore,
                             lookup: liveExclusions,
+                            extraScopes: liveRegenCtx.contributingSideThreads,
                             provenanceByItemId: ideaProvByItemId,
                             ideaMetaByItemId,
                           }),
@@ -2329,7 +2584,11 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                   } else if (yield* isPausedNow) {
                     pausedMidFlight = true;
                   }
-                  if (scheduledSlotDue && !pausedMidFlight) {
+                  if (
+                    scheduledSlotDue &&
+                    !pausedMidFlight &&
+                    !(committed && committed.abortedByOriginChange)
+                  ) {
                     yield* lock(
                       Effect.gen(function* () {
                         const latestBrief = yield* file(briefStore.read);
@@ -2354,6 +2613,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                       checkPaused: true,
                       proactivePublish: true,
                       urgent: false,
+                      contributingSideThreads: liveRegenCtx.contributingSideThreads,
+                      contributingSourceHandles: liveRegenCtx.contributingSideSourceHandles,
                       editorialLinks: standaloneIdeas.provenanceLinks,
                       ideaExecMeta: standaloneIdeas.metadata,
                     },
@@ -2371,6 +2632,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                             kind: "idea",
                             exclStore: liveExclusionsStore,
                             lookup: liveExclusions,
+                            extraScopes: liveRegenCtx.contributingSideThreads,
                             provenanceByItemId: ideaProvByItemId,
                             ideaMetaByItemId,
                           }),

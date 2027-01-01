@@ -45,7 +45,7 @@ import {
   fingerprintSourceHandle,
   textMatchesExclusionLookup,
 } from "./memoryRedaction.ts";
-import { buildExclusionLookup, memoryVersionStore } from "./memoryVersioning.ts";
+import { buildExclusionLookup, memoryStatePaths, memoryVersionStore } from "./memoryVersioning.ts";
 import { proactiveEditionsStore } from "./proactiveEditions.ts";
 import { routineGoalLinksStore, routineReportModeStore, routinesStore } from "./routinesStore.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
@@ -3826,5 +3826,951 @@ describe("Phase 2B — SSRF-Safe Web Research, 2-Stage Feed & Taste Projection, 
           }).pipe(Effect.provide(svcLayer));
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
+  );
+
+  it.effect(
+    "Round 2 Final (P1 Contributing Side-Chat Mid-Flight Forget & Archive + P2 Mid-Flight goal-meta Pause/Archive/Corrupt during studyGoalNow)",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r2f-goals-" });
+          const secretsDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r2f-sec-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launched = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launched));
+          const sideA = sideChatThreadId(NodeCrypto.randomUUID());
+          const coordId = taskKey("coord-r2f");
+          const goalMain = NodeCrypto.randomUUID();
+
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const vStore = memoryVersionStore(stateDir);
+          const gmStore = goalMetaStore(stateDir);
+          const bkStore = goalBookkeepingStore(stateDir);
+
+          const writeWorkspaceWithSide = async (archived: boolean) => {
+            const cur = await wsStore.read(launched);
+            await wsStore.write(launched, {
+              ...cur,
+              revision: cur.revision + 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side Chat A",
+                  spaceId: null,
+                  archived,
+                  updatedAt: NOW_ISO,
+                },
+              ],
+              goals: [
+                {
+                  id: goalMain,
+                  title: "Ship Release Tracker",
+                  detail: "Track final rollout readiness.",
+                  spaceId: null,
+                  completed: false,
+                  source: null,
+                  updatedAt: NOW_ISO,
+                },
+              ],
+            });
+          };
+          yield* Effect.promise(() => writeWorkspaceWithSide(false));
+          yield* Effect.promise(() =>
+            vStore.writeClaims({
+              version: 1,
+              bindingId: launched.id,
+              claims: [
+                {
+                  claimId: NodeCrypto.randomUUID(),
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Ship Release Tracker depends on ZZZ999 verification.",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: sideA,
+                      messageId: "m-side-zzz",
+                      observedAt: NOW_ISO,
+                    },
+                  ],
+                  status: "active",
+                  createdAt: NOW_ISO,
+                  updatedAt: NOW_ISO,
+                },
+              ],
+            }),
+          );
+
+          let midFlightHook: (() => Promise<void>) | null = null;
+          let nextLlmOutput: {
+            readonly briefingSummary: string;
+            readonly updateSummary?: string;
+            readonly suggestions?: readonly unknown[];
+          } = {
+            briefingSummary: "Ship Release Tracker references ZZZ999 verification.",
+            updateSummary: "Reviewed ZZZ999 verification notes.",
+            suggestions: [
+              {
+                title: "Verify ZZZ999 checklist",
+                reason: "Ensure ZZZ999 passes before launch.",
+                actionKind: "start_side_chat",
+                chatTitle: "ZZZ999 follow-up",
+                initialPrompt: "Inspect ZZZ999 verification status.",
+              },
+            ],
+          };
+          const seenPrompts: string[] = [];
+
+          const svcLayer = Layer.effect(
+            PavraGoalBookkeepingService.PavraGoalBookkeepingService,
+            PavraGoalBookkeepingService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+                secretsDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: {
+                  role: "coordinator",
+                  id: coordId,
+                  name: "Spark",
+                  members: [],
+                  createdAt: NOW_ISO,
+                },
+                resolve: () => Effect.succeed(launched),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: launched,
+                    projectId: launched.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+                updateWorkspace: () => Effect.void,
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraBackgroundRunner, {
+                runStructuredJson: (input: {
+                  readonly prompt: string;
+                  readonly decodeOutput: (v: unknown) => Option.Option<unknown>;
+                }) =>
+                  Effect.promise(async () => {
+                    seenPrompts.push(input.prompt);
+                    if (midFlightHook) {
+                      const hook = midFlightHook;
+                      midFlightHook = null;
+                      await hook();
+                    }
+                    const decoded = input.decodeOutput({
+                      briefingSummary: nextLlmOutput.briefingSummary,
+                      ...(nextLlmOutput.updateSummary
+                        ? { updateSummary: nextLlmOutput.updateSummary }
+                        : {}),
+                      suggestions: nextLlmOutput.suggestions ?? [],
+                    });
+                    return {
+                      ok: true as const,
+                      value: Option.getOrThrow(decoded),
+                      modelSelection: MODEL_SELECTION,
+                      stepsUsed: 1,
+                      toolCallsMade: 0,
+                    };
+                  }),
+              } as unknown as PavraBackgroundRunner["Service"]),
+            ),
+          );
+
+          const clearAllExclusions = async () => {
+            await vStore.writeExclusions({ version: 1, bindingId: launched.id, exclusions: [] });
+            await NodeFSP.rm(memoryStatePaths(stateDir, launched.id).sideExclusionsFile, {
+              force: true,
+            });
+          };
+
+          yield* Effect.gen(function* () {
+            const svc = yield* PavraGoalBookkeepingService.PavraGoalBookkeepingService;
+
+            // 1. Mid-flight Side-Chat Forget (`scopeKey: "thread:<SIDE_A>"`) on active side-chat claim `ZZZ999`
+            midFlightHook = async () => {
+              await vStore.writeExclusions({
+                version: 1,
+                bindingId: launched.id,
+                exclusions: [
+                  makeExclusion({
+                    scopeKey: `thread:${sideA}`,
+                    text: "ZZZ999",
+                  }),
+                ],
+              });
+            };
+            const forgetExit = yield* svc
+              .studyGoalNow(launched.threadId, goalMain)
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(forgetExit)).toBe(true);
+            expect(seenPrompts.at(-1)).toContain("ZZZ999");
+            const afterForget = yield* Effect.promise(() => bkStore.read(launched.id));
+            expect(afterForget.entries).toHaveLength(0);
+            expect(JSON.stringify(afterForget)).not.toContain("ZZZ999");
+
+            // 2. Mid-flight Side-Chat Forget (`scopeKey: "thread:<SIDE_A>"`) on side-scoped token echoed in LLM output
+            yield* Effect.promise(clearAllExclusions);
+            nextLlmOutput = {
+              briefingSummary: "Summary echoing SIDE_ECHO_777 from side chat.",
+              suggestions: [],
+            };
+            midFlightHook = async () => {
+              await vStore.writeExclusions({
+                version: 1,
+                bindingId: launched.id,
+                exclusions: [
+                  makeExclusion({
+                    scopeKey: `thread:${sideA}`,
+                    text: "SIDE_ECHO_777",
+                  }),
+                ],
+              });
+            };
+            const echoExit = yield* svc.studyGoalNow(launched.threadId, goalMain).pipe(Effect.exit);
+            expect(Exit.isFailure(echoExit)).toBe(true);
+            expect(seenPrompts.at(-1)).toContain("ZZZ999");
+            const afterEcho = yield* Effect.promise(() => bkStore.read(launched.id));
+            expect(afterEcho.entries).toHaveLength(0);
+            expect(JSON.stringify(afterEcho)).not.toContain("SIDE_ECHO_777");
+
+            // 3. Mid-flight Side-Chat archive during studyGoalNow -> MUST NOT commit even clean LLM output!
+            yield* Effect.promise(clearAllExclusions);
+            nextLlmOutput = {
+              briefingSummary: "Clean summary after side chat archived mid-flight.",
+              suggestions: [],
+            };
+            midFlightHook = async () => {
+              await writeWorkspaceWithSide(true);
+            };
+            const archiveExit = yield* svc
+              .studyGoalNow(launched.threadId, goalMain)
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(archiveExit)).toBe(true);
+            expect(seenPrompts.at(-1)).toContain("ZZZ999");
+            const afterArchive = yield* Effect.promise(() => bkStore.read(launched.id));
+            expect(afterArchive.entries).toHaveLength(0);
+
+            // 4. P2: Mid-flight `goal-meta` pause -> post-LLM check skips without persisting!
+            yield* Effect.promise(() => writeWorkspaceWithSide(false));
+            midFlightHook = async () => {
+              await gmStore.upsert(launched.id, goalMain, {
+                origin: "user_goal",
+                status: "paused",
+              });
+            };
+            const pausedExit = yield* svc
+              .studyGoalNow(launched.threadId, goalMain)
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(pausedExit)).toBe(true);
+            expect((yield* Effect.promise(() => bkStore.read(launched.id))).entries).toHaveLength(
+              0,
+            );
+
+            // 5. P2: Mid-flight `goal-meta` archive -> post-LLM check skips without persisting!
+            yield* Effect.promise(() =>
+              gmStore.upsert(launched.id, goalMain, {
+                origin: "user_goal",
+                status: "active",
+              }),
+            );
+            midFlightHook = async () => {
+              await gmStore.upsert(launched.id, goalMain, {
+                origin: "user_goal",
+                status: "archived",
+              });
+            };
+            const metaArchiveExit = yield* svc
+              .studyGoalNow(launched.threadId, goalMain)
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(metaArchiveExit)).toBe(true);
+            expect((yield* Effect.promise(() => bkStore.read(launched.id))).entries).toHaveLength(
+              0,
+            );
+
+            // 6. P2: Mid-flight corrupt `goal-meta` -> post-LLM check fails closed without persisting!
+            yield* Effect.promise(() =>
+              gmStore.upsert(launched.id, goalMain, {
+                origin: "user_goal",
+                status: "active",
+              }),
+            );
+            midFlightHook = async () => {
+              await NodeFSP.writeFile(
+                `${stateDir}/pavra/goal-meta/${launched.id}.json`,
+                "{corrupt-mid-flight-goal-meta",
+                "utf8",
+              );
+            };
+            const corruptMetaExit = yield* svc
+              .studyGoalNow(launched.threadId, goalMain)
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(corruptMetaExit)).toBe(true);
+            expect((yield* Effect.promise(() => bkStore.read(launched.id))).entries).toHaveLength(
+              0,
+            );
+          }).pipe(Effect.provide(svcLayer));
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Round 2 Final (P1 Contributing Side-Chat Mid-Flight Forget & Archive during Main Chat regenerateFeed & Taste Projection)",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r2f-feed-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launched = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launched));
+          const sideA = sideChatThreadId(NodeCrypto.randomUUID());
+
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const vStore = memoryVersionStore(stateDir);
+          const mainTasteFile = feedTasteFile(stateDir, launched, launched.threadId);
+          const mainBriefFile = feedBriefFile(stateDir, launched, launched.threadId);
+          const mainConvFile = conversationFile(stateDir, launched, launched.threadId);
+          const execStore = ideaExecutionsStore(stateDir);
+
+          const writeWorkspaceWithSide = async (archived: boolean) => {
+            const cur = await wsStore.read(launched);
+            await wsStore.write(launched, {
+              ...cur,
+              revision: cur.revision + 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side Research A",
+                  spaceId: null,
+                  archived,
+                  updatedAt: NOW_ISO,
+                },
+              ],
+              saved: [
+                {
+                  text: "Bookmark for MidFlightToken888 benchmark target",
+                  source: {
+                    kind: "message",
+                    threadId: sideA,
+                    messageId: "m-side-saved-888",
+                  },
+                  updatedAt: NOW_ISO,
+                },
+              ],
+              goals: [
+                {
+                  id: NodeCrypto.randomUUID(),
+                  title: "Track MidFlightToken888 Launch",
+                  detail: "Monitor weekly readiness.",
+                  spaceId: null,
+                  completed: false,
+                  source: {
+                    kind: "message",
+                    threadId: sideA,
+                    messageId: "m-side-goal-888",
+                  },
+                  updatedAt: NOW_ISO,
+                },
+              ],
+            });
+          };
+          yield* Effect.promise(() => writeWorkspaceWithSide(false));
+
+          const resetBriefAndTaste = async () => {
+            await mainBriefFile.write({
+              version: 1,
+              bindingId: launched.id,
+              threadId: launched.threadId,
+              text: "Focus on local systems tooling.",
+              updatedAt: "2026-12-25T00:00:00.000Z" as IsoDateTime,
+              lastAttemptAt: null,
+              lastGeneratedAt: null,
+              lastResult: null,
+              cooldownUntil: null,
+              lastScheduledSlot: null,
+            });
+            await mainTasteFile.write({
+              ...defaultFeedTaste(launched.id, launched.threadId),
+              lovedIds: [taskKey("lf1"), taskKey("lf2"), taskKey("lf3")],
+              tasteTerms: ["systems", "tooling", "benchmarks"],
+              feedbackEventCount: 4,
+            });
+          };
+          yield* Effect.promise(resetBriefAndTaste);
+
+          const clearAllExclusions = async () => {
+            await vStore.writeExclusions({ version: 1, bindingId: launched.id, exclusions: [] });
+            await NodeFSP.rm(memoryStatePaths(stateDir, launched.id).sideExclusionsFile, {
+              force: true,
+            });
+          };
+
+          const verifiedUrl = "https://docs.example.com/midflight-888";
+          let phaseMode:
+            | "mid_forget"
+            | "mid_handle_forget"
+            | "mid_archive_feed"
+            | "mid_archive_taste"
+            | "mid_corrupt_pins" = "mid_forget";
+          const seenFeedPickPrompts: string[] = [];
+
+          const fakeRunner = {
+            runStructuredJson: (input: {
+              readonly prompt: string;
+              readonly objective: string;
+              readonly decodeOutput: (v: unknown) => Option.Option<unknown>;
+            }) =>
+              Effect.promise(async () => {
+                if (input.prompt.includes("Synthesize a concise editorial taste profile")) {
+                  if (phaseMode === "mid_archive_taste") {
+                    await writeWorkspaceWithSide(true);
+                  }
+                  const decoded = input.decodeOutput({
+                    summary: "Prefers systems tooling and benchmark digests.",
+                  });
+                  return {
+                    ok: true as const,
+                    value: Option.getOrThrow(decoded),
+                    modelSelection: MODEL_SELECTION,
+                    stepsUsed: 1,
+                    toolCallsMade: 0,
+                  };
+                }
+                if (input.prompt.includes("pulse:pick")) {
+                  seenFeedPickPrompts.push(input.prompt);
+                  const decoded = input.decodeOutput({
+                    beats: [
+                      {
+                        kind: "web",
+                        angle: "Systems tooling update",
+                        query: "systems tooling benchmarks",
+                        readerLink: "goal",
+                      },
+                    ],
+                  });
+                  return {
+                    ok: true as const,
+                    value: Option.getOrThrow(decoded),
+                    modelSelection: MODEL_SELECTION,
+                    stepsUsed: 1,
+                    toolCallsMade: 0,
+                  };
+                }
+                if (input.prompt.includes("pulse:research")) {
+                  if (phaseMode === "mid_forget") {
+                    // Mid-flight Side-Chat Forget (`scopeKey: "thread:<SIDE_A>"`) ONLY!
+                    await vStore.writeExclusions({
+                      version: 1,
+                      bindingId: launched.id,
+                      exclusions: [
+                        makeExclusion({
+                          scopeKey: `thread:${sideA}`,
+                          text: "MidFlightToken888",
+                        }),
+                      ],
+                    });
+                  } else if (phaseMode === "mid_handle_forget") {
+                    // Mid-flight source-handle-only Side-Chat Forget (`scopeKey: "thread:<SIDE_A>"`)
+                    await vStore.writeExclusions({
+                      version: 1,
+                      bindingId: launched.id,
+                      exclusions: [
+                        {
+                          id: NodeCrypto.randomUUID(),
+                          scopeKey: `thread:${sideA}`,
+                          sourceHandleHash: fingerprintSourceHandle(
+                            `message:${sideA}:m-side-goal-888`,
+                          ),
+                          normalizedV2: true as const,
+                          createdAt: NOW_ISO,
+                        },
+                      ],
+                    });
+                  } else if (phaseMode === "mid_archive_feed") {
+                    await writeWorkspaceWithSide(true);
+                  } else if (phaseMode === "mid_corrupt_pins") {
+                    await NodeFSP.mkdir(`${stateDir}/pavra/chat-pins`, { recursive: true });
+                    await NodeFSP.writeFile(
+                      `${stateDir}/pavra/chat-pins/${launched.id}.json`,
+                      "{corrupt-pins-mid-flight",
+                      "utf8",
+                    );
+                  }
+                  const decoded = input.decodeOutput({
+                    items: [
+                      {
+                        title:
+                          phaseMode === "mid_forget"
+                            ? "MidFlightToken888 Release Notes"
+                            : "Post-Archive Side Contaminated Feed Card",
+                        detail:
+                          phaseMode === "mid_forget"
+                            ? "Benchmark updates for MidFlightToken888."
+                            : "Derived before side chat was archived mid-flight.",
+                        kicker: phaseMode === "mid_forget" ? "MidFlightToken888" : "Systems",
+                        emoji: "⚡",
+                        whyDidISeeThis:
+                          phaseMode === "mid_forget"
+                            ? "Follows your MidFlightToken888 goal."
+                            : "Follows your active goal.",
+                        readerLink: "goal",
+                        stakeType: "inform",
+                        sourceUrls: [verifiedUrl],
+                      },
+                    ],
+                  });
+                  return {
+                    ok: true as const,
+                    value: Option.getOrThrow(decoded),
+                    modelSelection: MODEL_SELECTION,
+                    stepsUsed: 1,
+                    toolCallsMade: 0,
+                  };
+                }
+                // Scored Ideas discovery
+                const decoded = input.decodeOutput({
+                  ideas: [
+                    {
+                      title:
+                        phaseMode === "mid_forget"
+                          ? "Prepare MidFlightToken888 Rollout"
+                          : "Post-Archive Side Contaminated Idea",
+                      detail:
+                        phaseMode === "mid_forget"
+                          ? "Organize MidFlightToken888 verification steps."
+                          : "Idea generated while side chat was still active.",
+                      domain: "work",
+                      lane: "exploit",
+                      scores: {
+                        relevance: 9,
+                        novelty: 7,
+                        feasibility: 9,
+                        value: 8,
+                        composite: 8.4,
+                      },
+                      actionPlan: {
+                        target: "goal",
+                        title:
+                          phaseMode === "mid_forget"
+                            ? "MidFlightToken888 Rollout Plan"
+                            : "Post-Archive Plan",
+                      },
+                    },
+                  ],
+                });
+                return {
+                  ok: true as const,
+                  value: Option.getOrThrow(decoded),
+                  modelSelection: MODEL_SELECTION,
+                  stepsUsed: 1,
+                  toolCallsMade: 0,
+                };
+              }),
+          } as unknown as PavraBackgroundRunner["Service"];
+
+          const fakeWebResearch = PavraWebResearch.of({
+            search: () =>
+              Effect.succeed([
+                {
+                  title: "Systems Tooling Benchmarks",
+                  url: verifiedUrl,
+                  snippet: "Public benchmark notes.",
+                  publisher: "Docs Example",
+                },
+              ]),
+            fetchReadableArticle: () =>
+              Effect.succeed({
+                url: verifiedUrl,
+                title: "Systems Tooling Benchmarks",
+                text: "Detailed public systems tooling measurements.",
+                publisher: "Docs Example",
+              }),
+            verifyPublicUrl: (url) =>
+              Effect.succeed({
+                url: new URL(url),
+                addresses: [{ address: "93.184.216.34", family: 4 }],
+              }),
+          });
+
+          const svcLayer = Layer.effect(
+            PavraJournalService.PavraJournalService,
+            PavraJournalService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(launched),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: launched,
+                    projectId: launched.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+                subscribeWorkspace: () =>
+                  Stream.fromEffect(Effect.promise(() => wsStore.read(launched))).pipe(
+                    Stream.map((ws) => ({
+                      version: 1 as const,
+                      revision: ws.revision,
+                      mainThreadId: launched.threadId,
+                      displayName: ws.displayName,
+                      preferences: ws.preferences,
+                      reactions: ws.reactions,
+                      spaces: ws.spaces,
+                      chats: ws.chats,
+                      saved: ws.saved,
+                      goals: ws.goals,
+                    })),
+                  ),
+                updateWorkspace: () => Effect.void,
+                commitPage: () => Effect.succeed(true),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraTaskEngine, {
+                subscribe: () => Stream.make([]),
+              } as unknown as PavraTaskEngine["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getTimelinePage: () => Effect.succeed({ items: [], hasMore: false }),
+                getShellSnapshot: () =>
+                  Effect.succeed({
+                    threads: [
+                      {
+                        id: launched.threadId,
+                        projectId: launched.projectId,
+                        latestRunId: null,
+                        activeRunId: null,
+                        archivedAt: null,
+                        deletedAt: null,
+                      },
+                    ],
+                    archivedThreads: [],
+                  }),
+                getThreadShell: () =>
+                  Effect.succeed({
+                    id: launched.threadId,
+                    projectId: launched.projectId,
+                    latestRunId: null,
+                    activeRunId: null,
+                    archivedAt: null,
+                    deletedAt: null,
+                  }),
+                hasReceipt: () => Effect.succeed(false),
+                sendToThread: () => Effect.void,
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () => Effect.succeed(null),
+              }),
+            ),
+            Layer.provide(Layer.succeed(PavraBackgroundRunner, fakeRunner)),
+            Layer.provide(Layer.succeed(PavraWebResearch, fakeWebResearch)),
+            Layer.provide(
+              Layer.succeed(SecureRandom.SecureRandom, {
+                uuidV4: () => Effect.sync(() => NodeCrypto.randomUUID()),
+              } as unknown as SecureRandom.SecureRandom["Service"]),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const svc = yield* PavraJournalService.PavraJournalService;
+
+            // 1. Mid-flight Side-Chat Forget (`scopeKey: "thread:<SIDE_A>"`) during Main Chat regenerateFeed
+            phaseMode = "mid_forget";
+            const snap0 = Option.getOrThrow(
+              yield* Stream.runHead(svc.subscribe(launched.threadId)),
+            );
+            yield* svc.update({
+              threadId: launched.threadId,
+              revision: snap0.revision,
+              change: { action: "regenerateFeed" },
+            });
+            yield* svc.tick;
+            expect(seenFeedPickPrompts.at(-1)).toContain("MidFlightToken888");
+
+            const convAfterForget = yield* Effect.promise(() => mainConvFile.read());
+            const tasteAfterForget = yield* Effect.promise(() => mainTasteFile.read());
+            const execAfterForget = yield* Effect.promise(() => execStore.read(launched.id));
+            expect(JSON.stringify(convAfterForget)).not.toContain("MidFlightToken888");
+            expect(convAfterForget.feed).toHaveLength(0);
+            expect(convAfterForget.ideas).toHaveLength(0);
+            expect(tasteAfterForget.feedEnrichment ?? []).toHaveLength(0);
+            expect(execAfterForget.entries).toHaveLength(0);
+
+            // 1b. Mid-flight source-handle-only Side-Chat Forget (`scopeKey: "thread:<SIDE_A>"`) aborts commit!
+            yield* Effect.promise(async () => {
+              await clearAllExclusions();
+              await writeWorkspaceWithSide(false);
+              await resetBriefAndTaste();
+            });
+            phaseMode = "mid_handle_forget";
+            const snap0b = Option.getOrThrow(
+              yield* Stream.runHead(svc.subscribe(launched.threadId)),
+            );
+            yield* svc.update({
+              threadId: launched.threadId,
+              revision: snap0b.revision,
+              change: { action: "regenerateFeed" },
+            });
+            yield* svc.tick;
+            expect(seenFeedPickPrompts.at(-1)).toContain("MidFlightToken888");
+            expect((yield* Effect.promise(() => mainConvFile.read())).feed).toHaveLength(0);
+            expect((yield* Effect.promise(() => mainConvFile.read())).ideas).toHaveLength(0);
+            expect(
+              (yield* Effect.promise(() => mainTasteFile.read())).feedEnrichment ?? [],
+            ).toHaveLength(0);
+            expect((yield* Effect.promise(() => execStore.read(launched.id))).entries).toHaveLength(
+              0,
+            );
+
+            // 2. Mid-flight Side-Chat archive during Main Chat regenerateFeed -> zero feed/enrichment/idea/ideaExecMeta persisted!
+            yield* Effect.promise(async () => {
+              await clearAllExclusions();
+              await writeWorkspaceWithSide(false);
+              await resetBriefAndTaste();
+            });
+            phaseMode = "mid_archive_feed";
+            const snap1 = Option.getOrThrow(
+              yield* Stream.runHead(svc.subscribe(launched.threadId)),
+            );
+            yield* svc.update({
+              threadId: launched.threadId,
+              revision: snap1.revision,
+              change: { action: "regenerateFeed" },
+            });
+            yield* svc.tick;
+            expect(seenFeedPickPrompts.at(-1)).toContain("MidFlightToken888");
+
+            const convAfterArch = yield* Effect.promise(() => mainConvFile.read());
+            const tasteAfterArch = yield* Effect.promise(() => mainTasteFile.read());
+            const execAfterArch = yield* Effect.promise(() => execStore.read(launched.id));
+            expect(convAfterArch.feed).toHaveLength(0);
+            expect(convAfterArch.ideas).toHaveLength(0);
+            expect(tasteAfterArch.feedEnrichment ?? []).toHaveLength(0);
+            expect(execAfterArch.entries).toHaveLength(0);
+
+            // 3. Mid-flight Side-Chat archive during maybeSynthesizeTasteProjection -> preferencesProjection NOT persisted!
+            yield* Effect.promise(async () => {
+              await clearAllExclusions();
+              await writeWorkspaceWithSide(false);
+              await resetBriefAndTaste();
+            });
+            phaseMode = "mid_archive_taste";
+            const snap2 = Option.getOrThrow(
+              yield* Stream.runHead(svc.subscribe(launched.threadId)),
+            );
+            yield* svc.update({
+              threadId: launched.threadId,
+              revision: snap2.revision,
+              change: { action: "regenerateFeed" },
+            });
+            yield* svc.tick;
+
+            const tasteAfterTasteArch = yield* Effect.promise(() => mainTasteFile.read());
+            expect(tasteAfterTasteArch.preferencesProjection).toBeUndefined();
+            expect(tasteAfterTasteArch.feedEnrichment ?? []).toHaveLength(0);
+
+            // 4. Mid-flight corrupt chat-pins when contributingSideThreads.size > 0 -> fails closed!
+            yield* Effect.promise(async () => {
+              await clearAllExclusions();
+              await writeWorkspaceWithSide(false);
+              await resetBriefAndTaste();
+            });
+            phaseMode = "mid_corrupt_pins";
+            const snap3 = Option.getOrThrow(
+              yield* Stream.runHead(svc.subscribe(launched.threadId)),
+            );
+            yield* svc.update({
+              threadId: launched.threadId,
+              revision: snap3.revision,
+              change: { action: "regenerateFeed" },
+            });
+            yield* svc.tick;
+            expect(seenFeedPickPrompts.at(-1)).toContain("MidFlightToken888");
+            expect((yield* Effect.promise(() => mainConvFile.read())).feed).toHaveLength(0);
+            expect((yield* Effect.promise(() => mainConvFile.read())).ideas).toHaveLength(0);
+            expect(
+              (yield* Effect.promise(() => mainTasteFile.read())).feedEnrichment ?? [],
+            ).toHaveLength(0);
+            expect((yield* Effect.promise(() => execStore.read(launched.id))).entries).toHaveLength(
+              0,
+            );
+          }).pipe(Effect.provide(svcLayer));
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Round 2 Final (P3 feedResearch emoji sanitization rejects secrets, excluded text, and non-emoji ASCII/CJK while preserving valid emojis)",
+    () =>
+      Effect.gen(function* () {
+        const bindingId = NodeCrypto.randomUUID();
+        const exclusions = buildExclusionLookup(
+          {
+            version: 1,
+            bindingId,
+            exclusions: [
+              makeExclusion({ scopeKey: `binding:${bindingId}`, text: "ZZZ999" }),
+              makeExclusion({ scopeKey: `binding:${bindingId}`, text: "量子机密" }),
+            ],
+          },
+          ThreadId.make("pavra-assistant-main"),
+        );
+
+        const url1 = "https://docs.example.com/emoji-1";
+        const url2 = "https://docs.example.com/emoji-2";
+        const url3 = "https://docs.example.com/emoji-3";
+
+        const runner = {
+          runStructuredJson: (input: {
+            readonly prompt: string;
+            readonly decodeOutput: (v: unknown) => Option.Option<unknown>;
+          }) =>
+            Effect.sync(() => {
+              if (input.prompt.includes("pulse:pick")) {
+                const decoded = input.decodeOutput({
+                  beats: [
+                    {
+                      kind: "web",
+                      angle: "Runtime news",
+                      query: "runtime engineering updates",
+                      readerLink: "brief",
+                    },
+                  ],
+                });
+                return {
+                  ok: true as const,
+                  value: Option.getOrThrow(decoded),
+                  modelSelection: MODEL_SELECTION,
+                  stepsUsed: 1,
+                  toolCallsMade: 0,
+                };
+              }
+              const decoded = input.decodeOutput({
+                items: [
+                  {
+                    title: "Card With Real Emoji",
+                    detail: "Clean engineering benchmark report.",
+                    emoji: "👨‍💻",
+                    whyDidISeeThis: "Matches your brief.",
+                    readerLink: "brief",
+                    stakeType: "inform",
+                    sourceUrls: [url1],
+                  },
+                  {
+                    title: "Card With Secret In Emoji",
+                    detail: "Clean engineering summary.",
+                    emoji: "sk-ant-12345678",
+                    whyDidISeeThis: "Matches your brief.",
+                    readerLink: "brief",
+                    stakeType: "inform",
+                    sourceUrls: [url2],
+                  },
+                  {
+                    title: "Card With Excluded Token In Emoji",
+                    detail: "Clean tooling release note.",
+                    emoji: "ZZZ999",
+                    whyDidISeeThis: "Matches your brief.",
+                    readerLink: "brief",
+                    stakeType: "inform",
+                    sourceUrls: [url3],
+                  },
+                  {
+                    title: "Card With Mixed CJK Smuggling In Emoji",
+                    detail: "Clean compiler optimization post.",
+                    emoji: "⚡ 量子机密",
+                    whyDidISeeThis: "Matches your brief.",
+                    readerLink: "brief",
+                    stakeType: "inform",
+                    sourceUrls: [url1],
+                  },
+                ],
+              });
+              return {
+                ok: true as const,
+                value: Option.getOrThrow(decoded),
+                modelSelection: MODEL_SELECTION,
+                stepsUsed: 1,
+                toolCallsMade: 0,
+              };
+            }),
+        } as unknown as PavraBackgroundRunner["Service"];
+
+        const webResearch = PavraWebResearch.of({
+          search: () =>
+            Effect.succeed([
+              { title: "Article 1", url: url1, snippet: "Snippet 1", publisher: "Pub 1" },
+              { title: "Article 2", url: url2, snippet: "Snippet 2", publisher: "Pub 2" },
+              { title: "Article 3", url: url3, snippet: "Snippet 3", publisher: "Pub 3" },
+            ]),
+          fetchReadableArticle: () => Effect.succeed(null),
+          verifyPublicUrl: (url) =>
+            Effect.succeed({
+              url: new URL(url),
+              addresses: [{ address: "93.184.216.34", family: 4 }],
+            }),
+        });
+
+        const res = yield* runTwoStageFeedResearch({
+          runner,
+          webResearch,
+          bindingId,
+          projectId: "proj-1" as never,
+          mainThreadId: ThreadId.make("pavra-assistant-main"),
+          threadId: ThreadId.make("pavra-assistant-main"),
+          feedBriefText: "Runtime engineering updates",
+          activeGoalTitles: [],
+          tasteSummary: null,
+          enabledTopics: [],
+          tasteThemes: [],
+          priorHeadlines: [],
+          originatingMessages: [],
+          exclusions,
+          nowIso: NOW_ISO,
+          manual: true,
+          maxItems: 4,
+          isPaused: Effect.succeed(false),
+        });
+
+        expect(res.kind).toBe("ok");
+        if (res.kind === "ok") {
+          expect(res.items).toHaveLength(4);
+          const enrichByTitle = new Map(
+            res.items.map((item) => [
+              item.title,
+              res.enrichments.find((e) => e.itemId === item.id),
+            ]),
+          );
+          expect(enrichByTitle.get("Card With Real Emoji")?.emoji).toBe("👨‍💻");
+          expect(enrichByTitle.get("Card With Secret In Emoji")?.emoji).toBeUndefined();
+          expect(enrichByTitle.get("Card With Excluded Token In Emoji")?.emoji).toBeUndefined();
+          expect(
+            enrichByTitle.get("Card With Mixed CJK Smuggling In Emoji")?.emoji,
+          ).toBeUndefined();
+          expect(JSON.stringify(res)).not.toContain("sk-ant-");
+          expect(JSON.stringify(res)).not.toContain("ZZZ999");
+          expect(JSON.stringify(res)).not.toContain("量子机密");
+        }
+      }),
   );
 });

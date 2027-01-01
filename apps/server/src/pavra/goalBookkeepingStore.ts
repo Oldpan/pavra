@@ -15,15 +15,15 @@ import {
   replacePrivateFile,
 } from "./assistantHome.ts";
 import {
-  filterExcludedMemoryLines,
   fingerprintSourceHandle,
-  matchesExcludedContentHash,
-  normalizeMemoryMatchText,
-  redactMemorySecrets,
+  textMatchesExclusionLookup,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import { buildExclusionLookup, type MemoryExclusionsStore } from "./memoryVersioning.ts";
-import { withBindingGoalBookkeepingLock } from "./memoryWriteCoordinator.ts";
+import {
+  emitGoalBookkeepingStoreChanged,
+  withBindingGoalBookkeepingLock,
+} from "./memoryWriteCoordinator.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
 const key = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
@@ -78,56 +78,19 @@ function defaultGoalBookkeeping(bindingId: string): StoredGoalBookkeeping {
 function isTextExcluded(
   text: string | undefined,
   lookup: ExclusionLookup,
-  normalizedQuery?: string,
+  extraTerms?: readonly string[],
 ): boolean {
-  if (!text) return false;
-  const redacted = redactMemorySecrets(text).text;
-  if (
-    matchesExcludedContentHash(text, lookup.contentHashes, lookup.legacyContentHashes) ||
-    matchesExcludedContentHash(redacted, lookup.contentHashes, lookup.legacyContentHashes)
-  ) {
-    return true;
-  }
-  if (filterExcludedMemoryLines(redacted, lookup).removedCount > 0) {
-    return true;
-  }
-  if (normalizedQuery && normalizedQuery.length >= 2) {
-    const norm = normalizeMemoryMatchText(redacted);
-    if (norm.includes(normalizedQuery)) return true;
-  }
-  if (lookup.contentHashes.size > 0) {
-    const tokens = redacted.split(/\s+/u).filter(Boolean);
-    const maxTokens = Math.min(tokens.length, 48);
-    for (let i = 0; i < maxTokens; i += 1) {
-      for (let len = 1; len <= 8 && i + len <= maxTokens; len += 1) {
-        const rawSpan = tokens.slice(i, i + len).join(" ");
-        const trimmedSpan = rawSpan.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
-        if (
-          matchesExcludedContentHash(rawSpan, lookup.contentHashes, lookup.legacyContentHashes) ||
-          (trimmedSpan &&
-            trimmedSpan !== rawSpan &&
-            matchesExcludedContentHash(
-              trimmedSpan,
-              lookup.contentHashes,
-              lookup.legacyContentHashes,
-            ))
-        ) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
+  return textMatchesExclusionLookup(text, lookup, extraTerms ? { extraTerms } : undefined);
 }
 
 function isSuggestionExcluded(
   suggestion: StoredGoalBookkeepingEntry["suggestions"][number],
   lookup: ExclusionLookup,
-  normalizedQuery?: string,
+  extraTerms?: readonly string[],
 ): boolean {
   if (
-    isTextExcluded(suggestion.title, lookup, normalizedQuery) ||
-    isTextExcluded(suggestion.reason, lookup, normalizedQuery)
+    isTextExcluded(suggestion.title, lookup, extraTerms) ||
+    isTextExcluded(suggestion.reason, lookup, extraTerms)
   ) {
     return true;
   }
@@ -135,16 +98,16 @@ function isSuggestionExcluded(
   switch (payload.actionKind) {
     case "start_side_chat":
       return (
-        isTextExcluded(payload.chatTitle, lookup, normalizedQuery) ||
-        isTextExcluded(payload.initialPrompt, lookup, normalizedQuery)
+        isTextExcluded(payload.chatTitle, lookup, extraTerms) ||
+        isTextExcluded(payload.initialPrompt, lookup, extraTerms)
       );
     case "add_subgoal":
       return (
-        isTextExcluded(payload.subgoalTitle, lookup, normalizedQuery) ||
-        isTextExcluded(payload.subgoalDetail, lookup, normalizedQuery)
+        isTextExcluded(payload.subgoalTitle, lookup, extraTerms) ||
+        isTextExcluded(payload.subgoalDetail, lookup, extraTerms)
       );
     case "propose_routine":
-      return isTextExcluded(payload.text, lookup, normalizedQuery);
+      return isTextExcluded(payload.text, lookup, extraTerms);
   }
 }
 
@@ -196,37 +159,47 @@ export function goalBookkeepingStore(stateDir: string) {
       );
       const existing = current.entries.find((e) => e.goalId === incoming.goalId);
 
-      // Preserve decided (accepted/dismissed) suggestions and existing pending suggestions by fingerprint,
-      // while suppressing any newly proposed suggestion matching a dismissed fingerprint.
-      const existingByFp = new Map(
-        (existing?.suggestions ?? []).map((s) => [s.fingerprint, s] as const),
-      );
-      const mergedSuggestions: StoredGoalBookkeepingEntry["suggestions"][number][] = [];
+      // Drop `status === "dismissed"` entries from `entry.suggestions` because
+      // `dismissedFingerprints` (cap 256) already tracks dismissed suggestions durably.
+      // Order active `pending` suggestions FIRST, followed by recent `accepted` suggestions up to
+      // the 8-item cap, so historical decisions can NEVER starve new pending suggestions!
+      const acceptedByFp = new Map<string, StoredGoalBookkeepingEntry["suggestions"][number]>();
+      const pendingByFp = new Map<string, StoredGoalBookkeepingEntry["suggestions"][number]>();
+      for (const prev of existing?.suggestions ?? []) {
+        if (prev.status === "dismissed") {
+          dismissedSet.add(prev.fingerprint);
+          continue;
+        }
+        if (prev.status === "accepted") {
+          acceptedByFp.set(prev.fingerprint, prev);
+        } else {
+          pendingByFp.set(prev.fingerprint, prev);
+        }
+      }
+      const activePending: StoredGoalBookkeepingEntry["suggestions"][number][] = [];
       const seenFp = new Set<string>();
-      for (const prev of existing?.suggestions ?? []) {
-        if (prev.status === "accepted" || prev.status === "dismissed") {
-          seenFp.add(prev.fingerprint);
-          mergedSuggestions.push(prev);
-        }
-      }
       for (const cand of incoming.suggestions) {
-        if (dismissedSet.has(cand.fingerprint) || seenFp.has(cand.fingerprint)) continue;
-        const prevPending = existingByFp.get(cand.fingerprint);
-        seenFp.add(cand.fingerprint);
-        mergedSuggestions.push(prevPending ?? cand);
-        if (mergedSuggestions.length >= 8) break;
-      }
-      for (const prev of existing?.suggestions ?? []) {
-        if (mergedSuggestions.length >= 8) break;
         if (
-          prev.status === "pending" &&
-          !seenFp.has(prev.fingerprint) &&
-          !dismissedSet.has(prev.fingerprint)
+          dismissedSet.has(cand.fingerprint) ||
+          acceptedByFp.has(cand.fingerprint) ||
+          seenFp.has(cand.fingerprint)
         ) {
-          seenFp.add(prev.fingerprint);
-          mergedSuggestions.push(prev);
+          continue;
         }
+        seenFp.add(cand.fingerprint);
+        activePending.push(pendingByFp.get(cand.fingerprint) ?? cand);
+        if (activePending.length >= 8) break;
       }
+      for (const prev of pendingByFp.values()) {
+        if (activePending.length >= 8) break;
+        if (dismissedSet.has(prev.fingerprint) || seenFp.has(prev.fingerprint)) continue;
+        seenFp.add(prev.fingerprint);
+        activePending.push(prev);
+      }
+      const recentAccepted = Array.from(acceptedByFp.values()).filter(
+        (s) => !seenFp.has(s.fingerprint),
+      );
+      const mergedSuggestions = [...activePending, ...recentAccepted].slice(0, 8);
 
       // Merge recent updates (newest first, deduped by summary, capped at 12).
       const mergedUpdates: StoredGoalBookkeepingEntry["updates"][number][] = [];
@@ -274,23 +247,33 @@ export function goalBookkeepingStore(stateDir: string) {
     suggestionId: string,
     resultRef: PavraGoalSuggestionResultRef,
     nowIso: IsoDateTime,
-  ): Promise<StoredGoalBookkeepingEntry | null> {
+  ): Promise<{
+    readonly status: "accepted" | "already_dismissed" | "not_found";
+    readonly entry: StoredGoalBookkeepingEntry | null;
+  }> {
     return withBindingGoalBookkeepingLock(stateDir, bindingId, async () => {
       const current = await readUnlocked(bindingId);
       const entry = current.entries.find((e) => e.goalId === goalId);
-      if (!entry) return null;
-      let changed = false;
-      const suggestions = entry.suggestions.map((s) => {
-        if (s.suggestionId !== suggestionId) return s;
-        changed = true;
-        return {
-          ...s,
-          status: "accepted" as const,
-          decidedAt: nowIso,
-          resultRef,
-        };
-      });
-      if (!changed) return entry;
+      if (!entry) return { status: "not_found", entry: null };
+      const target = entry.suggestions.find((s) => s.suggestionId === suggestionId);
+      if (!target) return { status: "not_found", entry };
+      const dismissedFp = current.dismissedFingerprints.some(
+        (row) => row.goalId === goalId && row.fingerprint === target.fingerprint,
+      );
+      // Never overwrite a dismissed suggestion (or dismissed fingerprint) back to "accepted".
+      if (target.status === "dismissed" || dismissedFp) {
+        return { status: "already_dismissed", entry };
+      }
+      const suggestions = entry.suggestions.map((s) =>
+        s.suggestionId === suggestionId
+          ? {
+              ...s,
+              status: "accepted" as const,
+              decidedAt: nowIso,
+              resultRef,
+            }
+          : s,
+      );
       const updatedEntry: StoredGoalBookkeepingEntry = { ...entry, suggestions };
       await writeUnlocked(bindingId, {
         ...current,
@@ -299,7 +282,7 @@ export function goalBookkeepingStore(stateDir: string) {
           MAX_ENTRIES,
         ),
       });
-      return updatedEntry;
+      return { status: "accepted", entry: updatedEntry };
     });
   }
 
@@ -363,6 +346,7 @@ export function goalBookkeepingStore(stateDir: string) {
         return;
       }
       await writeUnlocked(bindingId, { ...current, entries, dismissedFingerprints });
+      emitGoalBookkeepingStoreChanged(stateDir);
     });
   }
 
@@ -370,7 +354,7 @@ export function goalBookkeepingStore(stateDir: string) {
     bindingId: string,
     exclusionsStore: MemoryExclusionsStore,
     scopeThreadId?: ThreadId,
-    forgottenQuery?: string,
+    forgottenTerms?: string | readonly string[],
   ): Promise<number> {
     return withBindingGoalBookkeepingLock(stateDir, bindingId, async () => {
       let current: StoredGoalBookkeeping;
@@ -382,7 +366,14 @@ export function goalBookkeepingStore(stateDir: string) {
       }
       if (current.entries.length === 0) return 0;
       const lookup = buildExclusionLookup(exclusionsStore, scopeThreadId);
-      const normalizedQuery = forgottenQuery ? normalizeMemoryMatchText(forgottenQuery) : undefined;
+      const extraTerms =
+        typeof forgottenTerms === "string"
+          ? forgottenTerms.trim()
+            ? [forgottenTerms]
+            : undefined
+          : forgottenTerms && forgottenTerms.length > 0
+            ? forgottenTerms
+            : undefined;
       let scrubbedCount = 0;
       const nextEntries: StoredGoalBookkeepingEntry[] = [];
       const removedGoalIds = new Set<string>();
@@ -393,14 +384,14 @@ export function goalBookkeepingStore(stateDir: string) {
           removedGoalIds.add(entry.goalId);
           continue;
         }
-        const summaryExcluded = isTextExcluded(entry.briefingSummary, lookup, normalizedQuery);
+        const summaryExcluded = isTextExcluded(entry.briefingSummary, lookup, extraTerms);
         const keptUpdates = entry.updates.filter(
           (u) =>
-            !isTextExcluded(u.summary, lookup, normalizedQuery) &&
-            !isTextExcluded(u.evidence, lookup, normalizedQuery),
+            !isTextExcluded(u.summary, lookup, extraTerms) &&
+            !isTextExcluded(u.evidence, lookup, extraTerms),
         );
         const keptSuggestions = entry.suggestions.filter(
-          (s) => !isSuggestionExcluded(s, lookup, normalizedQuery),
+          (s) => !isSuggestionExcluded(s, lookup, extraTerms),
         );
         const modified =
           summaryExcluded ||
@@ -431,6 +422,7 @@ export function goalBookkeepingStore(stateDir: string) {
         entries: nextEntries,
         dismissedFingerprints: nextDismissed,
       });
+      emitGoalBookkeepingStoreChanged(stateDir);
       return scrubbedCount;
     });
   }

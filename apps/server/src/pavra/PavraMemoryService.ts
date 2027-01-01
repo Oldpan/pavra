@@ -107,6 +107,7 @@ import {
 import { withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraChatService } from "./PavraChatService.ts";
+import { PavraGoalBookkeepingService } from "./PavraGoalBookkeepingService.ts";
 import { PavraJournalService } from "./PavraJournalService.ts";
 
 export interface PavraMemoryMcpInput {
@@ -315,6 +316,7 @@ export const make = Effect.gen(function* () {
   const writer = yield* JournalWriter.JournalWriter;
   const backgroundRunnerOpt = yield* Effect.serviceOption(PavraBackgroundRunner);
   const journalService = yield* Effect.serviceOption(PavraJournalService);
+  const goalBookkeepingService = yield* Effect.serviceOption(PavraGoalBookkeepingService);
   const chatService = yield* Effect.serviceOption(PavraChatService);
   const serviceScope = yield* Effect.scope;
   const store = memoryVersionStore(stateDir);
@@ -2299,6 +2301,12 @@ export const make = Effect.gen(function* () {
             );
             forgetPlans.delete(input.planId);
             yield* notify;
+            if (Option.isSome(journalService)) {
+              yield* journalService.value.notifyChanged;
+            }
+            if (Option.isSome(goalBookkeepingService)) {
+              yield* goalBookkeepingService.value.notifyChanged;
+            }
             return {
               kind: "forgetReceipt" as const,
               receipt,

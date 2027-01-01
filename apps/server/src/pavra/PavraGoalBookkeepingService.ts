@@ -17,6 +17,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -33,22 +34,25 @@ import { isSensitivePersonalClause } from "./journalDigest.ts";
 import {
   filterExcludedMemoryLines,
   fingerprintSourceHandle,
-  matchesExcludedContentHash,
   redactMemorySecrets,
   sha256Hex,
+  textMatchesExclusionLookup,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import {
+  buildClaimExclusionFilter,
   buildExclusionLookup,
   isClaimEffective,
   memoryVersionStore,
+  mergeExclusionLookups,
   readMemoryPaused,
   type MemoryExclusionsStore,
 } from "./memoryVersioning.ts";
+import { onGoalBookkeepingStoreChanged } from "./memoryWriteCoordinator.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraBackgroundRunner } from "./PavraBackgroundRunner.ts";
 import { PavraRoutines } from "./PavraRoutines.ts";
-import { routineGoalLinksStore, routineReportModeStore, routinesStore } from "./routinesStore.ts";
+import { routineGoalLinksStore, routinesStore } from "./routinesStore.ts";
 import { pruneCoordinatorLocalTasks, taskKey, taskLedger } from "./taskLedger.ts";
 import { summarizeTaskTitle } from "./taskProgress.ts";
 
@@ -71,6 +75,7 @@ export class PavraGoalBookkeepingService extends Context.Service<
     readonly decideGoalSuggestion: (
       input: PavraDecideGoalSuggestionInput,
     ) => Effect.Effect<PavraDecideGoalSuggestionResult, Failure>;
+    readonly notifyChanged: Effect.Effect<void>;
     readonly runDue: Effect.Effect<void>;
     readonly changes: Stream.Stream<void>;
   }
@@ -129,14 +134,12 @@ function sanitizeGoalText(
   exclusions: ExclusionLookup,
   maxChars: number,
 ): string | null {
-  const redacted = redactMemorySecrets(raw.replace(/\s+/gu, " ").trim()).text.trim();
+  const normalized = raw.replace(/\s+/gu, " ").trim();
+  if (!normalized) return null;
+  if (textMatchesExclusionLookup(normalized, exclusions)) return null;
+  const redacted = redactMemorySecrets(normalized).text.trim();
   if (!redacted) return null;
-  if (
-    matchesExcludedContentHash(raw, exclusions.contentHashes, exclusions.legacyContentHashes) ||
-    matchesExcludedContentHash(redacted, exclusions.contentHashes, exclusions.legacyContentHashes)
-  ) {
-    return null;
-  }
+  if (textMatchesExclusionLookup(redacted, exclusions)) return null;
   const filtered = filterExcludedMemoryLines(redacted, exclusions);
   if (filtered.removedCount > 0) return null;
   const cleaned = filtered.content.trim();
@@ -145,16 +148,36 @@ function sanitizeGoalText(
 }
 
 function isTextExcluded(raw: string | undefined, exclusions: ExclusionLookup): boolean {
-  if (!raw) return false;
-  const redacted = redactMemorySecrets(raw.replace(/\s+/gu, " ").trim()).text.trim();
-  if (!redacted) return false;
+  return textMatchesExclusionLookup(raw, exclusions);
+}
+
+function isSuggestionContentExcluded(
+  suggestion: PavraGoalSuggestion,
+  exclusions: ExclusionLookup,
+): boolean {
   if (
-    matchesExcludedContentHash(raw, exclusions.contentHashes, exclusions.legacyContentHashes) ||
-    matchesExcludedContentHash(redacted, exclusions.contentHashes, exclusions.legacyContentHashes)
+    isTextExcluded(suggestion.title, exclusions) ||
+    isTextExcluded(suggestion.reason, exclusions)
   ) {
     return true;
   }
-  return filterExcludedMemoryLines(redacted, exclusions).removedCount > 0;
+  const payload = suggestion.payload;
+  switch (payload.actionKind) {
+    case "start_side_chat":
+      return (
+        isTextExcluded(payload.chatTitle, exclusions) ||
+        isTextExcluded(payload.initialPrompt, exclusions)
+      );
+    case "add_subgoal":
+      return (
+        isTextExcluded(payload.subgoalTitle, exclusions) ||
+        isTextExcluded(payload.subgoalDetail, exclusions)
+      );
+    case "propose_routine":
+      return (
+        isTextExcluded(payload.text, exclusions) || isTextExcluded(payload.timeZone, exclusions)
+      );
+  }
 }
 
 function goalExclusionHandles(goal: {
@@ -434,17 +457,28 @@ export const make = Effect.gen(function* () {
   const memStore = memoryVersionStore(stateDir);
   const rStore = routinesStore(stateDir);
   const rLinksStore = routineGoalLinksStore(stateDir);
-  const rReportStore = routineReportModeStore(stateDir);
   const serial = yield* Semaphore.make(1);
   const dueHint = DueHint.make();
   const changed = yield* PubSub.sliding<void>(16);
   const inFlightSuggestions = new Set<string>();
 
   const notifyChanged = PubSub.publish(changed, undefined).pipe(Effect.asVoid);
+  const externalStoreChanges = Stream.callback<void>(
+    (queue) =>
+      Effect.acquireRelease(
+        Effect.sync(() =>
+          onGoalBookkeepingStoreChanged(stateDir, () => {
+            Queue.offerUnsafe(queue, undefined);
+          }),
+        ),
+        (unsubscribe) => Effect.sync(unsubscribe),
+      ),
+    { bufferSize: 1, strategy: "sliding" },
+  );
   const changes: Stream.Stream<void> = Stream.unwrap(
     Effect.gen(function* () {
       const sub = yield* PubSub.subscribe(changed);
-      return Stream.fromSubscription(sub);
+      return Stream.merge(Stream.fromSubscription(sub), externalStoreChanges);
     }),
   );
 
@@ -454,15 +488,51 @@ export const make = Effect.gen(function* () {
       catch: () => true,
     }).pipe(Effect.orElseSucceed(() => true));
 
+  const archivedOrDeletedSideChats = (
+    workspace: StoredWorkspace,
+    pinState: StoredChatPins,
+    binding: Binding,
+  ): ReadonlySet<ThreadId> => {
+    const inactive = new Set<ThreadId>();
+    for (const tid of pinState.deletedThreadIds) {
+      if (tid !== binding.threadId) inactive.add(tid);
+    }
+    for (const chat of workspace.chats) {
+      if (chat.archived && chat.threadId !== binding.threadId) {
+        inactive.add(chat.threadId);
+      }
+    }
+    return inactive;
+  };
+
+  const goalOriginScopes = (
+    goal: StoredWorkspace["goals"][number],
+    binding: Binding,
+    extraThreadId?: ThreadId,
+  ): ReadonlySet<ThreadId> => {
+    const scopes = new Set<ThreadId>([binding.threadId]);
+    if (extraThreadId) scopes.add(extraThreadId);
+    if (goal.source?.kind === "message") scopes.add(goal.source.threadId);
+    if (goal.followUp) scopes.add(goal.followUp.threadId);
+    return scopes;
+  };
+
   const isGoalExcluded = (
     goal: StoredWorkspace["goals"][number],
     lookupFor: (originThreadId?: ThreadId) => ExclusionLookup,
     binding: Binding,
+    inactiveSideChats?: ReadonlySet<ThreadId>,
   ): boolean => {
+    if (inactiveSideChats) {
+      if (goal.source?.kind === "message" && inactiveSideChats.has(goal.source.threadId)) {
+        return true;
+      }
+      if (goal.followUp && inactiveSideChats.has(goal.followUp.threadId)) {
+        return true;
+      }
+    }
     const handles = goalExclusionHandles(goal);
-    const scopes = new Set<ThreadId>([binding.threadId]);
-    if (goal.source?.kind === "message") scopes.add(goal.source.threadId);
-    if (goal.followUp) scopes.add(goal.followUp.threadId);
+    const scopes = goalOriginScopes(goal, binding);
     for (const tid of scopes) {
       const lookup = lookupFor(tid);
       if (isAnyHandleExcluded(lookup, handles)) return true;
@@ -489,48 +559,54 @@ export const make = Effect.gen(function* () {
       }
       return cached;
     };
-    const mainLookup = lookupFor(binding.threadId);
-    if (isGoalExcluded(goal, lookupFor, binding)) return null;
-    const safeTitle = sanitizeGoalText(goal.title, mainLookup, 120);
-    if (!safeTitle) return null;
-    const safeDetail = goal.detail ? (sanitizeGoalText(goal.detail, mainLookup, 500) ?? "") : "";
-
     const deletedThreads = new Set<ThreadId>(pinState.deletedThreadIds);
     const archivedChats = new Set<ThreadId>(
       workspace.chats.filter((c) => c.archived).map((c) => c.threadId),
     );
+    const inactiveSideChats = archivedOrDeletedSideChats(workspace, pinState, binding);
+
+    let goalCombinedLookup = lookupFor(binding.threadId);
+    for (const tid of goalOriginScopes(goal, binding)) {
+      goalCombinedLookup = mergeExclusionLookups(goalCombinedLookup, lookupFor(tid));
+    }
+    if (isGoalExcluded(goal, lookupFor, binding, inactiveSideChats)) return null;
+    const safeTitle = sanitizeGoalText(goal.title, goalCombinedLookup, 120);
+    if (!safeTitle) return null;
+    const safeDetail = goal.detail
+      ? (sanitizeGoalText(goal.detail, goalCombinedLookup, 500) ?? "")
+      : "";
 
     const subgoals: Array<{ readonly title: string; readonly completed: boolean }> = [];
     for (const child of workspace.goals) {
       if (child.parentId !== goal.id) continue;
-      if (isGoalExcluded(child, lookupFor, binding)) continue;
-      const safeChildTitle = sanitizeGoalText(child.title, mainLookup, 120);
+      if (isGoalExcluded(child, lookupFor, binding, inactiveSideChats)) continue;
+      let childLookup = goalCombinedLookup;
+      for (const tid of goalOriginScopes(child, binding)) {
+        childLookup = mergeExclusionLookups(childLookup, lookupFor(tid));
+      }
+      const safeChildTitle = sanitizeGoalText(child.title, childLookup, 120);
       if (!safeChildTitle) continue;
       subgoals.push({ title: safeChildTitle, completed: child.completed });
     }
 
-    const [storedRoutines, routineLinks, reportModes, ledger, claimsStore] =
-      yield* Effect.tryPromise({
-        try: () =>
-          Promise.all([
-            assistant.network?.role === "coordinator"
-              ? rStore.read(binding).catch(() => null)
-              : Promise.resolve(null),
-            assistant.network?.role === "coordinator"
-              ? rLinksStore.read(binding).catch(() => null)
-              : Promise.resolve(null),
-            assistant.network?.role === "coordinator"
-              ? rReportStore.read(binding).catch(() => null)
-              : Promise.resolve(null),
-            assistant.network?.role === "coordinator"
-              ? taskLedger(secretsDir, assistant.network.id)
-                  .read()
-                  .catch((cause) => (isMissingFileError(cause) ? null : null))
-              : Promise.resolve(null),
-            memStore.readClaims(binding.id).catch(() => null),
-          ]),
-        catch: () => [null, null, null, null, null] as const,
-      }).pipe(Effect.orElseSucceed(() => [null, null, null, null, null] as const));
+    const [storedRoutines, routineLinks, ledger, claimsStore] = yield* Effect.tryPromise({
+      try: () =>
+        Promise.all([
+          assistant.network?.role === "coordinator"
+            ? rStore.read(binding).catch(() => null)
+            : Promise.resolve(null),
+          assistant.network?.role === "coordinator"
+            ? rLinksStore.read(binding).catch(() => null)
+            : Promise.resolve(null),
+          assistant.network?.role === "coordinator"
+            ? taskLedger(secretsDir, assistant.network.id)
+                .read()
+                .catch((cause) => (isMissingFileError(cause) ? null : null))
+            : Promise.resolve(null),
+          memStore.readClaims(binding.id).catch(() => null),
+        ]),
+      catch: () => [null, null, null, null] as const,
+    }).pipe(Effect.orElseSucceed(() => [null, null, null, null] as const));
 
     const linkedTaskIds = new Set(
       (workspace.planning?.links ?? [])
@@ -584,7 +660,7 @@ export const make = Effect.gen(function* () {
       readonly latestOutcome?: string;
       readonly latestRunAt?: string;
     }> = [];
-    if (storedRoutines && reportModes !== null && linkedRoutineIds.size > 0) {
+    if (storedRoutines && linkedRoutineIds.size > 0) {
       for (const routine of storedRoutines.routines) {
         if (!linkedRoutineIds.has(`${routine.threadId}\0${routine.id}`)) continue;
         if (deletedThreads.has(routine.threadId) || archivedChats.has(routine.threadId)) continue;
@@ -619,10 +695,13 @@ export const make = Effect.gen(function* () {
       !deletedThreads.has(goal.followUp.threadId) &&
       !archivedChats.has(goal.followUp.threadId);
 
-    // Gather up to 4 relevant non-excluded active memory claims matching goal title keywords.
+    // Gather up to 4 relevant non-excluded active memory claims matching goal title keywords,
+    // honoring origin-aware side-chat Forget exclusions (`buildClaimExclusionFilter`), token/CJK
+    // spans, AND excluding claims sourced from archived or deleted side chats.
     const relevantClaims: string[] = [];
     if (claimsStore) {
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const claimExcluded = buildClaimExclusionFilter(exclusionsStore, binding.threadId);
       const titleTokens = Array.from(
         safeTitle.toLowerCase().matchAll(/\p{Script=Han}{2,}|[a-z0-9]{3,}/gu),
         (m) => m[0],
@@ -630,10 +709,26 @@ export const make = Effect.gen(function* () {
       if (titleTokens.length > 0) {
         for (const claim of claimsStore.claims) {
           if (!isClaimEffective(claim, nowMs)) continue;
+          if (claimExcluded(claim)) continue;
+          // Exclude any claim whose origin side chat is archived or deleted.
+          if (
+            claim.evidenceHandles.some(
+              (h) => h.threadId !== undefined && inactiveSideChats.has(h.threadId),
+            )
+          ) {
+            continue;
+          }
           const lower = claim.text.toLowerCase();
           if (!titleTokens.some((tok) => lower.includes(tok))) continue;
           if (isSensitivePersonalClause(claim.text)) continue;
-          const safeClaim = sanitizeGoalText(claim.text, mainLookup, 180);
+          let claimLookup = goalCombinedLookup;
+          for (const h of claim.evidenceHandles) {
+            if (h.threadId) {
+              claimLookup = mergeExclusionLookups(claimLookup, lookupFor(h.threadId));
+            }
+          }
+          if (claim.quote && isTextExcluded(claim.quote, claimLookup)) continue;
+          const safeClaim = sanitizeGoalText(claim.text, claimLookup, 180);
           if (!safeClaim) continue;
           relevantClaims.push(safeClaim);
           if (relevantClaims.length >= 4) break;
@@ -749,18 +844,38 @@ export const make = Effect.gen(function* () {
       return { kind: "paused" };
     }
 
-    // Re-read live exclusions right before persisting so mid-run Forget never leaks into storage!
-    const postExclStore = yield* Effect.tryPromise({
-      try: () => memStore.readExclusions(input.binding.id),
+    // Re-read live exclusions, workspace, and chat pins right before persisting so mid-run
+    // origin-aware Forget, side-chat archive/delete, or goal deletion/completion never leaks!
+    const postLive = yield* Effect.tryPromise({
+      try: () =>
+        Promise.all([
+          memStore.readExclusions(input.binding.id),
+          wsStore.read(input.binding),
+          pinStore.read(input.binding.id),
+        ]),
       catch: () => null,
     }).pipe(Effect.orElseSucceed(() => null));
-    if (!postExclStore) return { kind: "skipped" };
-    const postLookup = buildExclusionLookup(postExclStore, input.binding.threadId);
-    if (
-      isAnyHandleExcluded(postLookup, goalExclusionHandles(input.goal)) ||
-      isTextExcluded(input.goal.title, postLookup)
-    ) {
+    if (!postLive) return { kind: "skipped" };
+    const [postExclStore, postWs, postPinState] = postLive;
+    const liveGoal = postWs.goals.find((g) => g.id === input.goal.id);
+    if (!liveGoal || liveGoal.completed) return { kind: "skipped" };
+    const postLookupCache = new Map<string, ExclusionLookup>();
+    const postLookupFor = (originThreadId?: ThreadId): ExclusionLookup => {
+      const key = originThreadId ?? input.binding.threadId;
+      let cached = postLookupCache.get(key);
+      if (!cached) {
+        cached = buildExclusionLookup(postExclStore, key);
+        postLookupCache.set(key, cached);
+      }
+      return cached;
+    };
+    const postInactiveSideChats = archivedOrDeletedSideChats(postWs, postPinState, input.binding);
+    if (isGoalExcluded(liveGoal, postLookupFor, input.binding, postInactiveSideChats)) {
       return { kind: "skipped" };
+    }
+    let postLookup = postLookupFor(input.binding.threadId);
+    for (const tid of goalOriginScopes(liveGoal, input.binding)) {
+      postLookup = mergeExclusionLookups(postLookup, postLookupFor(tid));
     }
 
     let candidateEntry: PavraGoalBookkeepingEntry;
@@ -913,11 +1028,16 @@ export const make = Effect.gen(function* () {
           }
         }
 
+        // Fail closed on corrupt/unreadable goal-meta so paused or archived goals are NEVER studied!
         const metaRes = yield* Effect.tryPromise({
           try: () => metaStore.read(binding.id, workspace.revision),
           catch: () => null,
         }).pipe(Effect.orElseSucceed(() => null));
-        const metaByGoalId = new Map((metaRes?.entries ?? []).map((e) => [e.goalId, e] as const));
+        if (!metaRes) {
+          yield* dueHint.record(version, nowMs + GOAL_BOOKKEEPING_IDLE_RETRY_MS, nowMs);
+          return;
+        }
+        const metaByGoalId = new Map(metaRes.entries.map((e) => [e.goalId, e] as const));
 
         const activeGoals = workspace.goals.filter((g) => {
           if (g.completed) return false;
@@ -1030,6 +1150,18 @@ export const make = Effect.gen(function* () {
         if (goal.completed) {
           return yield* failed("Completed goals do not need active bookkeeping analysis.");
         }
+        // Fail closed on goal-meta and reject paused/archived/completed goals cleanly.
+        const goalMetaState = yield* Effect.tryPromise({
+          try: () => metaStore.read(binding.id, workspace.revision),
+          catch: () => failed("Could not load goal metadata."),
+        });
+        const goalStatus = goalMetaState.entries.find((e) => e.goalId === goal.id)?.status;
+        if (goalStatus === "paused" || goalStatus === "archived") {
+          return yield* failed("Paused or archived goals cannot be studied until resumed.");
+        }
+        if (goalStatus === "completed") {
+          return yield* failed("Completed goals do not need active bookkeeping analysis.");
+        }
         const dismissedForGoal = new Set(
           currentBookkeeping.dismissedFingerprints
             .filter((row) => row.goalId === goal.id)
@@ -1075,27 +1207,11 @@ export const make = Effect.gen(function* () {
       const { binding } = conv;
       const nowIso = DateTime.formatIso(yield* DateTime.now) as IsoDateTime;
 
-      if (input.decision === "dismiss") {
-        const res = yield* Effect.tryPromise({
-          try: () =>
-            store.markSuggestionDismissed(binding.id, input.goalId, input.suggestionId, nowIso),
-          catch: () => failed("Could not update goal suggestion."),
-        });
-        if (!res.found) return yield* failed("Goal suggestion not found.");
-        if (res.alreadyDecided === "accepted") {
-          return yield* failed("That suggestion has already been accepted.");
-        }
-        yield* notifyChanged;
-        return { status: "dismissed", suggestionId: input.suggestionId };
-      }
-
-      // Accept (idempotent per suggestionId, guarded against concurrent double-clicks).
-      if (yield* isPaused(binding.id)) {
-        return yield* failed("Cannot accept goal suggestions while memory is paused.");
-      }
+      // Guard BOTH "accept" and "dismiss" with per-suggestion in-flight mutex so concurrent
+      // accept + dismiss races can never corrupt suggestion state!
       const flightKey = `${binding.id}:${input.goalId}:${input.suggestionId}`;
       if (inFlightSuggestions.has(flightKey)) {
-        return yield* failed("That suggestion is already being applied.");
+        return yield* failed("That suggestion is already being updated.");
       }
       inFlightSuggestions.add(flightKey);
 
@@ -1103,21 +1219,59 @@ export const make = Effect.gen(function* () {
         PavraDecideGoalSuggestionResult,
         Failure
       > {
-        const [bookkeeping, workspace, exclusionsStore] = yield* Effect.tryPromise({
+        const [bookkeeping, workspace, pinState, exclusionsStore] = yield* Effect.tryPromise({
           try: () =>
             Promise.all([
               store.read(binding.id),
               wsStore.read(binding),
+              pinStore.read(binding.id),
               memStore.readExclusions(binding.id),
             ]),
           catch: () => failed("Could not read goal suggestion state."),
         });
+        const goalMetaState = yield* Effect.tryPromise({
+          try: () => metaStore.read(binding.id, workspace.revision),
+          catch: () => failed("Could not load goal metadata."),
+        });
+
+        const goal = workspace.goals.find((g) => g.id === input.goalId);
+        if (!goal || goal.completed) {
+          return yield* failed("Goal is unavailable or already completed.");
+        }
+        const goalStatus = goalMetaState.entries.find((e) => e.goalId === goal.id)?.status;
+        if (goalStatus === "paused" || goalStatus === "archived" || goalStatus === "completed") {
+          return yield* failed(
+            "Paused, archived, or completed goals cannot accept or dismiss suggestions.",
+          );
+        }
+
+        if (input.decision === "dismiss") {
+          const res = yield* Effect.tryPromise({
+            try: () =>
+              store.markSuggestionDismissed(binding.id, input.goalId, input.suggestionId, nowIso),
+            catch: () => failed("Could not update goal suggestion."),
+          });
+          if (!res.found) return yield* failed("Goal suggestion not found.");
+          if (res.alreadyDecided === "accepted") {
+            return yield* failed("That suggestion has already been accepted.");
+          }
+          yield* notifyChanged;
+          return { status: "dismissed", suggestionId: input.suggestionId };
+        }
+
+        if (yield* isPaused(binding.id)) {
+          return yield* failed("Cannot accept goal suggestions while memory is paused.");
+        }
+
         const entry = bookkeeping.entries.find((e) => e.goalId === input.goalId);
         const suggestion = entry?.suggestions.find((s) => s.suggestionId === input.suggestionId);
         if (!entry || !suggestion) {
           return yield* failed("Goal suggestion not found.");
         }
-        if (suggestion.status === "dismissed") {
+        const alreadyDismissedFp = bookkeeping.dismissedFingerprints.some(
+          (row) => row.goalId === input.goalId && row.fingerprint === suggestion.fingerprint,
+        );
+        if (suggestion.status === "dismissed" || alreadyDismissedFp) {
           return yield* failed("That suggestion was already dismissed.");
         }
         if (suggestion.status === "accepted" && suggestion.resultRef) {
@@ -1132,16 +1286,25 @@ export const make = Effect.gen(function* () {
           };
         }
 
-        const goal = workspace.goals.find((g) => g.id === input.goalId);
-        if (!goal || goal.completed) {
-          return yield* failed("Goal is unavailable or already completed.");
+        const lookupCache = new Map<string, ExclusionLookup>();
+        const lookupFor = (originThreadId?: ThreadId): ExclusionLookup => {
+          const key = originThreadId ?? binding.threadId;
+          let cached = lookupCache.get(key);
+          if (!cached) {
+            cached = buildExclusionLookup(exclusionsStore, key);
+            lookupCache.set(key, cached);
+          }
+          return cached;
+        };
+        const inactiveSideChats = archivedOrDeletedSideChats(workspace, pinState, binding);
+        const scopes = goalOriginScopes(goal, binding, input.threadId);
+        let combinedLookup = lookupFor(input.threadId);
+        for (const tid of scopes) {
+          combinedLookup = mergeExclusionLookups(combinedLookup, lookupFor(tid));
         }
-
-        const lookup = buildExclusionLookup(exclusionsStore, input.threadId);
         if (
-          isAnyHandleExcluded(lookup, goalExclusionHandles(goal)) ||
-          isTextExcluded(goal.title, lookup) ||
-          isTextExcluded(suggestion.title, lookup)
+          isGoalExcluded(goal, lookupFor, binding, inactiveSideChats) ||
+          isSuggestionContentExcluded(suggestion, combinedLookup)
         ) {
           return yield* failed(
             "This suggestion references forgotten content and cannot be applied.",
@@ -1152,12 +1315,18 @@ export const make = Effect.gen(function* () {
         let resultRef: PavraGoalSuggestionResultRef;
 
         if (payload.actionKind === "start_side_chat") {
+          // Require Main Chat caller and NEVER hardcode `binding.threadId` as `callerThreadId`!
+          if (input.threadId !== binding.threadId) {
+            return yield* failed(
+              "Starting a side chat from a goal suggestion is only available from the main assistant chat.",
+            );
+          }
           if (typeof assistant.createSideChatForHub !== "function") {
             return yield* failed("Side-chat creation is unavailable on this host.");
           }
           const created = yield* assistant
             .createSideChatForHub({
-              callerThreadId: binding.threadId,
+              callerThreadId: input.threadId,
               requestId: `goal-sugg-${suggestion.suggestionId}`,
               title: payload.chatTitle,
               spaceId: goal.spaceId,
@@ -1212,9 +1381,21 @@ export const make = Effect.gen(function* () {
             payload.machineId && validMachineIds.has(payload.machineId)
               ? payload.machineId
               : assistant.network.id;
+          // Derive `startAt` deterministically from `suggestion.createdAt` (hour-aligned +24h,
+          // stepped by whole 24h intervals only if already in the past) so retries >= 1 min later
+          // compute the exact same schedule fingerprint and stay idempotent!
+          const HOUR_MS = 60 * 60_000;
+          const DAY_MS = 24 * HOUR_MS;
           const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-          const nextHourMs = Math.ceil((nowMs + 60 * 60_000) / 60_000) * 60_000;
-          const startAt = DateTime.formatIso(DateTime.makeUnsafe(nextHourMs));
+          const createdMs = Date.parse(suggestion.createdAt);
+          const baseStartMs = Number.isFinite(createdMs)
+            ? Math.ceil((createdMs + DAY_MS) / HOUR_MS) * HOUR_MS
+            : Math.ceil((nowMs + DAY_MS) / HOUR_MS) * HOUR_MS;
+          const startMs =
+            baseStartMs > nowMs
+              ? baseStartMs
+              : baseStartMs + (Math.floor((nowMs - baseStartMs) / DAY_MS) + 1) * DAY_MS;
+          const startAt = DateTime.formatIso(DateTime.makeUnsafe(startMs));
           const proposal = yield* routinesOpt.value.propose(input.threadId, {
             requestId: `goal-sugg-${suggestion.suggestionId}`,
             machineId,
@@ -1231,7 +1412,7 @@ export const make = Effect.gen(function* () {
         }
 
         const finishedIso = DateTime.formatIso(yield* DateTime.now) as IsoDateTime;
-        yield* Effect.tryPromise({
+        const acceptedRes = yield* Effect.tryPromise({
           try: () =>
             store.markSuggestionAccepted(
               binding.id,
@@ -1242,6 +1423,9 @@ export const make = Effect.gen(function* () {
             ),
           catch: () => failed("Could not record accepted goal suggestion."),
         });
+        if (acceptedRes.status === "already_dismissed") {
+          return yield* failed("That suggestion was already dismissed.");
+        }
         yield* notifyChanged;
         return {
           status: "accepted",
@@ -1271,7 +1455,10 @@ export const make = Effect.gen(function* () {
           );
         }
         const sub = yield* PubSub.subscribe(changed);
-        const triggers = Stream.concat(Stream.make(undefined), Stream.fromSubscription(sub));
+        const triggers = Stream.concat(
+          Stream.make(undefined),
+          Stream.merge(Stream.fromSubscription(sub), externalStoreChanges),
+        );
         return triggers.pipe(
           Stream.mapEffect(
             Effect.fnUntraced(function* () {
@@ -1301,6 +1488,7 @@ export const make = Effect.gen(function* () {
     subscribe,
     studyGoalNow,
     decideGoalSuggestion,
+    notifyChanged,
     runDue,
     changes,
   });

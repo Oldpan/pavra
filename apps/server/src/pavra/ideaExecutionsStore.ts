@@ -19,11 +19,9 @@ import {
   replacePrivateFile,
 } from "./assistantHome.ts";
 import {
-  filterExcludedMemoryLines,
   fingerprintSourceHandle,
-  matchesExcludedContentHash,
-  normalizeMemoryMatchText,
   redactMemorySecrets,
+  textMatchesExclusionLookup,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import { buildExclusionLookup, type MemoryExclusionsStore } from "./memoryVersioning.ts";
@@ -33,6 +31,7 @@ const uuid = Schema.String.check(Schema.isUUID());
 const key = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
 const MAX_BYTES = 256 * 1024;
 const MAX_ENTRIES = 128;
+export const STALE_IDEA_EXECUTION_IN_PROGRESS_MS = 3 * 60 * 1000;
 
 export const StoredIdeaExecutionEntrySchema = Schema.Struct({
   itemId: key,
@@ -84,46 +83,9 @@ export type BeginIdeaExecutionOutcome =
 function isEntryTextExcluded(
   text: string | undefined,
   lookup: ExclusionLookup,
-  normalizedQuery?: string,
+  extraTerms?: readonly string[],
 ): boolean {
-  if (!text) return false;
-  const redacted = redactMemorySecrets(text).text;
-  if (
-    matchesExcludedContentHash(text, lookup.contentHashes, lookup.legacyContentHashes) ||
-    matchesExcludedContentHash(redacted, lookup.contentHashes, lookup.legacyContentHashes)
-  ) {
-    return true;
-  }
-  if (filterExcludedMemoryLines(redacted, lookup).removedCount > 0) {
-    return true;
-  }
-  if (normalizedQuery && normalizedQuery.length >= 2) {
-    const norm = normalizeMemoryMatchText(redacted);
-    if (norm.includes(normalizedQuery)) return true;
-  }
-  if (lookup.contentHashes.size > 0) {
-    const tokens = redacted.split(/\s+/u).filter(Boolean);
-    const maxTokens = Math.min(tokens.length, 48);
-    for (let i = 0; i < maxTokens; i += 1) {
-      for (let len = 1; len <= 8 && i + len <= maxTokens; len += 1) {
-        const rawSpan = tokens.slice(i, i + len).join(" ");
-        const trimmedSpan = rawSpan.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
-        if (
-          matchesExcludedContentHash(rawSpan, lookup.contentHashes, lookup.legacyContentHashes) ||
-          (trimmedSpan &&
-            trimmedSpan !== rawSpan &&
-            matchesExcludedContentHash(
-              trimmedSpan,
-              lookup.contentHashes,
-              lookup.legacyContentHashes,
-            ))
-        ) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
+  return textMatchesExclusionLookup(text, lookup, extraTerms ? { extraTerms } : undefined);
 }
 
 export function ideaExecutionsStore(stateDir: string) {
@@ -215,6 +177,8 @@ export function ideaExecutionsStore(stateDir: string) {
       readonly planDetail?: string;
       readonly planPrompt?: string;
       readonly nowIso: IsoDateTime;
+      readonly nowMs?: number;
+      readonly staleInProgressMs?: number;
     },
   ): Promise<BeginIdeaExecutionOutcome> {
     return withBindingIdeaExecutionsLock(stateDir, bindingId, async () => {
@@ -224,7 +188,21 @@ export function ideaExecutionsStore(stateDir: string) {
         return { status: "already_ready", entry: existing };
       }
       if (existing?.buildStatus === "in_progress") {
-        return { status: "already_in_progress", entry: existing };
+        // Allow crash/restart-wedged `in_progress` executions past the stale TTL to be retried
+        // safely using the same deterministic requestId/goalId/spaceId.
+        const currentMs =
+          input.nowMs !== undefined && Number.isFinite(input.nowMs)
+            ? input.nowMs
+            : Date.parse(input.nowIso);
+        const updatedMs = Date.parse(existing.updatedAt);
+        const staleTtlMs = input.staleInProgressMs ?? STALE_IDEA_EXECUTION_IN_PROGRESS_MS;
+        const isStale =
+          Number.isFinite(currentMs) &&
+          Number.isFinite(updatedMs) &&
+          currentMs - updatedMs >= staleTtlMs;
+        if (!isStale) {
+          return { status: "already_in_progress", entry: existing };
+        }
       }
       const actionPlan = {
         target: input.target,
@@ -344,7 +322,7 @@ export function ideaExecutionsStore(stateDir: string) {
     bindingId: string,
     exclusionsStore: MemoryExclusionsStore,
     scopeThreadId?: ThreadId,
-    forgottenQuery?: string,
+    forgottenTerms?: string | readonly string[],
   ): Promise<number> {
     return withBindingIdeaExecutionsLock(stateDir, bindingId, async () => {
       let current: StoredIdeaExecutions;
@@ -355,7 +333,14 @@ export function ideaExecutionsStore(stateDir: string) {
         throw cause;
       }
       if (current.entries.length === 0) return 0;
-      const normalizedQuery = forgottenQuery ? normalizeMemoryMatchText(forgottenQuery) : undefined;
+      const extraTerms =
+        typeof forgottenTerms === "string"
+          ? forgottenTerms.trim()
+            ? [forgottenTerms]
+            : undefined
+          : forgottenTerms && forgottenTerms.length > 0
+            ? forgottenTerms
+            : undefined;
       const lookupByThread = new Map<string, ExclusionLookup>();
       const getLookup = (tid: ThreadId) => {
         let cached = lookupByThread.get(tid);
@@ -376,10 +361,10 @@ export function ideaExecutionsStore(stateDir: string) {
           return false;
         }
         if (
-          isEntryTextExcluded(entry.actionPlan?.title, lookup, normalizedQuery) ||
-          isEntryTextExcluded(entry.actionPlan?.detail, lookup, normalizedQuery) ||
-          isEntryTextExcluded(entry.actionPlan?.prompt, lookup, normalizedQuery) ||
-          isEntryTextExcluded(entry.error, lookup, normalizedQuery)
+          isEntryTextExcluded(entry.actionPlan?.title, lookup, extraTerms) ||
+          isEntryTextExcluded(entry.actionPlan?.detail, lookup, extraTerms) ||
+          isEntryTextExcluded(entry.actionPlan?.prompt, lookup, extraTerms) ||
+          isEntryTextExcluded(entry.error, lookup, extraTerms)
         ) {
           return false;
         }

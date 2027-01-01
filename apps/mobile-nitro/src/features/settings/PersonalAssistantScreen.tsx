@@ -1,4 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
+import {
+  isPavraExecutableIdeasSupported,
+  isPavraGoalBookkeepingSupported,
+  isPavraProactiveOutreachSupported,
+} from "@t3tools/client-runtime/pavra/capabilities";
 import { isAtomCommandInterrupted, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { ServerConfig } from "@t3tools/contracts/server";
 import { assistantModelDescription } from "@t3tools/shared/pavra/assistantModelCopy";
@@ -165,7 +170,7 @@ function AssistantSection({ target }: { readonly target: SettingsTarget }) {
           }}
         />
       ) : null}
-      {config?.pavraProactiveOutreach === true ? (
+      {isPavraProactiveOutreachSupported(config) ? (
         <GroupedRow
           title={pCopy.proactiveOutreachTitle}
           subtitle={pCopy.proactiveSettingsSummary}
@@ -173,7 +178,7 @@ function AssistantSection({ target }: { readonly target: SettingsTarget }) {
           disabled
         />
       ) : null}
-      {config?.pavraExecutableIdeas === true ? (
+      {isPavraExecutableIdeasSupported(config) ? (
         <GroupedRow
           title={pCopy.executableIdeasTitle}
           subtitle={pCopy.executableIdeasSummary}
@@ -181,7 +186,7 @@ function AssistantSection({ target }: { readonly target: SettingsTarget }) {
           disabled
         />
       ) : null}
-      {config?.pavraGoalBookkeeping === true ? (
+      {isPavraGoalBookkeepingSupported(config) ? (
         <GroupedRow
           title={pCopy.goalBookkeepingTitle}
           subtitle={pCopy.goalBookkeepingSummary}

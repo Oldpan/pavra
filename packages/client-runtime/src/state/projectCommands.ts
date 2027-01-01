@@ -42,6 +42,10 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { createFileMetadataAtoms } from "./fileMetadata.ts";
 import { normalizeProjectPathForComparison, resolveWorkspaceFilePath } from "@t3tools/shared/path";
 import { applyWorkspaceFrame } from "@t3tools/shared/pavra/workspaceFrames";
+import {
+  isPavraExecutableIdeasSupported,
+  isPavraGoalBookkeepingSupported,
+} from "../pavra/capabilities.ts";
 import { recordObservedMemoryRevision, resetObservedMemoryRevisions } from "../pavra/memory.ts";
 
 export type {
@@ -503,7 +507,7 @@ export function createProjectEnvironmentAtoms<R, E>(
         requireCapability(
           registry,
           environmentId,
-          (config) => config.pavraGoalBookkeeping === true,
+          (config) => isPavraGoalBookkeepingSupported(config),
           "Goal bookkeeping capability is unavailable.",
         ).pipe(Effect.andThen(() => requestGuarded(WS_METHODS.pavraStudyGoalNow, input))),
     }),
@@ -519,7 +523,7 @@ export function createProjectEnvironmentAtoms<R, E>(
         requireCapability(
           registry,
           environmentId,
-          (config) => config.pavraGoalBookkeeping === true,
+          (config) => isPavraGoalBookkeepingSupported(config),
           "Goal bookkeeping capability is unavailable.",
         ).pipe(Effect.andThen(() => requestGuarded(WS_METHODS.pavraDecideGoalSuggestion, input))),
     }),
@@ -545,7 +549,7 @@ export function createProjectEnvironmentAtoms<R, E>(
           ? requireCapability(
               registry,
               environmentId,
-              (config) => config.pavraExecutableIdeas === true && config.pavraJournal === true,
+              (config) => isPavraExecutableIdeasSupported(config) && config.pavraJournal === true,
               "Executable ideas capability is unavailable.",
             )
           : input.change.action === "checkHeartbeatNow"

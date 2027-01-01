@@ -19,8 +19,15 @@ import { readStandingIdentityFile } from "./memoryStandingFiles.ts";
 import {
   feedTasteFile,
   StoredEditorialProvenanceSchema,
+  StoredFeedEnrichmentSchema,
   type StoredEditorialProvenance,
+  type StoredFeedEnrichment,
 } from "./feedTasteStore.ts";
+import {
+  ideaExecutionsStore,
+  StoredIdeaExecutionEntrySchema,
+  type StoredIdeaExecutionEntry,
+} from "./ideaExecutionsStore.ts";
 import { conversationFile } from "./journalStore.ts";
 import { withBindingProactiveEditionsLock } from "./memoryWriteCoordinator.ts";
 import { taskKey } from "./taskLedger.ts";
@@ -60,6 +67,12 @@ const PendingEditionRecordSchema = Schema.Struct({
   ),
   editorialLinks: Schema.optionalKey(
     Schema.Array(StoredEditorialProvenanceSchema).check(Schema.isMaxLength(32)),
+  ),
+  feedEnrichment: Schema.optionalKey(
+    Schema.Array(StoredFeedEnrichmentSchema).check(Schema.isMaxLength(32)),
+  ),
+  ideaExecMeta: Schema.optionalKey(
+    Schema.Array(StoredIdeaExecutionEntrySchema).check(Schema.isMaxLength(32)),
   ),
 });
 
@@ -274,7 +287,7 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
       try {
         await ensureDirs(false);
         pendingRaw = await readPrivateFile(pendingPath, {
-          maxBytes: 16 * 1024,
+          maxBytes: 64 * 1024,
           privateMode: true,
         });
       } catch (cause) {
@@ -339,38 +352,62 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
             };
             await writeUnlocked(nextLedger);
           }
-          // Also recover staged edition kinds & editorial provenance into feed-taste sidecar
-          // BEFORE clearing the pending marker so a crash between conversation save and taste write
-          // NEVER permanently drops Forget provenance links!
+          // Also recover staged edition kinds, editorial provenance, feed enrichments, and
+          // scored idea execution metadata BEFORE clearing the pending marker so a crash between
+          // conversation save and sidecar writes NEVER permanently drops Forget links or Phase 2B data!
           const incomingLinks = pending.editorialLinks ?? [];
-          if (addedFeedIds.length > 0 || addedIdeaIds.length > 0 || incomingLinks.length > 0) {
+          const incomingEnrichments = pending.feedEnrichment ?? [];
+          const incomingIdeaMeta = pending.ideaExecMeta ?? [];
+          if (
+            addedFeedIds.length > 0 ||
+            addedIdeaIds.length > 0 ||
+            incomingLinks.length > 0 ||
+            incomingEnrichments.length > 0
+          ) {
             const tasteStore = feedTasteFile(stateDir, binding, threadId ?? binding.threadId);
-            const latestTaste = await tasteStore.read();
-            const mergedKinds =
-              addedFeedIds.length > 0
-                ? [
-                    ...addedFeedIds.map((itemId) => ({ itemId, kind: pending.entry.kind })),
-                    ...latestTaste.editionKinds.filter((e) => !addedFeedIds.includes(e.itemId)),
-                  ].slice(0, 64)
-                : latestTaste.editionKinds;
-            const incomingLinkIds = new Set(incomingLinks.map((row) => row.itemId));
-            const mergedProvenance =
-              incomingLinks.length > 0
-                ? [
-                    ...incomingLinks,
-                    ...(latestTaste.editorialProvenance ?? []).filter(
-                      (row) => !incomingLinkIds.has(row.itemId),
-                    ),
-                  ].slice(0, 64)
-                : latestTaste.editorialProvenance;
-            await tasteStore.write({
-              ...latestTaste,
-              sequence: latestTaste.sequence + 1,
-              editionKinds: mergedKinds,
-              ...(mergedProvenance !== undefined ? { editorialProvenance: mergedProvenance } : {}),
-              ...(addedIdeaIds.length > 0 ? { onboardingSeenRealIdeas: true } : {}),
-              updatedAt: pending.entry.at,
+            await tasteStore.update((latestTaste) => {
+              const mergedKinds =
+                addedFeedIds.length > 0
+                  ? [
+                      ...addedFeedIds.map((itemId) => ({ itemId, kind: pending.entry.kind })),
+                      ...latestTaste.editionKinds.filter((e) => !addedFeedIds.includes(e.itemId)),
+                    ].slice(0, 64)
+                  : latestTaste.editionKinds;
+              const incomingLinkIds = new Set(incomingLinks.map((row) => row.itemId));
+              const mergedProvenance =
+                incomingLinks.length > 0
+                  ? [
+                      ...incomingLinks,
+                      ...(latestTaste.editorialProvenance ?? []).filter(
+                        (row) => !incomingLinkIds.has(row.itemId),
+                      ),
+                    ].slice(0, 64)
+                  : latestTaste.editorialProvenance;
+              const incomingEnrichIds = new Set(incomingEnrichments.map((row) => row.itemId));
+              const mergedEnrichment =
+                incomingEnrichments.length > 0
+                  ? [
+                      ...incomingEnrichments,
+                      ...(latestTaste.feedEnrichment ?? []).filter(
+                        (row) => !incomingEnrichIds.has(row.itemId),
+                      ),
+                    ].slice(0, 48)
+                  : latestTaste.feedEnrichment;
+              return {
+                ...latestTaste,
+                sequence: latestTaste.sequence + 1,
+                editionKinds: mergedKinds,
+                ...(mergedProvenance !== undefined
+                  ? { editorialProvenance: mergedProvenance }
+                  : {}),
+                ...(mergedEnrichment !== undefined ? { feedEnrichment: mergedEnrichment } : {}),
+                ...(addedIdeaIds.length > 0 ? { onboardingSeenRealIdeas: true } : {}),
+                updatedAt: pending.entry.at,
+              };
             });
+          }
+          if (incomingIdeaMeta.length > 0) {
+            await ideaExecutionsStore(stateDir).upsertMetadata(binding.id, incomingIdeaMeta);
           }
           await clearPendingEditionUnlocked();
           return nextLedger;
@@ -402,6 +439,8 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
       readonly addedFeedIds?: readonly string[];
       readonly addedIdeaIds?: readonly string[];
       readonly editorialLinks?: readonly StoredEditorialProvenance[];
+      readonly feedEnrichment?: readonly StoredFeedEnrichment[];
+      readonly ideaExecMeta?: readonly StoredIdeaExecutionEntry[];
     }): Promise<void> {
       return withBindingProactiveEditionsLock(stateDir, binding.id, async () => {
         const raw = encodePending({
@@ -423,6 +462,12 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
             : {}),
           ...(input.editorialLinks && input.editorialLinks.length > 0
             ? { editorialLinks: input.editorialLinks.slice(0, 32) }
+            : {}),
+          ...(input.feedEnrichment && input.feedEnrichment.length > 0
+            ? { feedEnrichment: input.feedEnrichment.slice(0, 32) }
+            : {}),
+          ...(input.ideaExecMeta && input.ideaExecMeta.length > 0
+            ? { ideaExecMeta: input.ideaExecMeta.slice(0, 32) }
             : {}),
         });
         await ensureDirs(true);

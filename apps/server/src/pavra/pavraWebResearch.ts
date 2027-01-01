@@ -7,19 +7,20 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import * as Stream from "effect/Stream";
-import * as FetchHttpClient from "effect/http/FetchHttpClient";
-import * as HttpClient from "effect/http/HttpClient";
-import * as HttpClientRequest from "effect/http/HttpClientRequest";
-import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { SaxesParser } from "saxes";
+import {
+  Agent as UndiciAgent,
+  fetch as undiciFetch,
+  type Dispatcher,
+  type RequestInit as UndiciRequestInit,
+  type Response as UndiciResponse,
+} from "undici";
 import { isSensitivePersonalClause } from "./journalDigest.ts";
 import {
-  filterExcludedMemoryLines,
-  matchesExcludedContentHash,
   redactMemorySecrets,
+  textMatchesExclusionLookup,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 
@@ -151,10 +152,33 @@ export interface DnsAddressRecord {
   readonly family: number;
 }
 
+export interface VerifiedPublicUrl {
+  readonly url: URL;
+  readonly addresses: readonly DnsAddressRecord[];
+}
+
+export type FetchReadableArticleOutcome =
+  | { readonly kind: "ok"; readonly article: ReadableArticle }
+  | {
+      readonly kind: "blocked";
+      readonly reason: "invalid-url" | "ssrf-blocked" | "dns-failed" | "too-many-redirects";
+    }
+  | { readonly kind: "unavailable"; readonly reason: WebResearchErrorReason | "empty" };
+
 export type WebResearchDnsLookupFn = (hostname: string) => Promise<readonly DnsAddressRecord[]>;
+
+export type WebResearchPinnedFetchFn = (
+  input: string,
+  init: UndiciRequestInit & { readonly dispatcher: Dispatcher },
+) => Promise<UndiciResponse | Response>;
 
 export const WebResearchFetch = Context.Reference<WebResearchFetchFn | undefined>(
   "t3/pavra/WebResearchFetch",
+  { defaultValue: () => undefined },
+);
+
+export const WebResearchPinnedFetch = Context.Reference<WebResearchPinnedFetchFn | undefined>(
+  "t3/pavra/WebResearchPinnedFetch",
   { defaultValue: () => undefined },
 );
 
@@ -171,6 +195,10 @@ export class PavraWebResearch extends Context.Service<
       options?: WebSearchOptions,
     ) => Effect.Effect<readonly WebSearchResult[]>;
     readonly fetchReadableArticle: (url: string) => Effect.Effect<ReadableArticle | null>;
+    readonly verifyPublicUrl: (url: string) => Effect.Effect<VerifiedPublicUrl, WebResearchError>;
+    readonly fetchReadableArticleDetailed?: (
+      url: string,
+    ) => Effect.Effect<FetchReadableArticleOutcome>;
   }
 >()("t3/pavra/pavraWebResearch") {}
 
@@ -334,6 +362,13 @@ export function parseValidatedHttpsUrl(raw: string): URL | null {
   const unbracketed = host.replace(/^\[|\]$/gu, "");
   if (NodeNet.isIP(unbracketed) !== 0) {
     if (!isPublicIpAddress(unbracketed)) return null;
+  } else {
+    const normalizedHost = unbracketed.toLowerCase().replace(/\.+$/u, "");
+    // Reject single-label hostnames (missing a `.` and not an IP literal, e.g. `https://intranet/`)
+    // as well as malformed empty DNS labels.
+    if (!normalizedHost.includes(".") || normalizedHost.split(".").some((label) => !label)) {
+      return null;
+    }
   }
   return parsed;
 }
@@ -349,52 +384,9 @@ export function sanitizeOutboundSearchQuery(
     .trim();
   if (!normalizedRaw) return null;
 
-  const matchesExcluded = (candidate: string): boolean => {
-    if (
-      !exclusions ||
-      (exclusions.contentHashes.size === 0 && exclusions.sourceHandleHashes.size === 0)
-    ) {
-      return false;
-    }
-    if (
-      matchesExcludedContentHash(
-        candidate,
-        exclusions.contentHashes,
-        exclusions.legacyContentHashes,
-      ) ||
-      filterExcludedMemoryLines(candidate, exclusions).removedCount > 0
-    ) {
-      return true;
-    }
-    const tokens = candidate.split(/\s+/u).filter(Boolean);
-    const maxTokens = Math.min(tokens.length, 24);
-    for (let i = 0; i < maxTokens; i += 1) {
-      for (let len = 1; len <= 8 && i + len <= maxTokens; len += 1) {
-        const rawSpan = tokens.slice(i, i + len).join(" ");
-        const trimmedSpan = rawSpan.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
-        if (
-          matchesExcludedContentHash(
-            rawSpan,
-            exclusions.contentHashes,
-            exclusions.legacyContentHashes,
-          ) ||
-          (trimmedSpan &&
-            trimmedSpan !== rawSpan &&
-            matchesExcludedContentHash(
-              trimmedSpan,
-              exclusions.contentHashes,
-              exclusions.legacyContentHashes,
-            ))
-        ) {
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-
-  // Fail closed on Forget exclusions BEFORE any transformation.
-  if (matchesExcluded(normalizedRaw)) return null;
+  // Fail closed on Forget exclusions (full hash, lines, token spans, AND CJK sliding windows)
+  // BEFORE any transformation.
+  if (textMatchesExclusionLookup(normalizedRaw, exclusions)) return null;
 
   // Reject medical / PII / third-party sensitive disclosures outright.
   if (isSensitivePersonalClause(normalizedRaw)) return null;
@@ -413,8 +405,8 @@ export function sanitizeOutboundSearchQuery(
   if (!cleaned) return null;
   if (isSensitivePersonalClause(cleaned)) return null;
 
-  // Re-check exclusions on the cleaned query AND on individual token spans.
-  if (matchesExcluded(cleaned)) return null;
+  // Re-check exclusions on the cleaned query AND on individual token / CJK spans.
+  if (textMatchesExclusionLookup(cleaned, exclusions)) return null;
 
   if (cleaned.length > WEB_RESEARCH_MAX_QUERY_CHARS) {
     cleaned = cleaned.slice(0, WEB_RESEARCH_MAX_QUERY_CHARS).trim();
@@ -717,21 +709,81 @@ function resolveRedirectTarget(location: string, base: URL): string | null {
   }
 }
 
-function toGlobalFetch(fetchFn: WebResearchFetchFn): typeof globalThis.fetch {
-  return Object.assign(
-    (
-      input: Parameters<typeof globalThis.fetch>[0],
-      init?: Parameters<typeof globalThis.fetch>[1],
-    ) => fetchFn(input, init),
-    { preconnect: () => {} },
-  );
+type PinnedLookupCallback = (
+  err: NodeJS.ErrnoException | null,
+  address?: string | ReadonlyArray<{ readonly address: string; readonly family: number }>,
+  family?: number,
+) => void;
+
+/**
+ * Custom DNS lookup pinned strictly to the pre-verified public IP records returned by
+ * `verifyPublicUrl`, eliminating double-DNS TOCTOU rebinding attacks.
+ */
+export function createPinnedDnsLookup(resolvedAddresses: readonly DnsAddressRecord[]) {
+  const pinned = resolvedAddresses.map((record) => ({
+    address: record.address,
+    family: record.family,
+  }));
+  return (
+    _hostname: string,
+    optionsOrCallback:
+      | number
+      | { readonly all?: boolean | undefined; readonly family?: number | string | undefined }
+      | PinnedLookupCallback
+      | undefined,
+    maybeCallback?: PinnedLookupCallback,
+  ): void => {
+    const callback = typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback;
+    if (!callback) return;
+    const lookupOptions = typeof optionsOrCallback === "function" ? undefined : optionsOrCallback;
+    const wantAll =
+      typeof lookupOptions === "object" && lookupOptions !== null && lookupOptions.all === true;
+    const rawFamily =
+      typeof lookupOptions === "number"
+        ? lookupOptions
+        : typeof lookupOptions === "object" && lookupOptions !== null
+          ? lookupOptions.family
+          : 0;
+    const requestedFamily =
+      rawFamily === 4 || rawFamily === "IPv4" ? 4 : rawFamily === 6 || rawFamily === "IPv6" ? 6 : 0;
+    const matching =
+      requestedFamily === 0 ? pinned : pinned.filter((entry) => entry.family === requestedFamily);
+    if (matching.length === 0) {
+      const error = Object.assign(new Error("No pinned DNS address matched requested family."), {
+        code: "ENOTFOUND",
+      }) as NodeJS.ErrnoException;
+      callback(error);
+      return;
+    }
+    if (wantAll) {
+      callback(null, matching);
+      return;
+    }
+    const first = matching[0]!;
+    callback(null, first.address, first.family);
+  };
 }
 
-// Verifies scheme, hostname, IP literal AND every DNS-resolved IPv4/IPv6 record before connecting.
-const verifyPublicUrl = Effect.fnUntraced(function* (
+function createPinnedHttpsAgent(resolvedAddresses: readonly DnsAddressRecord[]): UndiciAgent {
+  const lookup = createPinnedDnsLookup(resolvedAddresses);
+  return new UndiciAgent({
+    connect: {
+      lookup: lookup as unknown as NonNullable<
+        NonNullable<ConstructorParameters<typeof UndiciAgent>[0]>["connect"]
+      > extends { readonly lookup?: infer L }
+        ? L
+        : never,
+      rejectUnauthorized: true,
+    },
+  });
+}
+
+// Verifies scheme, hostname, IP literal AND every DNS-resolved IPv4/IPv6 record before connecting,
+// returning the verified `{ url, addresses }` records for pinned connection establishment.
+export const verifyPublicUrl = Effect.fnUntraced(function* (
   rawUrl: string,
   dnsLookup: WebResearchDnsLookupFn,
-): Effect.fn.Return<URL, WebResearchError> {
+): Effect.fn.Return<VerifiedPublicUrl, WebResearchError> {
   const parsed = parseValidatedHttpsUrl(rawUrl);
   if (!parsed) {
     return yield* new WebResearchError({
@@ -740,11 +792,12 @@ const verifyPublicUrl = Effect.fnUntraced(function* (
   }
 
   const host = parsed.hostname.replace(/^\[|\]$/gu, "");
-  if (NodeNet.isIP(host) !== 0) {
+  const literalFamily = NodeNet.isIP(host);
+  if (literalFamily !== 0) {
     if (!isPublicIpAddress(host)) {
       return yield* new WebResearchError({ reason: "ssrf-blocked" });
     }
-    return parsed;
+    return { url: parsed, addresses: [{ address: host, family: literalFamily }] };
   }
 
   const records = yield* Effect.tryPromise({
@@ -753,52 +806,87 @@ const verifyPublicUrl = Effect.fnUntraced(function* (
   }).pipe(
     Effect.timeoutOrElse({
       duration: Duration.millis(3_000),
-      orElse: () => Effect.fail(new WebResearchError({ reason: "timeout" })),
+      orElse: () => Effect.fail(new WebResearchError({ reason: "dns-failed" })),
     }),
   );
 
   if (records.length === 0) {
     return yield* new WebResearchError({ reason: "dns-failed" });
   }
+  const verifiedAddresses: DnsAddressRecord[] = [];
   for (const record of records) {
-    if (!isPublicIpAddress(record.address)) {
+    const cleaned = record.address.trim().replace(/^\[|\]$/gu, "");
+    const ipFamily = NodeNet.isIP(cleaned);
+    if (ipFamily === 0 || !isPublicIpAddress(cleaned)) {
       return yield* new WebResearchError({ reason: "ssrf-blocked" });
     }
+    verifiedAddresses.push({ address: cleaned, family: ipFamily });
   }
-  return parsed;
+  return { url: parsed, addresses: verifiedAddresses };
 });
 
-const readBoundedHttpResponse = Effect.fnUntraced(function* (
-  response: HttpClientResponse.HttpClientResponse,
-): Effect.fn.Return<string, WebResearchError> {
-  const declared = response.headers["content-length"]?.trim();
+type HopOutcome =
+  | { readonly kind: "ok"; readonly url: URL; readonly contentType: string; readonly body: string }
+  | { readonly kind: "redirect"; readonly status: number; readonly location: string };
+
+async function consumeBoundedResponse(
+  url: URL,
+  response: UndiciResponse | Response,
+): Promise<HopOutcome> {
+  if (response.status >= 300 && response.status < 400) {
+    const location = response.headers.get("location")?.trim() ?? "";
+    await response.body?.cancel().catch(() => {});
+    return { kind: "redirect", status: response.status, location };
+  }
+
+  if (response.status !== 200) {
+    await response.body?.cancel().catch(() => {});
+    throw new WebResearchError({ reason: "http-status", status: response.status });
+  }
+
+  const rawContentType = response.headers.get("content-type") ?? "";
+  const mediaType = rawContentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  if (!ALLOWED_CONTENT_TYPES.has(mediaType)) {
+    await response.body?.cancel().catch(() => {});
+    throw new WebResearchError({ reason: "unsupported-content-type" });
+  }
+
+  const declared = response.headers.get("content-length")?.trim();
   if (declared !== undefined && declared !== "") {
     if (!/^\d+$/u.test(declared)) {
-      return yield* new WebResearchError({ reason: "response-too-large" });
+      await response.body?.cancel().catch(() => {});
+      throw new WebResearchError({ reason: "response-too-large" });
     }
     const expected = Number(declared);
     if (!Number.isSafeInteger(expected) || expected > WEB_RESEARCH_MAX_BODY_BYTES) {
-      return yield* new WebResearchError({ reason: "response-too-large" });
+      await response.body?.cancel().catch(() => {});
+      throw new WebResearchError({ reason: "response-too-large" });
     }
   }
 
+  if (!response.body) {
+    return { kind: "ok", url, contentType: mediaType, body: "" };
+  }
+
+  const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
-  const totalBytes = yield* Stream.runFoldEffect(
-    response.stream,
-    () => 0,
-    (bytesRead, chunk) => {
-      const nextBytes = bytesRead + chunk.byteLength;
-      if (nextBytes > WEB_RESEARCH_MAX_BODY_BYTES) {
-        return Effect.fail(new WebResearchError({ reason: "response-too-large" }));
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      const chunk = next.value;
+      if (!chunk || chunk.byteLength === 0) continue;
+      totalBytes += chunk.byteLength;
+      if (totalBytes > WEB_RESEARCH_MAX_BODY_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new WebResearchError({ reason: "response-too-large" });
       }
       chunks.push(chunk);
-      return Effect.succeed(nextBytes);
-    },
-  ).pipe(
-    Effect.mapError((cause) =>
-      isWebResearchError(cause) ? cause : new WebResearchError({ reason: "network" }),
-    ),
-  );
+    }
+  } finally {
+    reader.releaseLock();
+  }
 
   const combined = new Uint8Array(totalBytes);
   let offset = 0;
@@ -806,8 +894,13 @@ const readBoundedHttpResponse = Effect.fnUntraced(function* (
     combined.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder("utf-8", { fatal: false }).decode(combined);
-});
+  return {
+    kind: "ok",
+    url,
+    contentType: mediaType,
+    body: new TextDecoder("utf-8", { fatal: false }).decode(combined),
+  };
+}
 
 export const safeHttpsFetch = Effect.fn("PavraWebResearch.safeHttpsFetch")(function* (
   rawUrl: string,
@@ -817,77 +910,88 @@ export const safeHttpsFetch = Effect.fn("PavraWebResearch.safeHttpsFetch")(funct
   WebResearchError
 > {
   const customFetch = yield* WebResearchFetch;
+  const pinnedFetchOverride = yield* WebResearchPinnedFetch;
   const customDns = yield* WebResearchDnsLookup;
   const dnsLookup: WebResearchDnsLookupFn =
     customDns ?? ((hostname) => NodeDnsPromises.lookup(hostname, { all: true, verbatim: true }));
 
-  return yield* Effect.scoped(
-    Effect.gen(function* () {
-      const http = HttpClient.withScope(yield* HttpClient.HttpClient);
-      let currentUrl = yield* verifyPublicUrl(rawUrl, dnsLookup);
+  const hopHeaders: Readonly<Record<string, string>> = {
+    "user-agent": "PavraResearch/1.0",
+    accept:
+      "text/html, application/xhtml+xml, application/rss+xml, application/atom+xml, application/xml, text/plain;q=0.8",
+    ...headers,
+  };
 
-      for (let hop = 0; hop <= WEB_RESEARCH_MAX_REDIRECTS; hop += 1) {
-        const request = HttpClientRequest.get(currentUrl).pipe(
-          HttpClientRequest.setHeaders({
-            "user-agent": "PavraResearch/1.0",
-            accept:
-              "text/html, application/xhtml+xml, application/rss+xml, application/atom+xml, application/xml, text/plain;q=0.8",
-            ...headers,
-          }),
-        );
-        const rawExec = http.execute(request);
-        const execWithFetch =
-          customFetch !== undefined
-            ? rawExec.pipe(Effect.provideService(FetchHttpClient.Fetch, toGlobalFetch(customFetch)))
-            : rawExec;
-        const response = yield* execWithFetch.pipe(
-          Effect.provideService(FetchHttpClient.RequestInit, {
-            redirect: "manual",
-            credentials: "omit",
-            cache: "no-store",
-          }),
-          Effect.provideService(HttpClient.TracerPropagationEnabled, false),
-          Effect.mapError((cause) => new WebResearchError({ reason: "network", cause })),
-        );
+  return yield* Effect.gen(function* () {
+    let verified = yield* verifyPublicUrl(rawUrl, dnsLookup);
 
-        // Re-validate every redirect hop (301/302/303/307/308) BEFORE following.
-        if (response.status >= 300 && response.status < 400) {
-          if (hop >= WEB_RESEARCH_MAX_REDIRECTS) {
-            return yield* new WebResearchError({ reason: "too-many-redirects" });
-          }
-          const location = response.headers.location?.trim();
-          if (!location) {
-            return yield* new WebResearchError({
-              reason: "http-status",
-              status: response.status,
+    for (let hop = 0; hop <= WEB_RESEARCH_MAX_REDIRECTS; hop += 1) {
+      const hopOutcome = yield* Effect.tryPromise({
+        try: async (signal) => {
+          if (customFetch !== undefined) {
+            const response = await customFetch(verified.url.toString(), {
+              method: "GET",
+              headers: hopHeaders,
+              redirect: "manual",
+              credentials: "omit",
+              cache: "no-store",
+              signal,
             });
+            return await consumeBoundedResponse(verified.url, response);
           }
-          const resolvedTarget = resolveRedirectTarget(location, currentUrl);
-          if (!resolvedTarget) {
-            return yield* new WebResearchError({ reason: "invalid-url" });
+
+          // Production path: pin EVERY hop to its verified IP addresses via a per-hop UndiciAgent
+          // so double-DNS TOCTOU rebinding can never connect to an internal/private address.
+          const dispatcher = createPinnedHttpsAgent(verified.addresses);
+          try {
+            const fetchImpl: WebResearchPinnedFetchFn =
+              pinnedFetchOverride ?? ((url, init) => undiciFetch(url, init));
+            const response = await fetchImpl(verified.url.toString(), {
+              method: "GET",
+              headers: hopHeaders,
+              redirect: "manual",
+              credentials: "omit",
+              cache: "no-store",
+              signal,
+              dispatcher,
+            });
+            return await consumeBoundedResponse(verified.url, response);
+          } finally {
+            await dispatcher.close().catch(() => {});
           }
-          currentUrl = yield* verifyPublicUrl(resolvedTarget, dnsLookup);
-          continue;
-        }
+        },
+        catch: (cause) =>
+          isWebResearchError(cause) ? cause : new WebResearchError({ reason: "network", cause }),
+      });
 
-        if (response.status !== 200) {
-          return yield* new WebResearchError({ reason: "http-status", status: response.status });
+      // Re-validate AND re-pin every redirect hop (301/302/303/307/308) BEFORE following.
+      if (hopOutcome.kind === "redirect") {
+        if (hop >= WEB_RESEARCH_MAX_REDIRECTS) {
+          return yield* new WebResearchError({ reason: "too-many-redirects" });
         }
-
-        const rawContentType = response.headers["content-type"] ?? "";
-        const mediaType = rawContentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-        if (!ALLOWED_CONTENT_TYPES.has(mediaType)) {
-          return yield* new WebResearchError({ reason: "unsupported-content-type" });
+        if (!hopOutcome.location) {
+          return yield* new WebResearchError({
+            reason: "http-status",
+            status: hopOutcome.status,
+          });
         }
-
-        const body = yield* readBoundedHttpResponse(response);
-        return { url: currentUrl, contentType: mediaType, body };
+        const resolvedTarget = resolveRedirectTarget(hopOutcome.location, verified.url);
+        if (!resolvedTarget) {
+          return yield* new WebResearchError({ reason: "invalid-url" });
+        }
+        verified = yield* verifyPublicUrl(resolvedTarget, dnsLookup);
+        continue;
       }
 
-      return yield* new WebResearchError({ reason: "too-many-redirects" });
-    }),
-  ).pipe(
-    Effect.provide(FetchHttpClient.layer),
+      return {
+        url: hopOutcome.url,
+        contentType: hopOutcome.contentType,
+        body: hopOutcome.body,
+      };
+    }
+
+    return yield* new WebResearchError({ reason: "too-many-redirects" });
+  }).pipe(
     Effect.timeoutOrElse({
       duration: Duration.millis(WEB_RESEARCH_TIMEOUT_MS),
       orElse: () => Effect.fail(new WebResearchError({ reason: "timeout" })),
@@ -943,11 +1047,11 @@ const search = Effect.fn("PavraWebResearch.search")(function* (
     const urlKey = canonicalUrlKey(validUrl.toString());
     const titleKey = candidate.title.normalize("NFKC").toLowerCase();
     if (seenUrls.has(urlKey) || seenTitles.has(titleKey)) continue;
-    // Drop any search result whose title/snippet collides with a Forget exclusion.
+    // Drop any search result whose title/snippet collides with a Forget exclusion (including token & CJK spans).
     if (
       options?.exclusions &&
-      (filterExcludedMemoryLines(candidate.title, options.exclusions).removedCount > 0 ||
-        filterExcludedMemoryLines(candidate.snippet, options.exclusions).removedCount > 0)
+      (textMatchesExclusionLookup(candidate.title, options.exclusions) ||
+        textMatchesExclusionLookup(candidate.snippet, options.exclusions))
     ) {
       continue;
     }
@@ -959,18 +1063,51 @@ const search = Effect.fn("PavraWebResearch.search")(function* (
   return deduped;
 });
 
+const verifyPublicUrlService = Effect.fn("PavraWebResearch.verifyPublicUrl")(function* (
+  rawUrl: string,
+): Effect.fn.Return<VerifiedPublicUrl, WebResearchError> {
+  const customDns = yield* WebResearchDnsLookup;
+  const dnsLookup: WebResearchDnsLookupFn =
+    customDns ?? ((hostname) => NodeDnsPromises.lookup(hostname, { all: true, verbatim: true }));
+  return yield* verifyPublicUrl(rawUrl, dnsLookup);
+});
+
+const fetchReadableArticleDetailed = Effect.fn("PavraWebResearch.fetchReadableArticleDetailed")(
+  function* (rawUrl: string): Effect.fn.Return<FetchReadableArticleOutcome> {
+    const outcome = yield* safeHttpsFetch(rawUrl).pipe(Effect.result);
+    if (Result.isFailure(outcome)) {
+      const reason = outcome.failure.reason;
+      if (
+        reason === "invalid-url" ||
+        reason === "ssrf-blocked" ||
+        reason === "dns-failed" ||
+        reason === "too-many-redirects"
+      ) {
+        return { kind: "blocked", reason };
+      }
+      return { kind: "unavailable", reason };
+    }
+    const article = extractReadableArticleFromBody(outcome.success);
+    if (!article) {
+      return { kind: "unavailable", reason: "empty" };
+    }
+    return { kind: "ok", article };
+  },
+);
+
 const fetchReadableArticle = Effect.fn("PavraWebResearch.fetchReadableArticle")(function* (
   rawUrl: string,
 ): Effect.fn.Return<ReadableArticle | null> {
-  const fetched = yield* safeHttpsFetch(rawUrl).pipe(
-    Effect.asSome,
-    Effect.orElseSucceed(() => Option.none()),
-  );
-  if (Option.isNone(fetched)) return null;
-  return extractReadableArticleFromBody(fetched.value);
+  const outcome = yield* fetchReadableArticleDetailed(rawUrl);
+  return outcome.kind === "ok" ? outcome.article : null;
 });
 
 export const layer = Layer.succeed(
   PavraWebResearch,
-  PavraWebResearch.of({ search, fetchReadableArticle }),
+  PavraWebResearch.of({
+    search,
+    fetchReadableArticle,
+    verifyPublicUrl: verifyPublicUrlService,
+    fetchReadableArticleDetailed,
+  }),
 );

@@ -49,6 +49,44 @@ const proactiveEditionsLock = createKeyedMutex();
 const routineReportLock = createKeyedMutex();
 const ideaExecutionsLock = createKeyedMutex();
 const goalBookkeepingLock = createKeyedMutex();
+const feedTasteLock = createKeyedMutex();
+
+const goalBookkeepingChangeListeners = new Map<string, Set<() => void>>();
+const feedTasteChangeListeners = new Map<string, Set<() => void>>();
+
+function subscribeStateDirListeners(
+  registry: Map<string, Set<() => void>>,
+  stateDir: string,
+  listener: () => void,
+): () => void {
+  const key = NodePath.resolve(stateDir);
+  let set = registry.get(key);
+  if (!set) {
+    set = new Set();
+    registry.set(key, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = registry.get(key);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0 && registry.get(key) === current) {
+      registry.delete(key);
+    }
+  };
+}
+
+function emitStateDirListeners(registry: Map<string, Set<() => void>>, stateDir: string): void {
+  const set = registry.get(NodePath.resolve(stateDir));
+  if (!set || set.size === 0) return;
+  for (const listener of Array.from(set)) {
+    try {
+      listener();
+    } catch {
+      // Never let one listener failure block other subscribers.
+    }
+  }
+}
 
 const revocationGenerations = new Map<string, number>();
 const activeRevocationWrites = new Map<string, Set<Promise<void>>>();
@@ -265,4 +303,32 @@ export function withBindingGoalBookkeepingLock<A>(
   fn: () => Promise<A>,
 ): Promise<A> {
   return goalBookkeepingLock.withLock(bindingKey(stateDir, bindingId), fn);
+}
+
+/**
+ * Shared per-binding FIFO write lock for feed-taste-*.json mutations across
+ * PavraJournalService, journalSchedule, proactiveEditions, and memoryForget.
+ */
+export function withBindingFeedTasteLock<A>(
+  stateDir: string,
+  bindingId: string,
+  fn: () => Promise<A>,
+): Promise<A> {
+  return feedTasteLock.withLock(bindingKey(stateDir, bindingId), fn);
+}
+
+export function onGoalBookkeepingStoreChanged(stateDir: string, listener: () => void): () => void {
+  return subscribeStateDirListeners(goalBookkeepingChangeListeners, stateDir, listener);
+}
+
+export function emitGoalBookkeepingStoreChanged(stateDir: string): void {
+  emitStateDirListeners(goalBookkeepingChangeListeners, stateDir);
+}
+
+export function onFeedTasteStoreChanged(stateDir: string, listener: () => void): () => void {
+  return subscribeStateDirListeners(feedTasteChangeListeners, stateDir, listener);
+}
+
+export function emitFeedTasteStoreChanged(stateDir: string): void {
+  emitStateDirListeners(feedTasteChangeListeners, stateDir);
 }

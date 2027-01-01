@@ -10,28 +10,44 @@ import type { PavraWorkspaceUpdate } from "@t3tools/contracts/pavraWorkspace";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { createModelSelection } from "@t3tools/shared/model";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { Agent as UndiciAgent } from "undici";
 import * as ServerConfig from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { Scheduler } from "../scheduling/Scheduler.ts";
 import { assistantHome } from "./assistantHome.ts";
 import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
+import { chatPinStore } from "./chatPinStore.ts";
 import { feedBriefFile } from "./feedBriefStore.ts";
-import { shouldSynthesizeTasteProjection } from "./feedResearch.ts";
+import { runTwoStageFeedResearch, shouldSynthesizeTasteProjection } from "./feedResearch.ts";
 import { defaultFeedTaste, feedTasteFile } from "./feedTasteStore.ts";
 import { goalBookkeepingPaths, goalBookkeepingStore } from "./goalBookkeepingStore.ts";
-import { ideaExecutionsPaths, ideaExecutionsStore } from "./ideaExecutionsStore.ts";
+import { goalMetaStore } from "./goalMetaStore.ts";
+import {
+  ideaExecutionsPaths,
+  ideaExecutionsStore,
+  STALE_IDEA_EXECUTION_IN_PROGRESS_MS,
+} from "./ideaExecutionsStore.ts";
 import { conversationFile, editorId, pageFile } from "./journalStore.ts";
 import * as JournalWriter from "./JournalWriter.ts";
 import { buildForgetPlan, executeForgetSweep } from "./memoryForget.ts";
-import { fingerprintMemoryContent } from "./memoryRedaction.ts";
+import {
+  fingerprintMemoryContent,
+  fingerprintSourceHandle,
+  textMatchesExclusionLookup,
+} from "./memoryRedaction.ts";
 import { buildExclusionLookup, memoryVersionStore } from "./memoryVersioning.ts";
+import { proactiveEditionsStore } from "./proactiveEditions.ts";
+import { routineGoalLinksStore, routineReportModeStore, routinesStore } from "./routinesStore.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraBackgroundRunner } from "./PavraBackgroundRunner.ts";
 import * as PavraGoalBookkeepingService from "./PavraGoalBookkeepingService.ts";
@@ -40,6 +56,7 @@ import { PavraRoutines } from "./PavraRoutines.ts";
 import { PavraTaskEngine } from "./PavraTaskEngine.ts";
 import {
   buildBilingualGoogleNewsUrl,
+  createPinnedDnsLookup,
   extractReadableArticleFromBody,
   isPublicIpAddress,
   isPublicIpv4,
@@ -51,14 +68,17 @@ import {
   PavraWebResearch,
   safeHttpsFetch,
   sanitizeOutboundSearchQuery,
+  verifyPublicUrl,
   WEB_RESEARCH_MAX_ARTICLE_CHARS,
   WEB_RESEARCH_MAX_BODY_BYTES,
   WEB_RESEARCH_MAX_REDIRECTS,
   WEB_RESEARCH_TIMEOUT_MS,
   WebResearchDnsLookup,
   WebResearchFetch,
+  WebResearchPinnedFetch,
   type DnsAddressRecord,
   type WebResearchFetchFn,
+  type WebResearchPinnedFetchFn,
 } from "./pavraWebResearch.ts";
 import { taskKey } from "./taskLedger.ts";
 
@@ -585,6 +605,11 @@ describe("Phase 2B — SSRF-Safe Web Research, 2-Stage Feed & Taste Projection, 
                       publisher: "Docs Example",
                     },
               ),
+            verifyPublicUrl: (url) =>
+              Effect.succeed({
+                url: new URL(url),
+                addresses: [{ address: "93.184.216.34", family: 4 }],
+              }),
           });
 
           const fallbackWriterCalls: number[] = [];
@@ -1772,6 +1797,2033 @@ describe("Phase 2B — SSRF-Safe Web Research, 2-Stage Feed & Taste Projection, 
             expect(JSON.stringify(bkAfterSideForget)).not.toContain(secretSidePhrase);
             expect(JSON.stringify(exAfterSideForget)).not.toContain(secretSidePhrase);
           }).pipe(Effect.provide(coordLayer));
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Round 2 (P0 SSRF DNS Pinning + Single-Label Hostnames + feedResearch URL verification + P1 safeTitle/CJK body scrubbing)",
+    () =>
+      Effect.gen(function* () {
+        // 1. Reject single-label hostnames (with or without trailing dot)
+        expect(parseValidatedHttpsUrl("https://intranet/admin")).toBeNull();
+        expect(parseValidatedHttpsUrl("https://intranet./admin")).toBeNull();
+        expect(parseValidatedHttpsUrl("https://metadata/computeMetadata")).toBeNull();
+        expect(parseValidatedHttpsUrl("https://bad..example.com/")).toBeNull();
+
+        // 2. verifyPublicUrl returns verified addresses & createPinnedDnsLookup serves ONLY pinned IPs
+        const verified = yield* verifyPublicUrl("https://docs.example.com/a", async () => [
+          { address: "93.184.216.34", family: 4 },
+          { address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 },
+        ]);
+        expect(verified.addresses).toEqual([
+          { address: "93.184.216.34", family: 4 },
+          { address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 },
+        ]);
+
+        const pinnedLookup = createPinnedDnsLookup([{ address: "93.184.216.34", family: 4 }]);
+        const v4Res = yield* Effect.promise(
+          () =>
+            new Promise<{
+              err: NodeJS.ErrnoException | null;
+              addr?: unknown;
+              fam?: number | undefined;
+            }>((resolve) =>
+              pinnedLookup("evil.example.com", { family: 4 }, (err, addr, fam) =>
+                resolve({ err, addr, fam }),
+              ),
+            ),
+        );
+        expect(v4Res.err).toBeNull();
+        expect(v4Res.addr).toBe("93.184.216.34");
+        expect(v4Res.fam).toBe(4);
+        const v6Res = yield* Effect.promise(
+          () =>
+            new Promise<{ err: NodeJS.ErrnoException | null }>((resolve) =>
+              pinnedLookup("evil.example.com", { family: 6 }, (err) => resolve({ err })),
+            ),
+        );
+        expect(v6Res.err?.code).toBe("ENOTFOUND");
+
+        // 3. Production safeHttpsFetch (WebResearchFetch UNSET!) pins every hop via UndiciAgent,
+        // closes every per-hop dispatcher in finally, re-pins across redirects, and NEVER triggers
+        // a second DNS lookup for the same hop (defeating double-DNS TOCTOU rebinding).
+        const dnsCounts = new Map<string, number>();
+        const rebindingDns = async (host: string): Promise<readonly DnsAddressRecord[]> => {
+          const count = (dnsCounts.get(host) ?? 0) + 1;
+          dnsCounts.set(host, count);
+          // On a hypothetical second lookup for the same hop, return private 127.0.0.1!
+          if (count > 1) return [{ address: "127.0.0.1", family: 4 }];
+          return host === "hop2.example.com"
+            ? [{ address: "1.1.1.1", family: 4 }]
+            : [{ address: "93.184.216.34", family: 4 }];
+        };
+        const seenDispatchers: UndiciAgent[] = [];
+        const pinnedSpyFetch: WebResearchPinnedFetchFn = async (url, init) => {
+          expect(init.dispatcher).toBeInstanceOf(UndiciAgent);
+          seenDispatchers.push(init.dispatcher as UndiciAgent);
+          if (url === "https://hop1.example.com/start") {
+            return new Response(null, {
+              status: 302,
+              headers: { location: "https://hop2.example.com/final" },
+            });
+          }
+          return new Response("pinned ok", {
+            status: 200,
+            headers: { "content-type": "text/plain" },
+          });
+        };
+        const fetchedPinned = yield* safeHttpsFetch("https://hop1.example.com/start").pipe(
+          Effect.provideService(WebResearchDnsLookup, rebindingDns),
+          Effect.provideService(WebResearchPinnedFetch, pinnedSpyFetch),
+        );
+        expect(fetchedPinned.url.href).toBe("https://hop2.example.com/final");
+        expect(fetchedPinned.body).toBe("pinned ok");
+        expect(dnsCounts.get("hop1.example.com")).toBe(1);
+        expect(dnsCounts.get("hop2.example.com")).toBe(1);
+        expect(seenDispatchers).toHaveLength(2);
+        // Every per-hop UndiciAgent MUST be closed in finally!
+        for (const agent of seenDispatchers) {
+          expect(agent.closed).toBe(true);
+        }
+
+        // 4. Shared CJK sliding-window & token-span exclusion matching
+        const bindingId = NodeCrypto.randomUUID();
+        const cjkLookup = buildExclusionLookup(
+          {
+            version: 1,
+            bindingId,
+            exclusions: [
+              makeExclusion({ scopeKey: `binding:${bindingId}`, text: "量子机密项目" }),
+              makeExclusion({ scopeKey: `binding:${bindingId}`, text: "Project Obsidian" }),
+            ],
+          },
+          ThreadId.make("pavra-assistant-main"),
+        );
+        expect(textMatchesExclusionLookup("2027年量子机密项目最新进展", cjkLookup)).toBe(true);
+        expect(textMatchesExclusionLookup("Update on Project Obsidian, Q4", cjkLookup)).toBe(true);
+        expect(textMatchesExclusionLookup("开源大模型推理优化指南", cjkLookup)).toBe(false);
+        expect(sanitizeOutboundSearchQuery("2027年量子机密项目最新进展", cjkLookup)).toBeNull();
+
+        // 5. feedResearch: NEVER inserts SSRF/DNS-failed hits (both fetched & unfetched 3rd hit!),
+        // NEVER leaks raw hit.title secrets/medical/excluded, and strips secrets/CJK/medical from body!
+        const stage2Prompts: string[] = [];
+        const runner = {
+          runStructuredJson: (input: {
+            readonly prompt: string;
+            readonly decodeOutput: (v: unknown) => Option.Option<unknown>;
+          }) =>
+            Effect.sync(() => {
+              if (input.prompt.includes("pulse:pick")) {
+                const decoded = input.decodeOutput({
+                  beats: [
+                    {
+                      kind: "web",
+                      angle: "Open source AI runtime",
+                      query: "open source AI runtime",
+                      readerLink: "brief",
+                    },
+                  ],
+                });
+                return {
+                  ok: true as const,
+                  value: Option.getOrThrow(decoded),
+                  modelSelection: MODEL_SELECTION,
+                  stepsUsed: 1,
+                  toolCallsMade: 0,
+                };
+              }
+              stage2Prompts.push(input.prompt);
+              const decoded = input.decodeOutput({
+                items: [
+                  {
+                    title: "Safe Public Runtime Report",
+                    detail: "Public benchmark notes.",
+                    whyDidISeeThis: "Matches your brief.",
+                    readerLink: "brief",
+                    stakeType: "inform",
+                    sourceUrls: [
+                      "https://ssrf-redirect.example.com/a",
+                      "https://cjk-excluded.example.com/b",
+                      "https://medical.example.com/c",
+                      "https://secret-title.example.com/d",
+                      "https://third-unfetched-ssrf.example.com/f",
+                      "https://safe-good.example.com/g",
+                    ],
+                  },
+                  {
+                    title: "Blocked Secret No-Publisher Card",
+                    detail: "Should be dropped because its only source was dropped.",
+                    whyDidISeeThis: "Matches your brief.",
+                    readerLink: "brief",
+                    stakeType: "inform",
+                    sourceUrls: ["https://secret-no-pub.example.com/e"],
+                  },
+                ],
+              });
+              return {
+                ok: true as const,
+                value: Option.getOrThrow(decoded),
+                modelSelection: MODEL_SELECTION,
+                stepsUsed: 1,
+                toolCallsMade: 0,
+              };
+            }),
+        } as unknown as PavraBackgroundRunner["Service"];
+
+        const verifiedUrlsChecked: string[] = [];
+        const webResearch = PavraWebResearch.of({
+          search: () =>
+            Effect.succeed([
+              // Hit 0 (fetched): fails SSRF redirect -> MUST NOT enter verifiedSourceByUrl
+              {
+                title: "Redirect SSRF Hit",
+                url: "https://ssrf-redirect.example.com/a",
+                snippet: "Safe snippet",
+                publisher: "Evil Pub",
+              },
+              // Hit 1 (fetched): CJK excluded title -> SKIPPED completely
+              {
+                title: "2027年量子机密项目最新进展",
+                url: "https://cjk-excluded.example.com/b",
+                snippet: "Safe snippet",
+                publisher: "News Pub",
+              },
+              // Hit 2 (unfetched 3rd+): medical title -> SKIPPED completely
+              {
+                title: "my diabetes diagnosis and blood pressure medication",
+                url: "https://medical.example.com/c",
+                snippet: "Medical snippet",
+                publisher: "Med Pub",
+              },
+              // Hit 3 (unfetched): secret token in title + safe publisher -> falls back to publisher ONLY!
+              {
+                title: "Token sk-ant-api03-1234567890abcdef leaked",
+                url: "https://secret-title.example.com/d",
+                snippet:
+                  "Public notes. 2027年量子机密项目泄露. my diabetes diagnosis. sk-live-secret123456789012345.",
+                publisher: "Clean Docs",
+              },
+              // Hit 4 (unfetched): secret token in title + unsafe publisher -> DROPPED completely!
+              {
+                title: "Token sk-ant-api03-9999999999abcdef leaked",
+                url: "https://secret-no-pub.example.com/e",
+                snippet: "Snippet",
+                publisher: "量子机密项目出版社",
+              },
+              // Hit 5 (unfetched): fails verifyPublicUrl (private IP) -> DROPPED completely!
+              {
+                title: "Unfetched Private DNS Hit",
+                url: "https://third-unfetched-ssrf.example.com/f",
+                snippet: "Internal info",
+                publisher: "Corp Pub",
+              },
+              // Hit 6 (unfetched): clean public hit -> KEPT!
+              {
+                title: "Clean Public Runtime Release",
+                url: "https://safe-good.example.com/g",
+                snippet: "Benchmarks improved by 20%.",
+                publisher: "Runtime Weekly",
+              },
+            ]),
+          fetchReadableArticle: () => Effect.succeed(null),
+          fetchReadableArticleDetailed: (url) => {
+            if (url === "https://ssrf-redirect.example.com/a") {
+              return Effect.succeed({ kind: "blocked", reason: "ssrf-blocked" } as const);
+            }
+            return Effect.succeed({ kind: "unavailable", reason: "empty" } as const);
+          },
+          verifyPublicUrl: (url) => {
+            verifiedUrlsChecked.push(url);
+            if (url === "https://third-unfetched-ssrf.example.com/f") {
+              return Effect.fail(new (class extends Error {})() as never);
+            }
+            return Effect.succeed({
+              url: new URL(url),
+              addresses: [{ address: "93.184.216.34", family: 4 }],
+            });
+          },
+        });
+
+        const res = yield* runTwoStageFeedResearch({
+          runner,
+          webResearch,
+          bindingId,
+          projectId: "proj-1" as never,
+          mainThreadId: ThreadId.make("pavra-assistant-main"),
+          threadId: ThreadId.make("pavra-assistant-main"),
+          feedBriefText: "Open source AI runtime news",
+          activeGoalTitles: [],
+          tasteSummary: null,
+          enabledTopics: [],
+          tasteThemes: [],
+          priorHeadlines: [],
+          originatingMessages: [],
+          exclusions: cjkLookup,
+          nowIso: NOW_ISO,
+          manual: true,
+          isPaused: Effect.succeed(false),
+        });
+        expect(res.kind).toBe("ok");
+        if (res.kind === "ok") {
+          const keptSources = res.enrichments[0]?.sources ?? [];
+          const keptUrls = keptSources.map((s) => s.url);
+          expect(keptUrls).toEqual([
+            "https://secret-title.example.com/d",
+            "https://safe-good.example.com/g",
+          ]);
+          // Secret-bearing title NEVER leaked; fell back strictly to sanitized publisher!
+          const secretFallbackSource = keptSources.find(
+            (s) => s.url === "https://secret-title.example.com/d",
+          );
+          expect(secretFallbackSource?.title).toBe("Clean Docs");
+          expect(JSON.stringify(res)).not.toContain("sk-ant-");
+          expect(JSON.stringify(res)).not.toContain("量子机密项目");
+          expect(JSON.stringify(res)).not.toContain("diabetes");
+        }
+        // Unfetched 3rd+ hit WAS explicitly verified!
+        expect(verifiedUrlsChecked).toContain("https://third-unfetched-ssrf.example.com/f");
+        // Stage 2 prompt MUST NOT contain secrets, forgotten CJK clauses, or medical disclosures!
+        expect(stage2Prompts).toHaveLength(1);
+        expect(stage2Prompts[0]).not.toContain("sk-ant-");
+        expect(stage2Prompts[0]).not.toContain("sk-live-");
+        expect(stage2Prompts[0]).not.toContain("量子机密项目");
+        expect(stage2Prompts[0]).not.toContain("diabetes");
+        expect(stage2Prompts[0]).not.toContain("ssrf-redirect.example.com");
+        expect(stage2Prompts[0]).not.toContain("third-unfetched-ssrf.example.com");
+      }),
+  );
+
+  it.effect(
+    "Round 2 (P1 #2 Side-Chat executeIdea rejection, P1 #5.3 Provenance/CJK/Mid-Flight Forget, P1 #6 Fiber Interrupt/Die & Stale TTL, P2 #10 Space openEditor/sendToThread failure + idempotent retry, P3.3 activateIdea guard)",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r2-exec-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launched = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launched));
+          const sideChatId = NodeCrypto.randomUUID();
+          const sideThread = sideChatThreadId(sideChatId);
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const ws0 = yield* Effect.promise(() => wsStore.read(launched));
+          yield* Effect.promise(() =>
+            wsStore.write(launched, {
+              ...ws0,
+              revision: ws0.revision + 1,
+              chats: [
+                {
+                  threadId: sideThread,
+                  title: "Side Chat",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: NOW_ISO,
+                },
+              ],
+            }),
+          );
+
+          const exStore = ideaExecutionsStore(stateDir);
+
+          // 1. Stale in_progress TTL recovery in ideaExecutionsStore
+          const staleItemId = taskKey("stale-idea-item");
+          const freshBegin = yield* Effect.promise(() =>
+            exStore.tryBeginExecution(launched.id, {
+              itemId: staleItemId,
+              threadId: launched.threadId,
+              target: "side_chat",
+              planTitle: "Stale Plan",
+              nowIso: NOW_ISO,
+              nowMs: Date.parse(NOW_ISO),
+            }),
+          );
+          expect(freshBegin.status).toBe("started");
+          // Within TTL (< 3 min) -> already_in_progress
+          const withinTtl = yield* Effect.promise(() =>
+            exStore.tryBeginExecution(launched.id, {
+              itemId: staleItemId,
+              threadId: launched.threadId,
+              target: "side_chat",
+              planTitle: "Stale Plan",
+              nowIso: "2026-12-26T10:01:00.000Z" as IsoDateTime,
+              nowMs: Date.parse(NOW_ISO) + 60_000,
+            }),
+          );
+          expect(withinTtl.status).toBe("already_in_progress");
+          // Past TTL (>= 3 min) -> safely recovers & restarts!
+          const pastTtl = yield* Effect.promise(() =>
+            exStore.tryBeginExecution(launched.id, {
+              itemId: staleItemId,
+              threadId: launched.threadId,
+              target: "side_chat",
+              planTitle: "Stale Plan",
+              nowIso: "2026-12-26T10:04:00.000Z" as IsoDateTime,
+              nowMs: Date.parse(NOW_ISO) + STALE_IDEA_EXECUTION_IN_PROGRESS_MS + 1_000,
+            }),
+          );
+          expect(pastTtl.status).toBe("started");
+
+          // Prepare journal items for integration tests
+          const itemProv = taskKey("r2-idea-prov");
+          const itemCjk = taskKey("r2-idea-cjk");
+          const itemInterrupt = taskKey("r2-idea-interrupt");
+          const itemDie = taskKey("r2-idea-die");
+          const itemSpace = taskKey("r2-idea-space");
+          const itemRemovedMidFlight = taskKey("r2-idea-removed-mid");
+          const itemSide = taskKey("r2-idea-side");
+
+          const mainConvFile = conversationFile(stateDir, launched, launched.threadId);
+          const mc = yield* Effect.promise(() => mainConvFile.read());
+          yield* Effect.promise(() =>
+            mainConvFile.write({
+              ...mc,
+              sequence: mc.sequence + 1,
+              ideas: [
+                {
+                  id: itemProv,
+                  title: "Normal Title Derived From Forgotten Msg",
+                  detail: "Benign text.",
+                  updatedAt: NOW_ISO,
+                  reason: "followUp",
+                  source: {
+                    kind: "message",
+                    threadId: launched.threadId,
+                    messageId: "pavra-edition:x",
+                  },
+                },
+                {
+                  id: itemCjk,
+                  title: "2027年量子机密项目方案",
+                  detail: "执行计划",
+                  updatedAt: NOW_ISO,
+                  reason: "followUp",
+                  source: { kind: "message", threadId: launched.threadId, messageId: "m-cjk" },
+                },
+                {
+                  id: itemInterrupt,
+                  title: "Interruptible Side Chat Idea",
+                  detail: "Will be interrupted mid-flight.",
+                  updatedAt: NOW_ISO,
+                  reason: "followUp",
+                  source: { kind: "message", threadId: launched.threadId, messageId: "m-int" },
+                },
+                {
+                  id: itemDie,
+                  title: "Defect Side Chat Idea",
+                  detail: "Will throw a defect mid-flight.",
+                  updatedAt: NOW_ISO,
+                  reason: "followUp",
+                  source: { kind: "message", threadId: launched.threadId, messageId: "m-die" },
+                },
+                {
+                  id: itemSpace,
+                  title: "Space Execution Reliability Test",
+                  detail: "Open editor and seed prompt reliably.",
+                  updatedAt: NOW_ISO,
+                  reason: "followUp",
+                  source: { kind: "message", threadId: launched.threadId, messageId: "m-sp" },
+                },
+                {
+                  id: itemRemovedMidFlight,
+                  title: "Removed Mid Flight Idea",
+                  detail: "Removed while side effect runs.",
+                  updatedAt: NOW_ISO,
+                  reason: "followUp",
+                  source: { kind: "message", threadId: launched.threadId, messageId: "m-rm" },
+                },
+              ],
+            }),
+          );
+          const sideConvFile = conversationFile(stateDir, launched, sideThread);
+          const sc = yield* Effect.promise(() => sideConvFile.read());
+          yield* Effect.promise(() =>
+            sideConvFile.write({
+              ...sc,
+              sequence: sc.sequence + 1,
+              ideas: [
+                {
+                  id: itemSide,
+                  title: "Side Idea",
+                  detail: "Should never execute from side chat.",
+                  updatedAt: NOW_ISO,
+                  reason: "followUp",
+                  source: { kind: "message", threadId: sideThread, messageId: "sm-1" },
+                },
+              ],
+            }),
+          );
+
+          // Record provenance link for itemProv & exclusions for itemProv + itemCjk
+          const tasteFile = feedTasteFile(stateDir, launched, launched.threadId);
+          yield* Effect.promise(() =>
+            tasteFile.write({
+              ...defaultFeedTaste(launched.id, launched.threadId),
+              editorialProvenance: [
+                {
+                  itemId: itemProv,
+                  kind: "idea",
+                  requestMessageId: "req-forgotten-msg",
+                  answerMessageId: "ans-1",
+                },
+              ],
+            }),
+          );
+          const vStore = memoryVersionStore(stateDir);
+          yield* Effect.promise(() =>
+            vStore.writeExclusions({
+              version: 1,
+              bindingId: launched.id,
+              exclusions: [
+                {
+                  id: NodeCrypto.randomUUID(),
+                  scopeKey: `binding:${launched.id}`,
+                  sourceHandleHash: fingerprintSourceHandle(
+                    `message:${launched.threadId}:req-forgotten-msg`,
+                  ),
+                  normalizedV2: true as const,
+                  createdAt: NOW_ISO,
+                },
+                makeExclusion({ scopeKey: `binding:${launched.id}`, text: "量子机密项目" }),
+              ],
+            }),
+          );
+          yield* Effect.promise(() =>
+            exStore.upsertMetadata(launched.id, [
+              {
+                itemId: itemSpace,
+                threadId: launched.threadId,
+                actionPlan: {
+                  target: "space",
+                  title: "Space Execution Reliability Test",
+                  prompt: "Seed space plan prompt",
+                },
+                updatedAt: NOW_ISO,
+              },
+            ]),
+          );
+
+          const gateStarted = yield* Deferred.make<void>();
+          const gateRelease = yield* Deferred.make<void>();
+          let failNextOpenEditor = true;
+          let failNextSendToThread = true;
+          let sentSeedCount = 0;
+          const receipts = new Set<string>();
+          let createdSpaceCount = 0;
+          let createdEditorCount = 0;
+
+          const svcLayer = Layer.effect(
+            PavraJournalService.PavraJournalService,
+            PavraJournalService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(launched),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: launched,
+                    projectId: launched.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+                subscribeWorkspace: () =>
+                  Stream.fromEffect(Effect.promise(() => wsStore.read(launched))).pipe(
+                    Stream.map((ws) => ({
+                      version: 1 as const,
+                      revision: ws.revision,
+                      mainThreadId: launched.threadId,
+                      displayName: ws.displayName,
+                      preferences: ws.preferences,
+                      reactions: ws.reactions,
+                      spaces: ws.spaces,
+                      chats: ws.chats,
+                      saved: ws.saved,
+                      goals: ws.goals,
+                    })),
+                  ),
+                createSideChatForHub: (input: {
+                  readonly requestId: string;
+                  readonly title: string;
+                }) => {
+                  if (input.requestId === `idea-exec-${itemInterrupt}`) {
+                    return Deferred.succeed(gateStarted, undefined).pipe(
+                      Effect.andThen(Deferred.await(gateRelease)),
+                      Effect.as({ threadId: sideChatThreadId(NodeCrypto.randomUUID()) }),
+                    );
+                  }
+                  if (input.requestId === `idea-exec-${itemDie}`) {
+                    return Effect.die(new Error("Simulated unexpected crash defect"));
+                  }
+                  if (input.requestId === `idea-exec-${itemRemovedMidFlight}`) {
+                    // Simulate idea being deleted from conversation while side effect executes
+                    return Effect.promise(async () => {
+                      const cur = await mainConvFile.read();
+                      await mainConvFile.write({
+                        ...cur,
+                        sequence: cur.sequence + 1,
+                        ideas: cur.ideas.filter((r) => r.id !== itemRemovedMidFlight),
+                        ignored: [itemRemovedMidFlight, ...cur.ignored],
+                      });
+                    }).pipe(Effect.as({ threadId: sideChatThreadId(NodeCrypto.randomUUID()) }));
+                  }
+                  return Effect.succeed({ threadId: sideChatThreadId(NodeCrypto.randomUUID()) });
+                },
+                updateWorkspace: (req: PavraWorkspaceUpdate) =>
+                  Effect.gen(function* () {
+                    const ws = yield* Effect.promise(() => wsStore.read(launched));
+                    if (req.change.action === "space") {
+                      createdSpaceCount += 1;
+                      const ch = req.change;
+                      yield* Effect.promise(() =>
+                        wsStore.write(launched, {
+                          ...ws,
+                          revision: ws.revision + 1,
+                          spaces: [
+                            ...ws.spaces,
+                            {
+                              id: ch.id,
+                              title: ch.title,
+                              projectId: ch.projectId,
+                              generation: 0,
+                              updatedAt: NOW_ISO,
+                            },
+                          ],
+                        }),
+                      );
+                    } else if (req.change.action === "newChat") {
+                      if (failNextOpenEditor) {
+                        failNextOpenEditor = false;
+                        return yield* new OrchestrationDispatchCommandError({
+                          message: "Transient openEditor failure",
+                        });
+                      }
+                      createdEditorCount += 1;
+                      const ch = req.change;
+                      const eid = ch.id ?? NodeCrypto.randomUUID();
+                      yield* Effect.promise(() =>
+                        wsStore.write(launched, {
+                          ...ws,
+                          revision: ws.revision + 1,
+                          chats: [
+                            ...ws.chats,
+                            {
+                              threadId: sideChatThreadId(eid),
+                              title: ch.title,
+                              spaceId: ch.spaceId,
+                              archived: false,
+                              updatedAt: NOW_ISO,
+                            },
+                          ],
+                        }),
+                      );
+                    }
+                  }),
+                commitPage: () => Effect.succeed(true),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraTaskEngine, {
+                subscribe: () => Stream.make([]),
+              } as unknown as PavraTaskEngine["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getTimelinePage: () => Effect.succeed({ items: [], hasMore: false }),
+                listThreadShells: () => Effect.succeed([]),
+                getThreadShell: () => Effect.succeed(null),
+                hasReceipt: (cmdId: string) => Effect.succeed(receipts.has(cmdId)),
+                sendToThread: (cmd: { readonly commandId: string }) => {
+                  if (failNextSendToThread) {
+                    failNextSendToThread = false;
+                    return Effect.fail(
+                      new OrchestrationDispatchCommandError({
+                        message: "Transient sendToThread failure",
+                      }),
+                    );
+                  }
+                  sentSeedCount += 1;
+                  receipts.add(cmd.commandId);
+                  return Effect.void;
+                },
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () => Effect.succeed(null),
+              }),
+            ),
+            Layer.provide(
+              Layer.succeed(SecureRandom.SecureRandom, {
+                uuidV4: () => Effect.sync(() => NodeCrypto.randomUUID()),
+              } as unknown as SecureRandom.SecureRandom["Service"]),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const svc = yield* PavraJournalService.PavraJournalService;
+            const getRev = (tid: ThreadId) =>
+              Stream.runHead(svc.subscribe(tid)).pipe(
+                Effect.map((o) => Option.getOrThrow(o).revision),
+              );
+
+            // A. P1 #2: Side chat CANNOT execute ideas (Main-Chat-only!)
+            const sideRev = yield* getRev(sideThread);
+            const sideExecExit = yield* svc
+              .update({
+                threadId: sideThread,
+                revision: sideRev,
+                change: { action: "executeIdea", itemId: itemSide },
+              })
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(sideExecExit)).toBe(true);
+
+            // B. P1 #5.3: Provenance handle exclusion blocks executeIdea even with benign card text!
+            const rev0 = yield* getRev(launched.threadId);
+            const provExit = yield* svc
+              .update({
+                threadId: launched.threadId,
+                revision: rev0,
+                change: { action: "executeIdea", itemId: itemProv },
+              })
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(provExit)).toBe(true);
+
+            // C. P1 #5.1 + #5.3: CJK substring exclusion blocks executeIdea!
+            const cjkExit = yield* svc
+              .update({
+                threadId: launched.threadId,
+                revision: rev0,
+                change: { action: "executeIdea", itemId: itemCjk },
+              })
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(cjkExit)).toBe(true);
+
+            // D. P1 #6: Fiber interruption during Phase 2 transitions `in_progress` -> `failed` (never wedged!)
+            const fiber = yield* svc
+              .update({
+                threadId: launched.threadId,
+                revision: rev0,
+                change: { action: "executeIdea", itemId: itemInterrupt },
+              })
+              .pipe(Effect.forkChild);
+            yield* Deferred.await(gateStarted);
+            yield* Fiber.interrupt(fiber);
+            const afterInt = yield* Effect.promise(() => exStore.read(launched.id));
+            const intEntry = afterInt.entries.find((e) => e.itemId === itemInterrupt);
+            expect(intEntry?.buildStatus).toBe("failed");
+
+            // E. P1 #6: Defect (Effect.die) during Phase 2 transitions `in_progress` -> `failed`!
+            const revAfterInt = yield* getRev(launched.threadId);
+            const dieExit = yield* svc
+              .update({
+                threadId: launched.threadId,
+                revision: revAfterInt,
+                change: { action: "executeIdea", itemId: itemDie },
+              })
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(dieExit)).toBe(true);
+            const afterDie = yield* Effect.promise(() => exStore.read(launched.id));
+            expect(afterDie.entries.find((e) => e.itemId === itemDie)?.buildStatus).toBe("failed");
+
+            // F. P2 #10: Space executeIdea fails on openEditor error -> failed; retry fails on sendToThread -> failed;
+            // final retry succeeds idempotently with 1 Space, 1 Editor, 1 Seed message!
+            const revSp1 = yield* getRev(launched.threadId);
+            const spFail1 = yield* svc
+              .update({
+                threadId: launched.threadId,
+                revision: revSp1,
+                change: { action: "executeIdea", itemId: itemSpace, target: "space" },
+              })
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(spFail1)).toBe(true);
+            expect(
+              (yield* Effect.promise(() => exStore.read(launched.id))).entries.find(
+                (e) => e.itemId === itemSpace,
+              )?.buildStatus,
+            ).toBe("failed");
+
+            const revSp2 = yield* getRev(launched.threadId);
+            const spFail2 = yield* svc
+              .update({
+                threadId: launched.threadId,
+                revision: revSp2,
+                change: { action: "executeIdea", itemId: itemSpace, target: "space" },
+              })
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(spFail2)).toBe(true);
+            expect(
+              (yield* Effect.promise(() => exStore.read(launched.id))).entries.find(
+                (e) => e.itemId === itemSpace,
+              )?.buildStatus,
+            ).toBe("failed");
+
+            const revSp3 = yield* getRev(launched.threadId);
+            yield* svc.update({
+              threadId: launched.threadId,
+              revision: revSp3,
+              change: { action: "executeIdea", itemId: itemSpace, target: "space" },
+            });
+            const afterSp3 = yield* Effect.promise(() => exStore.read(launched.id));
+            const spEntry = afterSp3.entries.find((e) => e.itemId === itemSpace);
+            expect(spEntry?.buildStatus).toBe("ready");
+            expect(spEntry?.resultRef?.kind).toBe("space");
+            expect(createdSpaceCount).toBe(1);
+            expect(createdEditorCount).toBe(1);
+            expect(sentSeedCount).toBe(1);
+
+            // G. P3.3: If idea is removed/forgotten mid-flight, do NOT add it to activatedIdeas!
+            const revRm = yield* getRev(launched.threadId);
+            yield* svc.update({
+              threadId: launched.threadId,
+              revision: revRm,
+              change: { action: "executeIdea", itemId: itemRemovedMidFlight },
+            });
+            const tasteAfterRm = yield* Effect.promise(() => tasteFile.read());
+            expect(tasteAfterRm.activatedIdeas.some((a) => a.itemId === itemRemovedMidFlight)).toBe(
+              false,
+            );
+          }).pipe(Effect.provide(svcLayer));
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Round 2 (P1 #2/#3/#5.2 Goal Bookkeeping origin-aware Forget, P2 #7 9th suggestion after 8 dismissals, P2 #8 corrupt goal-meta fail-closed + paused/archived rejection, P2 #9 concurrent accept+dismiss race, P3.1/P3.2/P3.5/P3.6)",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r2-goals-" });
+          const secretsDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r2-sec-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launched = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launched));
+          const sideChatId = NodeCrypto.randomUUID();
+          const sideThread = sideChatThreadId(sideChatId);
+          const archivedSideId = NodeCrypto.randomUUID();
+          const archivedSideThread = sideChatThreadId(archivedSideId);
+          const deletedSideId = NodeCrypto.randomUUID();
+          const deletedSideThread = sideChatThreadId(deletedSideId);
+          const coordId = taskKey("coord-r2");
+
+          const goalActive = NodeCrypto.randomUUID();
+          const goalPaused = NodeCrypto.randomUUID();
+          const goalSideOrigin = NodeCrypto.randomUUID();
+          const goalArchivedOrigin = NodeCrypto.randomUUID();
+
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const ws0 = yield* Effect.promise(() => wsStore.read(launched));
+          yield* Effect.promise(() =>
+            wsStore.write(launched, {
+              ...ws0,
+              revision: ws0.revision + 1,
+              chats: [
+                {
+                  threadId: sideThread,
+                  title: "Active Side",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: NOW_ISO,
+                },
+                {
+                  threadId: archivedSideThread,
+                  title: "Archived Side",
+                  spaceId: null,
+                  archived: true,
+                  updatedAt: NOW_ISO,
+                },
+              ],
+              goals: [
+                {
+                  id: goalActive,
+                  title: "Ship Runtime Release",
+                  detail: "Coordinate tests and benchmarks.",
+                  spaceId: null,
+                  completed: false,
+                  source: null,
+                  updatedAt: NOW_ISO,
+                },
+                {
+                  id: goalPaused,
+                  title: "Paused Research Track",
+                  detail: "Currently paused by user.",
+                  spaceId: null,
+                  completed: false,
+                  source: null,
+                  updatedAt: NOW_ISO,
+                },
+                {
+                  id: goalSideOrigin,
+                  title: "Side Tracked Goal",
+                  detail: "Side topic 量子机密项目 details.",
+                  spaceId: null,
+                  completed: false,
+                  source: { kind: "message", threadId: sideThread, messageId: "sm-origin-1" },
+                  updatedAt: NOW_ISO,
+                },
+                {
+                  id: goalArchivedOrigin,
+                  title: "Archived Side Goal",
+                  detail: "Came from an archived side chat.",
+                  spaceId: null,
+                  completed: false,
+                  source: { kind: "message", threadId: archivedSideThread, messageId: "am-1" },
+                  updatedAt: NOW_ISO,
+                },
+              ],
+            }),
+          );
+          yield* Effect.promise(() =>
+            chatPinStore(stateDir).markDeleted(launched.id, deletedSideThread),
+          );
+          yield* Effect.promise(() =>
+            goalMetaStore(stateDir).upsert(launched.id, goalPaused, {
+              origin: "user_goal",
+              status: "paused",
+            }),
+          );
+
+          // Seed claims: 1 clean main claim, 1 side-forgotten claim, 1 archived-side claim, 1 deleted-side claim
+          const vStore = memoryVersionStore(stateDir);
+          yield* Effect.promise(() =>
+            vStore.writeClaims({
+              version: 1,
+              bindingId: launched.id,
+              claims: [
+                {
+                  claimId: NodeCrypto.randomUUID(),
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Ship Runtime Release targets 35% lower latency.",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: launched.threadId,
+                      messageId: "m-good",
+                      observedAt: NOW_ISO,
+                    },
+                  ],
+                  status: "active",
+                  createdAt: NOW_ISO,
+                  updatedAt: NOW_ISO,
+                },
+                {
+                  claimId: NodeCrypto.randomUUID(),
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Ship Runtime Release secret side note forgotten in side.",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: sideThread,
+                      messageId: "m-side-forgotten",
+                      observedAt: NOW_ISO,
+                    },
+                  ],
+                  status: "active",
+                  createdAt: NOW_ISO,
+                  updatedAt: NOW_ISO,
+                },
+                {
+                  claimId: NodeCrypto.randomUUID(),
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Ship Runtime Release note from archived side chat.",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: archivedSideThread,
+                      messageId: "m-arch",
+                      observedAt: NOW_ISO,
+                    },
+                  ],
+                  status: "active",
+                  createdAt: NOW_ISO,
+                  updatedAt: NOW_ISO,
+                },
+                {
+                  claimId: NodeCrypto.randomUUID(),
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Ship Runtime Release note from deleted side chat.",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: deletedSideThread,
+                      messageId: "m-del",
+                      observedAt: NOW_ISO,
+                    },
+                  ],
+                  status: "active",
+                  createdAt: NOW_ISO,
+                  updatedAt: NOW_ISO,
+                },
+              ],
+            }),
+          );
+
+          // Side-scoped Forget exclusion on sideThread (message handle + CJK phrase)
+          yield* Effect.promise(() =>
+            vStore.writeExclusions({
+              version: 1,
+              bindingId: launched.id,
+              exclusions: [
+                {
+                  id: NodeCrypto.randomUUID(),
+                  scopeKey: `thread:${sideThread}`,
+                  sourceHandleHash: fingerprintSourceHandle(
+                    `message:${sideThread}:m-side-forgotten`,
+                  ),
+                  normalizedV2: true as const,
+                  createdAt: NOW_ISO,
+                },
+                makeExclusion({ scopeKey: `thread:${sideThread}`, text: "量子机密项目" }),
+              ],
+            }),
+          );
+
+          // P3.5: Seed a linked routine AND corrupt `reportModes` sidecar — linked routine MUST still appear!
+          const routineId = NodeCrypto.randomUUID();
+          yield* Effect.promise(() =>
+            routinesStore(stateDir).write(launched, {
+              version: 1,
+              bindingId: launched.id,
+              revisions: {},
+              proposals: [],
+              receipts: [],
+              routines: [
+                {
+                  id: routineId,
+                  threadId: launched.threadId,
+                  machineId: coordId,
+                  machineName: "Spark",
+                  text: "Check runtime release metrics",
+                  schedule: { startAt: NOW_ISO, timeZone: "UTC", repeat: "daily" },
+                  paused: false,
+                  nextAt: NOW_ISO,
+                  runs: [],
+                },
+              ],
+            }),
+          );
+          yield* Effect.promise(() =>
+            routineGoalLinksStore(stateDir).write(launched, {
+              version: 1,
+              bindingId: launched.id,
+              routines: [{ threadId: launched.threadId, id: routineId, goalId: goalActive }],
+              proposals: [],
+            }),
+          );
+          // Corrupt reportModes file on disk!
+          const reportModeFile = `${stateDir}/pavra/routines/${launched.id}.report-mode.json`;
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(`${stateDir}/pavra/routines`, { recursive: true }).then(() =>
+              NodeFSP.writeFile(reportModeFile, "{not-valid-json", "utf8"),
+            ),
+          );
+          // Sanity check reportModes is actually corrupt
+          const corruptReportCheck = yield* Effect.promise(() =>
+            routineReportModeStore(stateDir)
+              .read(launched)
+              .then(
+                () => "ok" as const,
+                () => "corrupt" as const,
+              ),
+          );
+          expect(corruptReportCheck).toBe("corrupt");
+
+          // P2 #7: 8 dismissed suggestions + 8 accepted suggestions NEVER starve a 9th new pending suggestion!
+          const bkStore = goalBookkeepingStore(stateDir);
+          const mkSugg = (idx: number) => ({
+            suggestionId: taskKey(`sugg-starve-${idx}`),
+            title: `Suggestion #${idx}`,
+            reason: `Reason #${idx}`,
+            actionKind: "add_subgoal" as const,
+            payload: { actionKind: "add_subgoal" as const, subgoalTitle: `Subgoal #${idx}` },
+            status: "pending" as const,
+            fingerprint: taskKey(`fp-starve-${idx}`),
+            createdAt: NOW_ISO,
+          });
+          for (let i = 1; i <= 8; i += 1) {
+            const s = mkSugg(i);
+            yield* Effect.promise(() =>
+              bkStore.upsertEntry(launched.id, {
+                goalId: goalActive,
+                briefingSummary: "Tracking",
+                lastStudiedAt: NOW_ISO,
+                usedModel: true,
+                updates: [],
+                suggestions: [s],
+              }),
+            );
+            yield* Effect.promise(() =>
+              bkStore.markSuggestionDismissed(launched.id, goalActive, s.suggestionId, NOW_ISO),
+            );
+          }
+          const ninth = mkSugg(9);
+          const afterNinth = yield* Effect.promise(() =>
+            bkStore.upsertEntry(launched.id, {
+              goalId: goalActive,
+              briefingSummary: "Tracking 9th",
+              lastStudiedAt: NOW_ISO,
+              usedModel: true,
+              updates: [],
+              suggestions: [ninth],
+            }),
+          );
+          expect(
+            afterNinth.suggestions.some(
+              (s) => s.suggestionId === ninth.suggestionId && s.status === "pending",
+            ),
+          ).toBe(true);
+          expect(afterNinth.suggestions.some((s) => s.status === "dismissed")).toBe(false);
+
+          // P2 #9 store-level guard: markSuggestionAccepted refuses to overwrite a dismissed suggestion!
+          yield* Effect.promise(() =>
+            bkStore.markSuggestionDismissed(launched.id, goalActive, ninth.suggestionId, NOW_ISO),
+          );
+          const overwriteRes = yield* Effect.promise(() =>
+            bkStore.markSuggestionAccepted(
+              launched.id,
+              goalActive,
+              ninth.suggestionId,
+              { kind: "subgoal", goalId: NodeCrypto.randomUUID() },
+              NOW_ISO,
+            ),
+          );
+          expect(overwriteRes.status).toBe("already_dismissed");
+
+          // Reset goalActive entry before service tests
+          yield* Effect.promise(() => bkStore.removeGoal(launched.id, goalActive));
+
+          const observedGoalPrompts: string[] = [];
+          const acceptStarted = yield* Deferred.make<void>();
+          const acceptRelease = yield* Deferred.make<void>();
+          const createdSideCallers: ThreadId[] = [];
+          const recordedStartAts: string[] = [];
+          let holdNextSideChat = false;
+
+          const coordLayer = Layer.effect(
+            PavraGoalBookkeepingService.PavraGoalBookkeepingService,
+            PavraGoalBookkeepingService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+                secretsDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: {
+                  role: "coordinator",
+                  id: coordId,
+                  name: "Spark",
+                  members: [],
+                  createdAt: NOW_ISO,
+                },
+                resolve: () => Effect.succeed(launched),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: launched,
+                    projectId: launched.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+                createSideChatForHub: (req: { readonly callerThreadId: ThreadId }) => {
+                  createdSideCallers.push(req.callerThreadId);
+                  if (holdNextSideChat) {
+                    holdNextSideChat = false;
+                    return Deferred.succeed(acceptStarted, undefined).pipe(
+                      Effect.andThen(Deferred.await(acceptRelease)),
+                      Effect.as({ threadId: sideChatThreadId(NodeCrypto.randomUUID()) }),
+                    );
+                  }
+                  return Effect.succeed({ threadId: sideChatThreadId(NodeCrypto.randomUUID()) });
+                },
+                updateWorkspace: () => Effect.void,
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraBackgroundRunner, {
+                runStructuredJson: (input: {
+                  readonly prompt: string;
+                  readonly decodeOutput: (v: unknown) => Option.Option<unknown>;
+                }) =>
+                  Effect.sync(() => {
+                    observedGoalPrompts.push(input.prompt);
+                    const decoded = input.decodeOutput({
+                      briefingSummary: "On track with linked routine.",
+                      suggestions: [
+                        {
+                          title: "Discuss release checklist",
+                          reason: "Align rollout steps",
+                          actionKind: "start_side_chat",
+                          chatTitle: "Release checklist",
+                          initialPrompt: "Review release checklist",
+                        },
+                        {
+                          title: "Daily metrics check",
+                          reason: "Monitor metrics daily",
+                          actionKind: "propose_routine",
+                          text: "Check runtime metrics",
+                          repeat: "daily",
+                        },
+                      ],
+                    });
+                    return {
+                      ok: true as const,
+                      value: Option.getOrThrow(decoded),
+                      modelSelection: MODEL_SELECTION,
+                      stepsUsed: 1,
+                      toolCallsMade: 0,
+                    };
+                  }),
+              } as unknown as PavraBackgroundRunner["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraRoutines, {
+                propose: (
+                  _tid: ThreadId,
+                  spec: PavraRoutineSpec & { readonly requestId: string },
+                ) => {
+                  recordedStartAts.push(spec.schedule.startAt);
+                  return Effect.succeed({
+                    id: taskKey("proposal-r2", spec.requestId),
+                    machineId: spec.machineId,
+                    machineName: "Spark",
+                    text: spec.text,
+                    schedule: spec.schedule,
+                    createdAt: NOW_ISO,
+                    ...(spec.goalId !== undefined ? { goalId: spec.goalId } : {}),
+                  } satisfies PavraRoutineProposal);
+                },
+              } as unknown as PavraRoutines["Service"]),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const svc = yield* PavraGoalBookkeepingService.PavraGoalBookkeepingService;
+
+            // 1. P1 #3.1 + P3.5: studyGoalNow filters out side-forgotten, archived-side, and deleted-side claims
+            //    while KEEPING linked routines even when reportModes sidecar is corrupt!
+            const studied = yield* svc.studyGoalNow(launched.threadId, goalActive);
+            expect(observedGoalPrompts).toHaveLength(1);
+            expect(observedGoalPrompts[0]).toContain("35% lower latency");
+            expect(observedGoalPrompts[0]).not.toContain("secret side note forgotten in side");
+            expect(observedGoalPrompts[0]).not.toContain("archived side chat");
+            expect(observedGoalPrompts[0]).not.toContain("deleted side chat");
+            expect(observedGoalPrompts[0]).toContain("Check runtime release metrics");
+
+            // 2. P1 #3.1: Origin-excluded side goal (CJK in detail) & archived-side origin goal are rejected!
+            const sideOriginExit = yield* svc
+              .studyGoalNow(launched.threadId, goalSideOrigin)
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(sideOriginExit)).toBe(true);
+            const archOriginExit = yield* svc
+              .studyGoalNow(launched.threadId, goalArchivedOrigin)
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(archOriginExit)).toBe(true);
+
+            // 3. P2 #8: studyGoalNow rejects paused goal!
+            const pausedExit = yield* svc
+              .studyGoalNow(launched.threadId, goalPaused)
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(pausedExit)).toBe(true);
+
+            // 4. P1 #2: Side-chat caller CANNOT accept `start_side_chat` suggestion (never impersonates Main Chat!)
+            const sideChatSugg = studied.suggestions.find(
+              (s) => s.actionKind === "start_side_chat",
+            )!;
+            const sideImpersonateExit = yield* svc
+              .decideGoalSuggestion({
+                threadId: sideThread,
+                goalId: goalActive,
+                suggestionId: sideChatSugg.suggestionId,
+                decision: "accept",
+              })
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(sideImpersonateExit)).toBe(true);
+            expect(createdSideCallers).toHaveLength(0);
+
+            // 5. P2 #9: Concurrent `accept` + `dismiss` race on same suggestion is blocked by inFlightSuggestions!
+            holdNextSideChat = true;
+            const acceptFiber = yield* svc
+              .decideGoalSuggestion({
+                threadId: launched.threadId,
+                goalId: goalActive,
+                suggestionId: sideChatSugg.suggestionId,
+                decision: "accept",
+              })
+              .pipe(Effect.forkChild);
+            yield* Deferred.await(acceptStarted);
+            const racingDismissExit = yield* svc
+              .decideGoalSuggestion({
+                threadId: launched.threadId,
+                goalId: goalActive,
+                suggestionId: sideChatSugg.suggestionId,
+                decision: "dismiss",
+              })
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(racingDismissExit)).toBe(true);
+            yield* Deferred.succeed(acceptRelease, undefined);
+            const acceptRes = yield* Fiber.join(acceptFiber);
+            expect(acceptRes.status).toBe("accepted");
+            expect(createdSideCallers).toEqual([launched.threadId]);
+
+            // 6. P1 #3.1: decideGoalSuggestion rejects suggestion whose payload.initialPrompt contains forgotten CJK!
+            const cjkSuggId = taskKey("sugg-cjk-payload");
+            yield* Effect.promise(() =>
+              bkStore.upsertEntry(launched.id, {
+                goalId: goalSideOrigin,
+                briefingSummary: "Side goal summary",
+                lastStudiedAt: NOW_ISO,
+                usedModel: true,
+                updates: [],
+                suggestions: [
+                  {
+                    suggestionId: cjkSuggId,
+                    title: "Benign title",
+                    reason: "Benign reason",
+                    actionKind: "start_side_chat",
+                    payload: {
+                      actionKind: "start_side_chat",
+                      chatTitle: "Benign chat",
+                      initialPrompt: "Review 2027年量子机密项目 details",
+                    },
+                    status: "pending",
+                    fingerprint: taskKey("fp-cjk-payload"),
+                    createdAt: NOW_ISO,
+                  },
+                ],
+              }),
+            );
+            const cjkDecideExit = yield* svc
+              .decideGoalSuggestion({
+                threadId: launched.threadId,
+                goalId: goalSideOrigin,
+                suggestionId: cjkSuggId,
+                decision: "accept",
+              })
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(cjkDecideExit)).toBe(true);
+
+            // 7. P3.2: propose_routine derives deterministic startAt from suggestion.createdAt across retries!
+            const routineSugg = studied.suggestions.find(
+              (s) => s.actionKind === "propose_routine",
+            )!;
+            yield* svc.decideGoalSuggestion({
+              threadId: launched.threadId,
+              goalId: goalActive,
+              suggestionId: routineSugg.suggestionId,
+              decision: "accept",
+            });
+            // Reset suggestion to pending to simulate crash before markSuggestionAccepted, then retry!
+            yield* Effect.promise(async () => {
+              const cur = await bkStore.read(launched.id);
+              const entry = cur.entries.find((e) => e.goalId === goalActive)!;
+              await bkStore.removeGoal(launched.id, goalActive);
+              await bkStore.upsertEntry(launched.id, {
+                ...entry,
+                suggestions: [{ ...routineSugg, status: "pending" }],
+              });
+            });
+            yield* svc.decideGoalSuggestion({
+              threadId: launched.threadId,
+              goalId: goalActive,
+              suggestionId: routineSugg.suggestionId,
+              decision: "accept",
+            });
+            expect(recordedStartAts).toHaveLength(2);
+            expect(recordedStartAts[0]).toBe(recordedStartAts[1]);
+
+            // 8. P3.1: removeGoal cleans up bookkeeping AND notifies live subscribers!
+            const changeFiber = yield* Stream.runHead(svc.changes).pipe(Effect.forkChild);
+            yield* Effect.promise(() => bkStore.removeGoal(launched.id, goalActive));
+            const changeFired = yield* Fiber.join(changeFiber);
+            expect(Option.isSome(changeFired)).toBe(true);
+
+            // 9. P2 #8: Corrupt goal-meta fails CLOSED in runDue (0 goals studied) & studyGoalNow!
+            const gmFile = `${stateDir}/pavra/goal-meta/${launched.id}.json`;
+            yield* Effect.promise(() => NodeFSP.writeFile(gmFile, "{corrupt-goal-meta", "utf8"));
+            const promptsBeforeCorrupt = observedGoalPrompts.length;
+            yield* svc.runDue;
+            expect(observedGoalPrompts.length).toBe(promptsBeforeCorrupt);
+            const corruptStudyExit = yield* svc
+              .studyGoalNow(launched.threadId, goalActive)
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(corruptStudyExit)).toBe(true);
+          }).pipe(Effect.provide(coordLayer));
+
+          // 10. P1 #5.2: Forget-by-sourceHandle (EMPTY query!) scrubs preferencesProjection & feedEnrichment (category/kicker/why/sources/provenance/CJK)!
+          const feedItemId = taskKey("forget-handle-feed-item");
+          const tasteFile = feedTasteFile(stateDir, launched, launched.threadId);
+          yield* Effect.promise(() =>
+            tasteFile.write({
+              ...defaultFeedTaste(launched.id, launched.threadId),
+              preferencesProjection: {
+                summary: "User likes distributed systems and general tech digests.",
+                updatedAt: NOW_ISO,
+                feedbackCountAtSynthesis: 5,
+              },
+              editorialProvenance: [
+                {
+                  itemId: feedItemId,
+                  kind: "feed",
+                  requestMessageId: "req-src-handle-only",
+                  answerMessageId: "ans-src-handle-only",
+                },
+              ],
+              feedEnrichment: [
+                {
+                  itemId: feedItemId,
+                  kicker: "Digest",
+                  category: "Tech",
+                  whyDidISeeThis: "Related to your chat.",
+                  sources: [
+                    {
+                      title: "Public Article",
+                      url: "https://docs.example.com/a",
+                      publisher: "Docs",
+                    },
+                  ],
+                },
+                {
+                  itemId: taskKey("forget-cjk-enrich-cat"),
+                  kicker: "Update",
+                  category: "量子机密项目追踪",
+                  whyDidISeeThis: "General news.",
+                  sources: [
+                    {
+                      title: "Other Article",
+                      url: "https://docs.example.com/b",
+                      publisher: "Docs",
+                    },
+                  ],
+                },
+              ],
+            }),
+          );
+          const convFile = conversationFile(stateDir, launched, launched.threadId);
+          const c0 = yield* Effect.promise(() => convFile.read());
+          yield* Effect.promise(() =>
+            convFile.write({
+              ...c0,
+              sequence: c0.sequence + 1,
+              notes: [
+                {
+                  id: taskKey("note-src-handle"),
+                  summary: "量子机密项目",
+                  updatedAt: NOW_ISO,
+                  source: {
+                    kind: "message",
+                    threadId: launched.threadId,
+                    messageId: "req-src-handle-only",
+                  },
+                },
+              ],
+            }),
+          );
+          const handlePlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding: launched,
+              threadId: launched.threadId,
+              sourceHandle: `message:${launched.threadId}:req-src-handle-only`,
+              nowIso: NOW_ISO,
+            }),
+          );
+          expect(handlePlan.plan.query ?? "").toBe("");
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding: launched,
+              storedPlan: handlePlan,
+              targetIds: handlePlan.plan.targets.map((t) => t.targetId),
+              nowIso: NOW_ISO,
+            }),
+          );
+          const tasteAfterHandleForget = yield* Effect.promise(() => tasteFile.read());
+          // Main-scope Forget clears preferencesProjection unconditionally!
+          expect(tasteAfterHandleForget.preferencesProjection).toBeUndefined();
+          // Provenance-linked enrichment AND CJK-category enrichment are BOTH scrubbed!
+          expect(tasteAfterHandleForget.feedEnrichment ?? []).toHaveLength(0);
+
+          // 11. P3.6: proactiveEditions crash recovery preserves staged feedEnrichment AND ideaExecMeta!
+          const pStore = proactiveEditionsStore(stateDir, launched, launched.threadId);
+          const recoveredFeedId = taskKey("crash-rec-feed");
+          const recoveredIdeaId = taskKey("crash-rec-idea");
+          const cNow = yield* Effect.promise(() => convFile.read());
+          const nextSeq = cNow.sequence + 1;
+          yield* Effect.promise(() =>
+            pStore.stagePendingEdition({
+              expectedConvSequence: nextSeq,
+              at: NOW_ISO,
+              kind: "morning",
+              urgent: false,
+              itemCount: 2,
+              addedFeedIds: [recoveredFeedId],
+              addedIdeaIds: [recoveredIdeaId],
+              feedEnrichment: [
+                {
+                  itemId: recoveredFeedId,
+                  kicker: "Recovered",
+                  whyDidISeeThis: "Recovered after crash.",
+                  stakeType: "watch",
+                  sources: [{ title: "Recovered Source", url: "https://docs.example.com/rec" }],
+                },
+              ],
+              ideaExecMeta: [
+                {
+                  itemId: recoveredIdeaId,
+                  threadId: launched.threadId,
+                  domain: "work",
+                  lane: "exploit",
+                  scores: { relevance: 9, novelty: 7, feasibility: 9, value: 8, composite: 8.4 },
+                  actionPlan: { target: "goal", title: "Recovered Goal Idea" },
+                  buildStatus: "pending",
+                  updatedAt: NOW_ISO,
+                },
+              ],
+            }),
+          );
+          // Simulate conversation commit followed by process crash BEFORE tasteStore / ideaExecStore writes!
+          yield* Effect.promise(() =>
+            convFile.write({
+              ...cNow,
+              sequence: nextSeq,
+              feed: [
+                {
+                  id: recoveredFeedId,
+                  title: "Recovered Feed",
+                  detail: "Details",
+                  updatedAt: NOW_ISO,
+                  reason: "conversation",
+                  source: {
+                    kind: "message",
+                    threadId: launched.threadId,
+                    messageId: "pavra-edition:rec",
+                  },
+                },
+              ],
+              ideas: [
+                {
+                  id: recoveredIdeaId,
+                  title: "Recovered Idea",
+                  detail: "Details",
+                  updatedAt: NOW_ISO,
+                  reason: "followUp",
+                  source: {
+                    kind: "message",
+                    threadId: launched.threadId,
+                    messageId: "pavra-edition:rec-i",
+                  },
+                },
+              ],
+            }),
+          );
+          // Next read(convSequence) recovers BOTH feedEnrichment and ideaExecMeta cleanly!
+          yield* Effect.promise(() => pStore.read(nextSeq));
+          const recoveredTaste = yield* Effect.promise(() => tasteFile.read());
+          expect(recoveredTaste.feedEnrichment?.some((e) => e.itemId === recoveredFeedId)).toBe(
+            true,
+          );
+          const recoveredExec = yield* Effect.promise(() =>
+            ideaExecutionsStore(stateDir).read(launched.id),
+          );
+          expect(recoveredExec.entries.some((e) => e.itemId === recoveredIdeaId)).toBe(true);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Round 2 (P1 #3.2 journalSchedule origin-aware editorial context, mid-flight Forget during taste projection & commit provenance/enrichment filtering, and P3.4 Main-Chat-only web research)",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r2-sched-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launched = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launched));
+          const sideChatId = NodeCrypto.randomUUID();
+          const sideThread = sideChatThreadId(sideChatId);
+          const archivedSideId = NodeCrypto.randomUUID();
+          const archivedSideThread = sideChatThreadId(archivedSideId);
+
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const ws0 = yield* Effect.promise(() => wsStore.read(launched));
+          yield* Effect.promise(() =>
+            wsStore.write(launched, {
+              ...ws0,
+              revision: ws0.revision + 1,
+              chats: [
+                {
+                  threadId: sideThread,
+                  title: "Active Side",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: NOW_ISO,
+                },
+                {
+                  threadId: archivedSideThread,
+                  title: "Archived Side",
+                  spaceId: null,
+                  archived: true,
+                  updatedAt: NOW_ISO,
+                },
+              ],
+              saved: [
+                {
+                  text: "Saved clean public benchmark roadmap",
+                  source: { kind: "message", threadId: launched.threadId, messageId: "m-save-ok" },
+                  updatedAt: NOW_ISO,
+                },
+                {
+                  text: "Saved secret forgotten in active side chat",
+                  source: { kind: "message", threadId: sideThread, messageId: "m-save-side-excl" },
+                  updatedAt: NOW_ISO,
+                },
+                {
+                  text: "Saved excerpt from archived side chat",
+                  source: {
+                    kind: "message",
+                    threadId: archivedSideThread,
+                    messageId: "m-save-arch",
+                  },
+                  updatedAt: NOW_ISO,
+                },
+              ],
+              goals: [
+                {
+                  id: NodeCrypto.randomUUID(),
+                  title: "Public Runtime Benchmark Goal",
+                  detail: "Track weekly throughput.",
+                  spaceId: null,
+                  completed: false,
+                  source: null,
+                  updatedAt: NOW_ISO,
+                },
+                {
+                  id: NodeCrypto.randomUUID(),
+                  title: "Archived Side Origin Goal",
+                  detail: "From archived side chat.",
+                  spaceId: null,
+                  completed: false,
+                  source: { kind: "message", threadId: archivedSideThread, messageId: "m-g-arch" },
+                  updatedAt: NOW_ISO,
+                },
+              ],
+            }),
+          );
+
+          // Side-scoped Forget exclusion on sideThread for `m-save-side-excl`
+          const vStore = memoryVersionStore(stateDir);
+          yield* Effect.promise(() =>
+            vStore.writeExclusions({
+              version: 1,
+              bindingId: launched.id,
+              exclusions: [
+                {
+                  id: NodeCrypto.randomUUID(),
+                  scopeKey: `thread:${sideThread}`,
+                  sourceHandleHash: fingerprintSourceHandle(
+                    `message:${sideThread}:m-save-side-excl`,
+                  ),
+                  normalizedV2: true as const,
+                  createdAt: NOW_ISO,
+                },
+              ],
+            }),
+          );
+
+          // Enable Feed brief on BOTH main & side chat, and seed enough taste feedback for taste projection on Main!
+          yield* Effect.promise(() =>
+            feedBriefFile(stateDir, launched, launched.threadId).write({
+              version: 1,
+              bindingId: launched.id,
+              threadId: launched.threadId,
+              text: "Focus on open-source AI runtime benchmarks.",
+              updatedAt: NOW_ISO,
+              lastAttemptAt: null,
+              lastGeneratedAt: null,
+              lastResult: null,
+              cooldownUntil: null,
+              lastScheduledSlot: null,
+            }),
+          );
+          yield* Effect.promise(() =>
+            feedBriefFile(stateDir, launched, sideThread).write({
+              version: 1,
+              bindingId: launched.id,
+              threadId: sideThread,
+              text: "Side chat private research notes.",
+              updatedAt: NOW_ISO,
+              lastAttemptAt: null,
+              lastGeneratedAt: null,
+              lastResult: null,
+              cooldownUntil: null,
+              lastScheduledSlot: null,
+            }),
+          );
+          const mainTasteFile = feedTasteFile(stateDir, launched, launched.threadId);
+          yield* Effect.promise(() =>
+            mainTasteFile.write({
+              ...defaultFeedTaste(launched.id, launched.threadId),
+              lovedIds: [taskKey("l1"), taskKey("l2"), taskKey("l3")],
+              tasteTerms: ["runtime", "benchmarks", "compilers"],
+              feedbackEventCount: 4,
+            }),
+          );
+
+          const webSearchCalls: string[] = [];
+          const pickPrompts: string[] = [];
+          let injectMidFlightForgetOnTasteProj = true;
+          let injectMidFlightProvenanceForget = true;
+          const verifiedUrl = "https://docs.example.com/runtime-r2";
+
+          const fakeRunner = {
+            runStructuredJson: (input: {
+              readonly prompt: string;
+              readonly objective: string;
+              readonly decodeOutput: (v: unknown) => Option.Option<unknown>;
+            }) =>
+              Effect.promise(async () => {
+                if (input.prompt.includes("Synthesize a concise editorial taste profile")) {
+                  if (injectMidFlightForgetOnTasteProj) {
+                    injectMidFlightForgetOnTasteProj = false;
+                    // Simulate a mid-flight Forget adding a new exclusion WHILE taste projection LLM runs!
+                    const cur = await vStore.readExclusions(launched.id);
+                    await vStore.writeExclusions({
+                      ...cur,
+                      exclusions: [
+                        ...cur.exclusions,
+                        makeExclusion({
+                          scopeKey: `binding:${launched.id}`,
+                          text: "MidFlightForgottenTopic",
+                        }),
+                      ],
+                    });
+                  }
+                  const decoded = input.decodeOutput({
+                    summary: "Prefers runtime benchmarks and compiler performance updates.",
+                  });
+                  return {
+                    ok: true as const,
+                    value: Option.getOrThrow(decoded),
+                    modelSelection: MODEL_SELECTION,
+                    stepsUsed: 1,
+                    toolCallsMade: 0,
+                  };
+                }
+                if (input.prompt.includes("pulse:pick")) {
+                  pickPrompts.push(input.prompt);
+                  const decoded = input.decodeOutput({
+                    beats: [
+                      {
+                        kind: "web",
+                        angle: "Runtime benchmarks",
+                        query: "open source runtime benchmarks",
+                        readerLink: "brief",
+                      },
+                    ],
+                  });
+                  return {
+                    ok: true as const,
+                    value: Option.getOrThrow(decoded),
+                    modelSelection: MODEL_SELECTION,
+                    stepsUsed: 1,
+                    toolCallsMade: 0,
+                  };
+                }
+                if (input.prompt.includes("pulse:research")) {
+                  if (injectMidFlightProvenanceForget) {
+                    injectMidFlightProvenanceForget = false;
+                    // Simulate mid-flight Forget of the originating message `req-main-1` BEFORE commit!
+                    const cur = await vStore.readExclusions(launched.id);
+                    await vStore.writeExclusions({
+                      ...cur,
+                      exclusions: [
+                        ...cur.exclusions,
+                        {
+                          id: NodeCrypto.randomUUID(),
+                          scopeKey: `binding:${launched.id}`,
+                          sourceHandleHash: fingerprintSourceHandle(
+                            `message:${launched.threadId}:req-main-1`,
+                          ),
+                          normalizedV2: true as const,
+                          createdAt: NOW_ISO,
+                        },
+                      ],
+                    });
+                  }
+                  const decoded = input.decodeOutput({
+                    items: [
+                      {
+                        title: "Runtime Benchmark Update",
+                        detail: "Throughput improved on public benchmarks.",
+                        kicker: "Runtime",
+                        whyDidISeeThis: "Follows your brief.",
+                        readerLink: "brief",
+                        stakeType: "inform",
+                        sourceUrls: [verifiedUrl],
+                      },
+                    ],
+                  });
+                  return {
+                    ok: true as const,
+                    value: Option.getOrThrow(decoded),
+                    modelSelection: MODEL_SELECTION,
+                    stepsUsed: 1,
+                    toolCallsMade: 0,
+                  };
+                }
+                // Scored ideas discovery
+                pickPrompts.push(input.prompt);
+                const decoded = input.decodeOutput({
+                  ideas: [
+                    {
+                      title: "Automate Weekly Runtime Benchmark",
+                      detail: "Track runtime throughput weekly.",
+                      domain: "work",
+                      lane: "exploit",
+                      scores: { relevance: 8, novelty: 7, feasibility: 9, value: 8, composite: 8 },
+                      actionPlan: {
+                        target: "goal",
+                        title: "Automate Weekly Runtime Benchmark",
+                      },
+                    },
+                  ],
+                });
+                return {
+                  ok: true as const,
+                  value: Option.getOrThrow(decoded),
+                  modelSelection: MODEL_SELECTION,
+                  stepsUsed: 1,
+                  toolCallsMade: 0,
+                };
+              }),
+          } as unknown as PavraBackgroundRunner["Service"];
+
+          const fakeWebResearch = PavraWebResearch.of({
+            search: (query) => {
+              webSearchCalls.push(query);
+              return Effect.succeed([
+                {
+                  title: "Runtime Benchmark Article",
+                  url: verifiedUrl,
+                  snippet: "Public benchmark report.",
+                  publisher: "Docs Example",
+                },
+              ]);
+            },
+            fetchReadableArticle: () =>
+              Effect.succeed({
+                url: verifiedUrl,
+                title: "Runtime Benchmark Article",
+                text: "Detailed public runtime benchmark measurements.",
+                publisher: "Docs Example",
+              }),
+            verifyPublicUrl: (url) =>
+              Effect.succeed({
+                url: new URL(url),
+                addresses: [{ address: "93.184.216.34", family: 4 }],
+              }),
+          });
+
+          const svcLayer = Layer.effect(
+            PavraJournalService.PavraJournalService,
+            PavraJournalService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(launched),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: launched,
+                    projectId: launched.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+                subscribeWorkspace: () =>
+                  Stream.fromEffect(Effect.promise(() => wsStore.read(launched))).pipe(
+                    Stream.map((ws) => ({
+                      version: 1 as const,
+                      revision: ws.revision,
+                      mainThreadId: launched.threadId,
+                      displayName: ws.displayName,
+                      preferences: ws.preferences,
+                      reactions: ws.reactions,
+                      spaces: ws.spaces,
+                      chats: ws.chats,
+                      saved: ws.saved,
+                      goals: ws.goals,
+                    })),
+                  ),
+                updateWorkspace: () => Effect.void,
+                commitPage: () => Effect.succeed(true),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraTaskEngine, {
+                subscribe: () => Stream.make([]),
+              } as unknown as PavraTaskEngine["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getTimelinePage: (tid: ThreadId) =>
+                  Effect.succeed({
+                    items: [
+                      {
+                        visibility: "local",
+                        sourceThreadId: tid,
+                        item: {
+                          type: "user_message",
+                          threadId: tid,
+                          runId: tid === launched.threadId ? "run-main-1" : "run-side-1",
+                          messageId: tid === launched.threadId ? "req-main-1" : "req-side-1",
+                          createdBy: "user",
+                          text: "Let's check runtime benchmarks for our release.",
+                          updatedAt: DateTime.makeUnsafe("2026-12-26T09:00:00.000Z"),
+                        },
+                      },
+                      {
+                        visibility: "local",
+                        sourceThreadId: tid,
+                        item: {
+                          type: "assistant_message",
+                          threadId: tid,
+                          runId: tid === launched.threadId ? "run-main-1" : "run-side-1",
+                          messageId: tid === launched.threadId ? "ans-main-1" : "ans-side-1",
+                          text: "Sure, we can track public open-source runtime benchmarks.",
+                          streaming: false,
+                          status: "completed",
+                          updatedAt: DateTime.makeUnsafe("2026-12-26T09:00:05.000Z"),
+                        },
+                      },
+                    ],
+                    hasMore: false,
+                  }),
+                getShellSnapshot: () =>
+                  Effect.succeed({
+                    threads: [
+                      {
+                        id: sideThread,
+                        projectId: launched.projectId,
+                        latestRunId: "run-side-1",
+                        activeRunId: null,
+                        archivedAt: null,
+                        deletedAt: null,
+                        updatedAt: "2026-12-26T09:00:05.000Z",
+                        lastCompletedRunAt: "2026-12-26T09:00:05.000Z",
+                      },
+                      {
+                        id: launched.threadId,
+                        projectId: launched.projectId,
+                        latestRunId: "run-main-1",
+                        activeRunId: null,
+                        archivedAt: null,
+                        deletedAt: null,
+                        updatedAt: "2026-12-26T09:00:05.000Z",
+                        lastCompletedRunAt: "2026-12-26T09:00:05.000Z",
+                      },
+                    ],
+                    archivedThreads: [],
+                  }),
+                getThreadShell: (tid: ThreadId) =>
+                  Effect.succeed({
+                    id: tid,
+                    projectId: launched.projectId,
+                    latestRunId: tid === launched.threadId ? "run-main-1" : "run-side-1",
+                    activeRunId: null,
+                    archivedAt: null,
+                    deletedAt: null,
+                    updatedAt: "2026-12-26T09:00:05.000Z",
+                    lastCompletedRunAt: "2026-12-26T09:00:05.000Z",
+                  }),
+                hasReceipt: () => Effect.succeed(false),
+                sendToThread: () => Effect.void,
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () => Effect.succeed(null),
+              }),
+            ),
+            Layer.provide(Layer.succeed(PavraBackgroundRunner, fakeRunner)),
+            Layer.provide(Layer.succeed(PavraWebResearch, fakeWebResearch)),
+            Layer.provide(
+              Layer.succeed(SecureRandom.SecureRandom, {
+                uuidV4: () => Effect.sync(() => NodeCrypto.randomUUID()),
+              } as unknown as SecureRandom.SecureRandom["Service"]),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const svc = yield* PavraJournalService.PavraJournalService;
+            // Request manual regenerate on SIDE chat first -> MUST NOT call webResearch.search (P3.4)!
+            const sideView = Option.getOrThrow(yield* Stream.runHead(svc.subscribe(sideThread)));
+            yield* svc.update({
+              threadId: sideThread,
+              revision: sideView.revision,
+              change: { action: "regenerateFeed" },
+            });
+            // Run tick (processes side chat + main chat)
+            yield* svc.tick;
+
+            // Only Main Chat could trigger webSearch (side chat NEVER triggers webSearch!)
+            expect(webSearchCalls).toEqual(["open source runtime benchmarks"]);
+
+            // Origin-aware context filtering: neither archived-side goal/saved NOR side-forgotten saved reached LLM prompts!
+            const joinedPrompts = pickPrompts.join("\n");
+            expect(joinedPrompts).toContain("Public Runtime Benchmark Goal");
+            expect(joinedPrompts).not.toContain("Archived Side Origin Goal");
+            expect(joinedPrompts).not.toContain("Saved secret forgotten in active side chat");
+            expect(joinedPrompts).not.toContain("Saved excerpt from archived side chat");
+
+            // Mid-flight Forget during taste projection prevented preferencesProjection from persisting!
+            const tasteAfter = yield* Effect.promise(() => mainTasteFile.read());
+            expect(tasteAfter.preferencesProjection).toBeUndefined();
+
+            // Mid-flight Forget of originating message `req-main-1` dropped BOTH the derived web feed item AND scored idea BEFORE commit!
+            const convAfter = yield* Effect.promise(() =>
+              conversationFile(stateDir, launched, launched.threadId).read(),
+            );
+            expect(convAfter.feed.some((item) => item.title === "Runtime Benchmark Update")).toBe(
+              false,
+            );
+            expect(
+              convAfter.ideas.some((item) => item.title === "Automate Weekly Runtime Benchmark"),
+            ).toBe(false);
+            expect(tasteAfter.feedEnrichment ?? []).toHaveLength(0);
+            const execAfter = yield* Effect.promise(() =>
+              ideaExecutionsStore(stateDir).read(launched.id),
+            );
+            expect(execAfter.entries).toHaveLength(0);
+          }).pipe(Effect.provide(svcLayer));
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );

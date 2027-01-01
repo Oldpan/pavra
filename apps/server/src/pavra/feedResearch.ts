@@ -9,6 +9,7 @@ import {
   type PavraJournalVerifiedSource,
 } from "@t3tools/contracts/pavraJournal";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type {
   StoredEditorialProvenance,
@@ -24,8 +25,8 @@ import {
 } from "./journalDigest.ts";
 import {
   filterExcludedMemoryLines,
-  matchesExcludedContentHash,
   redactMemorySecrets,
+  textMatchesExclusionLookup,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import type { PavraBackgroundRunner } from "./PavraBackgroundRunner.ts";
@@ -106,25 +107,71 @@ const ScoredIdeasOutputSchema = Schema.Struct({
 });
 const decodeScoredIdeas = Schema.decodeUnknownOption(ScoredIdeasOutputSchema);
 
+const REDACTED_MARKER_RE = /\[REDACTED(?:_[A-Z_]+)?\]/u;
+
 function isSafeEditorialText(raw: string, exclusions: ExclusionLookup): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
   if (!suitableForDigest(trimmed)) return false;
   if (isSensitivePersonalClause(trimmed)) return false;
-  if (
-    matchesExcludedContentHash(trimmed, exclusions.contentHashes, exclusions.legacyContentHashes) ||
-    filterExcludedMemoryLines(trimmed, exclusions).removedCount > 0
-  ) {
-    return false;
-  }
+  if (REDACTED_MARKER_RE.test(trimmed)) return false;
+  if (textMatchesExclusionLookup(trimmed, exclusions)) return false;
   return true;
 }
 
 function cleanSafeText(raw: string, maxChars: number, exclusions: ExclusionLookup): string | null {
-  const redacted = redactMemorySecrets(raw.replace(/\s+/gu, " ").trim()).text.trim();
-  if (!redacted) return null;
-  if (!isSafeEditorialText(redacted, exclusions)) return null;
-  return redacted.length <= maxChars ? redacted : `${redacted.slice(0, maxChars - 1).trimEnd()}…`;
+  const normalized = raw.replace(/\s+/gu, " ").trim();
+  if (!normalized) return null;
+  // Fail closed on raw text BEFORE secret redaction so secret-bearing, medical/sensitive,
+  // or forgotten strings can never slip past redaction.
+  if (!isSafeEditorialText(normalized, exclusions)) return null;
+  const redaction = redactMemorySecrets(normalized);
+  if (redaction.redactedCount > 0) return null;
+  const cleaned = redaction.text.trim();
+  if (!cleaned || !isSafeEditorialText(cleaned, exclusions)) return null;
+  return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+/**
+ * Sanitizes fetched web snippets and article bodies before Stage 2 LLM synthesis:
+ * strips secrets, removes lines/clauses matching Forget exclusions (including token + CJK spans),
+ * and drops sensitive/medical personal clauses.
+ */
+function sanitizeFetchedBodyText(
+  raw: string,
+  maxChars: number,
+  exclusions: ExclusionLookup,
+): string | null {
+  if (!raw.trim()) return null;
+  const redacted = redactMemorySecrets(raw).text;
+  const lineFiltered = filterExcludedMemoryLines(redacted, exclusions).content;
+  const keptLines: string[] = [];
+  for (const line of lineFiltered.split(/\r\n?|\n/u)) {
+    const trimmedLine = line.trim();
+    if (!trimmedLine) continue;
+    const clauses = trimmedLine
+      .split(/(?<=[。！？.!?])\s+|(?<=[。！？])/u)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    const safeClauses: string[] = [];
+    for (const clause of clauses) {
+      if (
+        REDACTED_MARKER_RE.test(clause) ||
+        !suitableForDigest(clause) ||
+        isSensitivePersonalClause(clause) ||
+        textMatchesExclusionLookup(clause, exclusions)
+      ) {
+        continue;
+      }
+      safeClauses.push(clause);
+    }
+    if (safeClauses.length > 0) {
+      keptLines.push(safeClauses.join(" "));
+    }
+  }
+  const joined = keptLines.join("\n").trim();
+  if (!joined) return null;
+  return joined.length <= maxChars ? joined : `${joined.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
 function clampScore(value: number): number {
@@ -398,31 +445,91 @@ export const runTwoStageFeedResearch = Effect.fn("PavraFeedResearch.runTwoStageF
         const validUrl = parseValidatedHttpsUrl(hit.url);
         if (!validUrl) continue;
         const normalizedUrl = validUrl.toString();
+
+        // Check raw hit title against Forget exclusions (including token + CJK spans) and
+        // sensitive personal/medical disclosures BEFORE any fetch or fallback.
+        if (
+          textMatchesExclusionLookup(hit.title, input.exclusions) ||
+          isSensitivePersonalClause(hit.title)
+        ) {
+          continue;
+        }
+
         let article: ReadableArticle | null = null;
         if (i < MAX_ARTICLES_PER_BEAT) {
           if (yield* input.isPaused) return { kind: "paused" };
-          article = yield* input.webResearch
-            .fetchReadableArticle(normalizedUrl)
-            .pipe(Effect.orElseSucceed(() => null));
+          if (input.webResearch.fetchReadableArticleDetailed) {
+            const detailed = yield* input.webResearch.fetchReadableArticleDetailed(normalizedUrl);
+            if (detailed.kind === "blocked") {
+              // SSRF / DNS / invalid-url / redirect-loop failure: NEVER insert into verifiedSourceByUrl!
+              continue;
+            }
+            if (detailed.kind === "ok") {
+              article = detailed.article;
+            } else {
+              // Article body was unavailable (e.g. HTTP 403/404 or empty) — still verify DNS/SSRF
+              // explicitly before permitting the search hit URL into verifiedSourceByUrl.
+              const verified = yield* input.webResearch
+                .verifyPublicUrl(normalizedUrl)
+                .pipe(Effect.result);
+              if (Result.isFailure(verified)) continue;
+            }
+          } else {
+            const verified = yield* input.webResearch
+              .verifyPublicUrl(normalizedUrl)
+              .pipe(Effect.result);
+            if (Result.isFailure(verified)) continue;
+            article = yield* input.webResearch
+              .fetchReadableArticle(normalizedUrl)
+              .pipe(Effect.orElseSucceed(() => null));
+          }
+        } else {
+          // For hits whose article body is not fetched (e.g., 3rd hit), explicitly run SSRF/DNS
+          // verification before inserting into verifiedSourceByUrl.
+          if (yield* input.isPaused) return { kind: "paused" };
+          const verified = yield* input.webResearch
+            .verifyPublicUrl(normalizedUrl)
+            .pipe(Effect.result);
+          if (Result.isFailure(verified)) continue;
         }
+
+        // Check raw fetched article title against Forget exclusions & sensitive disclosures.
+        if (
+          article?.title &&
+          (textMatchesExclusionLookup(article.title, input.exclusions) ||
+            isSensitivePersonalClause(article.title))
+        ) {
+          continue;
+        }
+
+        const rawPublisher = (article?.publisher || hit.publisher).trim();
+        const safePublisher = rawPublisher
+          ? (cleanSafeText(rawPublisher, 160, input.exclusions) ?? "")
+          : "";
+
+        // Never fall back to raw `hit.title`! If sanitized title is rejected (e.g. contains a
+        // secret token), fall back ONLY to a sanitized non-empty publisher; otherwise drop.
         const safeTitle =
           cleanSafeText(article?.title || hit.title, 180, input.exclusions) ??
-          hit.title.slice(0, 180);
-        const safePublisher = (article?.publisher || hit.publisher).trim().slice(0, 160);
+          (safePublisher.length > 0 ? safePublisher : null);
+        if (!safeTitle) continue;
+
+        const safeSnippet = sanitizeFetchedBodyText(hit.snippet, 280, input.exclusions) ?? "";
+        const safeExcerpt = article?.text
+          ? sanitizeFetchedBodyText(article.text, MAX_ARTICLE_EXCERPT_CHARS, input.exclusions)
+          : null;
+
         const verifiedEntry: PavraJournalVerifiedSource = {
           title: safeTitle,
           url: normalizedUrl,
           ...(safePublisher ? { publisher: safePublisher } : {}),
         };
         verifiedSourceByUrl.set(normalizedUrl, verifiedEntry);
-        const safeExcerpt = article?.text
-          ? redactMemorySecrets(article.text).text.slice(0, MAX_ARTICLE_EXCERPT_CHARS)
-          : undefined;
         beatSources.push({
           url: normalizedUrl,
           title: safeTitle,
           publisher: safePublisher,
-          snippet: redactMemorySecrets(hit.snippet).text.slice(0, 280),
+          snippet: safeSnippet,
           ...(safeExcerpt ? { excerpt: safeExcerpt } : {}),
         });
       }

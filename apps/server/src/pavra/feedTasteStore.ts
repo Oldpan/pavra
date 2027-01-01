@@ -21,6 +21,7 @@ import {
 } from "./assistantHome.ts";
 import type { StoredIdeaExecutionEntry } from "./ideaExecutionsStore.ts";
 import { stripSensitiveInput } from "./memoryRedaction.ts";
+import { withBindingFeedTasteLock } from "./memoryWriteCoordinator.ts";
 import { isSensitivePersonalClause } from "./journalDigest.ts";
 import { taskKey } from "./taskLedger.ts";
 
@@ -163,32 +164,57 @@ export function feedTasteFile(stateDir: string, binding: Binding, threadId: Thre
     }
   };
 
+  const readUnlocked = async (): Promise<StoredFeedTaste> => {
+    try {
+      await ensureDirs(false);
+      const raw = await readPrivateFile(filePath, { maxBytes: MAX_BYTES, privateMode: true });
+      const parsed = decode(raw);
+      if (parsed.bindingId !== binding.id || parsed.threadId !== threadId) throw invalid();
+      return parsed;
+    } catch (cause) {
+      if (isMissingFileError(cause)) return initial;
+      throw invalid();
+    }
+  };
+
+  const writeUnlocked = async (next: StoredFeedTaste): Promise<void> => {
+    if (next.bindingId !== binding.id || next.threadId !== threadId) throw invalid();
+    const raw = encode(next);
+    if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw invalid();
+    await ensureDirs(true);
+    await replacePrivateFile(filePath, raw, { syncDir: true });
+  };
+
   return {
-    async read(): Promise<StoredFeedTaste> {
-      try {
-        await ensureDirs(false);
-        const raw = await readPrivateFile(filePath, { maxBytes: MAX_BYTES, privateMode: true });
-        const parsed = decode(raw);
-        if (parsed.bindingId !== binding.id || parsed.threadId !== threadId) throw invalid();
-        return parsed;
-      } catch (cause) {
-        if (isMissingFileError(cause)) return initial;
-        throw invalid();
-      }
+    read(): Promise<StoredFeedTaste> {
+      return withBindingFeedTasteLock(stateDir, binding.id, readUnlocked);
     },
-    async write(next: StoredFeedTaste): Promise<void> {
-      if (next.bindingId !== binding.id || next.threadId !== threadId) throw invalid();
-      const raw = encode(next);
-      if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw invalid();
-      await ensureDirs(true);
-      await replacePrivateFile(filePath, raw, { syncDir: true });
+    write(next: StoredFeedTaste): Promise<void> {
+      return withBindingFeedTasteLock(stateDir, binding.id, () => writeUnlocked(next));
     },
-    async remove(): Promise<void> {
-      try {
-        await NodeFSP.unlink(filePath);
-      } catch (cause) {
-        if (!isMissingFileError(cause)) throw cause;
-      }
+    update(
+      updater: (
+        current: StoredFeedTaste,
+      ) => StoredFeedTaste | null | Promise<StoredFeedTaste | null>,
+    ): Promise<{ readonly changed: boolean; readonly value: StoredFeedTaste }> {
+      return withBindingFeedTasteLock(stateDir, binding.id, async () => {
+        const current = await readUnlocked();
+        const next = await updater(current);
+        if (!next || next === current) {
+          return { changed: false, value: current };
+        }
+        await writeUnlocked(next);
+        return { changed: true, value: next };
+      });
+    },
+    remove(): Promise<void> {
+      return withBindingFeedTasteLock(stateDir, binding.id, async () => {
+        try {
+          await NodeFSP.unlink(filePath);
+        } catch (cause) {
+          if (!isMissingFileError(cause)) throw cause;
+        }
+      });
     },
   };
 }

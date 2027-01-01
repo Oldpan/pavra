@@ -470,17 +470,19 @@ export const layerProduction = Layer.mergeAll(
           ),
         ),
       ),
-      Layer.provideMerge(PavraChatService.layer),
-    ),
-    PavraGoalBookkeepingService.layer.pipe(
       Layer.provideMerge(
-        Layer.effect(
-          PavraRoutineProposals,
-          Effect.map(PavraRoutines.PavraRoutines, ({ propose }) =>
-            PavraRoutineProposals.of({ propose }),
+        PavraGoalBookkeepingService.layer.pipe(
+          Layer.provideMerge(
+            Layer.effect(
+              PavraRoutineProposals,
+              Effect.map(PavraRoutines.PavraRoutines, ({ propose }) =>
+                PavraRoutineProposals.of({ propose }),
+              ),
+            ).pipe(Layer.provideMerge(PavraRoutines.layer)),
           ),
-        ).pipe(Layer.provideMerge(PavraRoutines.layer)),
+        ),
       ),
+      Layer.provideMerge(PavraChatService.layer),
     ),
     PavraDeliveries.layer,
   ).pipe(

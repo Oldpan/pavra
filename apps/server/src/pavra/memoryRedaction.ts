@@ -517,6 +517,136 @@ export interface ExclusionLookup {
   readonly sourceHandleHashes: ReadonlySet<string>;
 }
 
+const CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const CJK_PURE_RUN_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
+const CJK_MIXED_RUN_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}A-Za-z0-9_-]+/gu;
+const MAX_EXCLUSION_TOKEN_COUNT = 48;
+const MAX_EXCLUSION_WORD_SPAN = 8;
+const MIN_EXCLUSION_CJK_SPAN = 2;
+const MAX_EXCLUSION_CJK_SPAN = 16;
+const MAX_EXCLUSION_CJK_RUN_CHARS = 128;
+const MAX_EXCLUSION_SLIDING_CHECKS = 4_096;
+
+/**
+ * Checks whether `text` matches an `ExclusionLookup` (or active Forget terms) across exact/line
+ * hashes, 1..8-word token spans, and bounded 2..16-char CJK/Han sliding windows.
+ */
+export function textMatchesExclusionLookup(
+  text: string | undefined,
+  exclusions: ExclusionLookup | undefined,
+  options?: { readonly extraTerms?: readonly string[] },
+): boolean {
+  if (!text) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const redacted = redactMemorySecrets(trimmed).text.trim();
+
+  if (options?.extraTerms && options.extraTerms.length > 0) {
+    const normRaw = normalizeMemoryMatchText(trimmed);
+    const normRedacted = redacted !== trimmed ? normalizeMemoryMatchText(redacted) : normRaw;
+    for (const term of options.extraTerms) {
+      const normTerm = normalizeMemoryMatchText(term);
+      if (normTerm.length < 2) continue;
+      if (normRaw.includes(normTerm) || normRedacted.includes(normTerm)) {
+        return true;
+      }
+    }
+  }
+
+  if (
+    !exclusions ||
+    (exclusions.contentHashes.size === 0 && exclusions.sourceHandleHashes.size === 0)
+  ) {
+    return false;
+  }
+
+  if (
+    matchesExcludedContentHash(trimmed, exclusions.contentHashes, exclusions.legacyContentHashes) ||
+    (redacted !== trimmed &&
+      matchesExcludedContentHash(
+        redacted,
+        exclusions.contentHashes,
+        exclusions.legacyContentHashes,
+      )) ||
+    filterExcludedMemoryLines(trimmed, exclusions).removedCount > 0 ||
+    (redacted !== trimmed && filterExcludedMemoryLines(redacted, exclusions).removedCount > 0)
+  ) {
+    return true;
+  }
+
+  if (exclusions.contentHashes.size === 0) {
+    return false;
+  }
+
+  const seenSpans = new Set<string>();
+  let checksUsed = 0;
+  const checkSlidingSpan = (span: string): boolean => {
+    const norm = normalizeMemoryMatchText(span);
+    if (!norm || seenSpans.has(norm)) return false;
+    if (checksUsed >= MAX_EXCLUSION_SLIDING_CHECKS) return false;
+    seenSpans.add(norm);
+    checksUsed += 1;
+    return matchesExcludedContentHash(norm, exclusions.contentHashes, EMPTY_STRING_SET);
+  };
+
+  const candidates = redacted !== trimmed ? [trimmed, redacted] : [trimmed];
+  for (const candidate of candidates) {
+    // 1. Whitespace-delimited token spans (1..8 words).
+    const tokens = candidate.split(/\s+/u).filter(Boolean);
+    const maxTokens = Math.min(tokens.length, MAX_EXCLUSION_TOKEN_COUNT);
+    for (let i = 0; i < maxTokens; i += 1) {
+      for (let len = 1; len <= MAX_EXCLUSION_WORD_SPAN && i + len <= maxTokens; len += 1) {
+        const rawSpan = tokens.slice(i, i + len).join(" ");
+        if (checkSlidingSpan(rawSpan)) return true;
+        const trimmedSpan = rawSpan.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+        if (trimmedSpan && trimmedSpan !== rawSpan && checkSlidingSpan(trimmedSpan)) {
+          return true;
+        }
+      }
+    }
+
+    // 2. Bounded CJK / Han-run sliding-window substring hashes (lengths 2..16).
+    if (CJK_SCRIPT_RE.test(candidate)) {
+      const scanRun = (run: string): boolean => {
+        const chars = Array.from(run).slice(0, MAX_EXCLUSION_CJK_RUN_CHARS);
+        const maxLen = Math.min(MAX_EXCLUSION_CJK_SPAN, chars.length);
+        for (let start = 0; start < chars.length; start += 1) {
+          for (
+            let len = MIN_EXCLUSION_CJK_SPAN;
+            len <= maxLen && start + len <= chars.length;
+            len += 1
+          ) {
+            if (checksUsed >= MAX_EXCLUSION_SLIDING_CHECKS) return false;
+            if (checkSlidingSpan(chars.slice(start, start + len).join(""))) return true;
+          }
+        }
+        return false;
+      };
+      for (const match of candidate.matchAll(CJK_PURE_RUN_RE)) {
+        if (match[0].length >= MIN_EXCLUSION_CJK_SPAN && scanRun(match[0])) return true;
+        if (checksUsed >= MAX_EXCLUSION_SLIDING_CHECKS) break;
+      }
+      if (checksUsed < MAX_EXCLUSION_SLIDING_CHECKS) {
+        for (const match of candidate.matchAll(CJK_MIXED_RUN_RE)) {
+          const run = match[0];
+          if (
+            run.length >= MIN_EXCLUSION_CJK_SPAN &&
+            CJK_SCRIPT_RE.test(run) &&
+            /[A-Za-z0-9_-]/u.test(run) &&
+            scanRun(run)
+          ) {
+            return true;
+          }
+          if (checksUsed >= MAX_EXCLUSION_SLIDING_CHECKS) break;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Extracts candidate core statement texts from a generated daily memory body (`text: "quote"`
  * or `text — "quote"`), supporting arbitrary embedded quotation marks inside the quote suffix.

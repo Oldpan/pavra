@@ -37,6 +37,7 @@ import { Pressable } from "../../ui/Pressable.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { dismissKeyboard } from "../../ui/uikit.ts";
+import { selectInsightsSubscriptionAtoms } from "./pavraInsightsSubscriptions.ts";
 
 function isSafeHttpsUrl(url: string): boolean {
   return /^https:\/\//iu.test(url.trim());
@@ -76,9 +77,14 @@ function InsightsBody({
   const theme = useTheme();
   const copy = pavraProactiveCopy(useMessages());
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
-  const journalRes = useAtomValue(projectEnvironment.pavraJournalAtom(threadRef));
-  const workspaceRes = useAtomValue(projectEnvironment.pavraWorkspaceAtom(threadRef));
-  const bookkeepingRes = useAtomValue(projectEnvironment.pavraGoalBookkeepingAtom(threadRef));
+  const { journalAtom, workspaceAtom, bookkeepingAtom } = selectInsightsSubscriptionAtoms(
+    threadRef,
+    { ideasSupported, bookkeepingSupported },
+    projectEnvironment,
+  );
+  const journalRes = useAtomValue(journalAtom);
+  const workspaceRes = useAtomValue(workspaceAtom);
+  const bookkeepingRes = useAtomValue(bookkeepingAtom);
 
   const ideaItems = ideasSupported && journalRes._tag === "Success" ? journalRes.value.ideas : [];
   const researchedFeed =

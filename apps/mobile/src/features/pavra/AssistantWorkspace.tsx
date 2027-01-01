@@ -16,7 +16,10 @@ import IconBulb from "@tabler/icons-react-native/IconBulb";
 import IconCheckbox from "@tabler/icons-react-native/IconCheckbox";
 import IconApps from "@tabler/icons-react-native/IconApps";
 import { isPavraTaskProgressSupported } from "@t3tools/client-runtime/pavra/taskProgress";
-import { pavraHostCapabilities } from "@t3tools/client-runtime/pavra/capabilities";
+import {
+  isPavraExecutableIdeasSupported,
+  pavraHostCapabilities,
+} from "@t3tools/client-runtime/pavra/capabilities";
 import { visibleReminder, visibleGoalReminder } from "@t3tools/client-runtime/pavra/journal";
 import { visibleWatchAlert } from "@t3tools/client-runtime/pavra/tracking";
 import {
@@ -513,7 +516,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         .get(environmentId);
       const liveServerConfig = presentation ? presentation.serverConfig : screen.serverConfig;
       return (
-        liveServerConfig?.pavraExecutableIdeas === true &&
+        isPavraExecutableIdeasSupported(liveServerConfig) &&
         liveServerConfig?.pavraJournal === true &&
         registry.get(projectEnvironment.pavraUpdateJournal.permissionAtom(environmentId))
       );

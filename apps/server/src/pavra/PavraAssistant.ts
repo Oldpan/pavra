@@ -110,6 +110,7 @@ import { chatPinStore, isDeletedSideChat } from "./chatPinStore.ts";
 import { buildChatSeenMap, chatSeenStore, computeSideChatUnread } from "./chatSeenStore.ts";
 import { feedBriefFile } from "./feedBriefStore.ts";
 import { feedTasteFile } from "./feedTasteStore.ts";
+import { goalBookkeepingStore } from "./goalBookkeepingStore.ts";
 import {
   goalEventsHash,
   goalMetaStore,
@@ -2029,6 +2030,9 @@ export const make = Effect.gen(function* () {
           } else if (change.action === "removeGoal") {
             yield* files(() => goalMeta.remove(binding.id, change.id));
             yield* files(() =>
+              goalBookkeepingStore(config.stateDir).removeGoal(binding.id, change.id),
+            ).pipe(Effect.ignore);
+            yield* files(() =>
               routineGoalLinksStore(config.stateDir).pruneGoalIds(binding, new Set([change.id])),
             ).pipe(Effect.ignore);
           }
@@ -2358,10 +2362,12 @@ export const make = Effect.gen(function* () {
         };
         yield* commitWorkspace(binding, nextWorkspace);
         if (removedGoals > 0) {
+          const bkStore = goalBookkeepingStore(config.stateDir);
           for (const goalId of request.goalIds) {
             yield* files(() => goalMeta.remove(binding.id, goalId, liveWorkspace.revision)).pipe(
               Effect.ignore,
             );
+            yield* files(() => bkStore.removeGoal(binding.id, goalId)).pipe(Effect.ignore);
           }
           yield* files(() =>
             routineGoalLinksStore(config.stateDir).pruneGoalIds(binding, request.goalIds),

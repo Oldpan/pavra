@@ -18,9 +18,11 @@ import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -65,13 +67,19 @@ import {
   reconcileSources,
 } from "./journalDigest.ts";
 import {
-  filterExcludedMemoryLines,
   fingerprintSourceHandle,
-  matchesExcludedContentHash,
   redactMemorySecrets,
   sha256Hex,
+  textMatchesExclusionLookup,
 } from "./memoryRedaction.ts";
-import { buildExclusionLookup, memoryVersionStore, readMemoryPaused } from "./memoryVersioning.ts";
+import {
+  buildExclusionLookup,
+  memoryVersionStore,
+  mergeExclusionLookups,
+  readMemoryPaused,
+  type MemoryExclusionsStore,
+} from "./memoryVersioning.ts";
+import { onFeedTasteStoreChanged } from "./memoryWriteCoordinator.ts";
 import { proactiveEditionsStore, proactiveOutreachStore } from "./proactiveEditions.ts";
 import { changePage, pageProposal, proposePage } from "./spacePage.ts";
 import { makeSchedule } from "./journalSchedule.ts";
@@ -91,6 +99,7 @@ export class PavraJournalService extends Context.Service<
       binding: Binding,
       request: JournalForgetRequest,
     ) => Effect.Effect<JournalForgetResult, Failure>;
+    readonly notifyChanged: Effect.Effect<void>;
     readonly tick: Effect.Effect<void>;
     readonly run: Effect.Effect<never>;
   }
@@ -133,17 +142,26 @@ export const make = Effect.gen(function* () {
   // authorized snapshot. Register before the first read so there is no missed update.
   const changed = yield* PubSub.sliding<void>(1);
   const notify = PubSub.publish(changed, undefined).pipe(Effect.asVoid);
+  const externalFeedTasteChanges = Stream.callback<void>(
+    (queue) =>
+      Effect.acquireRelease(
+        Effect.sync(() =>
+          onFeedTasteStoreChanged(stateDir, () => {
+            Queue.offerUnsafe(queue, undefined);
+          }),
+        ),
+        (unsubscribe) => Effect.sync(unsubscribe),
+      ),
+    { bufferSize: 1, strategy: "sliding" },
+  );
   const wake = Stream.unwrap(
     Effect.gen(function* () {
       const subscription = yield* PubSub.subscribe(changed);
       const localStream = Stream.fromSubscription(subscription);
-      const extraStreams: Stream.Stream<void>[] = [localStream];
+      const extraStreams: Stream.Stream<void>[] = [localStream, externalFeedTasteChanges];
       if (Option.isSome(heartbeatOpt)) extraStreams.push(heartbeatOpt.value.changes);
       if (Option.isSome(proactiveOpt)) extraStreams.push(proactiveOpt.value.changes);
-      const merged =
-        extraStreams.length === 1
-          ? localStream
-          : Stream.mergeAll(extraStreams, { concurrency: extraStreams.length });
+      const merged = Stream.mergeAll(extraStreams, { concurrency: extraStreams.length });
       return Stream.concat(Stream.make(undefined), merged);
     }),
   );
@@ -262,18 +280,145 @@ export const make = Effect.gen(function* () {
     return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
   };
 
+  const extractExitErrorMessage = (exit: Exit.Exit<unknown, unknown>): string => {
+    if (!Exit.isFailure(exit)) return "Execution failed.";
+    for (const reason of exit.cause.reasons) {
+      if (reason._tag === "Fail") {
+        const err = reason.error;
+        if (err && typeof err === "object" && "message" in err && typeof err.message === "string") {
+          const msg = err.message.trim();
+          if (msg) return msg;
+        }
+      }
+    }
+    for (const reason of exit.cause.reasons) {
+      if (reason._tag === "Interrupt") {
+        return "Idea execution was interrupted.";
+      }
+    }
+    for (const reason of exit.cause.reasons) {
+      if (reason._tag === "Die") {
+        const defect = reason.defect;
+        if (
+          defect &&
+          typeof defect === "object" &&
+          "message" in defect &&
+          typeof defect.message === "string"
+        ) {
+          const msg = defect.message.trim();
+          if (msg) return msg;
+        }
+        return "Idea execution failed unexpectedly.";
+      }
+    }
+    return "Execution failed.";
+  };
+
   const executeIdeaAction = Effect.fn("PavraJournal.executeIdea")(function* (input: {
     readonly threadId: ThreadId;
     readonly revision: string;
     readonly itemId: string;
     readonly requestedTarget?: PavraIdeaExecutionTarget;
   }) {
-    const nowIso = DateTime.formatIso(yield* DateTime.now) as IsoDateTime;
-    // Phase 1: Validate caller, revision, pause/Forget exclusions, and claim per-idea execution
-    // idempotently under the short journal lock before releasing it for async thread/workspace work.
+    const nowUtc = yield* DateTime.now;
+    const nowMs = DateTime.toEpochMillis(nowUtc);
+    const nowIso = DateTime.formatIso(nowUtc) as IsoDateTime;
+
+    const buildIdeaExclusionCheck = (params: {
+      readonly exclusionsStore: MemoryExclusionsStore;
+      readonly bindingThreadId: ThreadId;
+      readonly callerThreadId: ThreadId;
+      readonly itemId: string;
+      readonly source?:
+        | { readonly kind: "message"; readonly threadId: ThreadId; readonly messageId: string }
+        | { readonly kind: "task"; readonly taskId: string }
+        | { readonly kind: string };
+      readonly provenance?: {
+        readonly requestMessageId: string;
+        readonly answerMessageId: string;
+        readonly extraMessageIds?: readonly string[] | undefined;
+      };
+      readonly texts: ReadonlyArray<string | undefined>;
+    }): boolean => {
+      let lookup = buildExclusionLookup(params.exclusionsStore, params.callerThreadId);
+      if (params.bindingThreadId !== params.callerThreadId) {
+        lookup = mergeExclusionLookups(
+          lookup,
+          buildExclusionLookup(params.exclusionsStore, params.bindingThreadId),
+        );
+      }
+      const sourceThreadId =
+        params.source &&
+        params.source.kind === "message" &&
+        "threadId" in params.source &&
+        typeof params.source.threadId === "string"
+          ? (params.source.threadId as ThreadId)
+          : undefined;
+      if (sourceThreadId && sourceThreadId !== params.callerThreadId) {
+        lookup = mergeExclusionLookups(
+          lookup,
+          buildExclusionLookup(params.exclusionsStore, sourceThreadId),
+        );
+      }
+
+      const handles: string[] = [`idea:${params.callerThreadId}:${params.itemId}`];
+      if (
+        params.source &&
+        params.source.kind === "message" &&
+        "threadId" in params.source &&
+        "messageId" in params.source &&
+        typeof params.source.threadId === "string" &&
+        typeof params.source.messageId === "string"
+      ) {
+        handles.push(
+          `message:${params.source.threadId}:${params.source.messageId}`,
+          `chat:${params.source.threadId}:${params.source.messageId}`,
+        );
+      } else if (
+        params.source &&
+        params.source.kind === "task" &&
+        "taskId" in params.source &&
+        typeof params.source.taskId === "string"
+      ) {
+        handles.push(`task:${params.source.taskId}`);
+      }
+      if (params.provenance) {
+        const msgIds = [
+          params.provenance.requestMessageId,
+          params.provenance.answerMessageId,
+          ...(params.provenance.extraMessageIds ?? []),
+        ];
+        const handleScopes = new Set<ThreadId>([params.callerThreadId]);
+        if (sourceThreadId) handleScopes.add(sourceThreadId);
+        for (const tid of handleScopes) {
+          for (const msgId of msgIds) {
+            handles.push(`message:${tid}:${msgId}`, `chat:${tid}:${msgId}`);
+          }
+        }
+      }
+      if (handles.some((h) => lookup.sourceHandleHashes.has(fingerprintSourceHandle(h)))) {
+        return true;
+      }
+      for (const text of params.texts) {
+        if (!text) continue;
+        if (textMatchesExclusionLookup(text, lookup)) return true;
+        if (isSensitivePersonalClause(redactMemorySecrets(text).text)) return true;
+      }
+      return false;
+    };
+
+    // Phase 1: Validate caller (Main-Chat-only!), revision, pause/Forget exclusions (including
+    // editorialProvenance handles & CJK/token spans), and claim per-idea execution idempotently
+    // under the short journal lock before releasing it for async thread/workspace work.
     const prepared = yield* lock(
       Effect.gen(function* () {
         const { caller, local, common, brief, taste, ideaExecutions } = yield* read(input.threadId);
+        // Executable scored Ideas are strictly Main-Chat-only so side chats can never impersonate Main Chat.
+        if (input.threadId !== caller.binding.threadId) {
+          return yield* new OrchestrationDispatchCommandError({
+            message: "Ideas can only be executed from the main assistant chat.",
+          });
+        }
         if (caller.archived) {
           return yield* new OrchestrationDispatchCommandError({
             message: "Restore this conversation before executing an idea.",
@@ -311,51 +456,37 @@ export const make = Effect.gen(function* () {
           });
         }
 
+        const storedExec = ideaExecutions.entries.find(
+          (entry) => entry.itemId === input.itemId && entry.threadId === input.threadId,
+        );
+        const provenance = taste.editorialProvenance?.find((row) => row.itemId === input.itemId);
         const exclusionsStore = yield* files(() => versionStore.readExclusions(caller.binding.id));
-        const exclusions = buildExclusionLookup(exclusionsStore, input.threadId);
-        const ideaHandles = [
-          `idea:${input.threadId}:${input.itemId}`,
-          ...(targetIdea.source.kind === "message"
-            ? [
-                `message:${targetIdea.source.threadId}:${targetIdea.source.messageId}`,
-                `chat:${targetIdea.source.threadId}:${targetIdea.source.messageId}`,
-              ]
-            : []),
-        ];
-        const isTextBlocked = (text: string | undefined) => {
-          if (!text) return false;
-          const redacted = redactMemorySecrets(text).text;
-          return (
-            matchesExcludedContentHash(
-              text,
-              exclusions.contentHashes,
-              exclusions.legacyContentHashes,
-            ) ||
-            matchesExcludedContentHash(
-              redacted,
-              exclusions.contentHashes,
-              exclusions.legacyContentHashes,
-            ) ||
-            filterExcludedMemoryLines(redacted, exclusions).removedCount > 0 ||
-            isSensitivePersonalClause(redacted)
-          );
-        };
         if (
-          ideaHandles.some((h) => exclusions.sourceHandleHashes.has(fingerprintSourceHandle(h))) ||
-          isTextBlocked(targetIdea.title) ||
-          isTextBlocked(targetIdea.detail) ||
-          isTextBlocked(targetIdea.actionPlan?.title) ||
-          isTextBlocked(targetIdea.actionPlan?.detail) ||
-          isTextBlocked(targetIdea.actionPlan?.prompt)
+          buildIdeaExclusionCheck({
+            exclusionsStore,
+            bindingThreadId: caller.binding.threadId,
+            callerThreadId: input.threadId,
+            itemId: input.itemId,
+            source: targetIdea.source,
+            ...(provenance ? { provenance } : {}),
+            texts: [
+              targetIdea.title,
+              targetIdea.detail,
+              targetIdea.whyDidISeeThis,
+              targetIdea.actionPlan?.title,
+              targetIdea.actionPlan?.detail,
+              targetIdea.actionPlan?.prompt,
+              storedExec?.actionPlan?.title,
+              storedExec?.actionPlan?.detail,
+              storedExec?.actionPlan?.prompt,
+            ],
+          })
         ) {
           return yield* new OrchestrationDispatchCommandError({
             message: "This idea matches a forgotten or restricted topic and cannot be executed.",
           });
         }
 
-        const storedExec = ideaExecutions.entries.find(
-          (entry) => entry.itemId === input.itemId && entry.threadId === input.threadId,
-        );
         const target: PavraIdeaExecutionTarget =
           input.requestedTarget ?? storedExec?.actionPlan?.target ?? "side_chat";
         const planTitle =
@@ -382,6 +513,7 @@ export const make = Effect.gen(function* () {
             ...(planDetail ? { planDetail } : {}),
             ...(planPrompt ? { planPrompt } : {}),
             nowIso,
+            nowMs,
           }),
         );
         if (begin.status === "started") {
@@ -395,6 +527,8 @@ export const make = Effect.gen(function* () {
           planDetail,
           planPrompt,
           planSpaceId,
+          targetIdea,
+          ...(provenance ? { provenance } : {}),
         };
       }),
     );
@@ -404,17 +538,75 @@ export const make = Effect.gen(function* () {
     }
 
     // Phase 2: Execute OUTSIDE the global journal serial lock so async thread creation/dispatch
-    // never starves journal subscriptions or concurrent updates.
-    const { binding, target, planTitle, planDetail, planPrompt, planSpaceId } = prepared;
+    // never starves journal subscriptions or concurrent updates. Wrapped in `Effect.onExit` with
+    // `Effect.uninterruptible` cleanup so ANY failure, fiber interrupt, or defect marks `failed`
+    // instead of permanently wedging `in_progress`.
+    const {
+      binding,
+      target,
+      planTitle,
+      planDetail,
+      planPrompt,
+      planSpaceId,
+      targetIdea,
+      provenance,
+    } = prepared;
+    const localFile = conversationFile(stateDir, binding, input.threadId);
+    const tasteStore = feedTasteFile(stateDir, binding, input.threadId);
+
     const executeBody = Effect.gen(function* (): Effect.fn.Return<
       PavraIdeaResultRef,
       OrchestrationDispatchCommandError
     > {
-      // Re-check memoryPaused right before side effects.
-      const pausedBeforeExec = yield* files(() => readMemoryPaused(stateDir, binding.id));
+      // Re-verify pause state, live item existence, and live Forget exclusions right before ANY
+      // side effect (side-chat creation, goal addition, space creation/openEditor).
+      const [pausedBeforeExec, liveLocal, liveTaste, liveExclStore] = yield* Effect.all([
+        files(() => readMemoryPaused(stateDir, binding.id)),
+        files(localFile.read),
+        files(tasteStore.read),
+        files(() => versionStore.readExclusions(binding.id)),
+      ]);
       if (pausedBeforeExec) {
         return yield* new OrchestrationDispatchCommandError({
           message: "Idea execution was cancelled because memory was paused.",
+        });
+      }
+      const isSeed = isGettingStartedSeedId(binding.id, input.threadId, input.itemId);
+      const liveItem = liveLocal.ideas.find((row) => row.id === input.itemId);
+      const stillAlive =
+        !liveLocal.ignored.includes(input.itemId) &&
+        !liveTaste.deletedIds.includes(input.itemId) &&
+        !liveTaste.ideaFeedback.some((fb) => fb.itemId === input.itemId) &&
+        (liveItem !== undefined ||
+          (isSeed && !(liveTaste.onboardingDismissedSeedIds ?? []).includes(input.itemId)));
+      if (!stillAlive) {
+        return yield* new OrchestrationDispatchCommandError({
+          message: "This idea was removed or forgotten before execution could start.",
+        });
+      }
+      const liveProvenance =
+        liveTaste.editorialProvenance?.find((row) => row.itemId === input.itemId) ?? provenance;
+      if (
+        buildIdeaExclusionCheck({
+          exclusionsStore: liveExclStore,
+          bindingThreadId: binding.threadId,
+          callerThreadId: input.threadId,
+          itemId: input.itemId,
+          source: liveItem?.source ?? targetIdea.source,
+          ...(liveProvenance ? { provenance: liveProvenance } : {}),
+          texts: [
+            liveItem?.title,
+            liveItem?.detail,
+            targetIdea.title,
+            targetIdea.detail,
+            planTitle,
+            planDetail,
+            planPrompt,
+          ],
+        })
+      ) {
+        return yield* new OrchestrationDispatchCommandError({
+          message: "This idea was forgotten and cannot be executed.",
         });
       }
 
@@ -429,7 +621,7 @@ export const make = Effect.gen(function* () {
           planSpaceId && ws.spaces.some((s) => s.id === planSpaceId) ? planSpaceId : null;
         const created = yield* assistant
           .createSideChatForHub({
-            callerThreadId: binding.threadId,
+            callerThreadId: input.threadId,
             requestId: `idea-exec-${input.itemId}`,
             title: planTitle,
             spaceId: validSpaceId,
@@ -500,101 +692,160 @@ export const make = Effect.gen(function* () {
         if (attempt === 1) return yield* res.failure;
       }
 
-      let editorThreadId: ThreadId | undefined;
-      const pageOpenRes = yield* Effect.result(
-        Effect.gen(function* () {
-          const ws = yield* files(() => store.read(binding));
-          const space = ws.spaces.find((s) => s.id === spaceId);
-          if (!space) return undefined;
-          const currentPage = yield* files(() => pageFile(stateDir, binding, space).read());
-          const view = pageView(binding, ws, space, currentPage);
-          const opened = yield* updatePage({
-            threadId: input.threadId,
-            spaceId,
-            revision: view.revision,
-            change: { action: "openEditor" },
-          });
-          return opened.editorThreadId ?? undefined;
-        }),
-      );
-      if (Result.isSuccess(pageOpenRes)) {
-        editorThreadId = pageOpenRes.success;
+      // Do NOT swallow openEditor or sendToThread failures: fail Phase 2 cleanly so buildStatus
+      // transitions to "failed" with Retry, and retries remain idempotent via deterministic
+      // spaceId, editorId, and seedCommandId!
+      const wsForPage = yield* files(() => store.read(binding));
+      const space = wsForPage.spaces.find((s) => s.id === spaceId);
+      if (!space) {
+        return yield* new OrchestrationDispatchCommandError({
+          message: "Could not locate the created space.",
+        });
+      }
+      const currentPage = yield* files(() => pageFile(stateDir, binding, space).read());
+      const view = pageView(binding, wsForPage, space, currentPage);
+      const opened = yield* updatePage({
+        threadId: input.threadId,
+        spaceId,
+        revision: view.revision,
+        change: { action: "openEditor" },
+      });
+      const editorThreadId = opened.editorThreadId ?? undefined;
+      if (!editorThreadId) {
+        return yield* new OrchestrationDispatchCommandError({
+          message: "Could not open the space editor conversation.",
+        });
       }
 
-      if (editorThreadId && planPrompt) {
+      if (planPrompt) {
         const seedCommandId = CommandId.make(`pavra-idea-space-seed-${input.itemId}`);
-        const alreadySent = yield* threads
-          .hasReceipt(seedCommandId)
-          .pipe(Effect.orElseSucceed(() => false));
+        const alreadySent = yield* threads.hasReceipt(seedCommandId).pipe(
+          Effect.mapError(
+            (cause) =>
+              new OrchestrationDispatchCommandError({
+                message: "Could not verify whether the space prompt was already sent.",
+                cause,
+              }),
+          ),
+        );
         if (!alreadySent) {
-          const editorConvOpt = yield* assistant
-            .resolvePersonalConversation(editorThreadId)
-            .pipe(Effect.option);
-          if (Option.isSome(editorConvOpt)) {
-            yield* threads
-              .sendToThread({
-                commandId: seedCommandId,
-                projectId: editorConvOpt.value.projectId,
-                threadId: editorThreadId,
-                messageId: MessageId.make(`pavra-idea-space-msg-${input.itemId}`),
-                text: planPrompt,
-                attachments: [],
-                mode: "queue",
-                createdBy: "agent",
-                creationSource: "server",
-              })
-              .pipe(
-                Effect.provideService(DispatchModeLimit, {
-                  runtimeMode: "approval-required",
-                  interactionMode: "default",
-                }),
-                Effect.ignore,
-              );
-          }
+          const editorConv = yield* assistant.resolvePersonalConversation(editorThreadId);
+          yield* threads
+            .sendToThread({
+              commandId: seedCommandId,
+              projectId: editorConv.projectId,
+              threadId: editorThreadId,
+              messageId: MessageId.make(`pavra-idea-space-msg-${input.itemId}`),
+              text: planPrompt,
+              attachments: [],
+              mode: "queue",
+              createdBy: "agent",
+              creationSource: "server",
+            })
+            .pipe(
+              Effect.provideService(DispatchModeLimit, {
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+              }),
+              Effect.mapError(
+                (err) =>
+                  new OrchestrationDispatchCommandError({
+                    message:
+                      err &&
+                      typeof err === "object" &&
+                      "message" in err &&
+                      typeof err.message === "string" &&
+                      err.message
+                        ? err.message
+                        : "Could not send the starter prompt to the space editor.",
+                  }),
+              ),
+            );
         }
       }
 
       return {
         kind: "space",
         spaceId,
-        ...(editorThreadId ? { editorThreadId } : {}),
+        editorThreadId,
       };
     });
 
-    const outcome = yield* Effect.result(executeBody);
-    const finishedAt = DateTime.formatIso(yield* DateTime.now) as IsoDateTime;
-    if (Result.isFailure(outcome)) {
+    let phase2Settled = false;
+    yield* Effect.gen(function* () {
+      const resultRef = yield* executeBody;
+      const finishedAt = DateTime.formatIso(yield* DateTime.now) as IsoDateTime;
       yield* files(() =>
-        ideaExecStore.failExecution(binding.id, input.itemId, outcome.failure.message, finishedAt),
+        ideaExecStore.completeExecution(binding.id, input.itemId, resultRef, finishedAt),
+      );
+      phase2Settled = true;
+      // Only sync legacy `activatedIdeas` if the idea still exists and was NOT forgotten mid-flight!
+      yield* lock(
+        Effect.gen(function* () {
+          const [liveLocal, liveTaste, liveExclStore] = yield* Effect.all([
+            files(localFile.read),
+            files(tasteStore.read),
+            files(() => versionStore.readExclusions(binding.id)),
+          ]);
+          const isSeed = isGettingStartedSeedId(binding.id, input.threadId, input.itemId);
+          const liveItem = liveLocal.ideas.find((row) => row.id === input.itemId);
+          const stillAlive =
+            !liveLocal.ignored.includes(input.itemId) &&
+            !liveTaste.deletedIds.includes(input.itemId) &&
+            !liveTaste.ideaFeedback.some((fb) => fb.itemId === input.itemId) &&
+            (liveItem !== undefined ||
+              (isSeed && !(liveTaste.onboardingDismissedSeedIds ?? []).includes(input.itemId)));
+          if (!stillAlive) return;
+          const liveProv =
+            liveTaste.editorialProvenance?.find((row) => row.itemId === input.itemId) ?? provenance;
+          if (
+            buildIdeaExclusionCheck({
+              exclusionsStore: liveExclStore,
+              bindingThreadId: binding.threadId,
+              callerThreadId: input.threadId,
+              itemId: input.itemId,
+              source: liveItem?.source ?? targetIdea.source,
+              ...(liveProv ? { provenance: liveProv } : {}),
+              texts: [liveItem?.title, liveItem?.detail, targetIdea.title, targetIdea.detail],
+            })
+          ) {
+            return;
+          }
+          const legacyTarget =
+            resultRef.kind === "side_chat"
+              ? ("chat" as const)
+              : resultRef.kind === "goal"
+                ? ("goal" as const)
+                : ("space" as const);
+          yield* Effect.uninterruptible(
+            files(() =>
+              tasteStore.update((latestTaste) =>
+                applyFeedTasteUpdate(
+                  latestTaste,
+                  { action: "activateIdea", itemId: input.itemId, target: legacyTarget },
+                  finishedAt,
+                ),
+              ),
+            ),
+          );
+        }),
       ).pipe(Effect.ignore);
       yield* notify;
-      return yield* outcome.failure;
-    }
-
-    const resultRef = outcome.success;
-    yield* files(() =>
-      ideaExecStore.completeExecution(binding.id, input.itemId, resultRef, finishedAt),
-    );
-    // Keep legacy `activatedIdeas` in sync for older clients and taste projection.
-    yield* lock(
-      Effect.gen(function* () {
-        const tasteStore = feedTasteFile(stateDir, binding, input.threadId);
-        const latestTaste = yield* files(tasteStore.read);
-        const legacyTarget =
-          resultRef.kind === "side_chat"
-            ? ("chat" as const)
-            : resultRef.kind === "goal"
-              ? ("goal" as const)
-              : ("space" as const);
-        const nextTaste = applyFeedTasteUpdate(
-          latestTaste,
-          { action: "activateIdea", itemId: input.itemId, target: legacyTarget },
-          finishedAt,
+    }).pipe(
+      Effect.onExit((exit) => {
+        if (phase2Settled || Exit.isSuccess(exit)) return Effect.void;
+        return Effect.uninterruptible(
+          Effect.gen(function* () {
+            const finishedAt = DateTime.formatIso(yield* DateTime.now) as IsoDateTime;
+            const errMessage = extractExitErrorMessage(exit);
+            yield* files(() =>
+              ideaExecStore.failExecution(binding.id, input.itemId, errMessage, finishedAt),
+            ).pipe(Effect.ignore);
+            yield* notify;
+          }),
         );
-        yield* Effect.uninterruptible(files(() => tasteStore.write(nextTaste)));
       }),
-    ).pipe(Effect.ignore);
-    yield* notify;
+    );
   });
 
   const update = Effect.fn("PavraJournal.update")(function* (input: PavraJournalUpdate) {
@@ -718,32 +969,35 @@ export const make = Effect.gen(function* () {
           change.action === "activateIdea" ||
           change.action === "resetIdeas"
         ) {
-          let nextTaste = taste;
+          let tasteDelta: (latest: typeof taste) => typeof taste = (latest) => latest;
           if (change.action === "feedReaction") {
             const targetItem =
               currentView.feed.find((row) => row.id === change.itemId) ??
               currentView.ideas.find((row) => row.id === change.itemId);
             const itemText =
               isMainChat && targetItem ? `${targetItem.title} ${targetItem.detail}` : undefined;
-            nextTaste = applyFeedTasteUpdate(
-              taste,
-              {
-                action: "feedReaction",
-                itemId: change.itemId,
-                reaction: change.reaction,
-                ...(itemText ? { itemText } : {}),
-              },
-              nowIso,
-            );
+            tasteDelta = (latest) =>
+              applyFeedTasteUpdate(
+                latest,
+                {
+                  action: "feedReaction",
+                  itemId: change.itemId,
+                  reaction: change.reaction,
+                  ...(itemText ? { itemText } : {}),
+                },
+                nowIso,
+              );
           } else if (change.action === "deleteFeedItem") {
             const deletingRealIdea = local.ideas.some((row) => row.id === change.itemId);
-            nextTaste = applyFeedTasteUpdate(
-              taste,
-              { action: "deleteFeedItem", itemId: change.itemId },
-              nowIso,
-            );
+            tasteDelta = (latest) => {
+              const updated = applyFeedTasteUpdate(
+                latest,
+                { action: "deleteFeedItem", itemId: change.itemId },
+                nowIso,
+              );
+              return deletingRealIdea ? { ...updated, onboardingSeenRealIdeas: true } : updated;
+            };
             if (deletingRealIdea) {
-              nextTaste = { ...nextTaste, onboardingSeenRealIdeas: true };
               yield* files(() =>
                 ideaExecStore.removeItems(caller.binding.id, new Set([change.itemId]), threadId),
               ).pipe(Effect.ignore);
@@ -775,26 +1029,17 @@ export const make = Effect.gen(function* () {
               yield* saveLocal(nextLocal, localFile.write);
             }
           } else if (change.action === "reorderFeed") {
-            nextTaste = applyFeedTasteUpdate(
-              taste,
-              { action: "reorderFeed", itemIds: change.itemIds },
-              nowIso,
-            );
+            tasteDelta = (latest) =>
+              applyFeedTasteUpdate(
+                latest,
+                { action: "reorderFeed", itemIds: change.itemIds },
+                nowIso,
+              );
           } else if (change.action === "ideaFeedback") {
-            nextTaste = applyFeedTasteUpdate(
-              taste,
-              {
-                action: "ideaFeedback",
-                itemId: change.itemId,
-                reason: change.reason,
-                ...(change.note !== undefined ? { note: change.note } : {}),
-              },
-              nowIso,
-            );
-            if (
+            const mirrorFeedback =
               (change.reason === "not_relevant" || change.reason === "too_repetitive") &&
-              local.ideas.some((row) => row.id === change.itemId)
-            ) {
+              local.ideas.some((row) => row.id === change.itemId);
+            if (mirrorFeedback) {
               const mapped = change.reason === "not_relevant" ? "irrelevant" : "repetitive";
               const next = changeJournal(
                 local,
@@ -807,22 +1052,38 @@ export const make = Effect.gen(function* () {
               if (next && next.local !== local) {
                 yield* saveLocal(next.local, localFile.write);
               }
-              const prevMirrored = nextTaste.mirroredIdeaFeedbackIds ?? [];
-              nextTaste = {
-                ...nextTaste,
-                onboardingSeenRealIdeas: true,
-                mirroredIdeaFeedbackIds: [
-                  change.itemId,
-                  ...prevMirrored.filter((id) => id !== change.itemId),
-                ].slice(0, 256),
-              };
             }
+            tasteDelta = (latest) => {
+              let updated = applyFeedTasteUpdate(
+                latest,
+                {
+                  action: "ideaFeedback",
+                  itemId: change.itemId,
+                  reason: change.reason,
+                  ...(change.note !== undefined ? { note: change.note } : {}),
+                },
+                nowIso,
+              );
+              if (mirrorFeedback) {
+                const prevMirrored = updated.mirroredIdeaFeedbackIds ?? [];
+                updated = {
+                  ...updated,
+                  onboardingSeenRealIdeas: true,
+                  mirroredIdeaFeedbackIds: [
+                    change.itemId,
+                    ...prevMirrored.filter((id) => id !== change.itemId),
+                  ].slice(0, 256),
+                };
+              }
+              return updated;
+            };
           } else if (change.action === "activateIdea") {
-            nextTaste = applyFeedTasteUpdate(
-              taste,
-              { action: "activateIdea", itemId: change.itemId, target: change.target },
-              nowIso,
-            );
+            tasteDelta = (latest) =>
+              applyFeedTasteUpdate(
+                latest,
+                { action: "activateIdea", itemId: change.itemId, target: change.target },
+                nowIso,
+              );
           } else if (change.action === "resetIdeas") {
             // Purge ALL mirrored Idea feedback/signals — including items deleted or aged out of
             // `local.ideas` — using `mirroredIdeaFeedbackIds` + `taste.ideaFeedback` + `local.ideas`.
@@ -831,7 +1092,7 @@ export const make = Effect.gen(function* () {
               ...taste.ideaFeedback.map((fb) => fb.itemId),
               ...(taste.mirroredIdeaFeedbackIds ?? []),
             ]);
-            nextTaste = applyFeedTasteUpdate(taste, { action: "resetIdeas" }, nowIso);
+            tasteDelta = (latest) => applyFeedTasteUpdate(latest, { action: "resetIdeas" }, nowIso);
             if (allIdeaSignalIds.size > 0) {
               yield* files(() =>
                 ideaExecStore.removeItems(caller.binding.id, allIdeaSignalIds, threadId),
@@ -867,7 +1128,7 @@ export const make = Effect.gen(function* () {
             }
           }
           yield* Effect.uninterruptible(
-            files(() => tasteStore.write(nextTaste)).pipe(Effect.andThen(notify)),
+            files(() => tasteStore.update(tasteDelta)).pipe(Effect.andThen(notify)),
           );
           return;
         }
@@ -878,11 +1139,6 @@ export const make = Effect.gen(function* () {
           change.action === "dismiss" &&
           isGettingStartedSeedId(caller.binding.id, threadId, change.itemId)
         ) {
-          const nextTaste = applyFeedTasteUpdate(
-            taste,
-            { action: "deleteFeedItem", itemId: change.itemId },
-            nowIso,
-          );
           const prunedBriefing = pruneBriefing(local.briefing, {
             removeItemIds: new Set([change.itemId]),
             nowMs,
@@ -898,7 +1154,15 @@ export const make = Effect.gen(function* () {
             );
           }
           yield* Effect.uninterruptible(
-            files(() => tasteStore.write(nextTaste)).pipe(Effect.andThen(notify)),
+            files(() =>
+              tasteStore.update((latest) =>
+                applyFeedTasteUpdate(
+                  latest,
+                  { action: "deleteFeedItem", itemId: change.itemId },
+                  nowIso,
+                ),
+              ),
+            ).pipe(Effect.andThen(notify)),
           );
           return;
         }
@@ -940,42 +1204,47 @@ export const make = Effect.gen(function* () {
         }
         if (isSeedBriefFeedback) {
           const seedId = change.itemId;
-          const curDismissed = taste.onboardingDismissedSeedIds ?? [];
-          let nextTaste = taste;
-          if (change.kind === "undo") {
-            nextTaste = {
-              ...taste,
-              sequence: taste.sequence + 1,
-              onboardingDismissedSeedIds: curDismissed.filter((id) => id !== seedId),
-              ideaFeedback: taste.ideaFeedback.filter((fb) => fb.itemId !== seedId),
-              deletedIds: taste.deletedIds.filter((id) => id !== seedId),
-              updatedAt: nowIso,
-            };
-          } else if (change.kind === "irrelevant" || change.kind === "repetitive") {
-            nextTaste = {
-              ...taste,
-              sequence: taste.sequence + 1,
-              onboardingDismissedSeedIds: [
-                seedId,
-                ...curDismissed.filter((id) => id !== seedId),
-              ].slice(0, 16),
-              updatedAt: nowIso,
-            };
-          }
-          if (nextTaste !== taste) {
+          if (
+            change.kind === "undo" ||
+            change.kind === "irrelevant" ||
+            change.kind === "repetitive"
+          ) {
             yield* Effect.uninterruptible(
-              files(() => tasteStore.write(nextTaste)).pipe(Effect.andThen(notify)),
+              files(() =>
+                tasteStore.update((latest) => {
+                  const curDismissed = latest.onboardingDismissedSeedIds ?? [];
+                  if (change.kind === "undo") {
+                    return {
+                      ...latest,
+                      sequence: latest.sequence + 1,
+                      onboardingDismissedSeedIds: curDismissed.filter((id) => id !== seedId),
+                      ideaFeedback: latest.ideaFeedback.filter((fb) => fb.itemId !== seedId),
+                      deletedIds: latest.deletedIds.filter((id) => id !== seedId),
+                      updatedAt: nowIso,
+                    };
+                  }
+                  return {
+                    ...latest,
+                    sequence: latest.sequence + 1,
+                    onboardingDismissedSeedIds: [
+                      seedId,
+                      ...curDismissed.filter((id) => id !== seedId),
+                    ].slice(0, 16),
+                    updatedAt: nowIso,
+                  };
+                }),
+              ).pipe(Effect.andThen(notify)),
             );
           }
         } else if (dismissingRealIdea && !taste.onboardingSeenRealIdeas) {
           yield* Effect.uninterruptible(
             files(() =>
-              tasteStore.write({
-                ...taste,
-                sequence: taste.sequence + 1,
+              tasteStore.update((latest) => ({
+                ...latest,
+                sequence: latest.sequence + 1,
                 onboardingSeenRealIdeas: true,
                 updatedAt: nowIso,
-              }),
+              })),
             ).pipe(Effect.andThen(notify)),
           );
         } else if (
@@ -990,12 +1259,12 @@ export const make = Effect.gen(function* () {
           // Track feedback accumulation for periodic LLM taste projection.
           yield* Effect.uninterruptible(
             files(() =>
-              tasteStore.write({
-                ...taste,
-                sequence: taste.sequence + 1,
-                feedbackEventCount: (taste.feedbackEventCount ?? 0) + 1,
+              tasteStore.update((latest) => ({
+                ...latest,
+                sequence: latest.sequence + 1,
+                feedbackEventCount: (latest.feedbackEventCount ?? 0) + 1,
                 updatedAt: nowIso,
-              }),
+              })),
             ).pipe(Effect.andThen(notify)),
           );
         }
@@ -1256,19 +1525,25 @@ export const make = Effect.gen(function* () {
             ),
           );
           if (removedDerivedIds.size > 0 && tasteStore && curTaste) {
-            let nextTaste = curTaste;
-            for (const removedId of removedDerivedIds) {
-              nextTaste = applyFeedTasteUpdate(
-                nextTaste,
-                { action: "deleteFeedItem", itemId: removedId },
-                nowIso,
-              );
-            }
-            if (droppedIdeas > 0) {
-              nextTaste = { ...nextTaste, onboardingSeenRealIdeas: true };
-            }
             writtenTastes.push({ store: tasteStore, prev: curTaste });
-            yield* Effect.uninterruptible(files(() => tasteStore.write(nextTaste)));
+            yield* Effect.uninterruptible(
+              files(() =>
+                tasteStore.update((latestTaste) => {
+                  let nextTaste = latestTaste;
+                  for (const removedId of removedDerivedIds) {
+                    nextTaste = applyFeedTasteUpdate(
+                      nextTaste,
+                      { action: "deleteFeedItem", itemId: removedId },
+                      nowIso,
+                    );
+                  }
+                  if (droppedIdeas > 0) {
+                    nextTaste = { ...nextTaste, onboardingSeenRealIdeas: true };
+                  }
+                  return nextTaste;
+                }),
+              ),
+            );
           }
           if (ideaIds.size > 0) {
             yield* files(() => ideaExecStore.removeItems(binding.id, ideaIds, conv.threadId)).pipe(
@@ -1328,6 +1603,7 @@ export const make = Effect.gen(function* () {
     subscribePage,
     updatePage,
     removeForgottenItems,
+    notifyChanged: notify,
     tick: schedule.tick,
     run: schedule.run,
   });

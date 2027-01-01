@@ -51,6 +51,7 @@ import {
   redactMemorySecretsPreservingLines,
   sha256Hex,
   stableSavedExcerptRef,
+  textMatchesExclusionLookup,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import { lookupVerifiedChatRetrievalRef } from "./memoryRetrieval.ts";
@@ -73,7 +74,11 @@ import {
   memoryVersionStore,
   type MemoryExclusionEntry,
 } from "./memoryVersioning.ts";
-import { withBindingMemoryLock, withBindingRevocationWrite } from "./memoryWriteCoordinator.ts";
+import {
+  emitFeedTasteStoreChanged,
+  withBindingMemoryLock,
+  withBindingRevocationWrite,
+} from "./memoryWriteCoordinator.ts";
 
 const FORGET_PLAN_TTL_MS = 15 * 60_000;
 
@@ -3456,28 +3461,41 @@ export async function executeForgetSweep(input: {
             .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId)
             .catch(() => {});
           // Scrub Phase 2B goal bookkeeping (AI briefings/updates/suggestions) and idea execution
-          // records in BOTH main and side Forget scopes so forgotten content never survives!
-          const forgetQueryForScrub = storedPlan.plan.query?.trim() || undefined;
-          const normalizedForgetQuery = forgetQueryForScrub
-            ? normalizeMemoryMatchText(forgetQueryForScrub)
-            : "";
+          // records in BOTH main and side Forget scopes, deriving match terms from BOTH `plan.query`
+          // AND selected targets' excerpts/claim/note texts so Forget-by-`sourceHandle` with an
+          // empty query scrubs thoroughly!
+          const scrubTermsSet = new Set<string>();
+          const addScrubTerm = (raw: string | undefined) => {
+            if (!raw) return;
+            const norm = normalizeMemoryMatchText(raw);
+            if (norm.length >= 2) scrubTermsSet.add(norm);
+            const redactedNorm = normalizeMemoryMatchText(redactMemorySecrets(raw).text);
+            if (redactedNorm.length >= 2) scrubTermsSet.add(redactedNorm);
+          };
+          addScrubTerm(storedPlan.plan.query);
+          for (const target of selected) {
+            addScrubTerm(target.excerpt);
+            addScrubTerm(target.expectedLineText);
+            addScrubTerm(target.expectedNoteSummary);
+          }
+          const forgetScrubTerms = Array.from(scrubTermsSet).slice(0, 64);
+
           await goalBookkeepingStore(stateDir)
-            .scrubForgotten(
-              binding.id,
-              updatedExclusionsStore,
-              sideScopeThreadId,
-              forgetQueryForScrub,
-            )
+            .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
             .catch(() => {});
           await ideaExecutionsStore(stateDir)
-            .scrubForgotten(
-              binding.id,
-              updatedExclusionsStore,
-              sideScopeThreadId,
-              forgetQueryForScrub,
-            )
+            .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
             .catch(() => {});
-          // Scrub synthesized taste projection & feed enrichments if they match newly forgotten content.
+
+          // Scrub synthesized taste projection & feed enrichments through the shared per-binding
+          // feed-taste lock (`tFile.update`) so there are zero lost-update races with
+          // PavraJournalService, and notify subscribers after scrubbing completes!
+          const targetedItemIds = new Set<string>();
+          for (const target of selected) {
+            if (target.journalFeedItemId) targetedItemIds.add(target.journalFeedItemId);
+            if (target.journalIdeaItemId) targetedItemIds.add(target.journalIdeaItemId);
+          }
+          const mainScopeProjectionAffected = storedPlan.scope === "main" && selected.length > 0;
           const tasteThreadsToScrub = new Set<ThreadId>([storedPlan.threadId]);
           if (storedPlan.scope === "main") {
             tasteThreadsToScrub.add(binding.threadId);
@@ -3488,46 +3506,79 @@ export async function executeForgetSweep(input: {
               tasteThreadsToScrub.add(c.threadId);
             }
           }
+          let anyFeedTasteScrubbed = false;
           for (const tid of tasteThreadsToScrub) {
             try {
               const tFile = feedTasteFile(stateDir, binding, tid);
-              const tState = await tFile.read();
               const tLookup = buildExclusionLookup(updatedExclusionsStore, tid);
-              const projSummary = tState.preferencesProjection?.summary ?? "";
-              const projExcluded = Boolean(
-                projSummary &&
-                (matchesExcludedContentHash(
-                  projSummary,
-                  tLookup.contentHashes,
-                  tLookup.legacyContentHashes,
-                ) ||
-                  filterExcludedMemoryLines(projSummary, tLookup).removedCount > 0 ||
-                  (normalizedForgetQuery.length >= 2 &&
-                    normalizeMemoryMatchText(projSummary).includes(normalizedForgetQuery))),
-              );
-              const nextEnrich = tState.feedEnrichment?.filter((en) => {
-                const combined = [
-                  en.kicker,
-                  en.whyDidISeeThis,
-                  ...(en.sources?.map((s) => s.title) ?? []),
-                ]
-                  .filter(Boolean)
-                  .join(" ");
-                if (!combined) return true;
-                if (filterExcludedMemoryLines(combined, tLookup).removedCount > 0) return false;
-                if (
-                  normalizedForgetQuery.length >= 2 &&
-                  normalizeMemoryMatchText(combined).includes(normalizedForgetQuery)
-                ) {
-                  return false;
-                }
-                return true;
-              });
-              const enrichChanged =
-                (nextEnrich?.length ?? 0) !== (tState.feedEnrichment?.length ?? 0);
-              if (projExcluded || enrichChanged) {
+              const result = await tFile.update((tState) => {
+                const projSummary = tState.preferencesProjection?.summary ?? "";
+                const clearProjectionForMain =
+                  mainScopeProjectionAffected &&
+                  tid === binding.threadId &&
+                  tState.preferencesProjection !== undefined;
+                const projExcluded = Boolean(
+                  clearProjectionForMain ||
+                  (projSummary &&
+                    textMatchesExclusionLookup(projSummary, tLookup, {
+                      extraTerms: forgetScrubTerms,
+                    })),
+                );
+                const provByItemId = new Map(
+                  (tState.editorialProvenance ?? []).map((row) => [row.itemId, row] as const),
+                );
+                const isEnrichmentScrubbed = (
+                  en: NonNullable<typeof tState.feedEnrichment>[number],
+                ): boolean => {
+                  if (targetedItemIds.has(en.itemId)) return true;
+                  if (
+                    tLookup.sourceHandleHashes.has(
+                      fingerprintSourceHandle(`feed:${tid}:${en.itemId}`),
+                    ) ||
+                    tLookup.sourceHandleHashes.has(
+                      fingerprintSourceHandle(`brief:${tid}:${en.itemId}`),
+                    )
+                  ) {
+                    return true;
+                  }
+                  const prov = provByItemId.get(en.itemId);
+                  if (prov) {
+                    const provMsgIds = [
+                      prov.requestMessageId,
+                      prov.answerMessageId,
+                      ...(prov.extraMessageIds ?? []),
+                    ];
+                    for (const mid of provMsgIds) {
+                      if (
+                        tLookup.sourceHandleHashes.has(
+                          fingerprintSourceHandle(`message:${tid}:${mid}`),
+                        ) ||
+                        tLookup.sourceHandleHashes.has(
+                          fingerprintSourceHandle(`chat:${tid}:${mid}`),
+                        )
+                      ) {
+                        return true;
+                      }
+                    }
+                  }
+                  // Check each enrichment field individually against exclusion lookup + target
+                  // terms + token/CJK spans so no forgotten phrase can survive in any field.
+                  const fields: ReadonlyArray<string | undefined> = [
+                    en.category,
+                    en.kicker,
+                    en.whyDidISeeThis,
+                    ...(en.sources?.flatMap((s) => [s.title, s.publisher]) ?? []),
+                  ];
+                  return fields.some((field) =>
+                    textMatchesExclusionLookup(field, tLookup, { extraTerms: forgetScrubTerms }),
+                  );
+                };
+                const nextEnrich = tState.feedEnrichment?.filter((en) => !isEnrichmentScrubbed(en));
+                const enrichChanged =
+                  (nextEnrich?.length ?? 0) !== (tState.feedEnrichment?.length ?? 0);
+                if (!projExcluded && !enrichChanged) return null;
                 const { preferencesProjection: _dropProj, ...restTaste } = tState;
-                await tFile.write({
+                return {
                   ...restTaste,
                   ...(projExcluded
                     ? {}
@@ -3537,11 +3588,17 @@ export async function executeForgetSweep(input: {
                   ...(nextEnrich !== undefined ? { feedEnrichment: nextEnrich } : {}),
                   sequence: tState.sequence + 1,
                   updatedAt: nowIso,
-                });
+                };
+              });
+              if (result.changed) {
+                anyFeedTasteScrubbed = true;
               }
             } catch {
               // Ignore unreadable taste sidecars during best-effort post-sweep scrub.
             }
+          }
+          if (anyFeedTasteScrubbed) {
+            emitFeedTasteStoreChanged(stateDir);
           }
         }
 

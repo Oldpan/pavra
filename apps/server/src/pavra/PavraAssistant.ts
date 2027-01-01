@@ -1,4 +1,9 @@
-import { CommandId, type ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  MessageId,
+  type ProjectId,
+  type ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import { DEFAULT_MODEL, DEFAULT_MODEL_BY_PROVIDER } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
@@ -43,6 +48,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { ServerConfig } from "../config.ts";
+import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import { AllowPavraThreadCreate } from "../orchestration-v2/Orchestrator.ts";
 import { ThreadLaunchService } from "../orchestration-v2/ThreadLaunchService.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
@@ -98,6 +104,7 @@ import {
   type Page,
   type Space,
 } from "./journalStore.ts";
+import { chatHubStore } from "./chatHubStore.ts";
 import { chatPinStore, isDeletedSideChat } from "./chatPinStore.ts";
 import { buildChatSeenMap, chatSeenStore, computeSideChatUnread } from "./chatSeenStore.ts";
 import { feedBriefFile } from "./feedBriefStore.ts";
@@ -117,7 +124,7 @@ import {
   type WorkspaceForgetRollback,
 } from "./memoryForget.ts";
 import { routineGoalLinksStore } from "./routinesStore.ts";
-import { stableSavedExcerptRef } from "./memoryRedaction.ts";
+import { sha256Hex, stableSavedExcerptRef } from "./memoryRedaction.ts";
 import { removeSideChatMemoryDir } from "./memoryStandingFiles.ts";
 import { buildExclusionLookup, memoryVersionStore } from "./memoryVersioning.ts";
 import { readNetwork, type PavraNetwork } from "./network.ts";
@@ -190,6 +197,22 @@ export class PavraAssistant extends Context.Service<
     ) => Effect.Effect<void, OrchestrationDispatchCommandError>;
     readonly displayName?: () => Effect.Effect<string>;
     readonly notifyChatActivity?: (threadId: ThreadId) => Effect.Effect<void>;
+    readonly createSideChatForHub?: (input: {
+      readonly callerThreadId: ThreadId;
+      readonly requestId: string;
+      readonly title: string;
+      readonly spaceId: string | null;
+      readonly initialPrompt?: string | undefined;
+    }) => Effect.Effect<
+      {
+        readonly threadId: ThreadId;
+        readonly title: string;
+        readonly spaceId: string | null;
+        readonly created: boolean;
+        readonly dispatched: boolean;
+      },
+      OrchestratorMcpFailure
+    >;
   }
 >()("t3/pavra/PavraAssistant") {}
 
@@ -237,6 +260,16 @@ export function initialSelection(
 }
 
 const isDispatchFailure = Schema.is(OrchestrationDispatchCommandError);
+const isMcpFailure = Schema.is(OrchestratorMcpFailure);
+const encodeHubCreateParams = Schema.encodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      title: Schema.String,
+      spaceId: Schema.NullOr(Schema.String),
+      initialPrompt: Schema.NullOr(Schema.String),
+    }),
+  ),
+);
 const decodeWorkspaceUpdate = Schema.decodeUnknownEffect(PavraWorkspaceUpdate);
 const failed = (message: string) => new OrchestrationDispatchCommandError({ message });
 const files = <T>(tryFile: () => Promise<T>) =>
@@ -705,6 +738,12 @@ export const make = Effect.gen(function* () {
       ).pipe(Effect.asVoid, Effect.result),
       files(() =>
         taskHubStore(config.stateDir).pruneRetiredOrigins(binding.id, new Set([targetThreadId])),
+      ).pipe(Effect.asVoid, Effect.result),
+      files(() =>
+        memoryVersionStore(config.stateDir).removeSideCapture(binding.id, targetThreadId),
+      ).pipe(Effect.asVoid, Effect.result),
+      files(() =>
+        chatHubStore(config.stateDir).pruneRetiredOrigins(binding.id, new Set([targetThreadId])),
       ).pipe(Effect.asVoid, Effect.result),
     ]);
     for (const step of cleanupSteps) {
@@ -2328,6 +2367,303 @@ export const make = Effect.gen(function* () {
     Effect.mapError(toWorkspaceError),
   );
 
+  const createSideChatForHub = Effect.fn("PavraAssistant.createSideChatForHub")(function* (input: {
+    readonly callerThreadId: ThreadId;
+    readonly requestId: string;
+    readonly title: string;
+    readonly spaceId: string | null;
+    readonly initialPrompt?: string | undefined;
+  }) {
+    const failMcp = (
+      code: "capability_denied" | "invalid_request" | "orchestration_error",
+      message: string,
+    ) => Effect.fail(new OrchestratorMcpFailure({ code, message }));
+    const resolvedRole = yield* resolveRole("personal").pipe(
+      Effect.mapError(
+        (err) => new OrchestratorMcpFailure({ code: "capability_denied", message: err.message }),
+      ),
+    );
+    const { binding, project, thread } = resolvedRole;
+    if (input.callerThreadId !== binding.threadId) {
+      return yield* failMcp(
+        "capability_denied",
+        "Only the main personal assistant chat can create side chats.",
+      );
+    }
+    if (thread.archivedAt !== null || project.archivedAt !== null) {
+      return yield* failMcp(
+        "capability_denied",
+        "Restore the main personal assistant conversation before creating a side chat.",
+      );
+    }
+    const title = input.title.trim();
+    const requestId = input.requestId.trim();
+    const initialPrompt = input.initialPrompt?.trim() || undefined;
+    if (!title || title.length > 120) {
+      return yield* failMcp("invalid_request", "Provide a side chat title (1-120 characters).");
+    }
+    if (!requestId || requestId.length > 150) {
+      return yield* failMcp("invalid_request", "Provide a valid requestId (1-150 characters).");
+    }
+    if (initialPrompt !== undefined && initialPrompt.length > 8000) {
+      return yield* failMcp("invalid_request", "initialPrompt must be at most 8,000 characters.");
+    }
+
+    const rawStored = yield* files(() => workspaceStore.read(binding)).pipe(
+      Effect.mapError(
+        (err) => new OrchestratorMcpFailure({ code: "orchestration_error", message: err.message }),
+      ),
+    );
+    const current = yield* recoverInterruptedDeletions(binding, rawStored).pipe(
+      Effect.mapError(
+        (err) => new OrchestratorMcpFailure({ code: "orchestration_error", message: err.message }),
+      ),
+    );
+    if (input.spaceId !== null && !current.spaces.some((entry) => entry.id === input.spaceId)) {
+      return yield* failMcp("invalid_request", "Unknown workspace space.");
+    }
+
+    const chatHub = chatHubStore(config.stateDir);
+    const paramsJson = yield* encodeHubCreateParams({
+      title,
+      spaceId: input.spaceId,
+      initialPrompt: initialPrompt ?? null,
+    }).pipe(
+      Effect.tapError((cause) =>
+        Effect.logWarning("PavraAssistant.createSideChatForHub.encodeHubCreateParams failed", {
+          cause,
+        }),
+      ),
+      Effect.mapError(
+        () =>
+          new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "Could not encode side-chat creation parameters.",
+          }),
+      ),
+    );
+    const paramsHash = sha256Hex(paramsJson);
+    const priorRecord = yield* files(() =>
+      chatHub.lookupCreateIdempotency(binding.id, requestId),
+    ).pipe(
+      Effect.mapError(
+        (err) => new OrchestratorMcpFailure({ code: "orchestration_error", message: err.message }),
+      ),
+    );
+    if (priorRecord && priorRecord.paramsHash !== paramsHash) {
+      return yield* failMcp(
+        "invalid_request",
+        "That requestId was already used to create a different side chat.",
+      );
+    }
+
+    const idHash = sha256Hex(`pavra-chat-create:${binding.id}:${binding.threadId}:${requestId}`);
+    const deterministicUuid = `${idHash.slice(0, 8)}-${idHash.slice(8, 12)}-4${idHash.slice(13, 16)}-8${idHash.slice(17, 20)}-${idHash.slice(20, 32)}`;
+    const targetThreadId = sideChatThreadId(deterministicUuid);
+    const pinState = yield* files(() => pinStore.read(binding.id)).pipe(
+      Effect.mapError(
+        (err) => new OrchestratorMcpFailure({ code: "orchestration_error", message: err.message }),
+      ),
+    );
+    if (isDeletedSideChat(pinState, targetThreadId)) {
+      return yield* failMcp(
+        "invalid_request",
+        "That side chat was deleted and cannot be recreated with the same requestId.",
+      );
+    }
+
+    const existingChat = current.chats.find(
+      (entry) => entry.threadId.toLowerCase() === targetThreadId.toLowerCase(),
+    );
+    const projectId = sideChatProjectId(binding, targetThreadId);
+    const now = DateTime.formatIso(yield* DateTime.now);
+    let created = false;
+
+    if (existingChat) {
+      const existingShell = yield* threads.getThreadShell(existingChat.threadId).pipe(
+        Effect.tapError((cause) =>
+          Effect.logWarning("PavraAssistant.createSideChatForHub.getThreadShell failed", { cause }),
+        ),
+        Effect.mapError(
+          () =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Could not inspect existing side chat.",
+            }),
+        ),
+      );
+      if (
+        existingChat.threadId !== targetThreadId ||
+        !isValidSideChatShell(binding, existingShell) ||
+        existingChat.title !== title ||
+        existingChat.spaceId !== input.spaceId ||
+        existingChat.archived
+      ) {
+        return yield* failMcp(
+          "invalid_request",
+          "That requestId was already used for a different or archived side chat.",
+        );
+      }
+    } else {
+      const base =
+        current.chats.length > 0
+          ? yield* activeGoalState(binding, current, true).pipe(
+              Effect.mapError(
+                (err) =>
+                  new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: err.message,
+                  }),
+              ),
+            )
+          : current;
+      const outcome = applyWorkspaceChange(
+        base,
+        { action: "newChat", id: deterministicUuid, title, spaceId: input.spaceId },
+        now,
+        input.callerThreadId,
+      );
+      if (!outcome.ok) {
+        return yield* failMcp("invalid_request", outcome.message);
+      }
+      yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          const createCommandId = CommandId.make("pavra-side-chat-" + deterministicUuid);
+          const existingShell = yield* threads.getThreadShell(targetThreadId);
+          const hasReceipt = yield* threads.hasReceipt(createCommandId);
+          if (
+            (existingShell || hasReceipt) &&
+            !(isValidSideChatShell(binding, existingShell) && hasReceipt)
+          ) {
+            return yield* failMcp(
+              "invalid_request",
+              "That side chat ID cannot be reused. Choose a new requestId.",
+            );
+          }
+          const workspaceRoot = yield* files(() =>
+            sideChatHome(config.stateDir, binding, targetThreadId, !existingShell),
+          );
+          const existingProject = yield* projects.getById(projectId, { includeDeleted: true });
+          const sideProject = Option.isSome(existingProject)
+            ? existingProject.value
+            : existingShell
+              ? null
+              : (yield* projects.bootstrap({
+                  projectId,
+                  commandId: CommandId.make("pavra-open-" + projectId),
+                  title: "Pavra",
+                  workspaceRoot,
+                })).project;
+          if (
+            !sideProject ||
+            sideProject.id !== projectId ||
+            sideProject.workspaceRoot !== workspaceRoot ||
+            sideProject.deletedAt !== null ||
+            sideProject.archivedAt !== null
+          ) {
+            return yield* failMcp(
+              "orchestration_error",
+              "That chat folder is unavailable. Choose a new requestId.",
+            );
+          }
+          if (!existingShell) {
+            const modelSelection = yield* resolveAssistantModelSelection(
+              "personal",
+              binding,
+              project,
+            );
+            yield* launch
+              .launch({
+                commandId: createCommandId,
+                projectId,
+                threadId: targetThreadId,
+                title,
+                titleRenamed: true,
+                modelSelection,
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                workspaceStrategy: { type: "root" },
+                createdBy: "user",
+                creationSource: "server",
+              })
+              .pipe(Effect.provideService(AllowPavraThreadCreate, true));
+          }
+          yield* commitWorkspace(binding, outcome.next);
+          created = true;
+        }),
+      ).pipe(
+        Effect.mapError((err) =>
+          isMcpFailure(err)
+            ? err
+            : new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: isDispatchFailure(err) ? err.message : "Could not create the side chat.",
+              }),
+        ),
+      );
+    }
+
+    yield* files(() =>
+      chatHub.recordCreateIdempotency(binding.id, {
+        requestId,
+        threadId: targetThreadId,
+        paramsHash,
+        createdAt: now,
+      }),
+    ).pipe(Effect.ignore);
+
+    let dispatched = false;
+    if (initialPrompt !== undefined) {
+      const initCommandId = CommandId.make("pavra-chat-init-" + deterministicUuid);
+      const alreadySent = yield* threads
+        .hasReceipt(initCommandId)
+        .pipe(Effect.orElseSucceed(() => false));
+      if (alreadySent) {
+        dispatched = true;
+      } else {
+        yield* threads
+          .sendToThread({
+            commandId: initCommandId,
+            projectId,
+            threadId: targetThreadId,
+            messageId: MessageId.make("pavra-chat-init-msg-" + deterministicUuid),
+            text: initialPrompt,
+            attachments: [],
+            mode: "queue",
+            createdBy: "agent",
+            creationSource: "server",
+          })
+          .pipe(
+            Effect.provideService(DispatchModeLimit, {
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+            }),
+            Effect.tapError((cause) =>
+              Effect.logWarning("PavraAssistant.createSideChatForHub.sendToThread failed", {
+                cause,
+              }),
+            ),
+            Effect.mapError(
+              () =>
+                new OrchestratorMcpFailure({
+                  code: "orchestration_error",
+                  message: "Created the side chat, but could not dispatch its initial prompt.",
+                }),
+            ),
+          );
+        dispatched = true;
+      }
+    }
+
+    return {
+      threadId: targetThreadId,
+      title,
+      spaceId: input.spaceId,
+      created,
+      dispatched,
+    };
+  }, serial.withPermits(1));
+
   return PavraAssistant.of({
     plan,
     request,
@@ -2344,6 +2680,7 @@ export const make = Effect.gen(function* () {
     restoreForgottenWorkspaceItems,
     displayName,
     notifyChatActivity,
+    createSideChatForHub,
     features: () => ({
       ...(network?.role === "member"
         ? {}

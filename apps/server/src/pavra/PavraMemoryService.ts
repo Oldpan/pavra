@@ -1,6 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Server-owned memory control plane, Dreaming scheduler, and scoped MCP retrieval.
 import * as NodeCrypto from "node:crypto";
-import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { PAVRA_MEMORY_CHARS, PAVRA_MEMORY_LINES } from "@t3tools/contracts/pavraAssistant";
@@ -34,6 +34,7 @@ import * as JournalWriter from "./JournalWriter.ts";
 import {
   buildDreamingExtractionPrompt,
   buildDreamingSnapshot,
+  buildSideChatDreamingSnapshot,
   canRunAutomaticDreaming,
   commitDreamingPlan,
   consolidateDreamCandidates,
@@ -85,6 +86,7 @@ import {
 } from "./memoryStandingFiles.ts";
 import {
   applyPauseTransition,
+  buildClaimExclusionFilter,
   buildExclusionLookup,
   countMemoryLines,
   isClaimEffective,
@@ -101,6 +103,7 @@ import {
 } from "./memoryVersioning.ts";
 import { withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
+import { PavraChatService } from "./PavraChatService.ts";
 import { PavraJournalService } from "./PavraJournalService.ts";
 
 export interface PavraMemoryMcpInput {
@@ -308,6 +311,7 @@ export const make = Effect.gen(function* () {
   const threads = yield* ThreadManagementService;
   const writer = yield* JournalWriter.JournalWriter;
   const journalService = yield* Effect.serviceOption(PavraJournalService);
+  const chatService = yield* Effect.serviceOption(PavraChatService);
   const serviceScope = yield* Effect.scope;
   const store = memoryVersionStore(stateDir);
   const serial = yield* Semaphore.make(1);
@@ -325,7 +329,11 @@ export const make = Effect.gen(function* () {
   // Per-binding active Dreaming job fence + abort signal (cancelled immediately on Pause or Forget).
   const activeDreamJobs = new Map<
     string,
-    { readonly jobId: string; readonly stop: Deferred.Deferred<void> }
+    {
+      readonly jobId: string;
+      readonly sourceThreadId: ThreadId;
+      readonly stop: Deferred.Deferred<void>;
+    }
   >();
   const forgetPlans = new Map<string, StoredForgetPlan>();
   const recoveredBindings = new Set<string>();
@@ -333,9 +341,13 @@ export const make = Effect.gen(function* () {
 
   const cancelActiveDreamJob = Effect.fn("PavraMemoryService.cancelActiveDreamJob")(function* (
     bindingId: string,
+    onlySourceThreadId?: ThreadId,
   ) {
     const running = activeDreamJobs.get(bindingId);
-    if (running) {
+    if (
+      running &&
+      (onlySourceThreadId === undefined || running.sourceThreadId === onlySourceThreadId)
+    ) {
       activeDreamJobs.delete(bindingId);
       yield* Deferred.succeed(running.stop, undefined);
     }
@@ -464,8 +476,9 @@ export const make = Effect.gen(function* () {
         };
       },
     );
+    const claimExcluded = buildClaimExclusionFilter(exclusionsStore, binding.threadId);
     const projectedClaims = claimsStore.claims
-      .filter((c) => c.status !== "forgotten" && !isClaimExcluded(c, exclusions))
+      .filter((c) => c.status !== "forgotten" && !claimExcluded(c))
       .map((c) =>
         c.status === "active" && !isClaimEffective(c, nowMs)
           ? { ...c, status: "expired" as const }
@@ -813,15 +826,15 @@ export const make = Effect.gen(function* () {
       Stream.changesWith(sameSnapshot),
     );
 
-  const recentMainExchanges = Effect.fnUntraced(function* (mainThreadId: ThreadId) {
+  const recentChatExchanges = Effect.fnUntraced(function* (chatThreadId: ThreadId) {
     const page = yield* threads
-      .getTimelinePage(mainThreadId, {
+      .getTimelinePage(chatThreadId, {
         view: "messages",
         limit: 200,
         beforePosition: Number.POSITIVE_INFINITY,
       })
       .pipe(Effect.mapError(() => failed("Could not read conversation history for Dreaming.")));
-    return completedExchanges(mainThreadId, page.items);
+    return completedExchanges(chatThreadId, page.items);
   });
 
   const prepareDreamingJob = Effect.fn("PavraMemory.prepareDreaming")(function* (options: {
@@ -868,7 +881,7 @@ export const make = Effect.gen(function* () {
           }
         }
 
-        const exchanges = yield* recentMainExchanges(binding.threadId);
+        const exchanges = yield* recentChatExchanges(binding.threadId);
         const snapshot = yield* files(() =>
           buildDreamingSnapshot({
             stateDir,
@@ -882,9 +895,118 @@ export const make = Effect.gen(function* () {
           return { kind: "no_signal" as const, binding };
         }
         const stop = yield* Deferred.make<void>();
-        activeDreamJobs.set(binding.id, { jobId: snapshot.jobId, stop });
+        activeDreamJobs.set(binding.id, {
+          jobId: snapshot.jobId,
+          sourceThreadId: binding.threadId,
+          stop,
+        });
         yield* notify;
         return { kind: "run" as const, binding, snapshot, stop, startedAt: nowIso };
+      }),
+    );
+  });
+
+  const prepareSideChatDreamingJob = Effect.fn("PavraMemory.prepareSideChatDreaming")(function* (
+    binding: Binding,
+  ) {
+    const now = yield* DateTime.now;
+    const nowMs = DateTime.toEpochMillis(now);
+    const nowIso = DateTime.formatIso(now);
+    const nowDate = nowIso.slice(0, 10);
+
+    return yield* lock(
+      Effect.gen(function* () {
+        if (activeDreamJobs.has(binding.id)) {
+          return { kind: "already_running" as const, binding };
+        }
+        yield* files(() => store.recoverPendingOnly(binding));
+        const manifest = yield* files(() => store.readManifestOrDefault(binding.id));
+        if (manifest.memoryPaused) {
+          return { kind: "paused" as const, binding };
+        }
+        const [workspace, pinState, sideCapture] = yield* files(() =>
+          Promise.all([
+            assistantWorkspaceStore(stateDir).read(binding),
+            chatPinStore(stateDir).read(binding.id),
+            store.readSideCapture(binding.id),
+          ]),
+        );
+        const deletedSet = new Set(pinState.deletedThreadIds);
+        const activeSides = workspace.chats.filter(
+          (chat) => !chat.archived && !deletedSet.has(chat.threadId),
+        );
+        if (activeSides.length === 0) {
+          return { kind: "no_signal" as const, binding };
+        }
+        const watermarkByThread = new Map(
+          sideCapture.chats.map((entry) => [entry.threadId, entry] as const),
+        );
+        // Visit oldest-dreamed side chats first so no active side chat starves under daily budget.
+        const sortedSides = [...activeSides].sort((a, b) => {
+          const aAt = watermarkByThread.get(a.threadId)?.lastDreamedAt;
+          const bAt = watermarkByThread.get(b.threadId)?.lastDreamedAt;
+          const aMs = aAt ? Date.parse(aAt) : -1;
+          const bMs = bAt ? Date.parse(bAt) : -1;
+          return aMs - bMs || a.threadId.localeCompare(b.threadId);
+        });
+
+        for (const chat of sortedSides) {
+          const owned = yield* assistant
+            .resolvePersonalConversation(chat.threadId)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (
+            !owned ||
+            owned.binding.id !== binding.id ||
+            owned.binding.threadId !== binding.threadId ||
+            owned.archived
+          ) {
+            continue;
+          }
+          const shell = yield* threads
+            .getThreadShell(chat.threadId)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (!shell || shell.archivedAt !== null || shell.deletedAt !== null) {
+            continue;
+          }
+          const lastActivityMs = Math.max(
+            shell.latestRunCompletedAt ? DateTime.toEpochMillis(shell.latestRunCompletedAt) : 0,
+            shell.latestUserMessageAt ? DateTime.toEpochMillis(shell.latestUserMessageAt) : 0,
+          );
+          if (
+            !canRunAutomaticDreaming({
+              manifest,
+              nowMs,
+              nowDate,
+              chatIdleMs: lastActivityMs > 0 ? Math.max(0, nowMs - lastActivityMs) : 0,
+              chatActive: shell.activeRunId !== null,
+            })
+          ) {
+            continue;
+          }
+          const exchanges = yield* recentChatExchanges(chat.threadId).pipe(
+            Effect.orElseSucceed(() => []),
+          );
+          if (exchanges.length === 0) continue;
+          const snapshot = yield* files(() =>
+            buildSideChatDreamingSnapshot({
+              stateDir,
+              binding,
+              sideThreadId: chat.threadId,
+              exchanges,
+              nowIso,
+            }),
+          ).pipe(Effect.orElseSucceed(() => null));
+          if (!snapshot) continue;
+          const stop = yield* Deferred.make<void>();
+          activeDreamJobs.set(binding.id, {
+            jobId: snapshot.jobId,
+            sourceThreadId: chat.threadId,
+            stop,
+          });
+          yield* notify;
+          return { kind: "run" as const, binding, snapshot, stop, startedAt: nowIso };
+        }
+        return { kind: "no_signal" as const, binding };
       }),
     );
   });
@@ -989,6 +1111,34 @@ export const make = Effect.gen(function* () {
 
           const candidates = parseDreamCandidates(snapshot, extracted.entries);
           const plan = consolidateDreamCandidates(snapshot, candidates, finishedIso);
+          const services = yield* Effect.context<never>();
+          const runWithServices = Effect.runPromiseWith(services);
+          const verifySideChatLive =
+            snapshot.sourceKind === "side_chat_idle" && snapshot.sourceThreadId !== undefined
+              ? () =>
+                  runWithServices(
+                    Effect.gen(function* () {
+                      const sideTid = snapshot.sourceThreadId!;
+                      const owned = yield* assistant
+                        .resolvePersonalConversation(sideTid)
+                        .pipe(Effect.orElseSucceed(() => null));
+                      if (
+                        !owned ||
+                        owned.binding.id !== binding.id ||
+                        owned.binding.threadId !== binding.threadId ||
+                        owned.archived
+                      ) {
+                        return false;
+                      }
+                      const shell = yield* threads
+                        .getThreadShell(sideTid)
+                        .pipe(Effect.orElseSucceed(() => null));
+                      return (
+                        shell !== null && shell.deletedAt === null && shell.archivedAt === null
+                      );
+                    }),
+                  )
+              : undefined;
           yield* files(() =>
             commitDreamingPlan({
               stateDir,
@@ -998,6 +1148,7 @@ export const make = Effect.gen(function* () {
               startedAt,
               nowIso: finishedIso,
               nowDate: finishedDate,
+              ...(verifySideChatLive ? { verifySideChatLive } : {}),
             }),
           );
           yield* notify;
@@ -1034,6 +1185,15 @@ export const make = Effect.gen(function* () {
     yield* executeDreamingJob(setup);
     return "started" as const;
   });
+
+  const runIdleSideChatDreamingForBinding = Effect.fn("PavraMemory.runIdleSideChatDreaming")(
+    function* (binding: Binding) {
+      const setup = yield* prepareSideChatDreamingJob(binding);
+      if (setup.kind !== "run") return setup.kind;
+      yield* executeDreamingJob(setup);
+      return "started" as const;
+    },
+  );
 
   const command = Effect.fn("PavraMemory.command")(function* (rawInput: PavraMemoryCommandInput) {
     const input = yield* decodeCommand(rawInput).pipe(
@@ -2065,10 +2225,13 @@ export const make = Effect.gen(function* () {
             ) {
               return yield* failed("This forget preview expired. Run a new preview first.");
             }
-            // Invalidate any in-flight Dreaming job ONLY on main-scope Forget so side-chat Forget
-            // never disrupts or cancels unrelated main Dreaming jobs!
+            // Invalidate any in-flight Dreaming job on main-scope Forget, or an active
+            // `side_chat_idle` Dreaming job targeting this exact side chat (never disrupting
+            // unrelated main or sibling side-chat Dreaming jobs!).
             if (storedPlan.scope === "main") {
               yield* cancelActiveDreamJob(binding.id);
+            } else {
+              yield* cancelActiveDreamJob(binding.id, storedPlan.threadId);
             }
 
             const services = yield* Effect.context<never>();
@@ -2846,7 +3009,6 @@ export const make = Effect.gen(function* () {
     };
   });
 
-  const sideCaptureSeen = new Map<string, string>();
   const sideCaptureCursor = new Map<string, number>();
 
   const captureSideDailyLogsForBinding = Effect.fnUntraced(function* (binding: Binding) {
@@ -2857,19 +3019,28 @@ export const make = Effect.gen(function* () {
     if (manifestResult._tag === "Failure") return;
     const manifest = manifestResult.success;
     if (manifest?.memoryPaused) return;
-    const [workspace, pinState, exclusionsStore] = yield* files(() =>
+    const [workspace, pinState, exclusionsStore, sideCaptureStore] = yield* files(() =>
       Promise.all([
         assistantWorkspaceStore(stateDir).read(binding),
         chatPinStore(stateDir).read(binding.id),
         store.readExclusions(binding.id),
+        store.readSideCapture(binding.id),
       ]),
-    ).pipe(Effect.orElseSucceed(() => [null, null, null] as const));
-    if (!workspace || !pinState || !exclusionsStore) return;
+    ).pipe(Effect.orElseSucceed(() => [null, null, null, null] as const));
+    if (!workspace || !pinState || !exclusionsStore || !sideCaptureStore) return;
     const deletedSet = new Set(pinState.deletedThreadIds);
     const activeSides = workspace.chats.filter(
       (chat) => !chat.archived && !deletedSet.has(chat.threadId),
     );
+    // Prune archived and deleted side chats cleanly from durable `side-capture.json` even when
+    // zero active side chats remain.
+    const activeSideIdSet = new Set(activeSides.map((chat) => chat.threadId));
+    yield* files(() => store.pruneSideCapture(binding.id, activeSideIdSet)).pipe(Effect.ignore);
     if (activeSides.length === 0) return;
+
+    const watermarkByThread = new Map(
+      sideCaptureStore.chats.map((entry) => [entry.threadId, entry] as const),
+    );
 
     // Rotate cleanly across ticks when > 64 active side chats exist so no chat is ever starved.
     const batchLimit = Math.min(activeSides.length, 64);
@@ -2910,14 +3081,30 @@ export const make = Effect.gen(function* () {
         return true;
       });
       if (userSnippets.length === 0) continue;
-      const lastCapturedId = sideCaptureSeen.get(chat.threadId);
-      const startIndex = lastCapturedId
-        ? userSnippets.findIndex((entry) => entry.messageId === lastCapturedId) + 1
-        : Math.max(0, userSnippets.length - 3);
-      const fresh = userSnippets.slice(Math.max(0, startIndex));
+      const watermark = watermarkByThread.get(chat.threadId);
+      const lastCapturedId = watermark?.lastCapturedMessageId;
+      const lastCapturedAtMs = watermark?.lastCapturedAt
+        ? Date.parse(watermark.lastCapturedAt)
+        : Number.NEGATIVE_INFINITY;
+      let fresh: readonly ScopedChatHistorySnippet[];
+      if (lastCapturedId) {
+        const foundIdx = userSnippets.findIndex((entry) => entry.messageId === lastCapturedId);
+        if (foundIdx >= 0) {
+          fresh = userSnippets.slice(foundIdx + 1);
+        } else if (Number.isFinite(lastCapturedAtMs)) {
+          fresh = userSnippets.filter((entry) => {
+            const obsMs = Date.parse(entry.observedAt);
+            return Number.isFinite(obsMs) && obsMs > lastCapturedAtMs;
+          });
+        } else {
+          fresh = userSnippets;
+        }
+      } else {
+        fresh = userSnippets.slice(Math.max(0, userSnippets.length - 3));
+      }
+      if (fresh.length === 0) continue;
       const services = yield* Effect.context<never>();
       const runWithServices = Effect.runPromiseWith(services);
-      let capturedUpTo: string | null = null;
       for (const snippet of fresh) {
         const msgHandle = `message:${chat.threadId}:${snippet.messageId}`;
         // Re-verify live shell/project ownership right before acquiring the write fence.
@@ -2927,8 +3114,9 @@ export const make = Effect.gen(function* () {
         if (!stillOwned || stillOwned.binding.id !== binding.id || stillOwned.archived) break;
 
         // Re-verify live ownership, pause, live registration, tombstones, autoNotes, notesAfter,
-        // and live exclusions UNDER the binding write lock before appending any side daily file!
-        const wrote = yield* files(() =>
+        // and live exclusions UNDER the binding write lock before appending any side daily file
+        // and advancing durable `side-capture.json`!
+        yield* files(() =>
           withBindingMemoryLock(stateDir, binding.id, async () => {
             if (await readMemoryPaused(stateDir, binding.id)) return false;
             const liveOwned = await runWithServices(
@@ -2978,13 +3166,24 @@ export const make = Effect.gen(function* () {
               text: snippet.text.slice(0, 320),
               handleKey: msgHandle,
             });
+            await store.updateSideCaptureUnlocked(binding.id, (current) => {
+              const existing = current.chats.find((entry) => entry.threadId === chat.threadId);
+              const updatedEntry = {
+                ...(existing ?? { threadId: chat.threadId }),
+                lastCapturedMessageId: snippet.messageId,
+                lastCapturedAt: snippet.observedAt as IsoDateTime,
+              };
+              return {
+                ...current,
+                chats: [
+                  ...current.chats.filter((entry) => entry.threadId !== chat.threadId),
+                  updatedEntry,
+                ],
+              };
+            });
             return true;
           }),
         ).pipe(Effect.orElseSucceed(() => false));
-        if (wrote) capturedUpTo = snippet.messageId;
-      }
-      if (capturedUpTo) {
-        sideCaptureSeen.set(chat.threadId, capturedUpTo);
       }
     }
   });
@@ -2993,10 +3192,17 @@ export const make = Effect.gen(function* () {
     if (assistant.network?.role === "member") return;
     const binding = yield* assistant.resolve("personal").pipe(Effect.option);
     if (Option.isNone(binding)) return;
-    yield* runDreamingForBinding({ threadId: binding.value.threadId, manual: false }).pipe(
-      Effect.ignore,
-    );
+    const mainDreamStatus = yield* runDreamingForBinding({
+      threadId: binding.value.threadId,
+      manual: false,
+    }).pipe(Effect.orElseSucceed(() => "no_signal" as const));
+    if (mainDreamStatus === "no_signal") {
+      yield* runIdleSideChatDreamingForBinding(binding.value).pipe(Effect.ignore);
+    }
     yield* captureSideDailyLogsForBinding(binding.value).pipe(Effect.ignore);
+    if (Option.isSome(chatService)) {
+      yield* chatService.value.tick.pipe(Effect.ignore);
+    }
     // Wake idle memory subscribers whenever any time-bounded claim (including rolled-off
     // claims retained only in `claim-meta.json` past slot 200!) naturally crosses `validUntil`.
     const tickNowMs = DateTime.toEpochMillis(yield* DateTime.now);

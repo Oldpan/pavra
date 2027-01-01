@@ -51,6 +51,7 @@ import {
   isPavraToolDeniedForScope,
   PAVRA_AGENT_ALLOWED_TOOLS,
   PAVRA_BLOCKED_ORCHESTRATION_TOOLS,
+  PAVRA_CHAT_TOOL_NAME,
   PAVRA_MEMORY_TOOL_NAME,
   PAVRA_TASK_TOOL_NAME,
   PAVRA_WORKER_ALLOWED_TOOLS,
@@ -545,6 +546,42 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
           expect(memoryActionValues).toContain("search");
           expect(memoryActionValues).toContain("get");
           expect(memoryActionValues).toContain("explain");
+
+          const pavraChatTool = personalVisible.find(
+            ({ tool }) => tool.name === PAVRA_CHAT_TOOL_NAME,
+          )?.tool;
+          expect(pavraChatTool).toBeDefined();
+          const pavraChatSchemaBytes = utf8Bytes(
+            JSON.stringify({
+              name: pavraChatTool?.name,
+              description: pavraChatTool?.description,
+              inputSchema: pavraChatTool?.inputSchema,
+            }),
+          );
+          expect(pavraChatSchemaBytes).toBeLessThanOrEqual(1_000);
+          const pavraChatSchema = pavraChatTool?.inputSchema as {
+            readonly properties?: Record<string, unknown>;
+          };
+          const chatActionSchema = pavraChatSchema?.properties?.action as
+            | {
+                readonly enum?: ReadonlyArray<unknown>;
+                readonly anyOf?: ReadonlyArray<{
+                  readonly const?: unknown;
+                  readonly enum?: ReadonlyArray<unknown>;
+                }>;
+              }
+            | undefined;
+          const chatActionValues = [
+            ...(chatActionSchema?.enum ?? []),
+            ...(chatActionSchema?.anyOf ?? []).flatMap((branch) => [
+              ...(branch.const !== undefined ? [branch.const] : []),
+              ...(branch.enum ?? []),
+            ]),
+          ];
+          expect(chatActionValues).toContain("list");
+          expect(chatActionValues).toContain("read");
+          expect(chatActionValues).toContain("create");
+          expect(chatActionValues).toContain("report");
 
           const pavraTaskTool = personalVisible.find(
             ({ tool }) => tool.name === PAVRA_TASK_TOOL_NAME,

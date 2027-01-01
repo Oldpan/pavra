@@ -1051,8 +1051,7 @@ export function PavraTaskSheet({
       });
   };
 
-  const cancellable =
-    !originChatId && task !== null && canCancel && canCancelPavraTask(task.status);
+  const cancellable = task !== null && canCancel && canCancelPavraTask(task.status);
   const requestCancellation = () => {
     if (submitting || !cancellable) return;
     Dialog.confirm({

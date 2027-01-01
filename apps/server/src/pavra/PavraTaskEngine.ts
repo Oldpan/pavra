@@ -4296,12 +4296,57 @@ export const make = Effect.gen(function* () {
         if (!input.taskId || !validKey(input.requestId) || !validText(input.text)) {
           return yield* badRequest("Provide taskId, requestId, and follow-up text.");
         }
-        const isLocalSend = yield* locked(
-          Effect.map(load, (ledger) => {
-            const task = ledger.outbox.find(
-              (row) => row.id === input.taskId && row.assistant === caller,
+        const isMainChat = caller === binding.threadId;
+        const resolveSendRow = Effect.fnUntraced(function* (
+          ledger: Ledger,
+          taskId: string,
+        ): Effect.fn.Return<
+          {
+            readonly task: Outbox;
+            readonly originChat: { readonly id: ThreadId; readonly title: string } | undefined;
+          } | null,
+          OrchestratorMcpFailure
+        > {
+          const own = ledger.outbox.find((row) => row.id === taskId && row.assistant === caller);
+          if (own) return { task: own, originChat: undefined };
+          if (!isMainChat) return null;
+          const { sideChats } = yield* resolveHubSideChats(binding, ledger);
+          const candidate = ledger.outbox.find(
+            (row) => row.id === taskId && sideChats.has(row.assistant),
+          );
+          if (!candidate) return null;
+          const retired = yield* assistant
+            .retiredTaskOrigins(new Set([candidate.assistant]))
+            .pipe(Effect.orElseSucceed(() => new Set<ThreadId>([candidate.assistant])));
+          if (retired.has(candidate.assistant)) return null;
+          const sideInfo = sideChats.get(candidate.assistant);
+          const liveOrigin = yield* assistant
+            .resolvePersonalConversation(candidate.assistant)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (
+            !liveOrigin ||
+            liveOrigin.binding.id !== binding.id ||
+            liveOrigin.binding.threadId !== binding.threadId
+          ) {
+            return null;
+          }
+          if (sideInfo?.archived || liveOrigin.archived) {
+            return yield* denied(
+              "Archived side-chat workers cannot receive follow-ups. Restore that side chat first.",
             );
-            return task !== undefined && task.machineId === network.id;
+          }
+          return {
+            task: candidate,
+            originChat: {
+              id: candidate.assistant,
+              title: sideInfo?.title ?? "Side chat",
+            },
+          };
+        });
+        const isLocalSend = yield* locked(
+          Effect.gen(function* () {
+            const resolved = yield* resolveSendRow(yield* load, input.taskId!);
+            return resolved !== null && resolved.task.machineId === network.id;
           }),
         );
         const executePersonalSend = Effect.suspend(() => {
@@ -4321,10 +4366,9 @@ export const make = Effect.gen(function* () {
               if (attempt === 0) {
                 if (isLocalSend) {
                   const shouldAdvanceLocal = yield* locked(
-                    Effect.map(load, (ledger) => {
-                      const task = ledger.outbox.find(
-                        (row) => row.id === input.taskId && row.assistant === caller,
-                      );
+                    Effect.gen(function* () {
+                      const resolved = yield* resolveSendRow(yield* load, input.taskId!);
+                      const task = resolved?.task;
                       return (
                         task !== undefined &&
                         task.direct === true &&
@@ -4355,10 +4399,8 @@ export const make = Effect.gen(function* () {
                 } else {
                   const remotePrePoll = yield* locked(
                     Effect.gen(function* () {
-                      const ledger = yield* load;
-                      const task = ledger.outbox.find(
-                        (row) => row.id === input.taskId && row.assistant === caller,
-                      );
+                      const resolved = yield* resolveSendRow(yield* load, input.taskId!);
+                      const task = resolved?.task;
                       if (!task || task.direct !== true) return null;
                       const sendKey = taskKey("direct-send", task.id, input.requestId!);
                       if (
@@ -4376,7 +4418,9 @@ export const make = Effect.gen(function* () {
                       const machine = machines.find((entry) => entry.id === task.machineId);
                       if (!machine || machine.isLocal) return null;
                       const remote = findRemoteMember(machine.id);
-                      return remote ? { taskId: task.id, remote, sendKey } : null;
+                      return remote
+                        ? { taskId: task.id, taskAssistant: task.assistant, remote, sendKey }
+                        : null;
                     }),
                   );
                   if (remotePrePoll !== null) {
@@ -4412,7 +4456,9 @@ export const make = Effect.gen(function* () {
                         Effect.gen(function* () {
                           const ledger = yield* load;
                           const current = ledger.outbox.find(
-                            (row) => row.id === remotePrePoll.taskId && row.assistant === caller,
+                            (row) =>
+                              row.id === remotePrePoll.taskId &&
+                              row.assistant === remotePrePoll.taskAssistant,
                           );
                           if (!current || terminal(current.status) || current.returned) return;
                           const currentGen = current.activeGeneration ?? 0;
@@ -4485,11 +4531,10 @@ export const make = Effect.gen(function* () {
                       );
                     }
                     let ledger = yield* load;
-                    const foundTask = ledger.outbox.find(
-                      (row) => row.id === input.taskId && row.assistant === caller,
-                    );
-                    if (!foundTask) return yield* badRequest("Unknown personal task.");
-                    let task: Outbox = foundTask;
+                    const resolvedSend = yield* resolveSendRow(ledger, input.taskId!);
+                    if (!resolvedSend) return yield* badRequest("Unknown personal task.");
+                    let task: Outbox = resolvedSend.task;
+                    const sendOriginChat = resolvedSend.originChat;
                     if (task.direct !== true) {
                       return yield* badRequest(
                         "Only direct named worker tasks support `send` follow-ups.",
@@ -4585,7 +4630,7 @@ export const make = Effect.gen(function* () {
                       yield* deliverPersonalCompletion(task, ledger);
                       ledger = yield* load;
                       const refreshed = ledger.outbox.find(
-                        (row) => row.id === input.taskId && row.assistant === caller,
+                        (row) => row.id === task.id && row.assistant === task.assistant,
                       );
                       if (!refreshed) return yield* badRequest("Unknown personal task.");
                       if (terminal(refreshed.status) && !refreshed.returned) {
@@ -4701,6 +4746,7 @@ export const make = Effect.gen(function* () {
                     return {
                       kind: "send" as const,
                       task: persisted,
+                      originChat: sendOriginChat,
                       machine,
                       sendKey,
                       requireNonTerminal,
@@ -4762,7 +4808,8 @@ export const make = Effect.gen(function* () {
                       Effect.gen(function* () {
                         const ledger = yield* load;
                         const current = ledger.outbox.find(
-                          (row) => row.id === target.task.id && row.assistant === caller,
+                          (row) =>
+                            row.id === target.task.id && row.assistant === target.task.assistant,
                         );
                         if (!current || current.pendingSendKey !== target.sendKey) return;
                         const {
@@ -4782,7 +4829,8 @@ export const make = Effect.gen(function* () {
                       Effect.gen(function* () {
                         const ledger = yield* load;
                         const current = ledger.outbox.find(
-                          (row) => row.id === target.task.id && row.assistant === caller,
+                          (row) =>
+                            row.id === target.task.id && row.assistant === target.task.assistant,
                         );
                         if (
                           !current ||
@@ -4822,7 +4870,7 @@ export const make = Effect.gen(function* () {
                   Effect.gen(function* () {
                     const ledger = yield* load;
                     const current = ledger.outbox.find(
-                      (row) => row.id === target.task.id && row.assistant === caller,
+                      (row) => row.id === target.task.id && row.assistant === target.task.assistant,
                     );
                     if (!current) return;
                     const clearOwn = current.pendingSendKey === target.sendKey;
@@ -4879,7 +4927,7 @@ export const make = Effect.gen(function* () {
                 Effect.gen(function* () {
                   const ledger = yield* load;
                   const current = ledger.outbox.find(
-                    (row) => row.id === target.task.id && row.assistant === caller,
+                    (row) => row.id === target.task.id && row.assistant === target.task.assistant,
                   );
                   if (!current) return yield* badRequest("Unknown personal task.");
                   yield* persistSettledRoomReceiptIfNeeded(current);
@@ -4978,7 +5026,7 @@ export const make = Effect.gen(function* () {
                   });
                 }),
               );
-              return asMessage(view(updated, machineNames));
+              return asMessage(view(updated, machineNames, target.originChat));
             }
             return yield* failed(
               "Previous task completion is still pending delivery. Try again shortly.",
@@ -5104,64 +5152,69 @@ export const make = Effect.gen(function* () {
           let originChat: { readonly id: ThreadId; readonly title: string } | undefined;
           if (
             !task &&
-            input.action === "status" &&
             isMainChat &&
-            input.scope !== "this_chat" &&
-            input.taskId !== undefined
+            input.taskId !== undefined &&
+            (input.action === "cancel" ||
+              (input.action === "status" && input.scope !== "this_chat"))
           ) {
             const { sideChats } = yield* resolveHubSideChats(binding, ledger);
             const candidate = ledger.outbox.find(
               (t) => t.id === input.taskId && sideChats.has(t.assistant),
             );
             if (candidate) {
-              const liveOrigin = yield* assistant
-                .resolvePersonalConversation(candidate.assistant)
-                .pipe(Effect.orElseSucceed(() => null));
-              if (
-                liveOrigin &&
-                liveOrigin.binding.id === binding.id &&
-                liveOrigin.binding.threadId === binding.threadId
-              ) {
-                task = candidate;
-                originChat = {
-                  id: candidate.assistant,
-                  title: sideChats.get(candidate.assistant)!.title,
-                };
+              const retired = yield* assistant
+                .retiredTaskOrigins(new Set([candidate.assistant]))
+                .pipe(Effect.orElseSucceed(() => new Set<ThreadId>([candidate.assistant])));
+              if (!retired.has(candidate.assistant)) {
+                const liveOrigin = yield* assistant
+                  .resolvePersonalConversation(candidate.assistant)
+                  .pipe(Effect.orElseSucceed(() => null));
+                if (
+                  liveOrigin &&
+                  liveOrigin.binding.id === binding.id &&
+                  liveOrigin.binding.threadId === binding.threadId
+                ) {
+                  task = candidate;
+                  originChat = {
+                    id: candidate.assistant,
+                    title: sideChats.get(candidate.assistant)!.title,
+                  };
+                }
               }
             }
           }
           if (!task) return yield* badRequest("Unknown personal task.");
-          if (input.action === "status") {
-            const afterCaller = yield* resolveCaller(caller);
-            if (
-              afterCaller.role !== "personal" ||
-              afterCaller.binding.id !== binding.id ||
-              afterCaller.binding.threadId !== binding.threadId
-            ) {
-              return yield* denied("This personal assistant conversation is no longer active.");
-            }
-            if (originChat) {
-              const liveOrigin = yield* assistant
-                .resolvePersonalConversation(originChat.id)
-                .pipe(Effect.orElseSucceed(() => null));
-              if (!liveOrigin) {
-                const postCaller = yield* resolveCaller(caller);
-                if (
-                  postCaller.role !== "personal" ||
-                  postCaller.binding.id !== binding.id ||
-                  postCaller.binding.threadId !== binding.threadId
-                ) {
-                  return yield* denied("This personal assistant conversation is no longer active.");
-                }
-                return yield* badRequest("Unknown personal task.");
-              }
+          const afterCaller = yield* resolveCaller(caller);
+          if (
+            afterCaller.role !== "personal" ||
+            afterCaller.binding.id !== binding.id ||
+            afterCaller.binding.threadId !== binding.threadId
+          ) {
+            return yield* denied("This personal assistant conversation is no longer active.");
+          }
+          if (originChat) {
+            const liveOrigin = yield* assistant
+              .resolvePersonalConversation(originChat.id)
+              .pipe(Effect.orElseSucceed(() => null));
+            if (!liveOrigin) {
+              const postCaller = yield* resolveCaller(caller);
               if (
-                liveOrigin.binding.id !== binding.id ||
-                liveOrigin.binding.threadId !== binding.threadId
+                postCaller.role !== "personal" ||
+                postCaller.binding.id !== binding.id ||
+                postCaller.binding.threadId !== binding.threadId
               ) {
                 return yield* denied("This personal assistant conversation is no longer active.");
               }
+              return yield* badRequest("Unknown personal task.");
             }
+            if (
+              liveOrigin.binding.id !== binding.id ||
+              liveOrigin.binding.threadId !== binding.threadId
+            ) {
+              return yield* denied("This personal assistant conversation is no longer active.");
+            }
+          }
+          if (input.action === "status") {
             return asMessage(view(task, machineNames, originChat));
           }
           if (terminal(task.status)) return asMessage(view(task, machineNames, originChat));
@@ -5182,11 +5235,12 @@ export const make = Effect.gen(function* () {
                       ...(task.routine && terminal(nextStatus) ? { returned: true } : {}),
                     }),
                 machineNames,
+                originChat,
               ),
             );
           }
           const nextStatus = task.attempted ? "cancelling" : "cancelled";
-          if (task.status === nextStatus) return asMessage(view(task, machineNames));
+          if (task.status === nextStatus) return asMessage(view(task, machineNames, originChat));
           setTaskPendingRequest(task.id, undefined);
           if (terminal(nextStatus)) {
             unreachableTasks.delete(task.id);
@@ -5200,6 +5254,7 @@ export const make = Effect.gen(function* () {
                 ...(task.routine && terminal(nextStatus) ? { returned: true } : {}),
               }),
               machineNames,
+              originChat,
             ),
           );
         }

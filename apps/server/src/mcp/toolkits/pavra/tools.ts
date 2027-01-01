@@ -12,11 +12,13 @@ import * as Toolkit from "effect/ai/Toolkit";
 import * as Schema from "effect/Schema";
 
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as PavraChatService from "../../../pavra/PavraChatService.ts";
 import * as PavraDispatch from "../../../pavra/PavraDispatch.ts";
 import * as PavraMemoryService from "../../../pavra/PavraMemoryService.ts";
 import * as PavraPlanning from "../../../pavra/PavraPlanning.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import {
+  PAVRA_CHAT_TOOL_NAME,
   PAVRA_GOAL_TOOL_NAME,
   PAVRA_MEMORY_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
@@ -65,78 +67,26 @@ const PavraTaskIdField = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
 
 const PavraTaskTool = Tool.make(PAVRA_TASK_TOOL_NAME, {
   description:
-    "Multi-machine worker gateway for ALL host/coding/shell tasks on local coordinator (`isLocal: true`) and remote members. Actions: `machines`, `projects` (`machineId`), `probe` (`machineId`), `readNotes`/`writeNotes`, `dispatch` (`machineId`, `requestId`, `workerName`, `text`, optional `projectId`/sandbox, `verbatimUserExcerpt`/`constraints`/`acceptance`, explicit `providerInstanceId`/`model`, `handoffMode`), `send`, `notify`, `status` (optional `taskId`, `scope`: `'all'` default in main chat or `'this_chat'`), `cancel`.",
+    "Multi-machine worker gateway for ALL host/coding/shell tasks on coordinator (`isLocal: true`) and members. Actions: `machines`, `projects`, `probe`, `readNotes`/`writeNotes`, `dispatch` (`machineId`, `requestId`, `workerName`, `text`, optional `projectId`/sandbox, `verbatimUserExcerpt`/`constraints`/`acceptance`, explicit `providerInstanceId`/`model`, `handoffMode`), `send`, `notify`, `status` (`taskId`, `scope`: `'all'`|`'this_chat'`), `cancel`.",
   parameters: Schema.Struct({
     action: PavraTaskAction,
-    machineId: Schema.optional(
-      PavraTaskIdField.annotate({
-        description: "Machine id from `machines`.",
-      }),
-    ),
-    requestId: Schema.optional(
-      PavraTaskIdField.annotate({
-        description: "Idempotency key for `dispatch`, `send`, or `notify`.",
-      }),
-    ),
-    taskId: Schema.optional(
-      PavraTaskIdField.annotate({
-        description: "Task id for `send`, `status`, or `cancel`.",
-      }),
-    ),
-    projectId: Schema.optional(
-      PavraTaskIdField.annotate({
-        description: "Authorized project id from `projects`; omit for sandbox.",
-      }),
-    ),
-    workerName: Schema.optional(
-      TrimmedNonEmptyString.check(Schema.isMaxLength(64)).annotate({
-        description: "Worker handle (1-48 safe chars).",
-      }),
-    ),
-    verbatimUserExcerpt: Schema.optional(
-      NonBlankString.check(Schema.isMaxLength(8000)).annotate({
-        description: "Verbatim user excerpt (`dispatch`).",
-      }),
-    ),
+    machineId: Schema.optional(PavraTaskIdField),
+    requestId: Schema.optional(PavraTaskIdField),
+    taskId: Schema.optional(PavraTaskIdField),
+    projectId: Schema.optional(PavraTaskIdField),
+    workerName: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))),
+    verbatimUserExcerpt: Schema.optional(NonBlankString.check(Schema.isMaxLength(8000))),
     constraints: Schema.optional(
-      Schema.Array(NonBlankString.check(Schema.isMaxLength(1000)))
-        .check(Schema.isMaxLength(20))
-        .annotate({
-          description: "Hard constraints (`dispatch`).",
-        }),
+      Schema.Array(NonBlankString.check(Schema.isMaxLength(1000))).check(Schema.isMaxLength(20)),
     ),
     acceptance: Schema.optional(
-      Schema.Array(NonBlankString.check(Schema.isMaxLength(1000)))
-        .check(Schema.isMaxLength(20))
-        .annotate({
-          description: "Acceptance criteria (`dispatch`).",
-        }),
+      Schema.Array(NonBlankString.check(Schema.isMaxLength(1000))).check(Schema.isMaxLength(20)),
     ),
-    providerInstanceId: Schema.optional(
-      TrimmedNonEmptyString.check(Schema.isMaxLength(120)).annotate({
-        description: "Explicit provider id.",
-      }),
-    ),
-    model: Schema.optional(
-      TrimmedNonEmptyString.check(Schema.isMaxLength(160)).annotate({
-        description: "Explicit model slug.",
-      }),
-    ),
-    content: Schema.optional(
-      Schema.String.check(Schema.isMaxLength(PAVRA_MEMORY_CHARS)).annotate({
-        description: "Full notes text for `writeNotes` (<=16k chars; no secrets).",
-      }),
-    ),
-    expectedRevision: Schema.optional(
-      PavraTaskIdField.annotate({
-        description: "SHA-256 revision from `readNotes`.",
-      }),
-    ),
-    text: Schema.optional(
-      TrimmedNonEmptyString.check(Schema.isMaxLength(120_000)).annotate({
-        description: "Task brief (`dispatch`/`notify`) or follow-up (`send`).",
-      }),
-    ),
+    providerInstanceId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(120))),
+    model: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(160))),
+    content: Schema.optional(Schema.String.check(Schema.isMaxLength(PAVRA_MEMORY_CHARS))),
+    expectedRevision: Schema.optional(PavraTaskIdField),
+    text: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(120_000))),
     handoffMode: Schema.optional(PavraWorkerHandoffMode),
     scope: Schema.optional(Schema.Literals(["all", "this_chat"])),
   }),
@@ -157,14 +107,8 @@ const PavraTaskTool = Tool.make(PAVRA_TASK_TOOL_NAME, {
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.pavraAgentThreadsOnly);
 
 const planFields = {
-  requestId: Schema.optional(
-    PavraTaskIdField.annotate({ description: "Required for changes. Reuse only for retries." }),
-  ),
-  goalId: Schema.optional(
-    PavraTaskIdField.annotate({
-      description: "Existing goal from list. Omit for list, create and createTracked.",
-    }),
-  ),
+  requestId: Schema.optional(PavraTaskIdField),
+  goalId: Schema.optional(PavraTaskIdField),
   startAt: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))),
   timeZone: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(80))),
   repeat: Schema.optional(PavraReminderRepeat),
@@ -184,49 +128,24 @@ const planTool = {
 };
 
 const reviewGuidance =
-  "Each change needs a requestId and only creates a pending confirmation proposal here. Never self-confirm or claim it was applied. " +
-  "For a schedule supply startAt (future ISO 8601 with offset or Z), IANA timeZone and repeat together. Clarify ambiguous times first. " +
-  "Machine tasks are separate (pavra_task).";
+  "Changes need requestId and only create a pending proposal; never self-confirm. " +
+  "Schedules need future ISO startAt (offset/Z), IANA timeZone, and repeat; clarify ambiguous times. Machine work uses pavra_task.";
 
 const PavraGoalTool = Tool.make(PAVRA_GOAL_TOOL_NAME, {
   ...planTool,
   description:
-    "Goals are shared by all personal chats. Keep private text out of titles and details. " +
-    "Use list (query, offset, 20 per page), create (title, optional detail, parentId or spaceId, taskId and schedule), " +
-    "update (title or detail), complete, reopen, linkTask or unlinkTask. " +
-    "For progress checks use track (existing goalId) or createTracked (new title). Both require a daily or weekly schedule. Optional staleDays is 1, 3 (default) or 7. Only new issues are flagged here. " +
+    "Shared personal goals (no private text). Actions: list, create (title, detail, parentId/spaceId, taskId, schedule), " +
+    "update, complete, reopen, linkTask/unlinkTask, track (goalId) or createTracked (title) with daily/weekly schedule and staleDays (1|3|7). " +
     reviewGuidance,
   parameters: Schema.Struct({
     action: PavraGoalAction,
     staleDays: Schema.optional(Schema.Literals([1, 3, 7])),
     ...planFields,
-    title: Schema.optional(
-      TrimmedNonEmptyString.check(Schema.isMaxLength(120)).annotate({
-        description:
-          "Shared goal title (required for `create` or `createTracked`, optional for `update`).",
-      }),
-    ),
-    detail: Schema.optional(
-      Schema.String.check(Schema.isMaxLength(500)).annotate({
-        description: "Optional shared text. Use an empty string to clear it on `update`.",
-      }),
-    ),
-    parentId: Schema.optional(
-      PavraTaskIdField.annotate({
-        description: "Active parent goal id for creating a subgoal (omit `spaceId`).",
-      }),
-    ),
-    spaceId: Schema.optional(
-      PavraTaskIdField.annotate({
-        description: "Space id for creating a top-level goal (omit `parentId`).",
-      }),
-    ),
-    taskId: Schema.optional(
-      PavraTaskIdField.annotate({
-        description:
-          "Task from this chat. Required for `linkTask` and `unlinkTask`, optional for `create` or `createTracked`.",
-      }),
-    ),
+    title: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(120))),
+    detail: Schema.optional(Schema.String.check(Schema.isMaxLength(500))),
+    parentId: Schema.optional(PavraTaskIdField),
+    spaceId: Schema.optional(PavraTaskIdField),
+    taskId: Schema.optional(PavraTaskIdField),
   }),
 })
   .annotate(Tool.Title, "Pavra goals")
@@ -322,10 +241,40 @@ const PavraMemoryTool = Tool.make(PAVRA_MEMORY_TOOL_NAME, {
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.pavraPersonalThreadsOnly);
 
+const PavraChatAction = Schema.Literals(["list", "read", "create", "report"]);
+
+const PavraChatTool = Tool.make(PAVRA_CHAT_TOOL_NAME, {
+  description:
+    "Hub chat orchestration. Main chat: `list`, `read` (`threadId`, `limit` 1-60), `create` (`title`, `requestId`, optional `spaceId`/`initialPrompt`). Active side chat: `report` (`summary`, `requestId`) to send a takeaway to main chat.",
+  parameters: Schema.Struct({
+    action: PavraChatAction,
+    threadId: Schema.optional(PavraTaskIdField),
+    limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 60 }))),
+    title: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(120))),
+    spaceId: Schema.optional(PavraTaskIdField),
+    initialPrompt: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(8000))),
+    summary: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(1200))),
+    requestId: Schema.optional(PavraTaskIdField),
+  }),
+  success: Schema.Struct({ message: Schema.String }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    PavraChatService.PavraChatMcp,
+  ],
+})
+  .annotate(Tool.Title, "Pavra chat hub")
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.pavraPersonalThreadsOnly);
+
 export const PavraToolkit = Toolkit.make(
   PavraTaskTool,
   PavraGoalTool,
   PavraReminderTool,
   PavraRoutineTool,
   PavraMemoryTool,
+  PavraChatTool,
 );

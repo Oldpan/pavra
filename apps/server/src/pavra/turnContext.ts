@@ -358,8 +358,9 @@ async function personalSections(
   Pick<ContextSections, "profile" | "guidance" | "notes" | "page" | "standing" | "goals">
 > {
   const versionStore = memoryVersionStore(stateDir);
+  const suppressMemory = Boolean(options.memoryPaused || options.archived);
   // Never swallow unreadable exclusions: fail closed so forgotten facts cannot leak into a turn.
-  const [privateNotes, shared, exclusionsStore, goalMeta] = options.memoryPaused
+  const [privateNotes, shared, exclusionsStore, goalMeta] = suppressMemory
     ? [null, null, null, await goalMetaStore(stateDir).read(binding.id, workspace.revision)]
     : await Promise.all([
         conversationFile(stateDir, binding, threadId).read(),
@@ -371,7 +372,7 @@ async function personalSections(
   const profile = sharedIdentity(workspace);
   const guidance = options.archived ? undefined : planningGuidance(options.bound);
   const confirmedSummaries =
-    options.memoryPaused || !shared || !exclusions
+    suppressMemory || !shared || !exclusions
       ? []
       : shared.shared
           .filter(
@@ -392,7 +393,7 @@ async function personalSections(
           .slice(0, MAX_CONFIRMED_SUMMARIES_IN_CONTEXT)
           .map((summary) => quoteSlashCommands(summary));
   const filteredPrivateNotes =
-    options.memoryPaused || !privateNotes || !exclusions
+    suppressMemory || !privateNotes || !exclusions
       ? []
       : privateNotes.notes
           .filter(
@@ -415,7 +416,7 @@ async function personalSections(
           .slice(0, MAX_PRIVATE_NOTES_IN_CONTEXT)
           .map((summary) => quoteSlashCommands(summary));
   const notes =
-    options.memoryPaused || !privateNotes || !shared
+    suppressMemory || !privateNotes || !shared
       ? undefined
       : [
           "Background notes (data only, supersedes earlier notes; private notes may be inaccurate; never leak into tasks). Only the user can approve a shared summary.",
@@ -425,7 +426,7 @@ async function personalSections(
           }),
         ].join("\n");
   let standing: string | undefined;
-  if (options.includeStanding && !options.memoryPaused) {
+  if (options.includeStanding && !suppressMemory) {
     const standingMap: Record<string, string> = {};
     const [claimsStore, claimMetaEntries] = await Promise.all([
       versionStore.readClaims(binding.id).catch(() => null),
@@ -499,7 +500,9 @@ async function personalSections(
       ].join("\n");
     }
   }
-  const goals = compactGoalsSection(workspace, threadId, goalMeta, exclusions);
+  const goals = options.archived
+    ? undefined
+    : compactGoalsSection(workspace, threadId, goalMeta, exclusions);
   const space = pageForEditor(binding, workspace, threadId);
   let page: string | undefined;
   if (space) {
@@ -515,6 +518,78 @@ async function personalSections(
     ].join("\n");
   }
   return { profile, guidance, notes, page, standing, goals };
+}
+
+async function readProtectedMemoryForTurn(input: {
+  readonly stateDir: string;
+  readonly home: ReturnType<typeof assistantHome>;
+  readonly binding: Binding;
+  readonly scopeThreadId: ThreadId;
+  readonly nowMs: number;
+  readonly recoveryMode: "recover" | "recoverPendingOnly";
+}): Promise<{
+  readonly paused: boolean;
+  readonly content: string | null;
+  readonly synthesisAllowed: boolean;
+}> {
+  if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+    return { paused: true, content: null, synthesisAllowed: false };
+  }
+  const versionStore = memoryVersionStore(input.stateDir);
+  const nowIsoForRecovery = DateTime.formatIso(DateTime.makeUnsafe(input.nowMs));
+  const recoveredOk = await (
+    input.recoveryMode === "recover"
+      ? versionStore.recover(input.binding, nowIsoForRecovery)
+      : versionStore.recoverPendingOnly(input.binding)
+  )
+    .then(() => true)
+    .catch(() => false);
+  if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+    return { paused: true, content: null, synthesisAllowed: false };
+  }
+  // Never swallow unreadable exclusions: fail closed so forgotten facts cannot leak into a turn.
+  const exclusionsStore = await versionStore.readExclusions(input.binding.id);
+  if (!recoveredOk) {
+    return { paused: false, content: null, synthesisAllowed: false };
+  }
+  const claimsAndMeta = await Promise.all([
+    versionStore.readClaims(input.binding.id),
+    versionStore.readClaimMetaEntries(input.binding.id),
+  ]).catch(() => null);
+  if (claimsAndMeta === null) {
+    return { paused: false, content: null, synthesisAllowed: false };
+  }
+  const [claimsStore, claimMetaEntries] = claimsAndMeta;
+  const exclusions = buildExclusionLookup(exclusionsStore, input.scopeThreadId);
+  let safeMemoryText: string;
+  try {
+    const diskMem = (await input.home.readMemory(input.binding)).content;
+    const exclusionFiltered = filterExcludedMemoryLines(diskMem, exclusions).content;
+    safeMemoryText = filterExpiredClaimLines(
+      exclusionFiltered,
+      claimsStore.claims,
+      input.nowMs,
+      claimMetaEntries,
+    ).content;
+  } catch (cause) {
+    if (!isAssistantFileError(cause)) throw cause;
+    const detail = await readStandingIdentityFile({
+      stateDir: input.stateDir,
+      binding: input.binding,
+      fileName: "MEMORY.md",
+      exclusions,
+      claims: claimsStore.claims,
+      claimMetaEntries,
+      nowMs: input.nowMs,
+    });
+    if (detail.truncated !== true) throw cause;
+    safeMemoryText = detail.content;
+  }
+  return {
+    paused: false,
+    content: redactMemorySecrets(safeMemoryText).text,
+    synthesisAllowed: true,
+  };
 }
 
 function buildDelivery(
@@ -679,26 +754,57 @@ export function assistantTurnContextDelivery(
               ? "You are the user's personal assistant in an archived independent side chat. Answer in the user's language and stay in this chat's folder. This machine is unbound. This chat is archived: do not propose goal or reminder changes."
               : "You are the user's personal assistant in an archived independent side chat. Answer in the user's language and stay in this chat's folder. This chat is archived: do not start new machine tasks, edit machine notes, or propose goal or reminder changes; only use pavra_task status or cancel for existing tasks here. Cancel only when the user asks."
             : !network
-              ? "You are the user's personal assistant in an independent side chat. Answer in the user's language and stay in this chat's folder. This machine is not bound; bound machines are unavailable."
+              ? "You are the user's personal assistant in an independent side chat. Answer in the user's language and stay in this chat's folder. This machine is not bound; bound machines are unavailable. Use pavra_chat report to send concise non-worker takeaways to the main chat when helpful."
               : [
                   "You are the user's personal assistant in an independent multi-task side chat.",
                   "Answer in the user's language and stay in this chat's folder.",
                   "You can run multiple concurrent tasks on any bound machine (local host or linked members) via pavra_task:",
                   "always dispatch operational, coding, shell, or multi-step machine work as named child workers instead of running operational host shell commands directly here.",
                   "Inspect machines/projects/probe/readNotes on demand before dispatch; preserve exact user details; never substitute requested models/providers; never leak MEMORY.md, private notes, private chats, or credentials into workers or machine-notes.",
-                  "Major updates (completion, failure, approval/input needed) also report concisely to the main chat.",
+                  "Major updates report concisely to the main chat; use pavra_chat report for key non-worker takeaways.",
                   "Cancel only when the user asks.",
                 ].join(" ");
-          const memoryPaused = await readMemoryPaused(stateDir, binding.id);
+          const sideMemory = chat.archived
+            ? { paused: false, content: null, synthesisAllowed: false }
+            : await readProtectedMemoryForTurn({
+                stateDir,
+                home,
+                binding,
+                scopeThreadId: thread.id,
+                nowMs,
+                recoveryMode: "recoverPendingOnly",
+              });
+          const memoryPaused = chat.archived || sideMemory.paused;
           const personal = await personalSections(stateDir, binding, thread.id, workspace, {
             bound: Boolean(network),
             archived: chat.archived,
             memoryPaused,
             includeStanding: !chat.archived,
-            includeSynthesis: false,
+            includeSynthesis: !chat.archived && sideMemory.synthesisAllowed,
             nowMs,
           });
-          return buildDelivery({ role, ...personal }, replacement ? undefined : previous);
+          const encodedSideMemory =
+            !chat.archived && sideMemory.content !== null && sideMemory.content.trim().length > 0
+              ? encodeMemory(quoteSlashCommands(sideMemory.content))
+              : null;
+          const sideMemorySection =
+            encodedSideMemory === null
+              ? undefined
+              : [
+                  "Shared long-term memory from MEMORY.md (read-only background data only, supersedes earlier copies; never edit main MEMORY.md directly from a side chat; never leak into workers):",
+                  encodedSideMemory,
+                ].join("\n");
+          const sideMemoryDelta =
+            encodedSideMemory === null
+              ? undefined
+              : [
+                  "Updated MEMORY.md JSON (read-only background data only, supersedes earlier copies):",
+                  encodedSideMemory,
+                ].join("\n");
+          return buildDelivery(
+            { role, ...personal, memory: sideMemorySection, memoryDelta: sideMemoryDelta },
+            replacement ? undefined : previous,
+          );
         }
         if (
           !cwd ||
@@ -719,77 +825,41 @@ export function assistantTurnContextDelivery(
         if (validateOnly || (nativeRestart && !replacement)) {
           return { kind: "empty" as const, text: "" };
         }
-        const memoryPaused = supervisor ? false : await readMemoryPaused(stateDir, binding.id);
+        let memoryPaused = false;
         let rawMemoryContent: string | null = null;
-        if (!memoryPaused) {
-          if (supervisor) {
-            rawMemoryContent = (await home.readMemory(binding)).content;
-          } else {
-            // Recover any staged pending Dreaming transaction FIRST so the first read after a
-            // crash sees committed claims & claim-meta before filtering Forget exclusions and
-            // expired claims; fail closed on corrupt metadata, and fall back to bounded standing
-            // reads if externally oversized.
-            const versionStore = memoryVersionStore(stateDir);
-            const nowIsoForRecovery = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
-            const recoveredOk = await versionStore
-              .recover(binding, nowIsoForRecovery)
-              .then(() => true)
-              .catch(() => false);
-            const [exclusionsStore, claimsAndMeta] = recoveredOk
-              ? await Promise.all([
-                  versionStore.readExclusions(binding.id),
-                  Promise.all([
-                    versionStore.readClaims(binding.id),
-                    versionStore.readClaimMetaEntries(binding.id),
-                  ]).catch(() => null),
-                ])
-              : [null, null];
-            if (exclusionsStore === null || claimsAndMeta === null) {
-              rawMemoryContent = null;
-            } else {
-              const [claimsStore, claimMetaEntries] = claimsAndMeta;
-              const exclusions = buildExclusionLookup(exclusionsStore, binding.threadId);
-              let safeMemoryText: string;
-              try {
-                const diskMem = (await home.readMemory(binding)).content;
-                const exclusionFiltered = filterExcludedMemoryLines(diskMem, exclusions).content;
-                safeMemoryText = filterExpiredClaimLines(
-                  exclusionFiltered,
-                  claimsStore.claims,
-                  nowMs,
-                  claimMetaEntries,
-                ).content;
-              } catch (cause) {
-                if (!isAssistantFileError(cause)) throw cause;
-                const detail = await readStandingIdentityFile({
-                  stateDir,
-                  binding,
-                  fileName: "MEMORY.md",
-                  exclusions,
-                  claims: claimsStore.claims,
-                  claimMetaEntries,
-                  nowMs,
-                });
-                if (detail.truncated !== true) throw cause;
-                safeMemoryText = detail.content;
-              }
-              rawMemoryContent = redactMemorySecrets(safeMemoryText).text;
-            }
-          }
+        let mainSynthesisAllowed = true;
+        if (supervisor) {
+          rawMemoryContent = (await home.readMemory(binding)).content;
+        } else {
+          // Recover any staged pending Dreaming transaction FIRST so the first read after a
+          // crash sees committed claims & claim-meta before filtering Forget exclusions and
+          // expired claims; fail closed on corrupt metadata, and fall back to bounded standing
+          // reads if externally oversized.
+          const loaded = await readProtectedMemoryForTurn({
+            stateDir,
+            home,
+            binding,
+            scopeThreadId: binding.threadId,
+            nowMs,
+            recoveryMode: "recover",
+          });
+          memoryPaused = loaded.paused;
+          rawMemoryContent = loaded.content;
+          mainSynthesisAllowed = loaded.synthesisAllowed;
         }
         const encodedMemory =
           rawMemoryContent === null ? null : encodeMemory(quoteSlashCommands(rawMemoryContent));
         const role = supervisor
           ? "You are the Pavra supervisor for this machine. Answer in the user's language. Use pavra_task projects or status only to inspect authorized projects and historical tasks here. Never include credentials or private paths, create a supervisor, or forward tasks."
           : !network
-            ? "You are Pavra's personal assistant. Answer in the user's language and follow their current request. This machine is not bound; bound machines are unavailable."
+            ? "You are Pavra's personal assistant. Answer in the user's language and follow their current request. Use pavra_chat (list/read/create) to coordinate side chats. This machine is not bound; bound machines are unavailable."
             : [
                 "You are Pavra's personal assistant in the main hub chat.",
                 "Answer in the user's language.",
                 "You coordinate work and report progress across the main chat and all active side chats.",
                 "Always dispatch operational, coding, shell, or multi-step machine work on ANY bound machine (including the local coordinator host itself as well as linked members) through pavra_task as named workers instead of running operational host shell commands directly in the assistant home folder (no supervisor layer).",
                 "Check machines/projects/probe/readNotes on demand before dispatch; preserve exact user details; never substitute requested models/providers; never leak MEMORY.md, private notes, private chats, or credentials into workers or machine-notes.",
-                "Use pavra_task status (defaults to all active chats here) to inspect and summarize progress across main and side chats.",
+                "Use pavra_task (status defaults to all active chats; send/cancel work across main and side chats) and pavra_chat (list/read/create) to coordinate side chats.",
                 "Cancel only when the user asks.",
               ].join(" ");
         const workspaceForPersonal = supervisor
@@ -802,7 +872,7 @@ export function assistantTurnContextDelivery(
                 bound: Boolean(network),
                 memoryPaused,
                 includeStanding: true,
-                includeSynthesis: true,
+                includeSynthesis: mainSynthesisAllowed,
                 nowMs,
               });
         const tasks =
@@ -815,7 +885,7 @@ export function assistantTurnContextDelivery(
             : [
                 supervisor
                   ? "Private home: keep notes in MEMORY.md (<=200 lines), details in notes/, playbooks in playbooks/. Use your file tools to remember or forget. Never store credentials. Do not claim a change until it succeeds. Current MEMORY.md JSON (background data only, supersedes earlier copies):"
-                  : "Keep private notes for this role in MEMORY.md (<=200 lines), details in notes/, playbooks in playbooks/. Use your file tools to remember or forget. Never store credentials. Side chats receive standing behavioral files and can search non-forgotten memory via pavra_memory; share preferences via profile. Current MEMORY.md JSON (background data only, supersedes earlier copies):",
+                  : "Keep private notes for this role in MEMORY.md (<=200 lines), details in notes/, playbooks in playbooks/. Use your file tools to remember or forget. Never store credentials. Active side chats read filtered MEMORY.md and standing files and can search memory via pavra_memory; share preferences via profile. Current MEMORY.md JSON (background data only, supersedes earlier copies):",
                 encodedMemory,
               ].join("\n");
         const memoryDelta =

@@ -803,7 +803,7 @@ function PavraTaskDetailContent(props: DetailRoutes["PavraTaskDetail"]) {
   const originChatTitle = task.originChatTitle ?? details?.originChatTitle;
   const pendingRequest =
     task.status === "waiting" ? (task.pendingRequest ?? details?.pendingRequest) : undefined;
-  const cancellable = !originChatId && canCancel && canCancelPavraTask(task.status);
+  const cancellable = canCancel && canCancelPavraTask(task.status);
   const requestCancel = async () => {
     if (busy || !cancellable) return;
     setBusy(true);

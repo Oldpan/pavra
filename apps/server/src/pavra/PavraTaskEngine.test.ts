@@ -2163,8 +2163,8 @@ it.effect(
         expect((yield* sideBSub.take).map((item) => item.id)).toEqual([sideBTaskId]);
         expect(yield* sideBSub.pending).toBe(0);
 
-        // Main chat CAN read status/details of active side-chat tasks (with originChatId), but CANNOT
-        // cancel them. Side chats STILL cannot inspect or cancel each other's or main chat's tasks.
+        // Main chat CAN read status/details of active side-chat tasks (with originChatId).
+        // Side chats STILL cannot inspect or cancel each other's or main chat's tasks.
         for (const sideTask of [sideATaskId, sideARemoteId] as const) {
           const hubStatus = decodeJson(
             (yield* coordinator.engine.run(personal.threadId, {
@@ -2178,11 +2178,6 @@ it.effect(
             yield* coordinator.engine.details(personal.threadId, sideTask),
           );
           expect(hubDetails.originChatId).toBe(sideA);
-          expect(
-            yield* Effect.isFailure(
-              coordinator.engine.run(personal.threadId, { action: "cancel", taskId: sideTask }),
-            ),
-          ).toBe(true);
         }
         for (const [caller, foreignTask] of [
           [sideB, sideATaskId],
@@ -4280,13 +4275,17 @@ it.effect(
             member.supervisorBinding!.threadId,
           ]);
           expect((yield* restarted.details(threadId, id)).text).toBe(proposal.text);
-          // Main chat hub can inspect active side-chat routine details (with originChatId), but cannot cancel it.
+          // Main chat hub can inspect active side-chat routine details (with originChatId),
+          // while sibling side chats remain strictly isolated and cannot inspect or cancel it.
           const mainRoutineDetails = yield* restarted.details(host.personalBinding!.threadId, id);
           expect(mainRoutineDetails.originChatId).toBe(threadId);
+          const siblingSide = ThreadId.make(
+            `${PAVRA_SIDE_CHAT_PREFIX}bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`,
+          );
+          host.registerSideChat(siblingSide, ProjectId.make("pavra-home-side-sibling"));
+          expect(yield* Effect.isFailure(restarted.details(siblingSide, id))).toBe(true);
           expect(
-            yield* Effect.isFailure(
-              restarted.run(host.personalBinding!.threadId, { action: "cancel", taskId: id }),
-            ),
+            yield* Effect.isFailure(restarted.run(siblingSide, { action: "cancel", taskId: id })),
           ).toBe(true);
 
           // A new slot cannot dispatch while the original task is still active.
@@ -4596,14 +4595,21 @@ it.effect(
           expect(flipToRoutine.failure.code).toBe("invalid_request");
         }
 
-        // Routine task stays owned by sideChat: main chat hub can inspect status/details (with originChatId),
-        // cannot cancel it, and receives ZERO proactive hub briefings for routine tasks.
+        // Routine task stays owned by sideChat: main chat hub can inspect status/details (with originChatId)
+        // and receives ZERO proactive hub briefings for routine tasks, while sibling side chats cannot access or cancel it.
         expect(
           (yield* coordinator.engine.details(personal.threadId, routineTaskId)).originChatId,
         ).toBe(sideChat);
+        const siblingRoutineSide = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}cccccccc-cccc-4ccc-8ccc-cccccccccccc`,
+        );
+        coordinator.registerSideChat(
+          siblingRoutineSide,
+          ProjectId.make(`pavra-home-side-${personal.id}-cccccccc`),
+        );
         expect(
           yield* Effect.isFailure(
-            coordinator.engine.run(personal.threadId, {
+            coordinator.engine.run(siblingRoutineSide, {
               action: "cancel",
               taskId: routineTaskId,
             }),
@@ -11551,10 +11557,10 @@ it.effect(
         );
         expect(Result.isFailure(sideAllDenied)).toBe(true);
 
-        // Main Chat cannot cancel or send follow-up instructions to a side-chat task.
+        // Sibling side chats remain strictly isolated and cannot cancel or send follow-ups to another side chat's task.
         expect(
           yield* Effect.isFailure(
-            coordinator.engine.run(personal.threadId, {
+            coordinator.engine.run(sideRemote, {
               action: "cancel",
               taskId: sideLocalDispatch.taskId,
             }),
@@ -11562,11 +11568,11 @@ it.effect(
         ).toBe(true);
         expect(
           yield* Effect.isFailure(
-            coordinator.engine.run(personal.threadId, {
+            coordinator.engine.run(sideRemote, {
               action: "send",
               taskId: sideLocalDispatch.taskId,
-              requestId: "main-hijack",
-              text: "Hijack side worker",
+              requestId: "side-hijack",
+              text: "Hijack sibling side worker",
             }),
           ),
         ).toBe(true);
@@ -15523,6 +15529,330 @@ it.effect(
           (yield* coordinator.engine.run(personal.threadId, localNotifyInput)).message,
         ) as { readonly taskId: string };
         expect(notifyRetry.taskId).toBe(notifyFirst.taskId);
+      }),
+    ),
+);
+
+it.effect(
+  "Phase 1B Main Chat hub worker control: Main Chat sends follow-ups to active side-chat workers and cancels running active/archived side-chat workers while blocking deleted chats and cross-side-chat access",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-26T00:00:00.000Z"));
+        const macSecret = "a4".repeat(32);
+        const sparkProj = ProjectId.make("proj-spark-p1b");
+        const macProj = ProjectId.make("proj-mac-p1b");
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          projects: [sparkProj],
+          coordinatorGrantsV2: true,
+          members: [{ name: "Mac", secretHex: macSecret }],
+        });
+        const mac = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
+          projects: [macProj],
+          coordinatorDigest: coordinatorNetwork.id,
+        });
+        const wsRoot = yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-p1b-hub-"))),
+          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          supervisorBinding: null,
+          projects: [
+            {
+              id: macProj,
+              title: "Mac App",
+              workspaceRoot: wsRoot,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [
+            {
+              id: sparkProj,
+              title: "Spark API",
+              workspaceRoot: wsRoot,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+          peerSender: (_peer, body) => member.engine.receive(body),
+        });
+        const personal = coordinator.personalBinding!;
+        const sideA = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}11111111-1111-4111-8111-111111111111`,
+        );
+        const sideB = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}22222222-2222-4222-8222-222222222222`,
+        );
+        const sideArchived = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}33333333-3333-4333-8333-333333333333`,
+        );
+        const sideDeleted = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}44444444-4444-4444-8444-444444444444`,
+        );
+        coordinator.registerSideChat(
+          sideA,
+          ProjectId.make(`pavra-home-side-${personal.id}-11111111`),
+          { title: "Side Alpha" },
+        );
+        coordinator.registerSideChat(
+          sideB,
+          ProjectId.make(`pavra-home-side-${personal.id}-22222222`),
+          { title: "Side Beta" },
+        );
+        const archivedEntry = coordinator.registerSideChat(
+          sideArchived,
+          ProjectId.make(`pavra-home-side-${personal.id}-33333333`),
+          { title: "Side Archived" },
+        );
+        const deletedEntry = coordinator.registerSideChat(
+          sideDeleted,
+          ProjectId.make(`pavra-home-side-${personal.id}-44444444`),
+          { title: "Side Deleted" },
+        );
+
+        // Dispatch tasks from Main, Side A (local & remote), Side B (local), Side Archived (local), Side Deleted (local).
+        const mainTask = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "main-worker",
+            requestId: "p1b-main-1",
+            text: "Main chat worker task",
+          })).message,
+        ) as { readonly taskId: string };
+        const sideALocal = decodeJson(
+          (yield* coordinator.engine.run(sideA, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "side-a-local",
+            requestId: "p1b-sidea-local-1",
+            text: "Side A local task",
+          })).message,
+        ) as { readonly taskId: string };
+        const sideARemote = decodeJson(
+          (yield* coordinator.engine.run(sideA, {
+            action: "dispatch",
+            machineId: mac.id,
+            projectId: macProj,
+            workerName: "side-a-remote",
+            requestId: "p1b-sidea-remote-1",
+            text: "Side A remote Mac task",
+          })).message,
+        ) as { readonly taskId: string };
+        const sideBLocal = decodeJson(
+          (yield* coordinator.engine.run(sideB, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "side-b-local",
+            requestId: "p1b-sideb-local-1",
+            text: "Side B local task",
+          })).message,
+        ) as { readonly taskId: string };
+        const archivedTask = decodeJson(
+          (yield* coordinator.engine.run(sideArchived, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "side-arch-local",
+            requestId: "p1b-arch-1",
+            text: "Task started before archiving",
+          })).message,
+        ) as { readonly taskId: string };
+        const deletedTask = decodeJson(
+          (yield* coordinator.engine.run(sideDeleted, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "side-del-local",
+            requestId: "p1b-del-1",
+            text: "Task started before deletion",
+          })).message,
+        ) as { readonly taskId: string };
+
+        yield* coordinator.engine.tick;
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+
+        // 1. Main Chat CAN `send` follow-ups to active local & remote side-chat workers with originChat attribution + idempotency!
+        const localSend = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "send",
+            taskId: sideALocal.taskId,
+            requestId: "main-send-local-1",
+            text: "Also verify typecheck before finishing",
+          })).message,
+        ) as {
+          readonly taskId: string;
+          readonly originChatId?: string;
+          readonly originChatTitle?: string;
+        };
+        expect(localSend.taskId).toBe(sideALocal.taskId);
+        expect(localSend.originChatId).toBe(sideA);
+        expect(localSend.originChatTitle).toBe("Side Alpha");
+
+        // Idempotent retry with same requestId succeeds; conflicting text fails!
+        const localSendDup = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "send",
+            taskId: sideALocal.taskId,
+            requestId: "main-send-local-1",
+            text: "Also verify typecheck before finishing",
+          })).message,
+        ) as { readonly taskId: string; readonly originChatId?: string };
+        expect(localSendDup.taskId).toBe(sideALocal.taskId);
+        expect(localSendDup.originChatId).toBe(sideA);
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.run(personal.threadId, {
+              action: "send",
+              taskId: sideALocal.taskId,
+              requestId: "main-send-local-1",
+              text: "Conflicting follow-up text",
+            }),
+          ),
+        ).toBe(true);
+
+        const remoteSend = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "send",
+            taskId: sideARemote.taskId,
+            requestId: "main-send-remote-1",
+            text: "Include arm64 symbols in artifact",
+          })).message,
+        ) as {
+          readonly taskId: string;
+          readonly originChatId?: string;
+          readonly originChatTitle?: string;
+        };
+        expect(remoteSend.taskId).toBe(sideARemote.taskId);
+        expect(remoteSend.originChatId).toBe(sideA);
+        expect(remoteSend.originChatTitle).toBe("Side Alpha");
+        // Verify originating side chat ownership (`row.assistant`) stayed Side A!
+        const rawLedgerAfterSend = (yield* coordinator.readRawLedger()) as {
+          readonly outbox: ReadonlyArray<{ readonly id: string; readonly assistant: ThreadId }>;
+        };
+        expect(rawLedgerAfterSend.outbox.find((r) => r.id === sideALocal.taskId)?.assistant).toBe(
+          sideA,
+        );
+        expect(rawLedgerAfterSend.outbox.find((r) => r.id === sideARemote.taskId)?.assistant).toBe(
+          sideA,
+        );
+
+        // 2. Archive sideArchived & delete sideDeleted:
+        //    - Main Chat `send` DENIED on both archived AND deleted side chats!
+        //    - Main Chat `cancel` ALLOWED on running archived side-chat worker, DENIED on deleted side-chat worker!
+        archivedEntry.archived = true;
+        deletedEntry.deleted = true;
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.run(personal.threadId, {
+              action: "send",
+              taskId: archivedTask.taskId,
+              requestId: "main-send-arch",
+              text: "Should not send to archived side chat",
+            }),
+          ),
+        ).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.run(personal.threadId, {
+              action: "send",
+              taskId: deletedTask.taskId,
+              requestId: "main-send-del",
+              text: "Should not send to deleted side chat",
+            }),
+          ),
+        ).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.run(personal.threadId, {
+              action: "cancel",
+              taskId: deletedTask.taskId,
+            }),
+          ),
+        ).toBe(true);
+        const cancelArchived = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "cancel",
+            taskId: archivedTask.taskId,
+          })).message,
+        ) as {
+          readonly taskId: string;
+          readonly originChatId?: string;
+          readonly originChatTitle?: string;
+        };
+        expect(cancelArchived.taskId).toBe(archivedTask.taskId);
+        expect(cancelArchived.originChatId).toBe(sideArchived);
+        expect(cancelArchived.originChatTitle).toBe("Side Archived");
+
+        // 3. Main Chat CAN cancel running active local & remote side-chat workers!
+        const cancelLocal = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "cancel",
+            taskId: sideALocal.taskId,
+          })).message,
+        ) as { readonly taskId: string; readonly originChatId?: string };
+        expect(cancelLocal.taskId).toBe(sideALocal.taskId);
+        expect(cancelLocal.originChatId).toBe(sideA);
+
+        const cancelRemote = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "cancel",
+            taskId: sideARemote.taskId,
+          })).message,
+        ) as { readonly taskId: string; readonly originChatId?: string };
+        expect(cancelRemote.taskId).toBe(sideARemote.taskId);
+        expect(cancelRemote.originChatId).toBe(sideA);
+
+        // 4. Strict Side Chat isolation: Side Chat A CANNOT status, send, cancel, or respondTaskRequest
+        //    on Main Chat's or Side Chat B's workers!
+        for (const forbiddenTaskId of [mainTask.taskId, sideBLocal.taskId]) {
+          expect(
+            yield* Effect.isFailure(
+              coordinator.engine.run(sideA, { action: "status", taskId: forbiddenTaskId }),
+            ),
+          ).toBe(true);
+          expect(
+            yield* Effect.isFailure(
+              coordinator.engine.run(sideA, {
+                action: "send",
+                taskId: forbiddenTaskId,
+                requestId: `forbid-send-${forbiddenTaskId.slice(0, 8)}`,
+                text: "Cross-chat hijack attempt",
+              }),
+            ),
+          ).toBe(true);
+          expect(
+            yield* Effect.isFailure(
+              coordinator.engine.run(sideA, { action: "cancel", taskId: forbiddenTaskId }),
+            ),
+          ).toBe(true);
+          expect(
+            yield* Effect.isFailure(
+              coordinator.engine.respondTaskRequest({
+                threadId: sideA,
+                taskId: forbiddenTaskId,
+                requestId: "req-cross-chat",
+                decision: "approve",
+              }),
+            ),
+          ).toBe(true);
+        }
       }),
     ),
 );

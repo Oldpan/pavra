@@ -24,6 +24,7 @@ import {
   replacePrivateFile,
 } from "./assistantHome.ts";
 import { assistantWorkspaceStore, type StoredWorkspace } from "./assistantWorkspace.ts";
+import { chatHubStore } from "./chatHubStore.ts";
 import { feedTasteFile } from "./feedTasteStore.ts";
 import { pruneTrackingForGoalChange } from "./goalChecks.ts";
 import { goalMetaStore } from "./goalMetaStore.ts";
@@ -40,7 +41,9 @@ import {
   fingerprintMemoryContent,
   fingerprintMemoryContentCandidates,
   fingerprintSourceHandle,
+  formatCanonicalMemoryBullet,
   matchesExcludedContentHash,
+  normalizeMemoryBulletKey,
   redactMemorySecrets,
   redactMemorySecretsPreservingLines,
   sha256Hex,
@@ -128,6 +131,7 @@ export interface InternalForgetTarget extends PavraMemoryForgetTarget {
   readonly extraContentHashes?: readonly string[];
   readonly historicalVersionId?: string;
   readonly claimId?: string;
+  readonly sideClaimOriginThreadId?: ThreadId;
   readonly expectedClaimHash?: string;
   readonly privateNoteId?: string;
   readonly privateNoteThreadId?: ThreadId;
@@ -1085,6 +1089,70 @@ export async function buildForgetPlan(input: {
         if (!isMissingFileError(cause)) throw cause;
       }
     }
+  } else if (scope === "side") {
+    // Allow a side chat to preview & forget structured claims strictly sourced ONLY from THIS
+    // side chat (never exposing Main Chat or sibling side-chat claims, and never blocking side
+    // Forget if main claims.json is missing or corrupted).
+    const sideClaimsStore = await store.readClaims(binding.id).catch(() => null);
+    if (sideClaimsStore) {
+      for (const claim of sideClaimsStore.claims) {
+        if (claim.status === "forgotten") continue;
+        if (
+          claim.evidenceHandles.length === 0 ||
+          !claim.evidenceHandles.every((h) => h.threadId === threadId)
+        ) {
+          continue;
+        }
+        const handleKeys = [
+          `claim:${claim.claimId}`,
+          `claim:${claim.claimId.toLowerCase()}`,
+          `claim:${claim.claimId.toUpperCase()}`,
+          ...claim.evidenceHandles.map(canonicalEvidenceHandleKey),
+        ];
+        const hit =
+          (input.claimId !== undefined &&
+            claim.claimId.toLowerCase() === input.claimId.toLowerCase()) ||
+          (effectiveQuery &&
+            (matchesQuery(claim.text, effectiveQuery) ||
+              (claim.quote ? matchesQuery(claim.quote, effectiveQuery) : false))) ||
+          handleKeys.some((h) => effectiveHandles.has(h));
+        if (!hit) continue;
+        const quotedText = claim.quote ? `${claim.text} (${claim.quote})` : undefined;
+        const claimHashes = new Set<string>(fingerprintMemoryContentCandidates(claim.text));
+        if (claim.memoryLine) {
+          for (const h of fingerprintMemoryContentCandidates(claim.memoryLine)) {
+            claimHashes.add(h);
+          }
+        }
+        if (claim.quote) {
+          for (const h of fingerprintMemoryContentCandidates(claim.quote)) {
+            claimHashes.add(h);
+          }
+        }
+        if (quotedText) {
+          for (const h of fingerprintMemoryContentCandidates(quotedText)) {
+            claimHashes.add(h);
+          }
+        }
+        const primaryClaimHash = fingerprintMemoryContent(claim.text);
+        claimHashes.delete(primaryClaimHash);
+        push({
+          targetId: `claim:${claim.claimId}`,
+          locationKind: "claim",
+          label: `Claim (${claim.kind})`,
+          excerpt: claim.text.slice(0, 400),
+          sourceHandle: `claim:${claim.claimId}`,
+          contentHash: primaryClaimHash,
+          ...(claimHashes.size > 0 ? { extraContentHashes: Array.from(claimHashes) } : {}),
+          claimId: claim.claimId,
+          sideClaimOriginThreadId: threadId,
+          expectedClaimHash: claimFingerprint(claim.text, claim.updatedAt),
+          extraSourceHandles: quotedText
+            ? [...handleKeys, `claim_quote:${claim.claimId}`]
+            : handleKeys,
+        });
+      }
+    }
   }
 
   // 3b. Scan side-chat daily logs (`memory-state/<bindingId>/side-daily/<hash>/*.md`) for scoped side chats:
@@ -1513,7 +1581,10 @@ export async function executeForgetSweep(input: {
       storedPlan.scope === "main",
   );
   const claimTargets = selected.filter(
-    (t) => t.locationKind === "claim" && t.claimId !== undefined && storedPlan.scope === "main",
+    (t) =>
+      t.locationKind === "claim" &&
+      t.claimId !== undefined &&
+      (storedPlan.scope === "main" || t.sideClaimOriginThreadId === storedPlan.threadId),
   );
   const homeNoteTargets = selected.filter(
     (t) =>
@@ -1781,7 +1852,11 @@ export async function executeForgetSweep(input: {
           };
       const claimsStore = isMainScope
         ? await store.readClaims(binding.id)
-        : { version: 1 as const, bindingId: binding.id, claims: [] };
+        : claimTargets.length > 0
+          ? await store
+              .readClaims(binding.id)
+              .catch(() => ({ version: 1 as const, bindingId: binding.id, claims: [] }))
+          : { version: 1 as const, bindingId: binding.id, claims: [] };
       const claimMetaEntries = isMainScope ? await store.readClaimMetaEntries(binding.id) : [];
       const exclusionsStore = isMainScope
         ? await store.readExclusions(binding.id)
@@ -2157,7 +2232,11 @@ export async function executeForgetSweep(input: {
             };
         const claimsStore = isMainScope
           ? await store.readClaims(binding.id)
-          : { version: 1 as const, bindingId: binding.id, claims: [] };
+          : claimTargets.length > 0
+            ? await store
+                .readClaims(binding.id)
+                .catch(() => ({ version: 1 as const, bindingId: binding.id, claims: [] }))
+            : { version: 1 as const, bindingId: binding.id, claims: [] };
         const claimMetaEntries = isMainScope ? await store.readClaimMetaEntries(binding.id) : [];
 
         if (memoryLineTargets.length > 0 && disk !== null) {
@@ -2899,7 +2978,7 @@ export async function executeForgetSweep(input: {
           }
         }
         let removedClaims = 0;
-        if (claimIds.size > 0 || purgeMetaIds.size > 0) {
+        if (storedPlan.scope === "main" && (claimIds.size > 0 || purgeMetaIds.size > 0)) {
           const kept = claimsStore.claims.filter((c) => !claimIds.has(c.claimId));
           removedClaims = claimsStore.claims.length - kept.length;
           if (removedClaims > 0 || purgeMetaIds.size > 0) {
@@ -2924,6 +3003,151 @@ export async function executeForgetSweep(input: {
                 nowIso,
                 synthesisLines: durableLines,
               }).catch(() => {});
+            }
+          }
+        } else if (storedPlan.scope === "side") {
+          // Best-effort scrub of claims strictly sourced ONLY from THIS side chat (and their
+          // orphan MEMORY.md lines, daily claim anchors, ALIGNMENT_SYNTHESIS.md, and strictly
+          // side-sourced pending conflicts), WITHOUT ever touching `exclusions.json` or bumping
+          // `manifest.exclusionEpoch` or failing if main historical files are corrupt!
+          const liveSideClaimsStore = await store.readClaims(binding.id).catch(() => null);
+          if (liveSideClaimsStore && liveSideClaimsStore.claims.length > 0) {
+            const sideClaimsToRemove = liveSideClaimsStore.claims.filter((c) => {
+              if (
+                c.evidenceHandles.length === 0 ||
+                !c.evidenceHandles.every((h) => h.threadId === storedPlan.threadId)
+              ) {
+                return false;
+              }
+              return claimIds.has(c.claimId) || isClaimExcluded(c, updatedExclLookup);
+            });
+            if (sideClaimsToRemove.length > 0) {
+              const removeIds = new Set(sideClaimsToRemove.map((c) => c.claimId));
+              const kept = liveSideClaimsStore.claims.filter((c) => !removeIds.has(c.claimId));
+              removedClaims = liveSideClaimsStore.claims.length - kept.length;
+              await store.writeClaims(
+                { ...liveSideClaimsStore, claims: kept },
+                { purgeClaimMetaIds: removeIds },
+              );
+              const nowMs = Date.parse(nowIso);
+              const effectiveNowMs = Number.isFinite(nowMs)
+                ? nowMs
+                : DateTime.toEpochMillis(DateTime.nowUnsafe());
+              const durableLines = kept
+                .filter(
+                  (c) =>
+                    isClaimEffective(c, effectiveNowMs) &&
+                    (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
+                )
+                .slice(0, 24)
+                .map((c) => `- ${c.text}`);
+              await rebuildAlignmentSynthesis({
+                stateDir,
+                binding,
+                nowIso,
+                synthesisLines: durableLines,
+              }).catch(() => {});
+
+              // Remove orphan MEMORY.md lines introduced ONLY by these removed side-sourced claims.
+              const activeKeptKeys = new Set<string>();
+              for (const k of kept) {
+                if (!isClaimEffective(k, effectiveNowMs)) continue;
+                const k1 = normalizeMemoryBulletKey(k.text);
+                if (k1) activeKeptKeys.add(k1);
+                if (k.memoryLine) {
+                  const k2 = normalizeMemoryBulletKey(k.memoryLine);
+                  if (k2) activeKeptKeys.add(k2);
+                }
+              }
+              const orphanBulletKeys = new Set<string>();
+              for (const rc of sideClaimsToRemove) {
+                for (const cand of [rc.memoryLine, formatCanonicalMemoryBullet(rc.text), rc.text]) {
+                  if (!cand) continue;
+                  const key = normalizeMemoryBulletKey(cand);
+                  if (key && !activeKeptKeys.has(key)) orphanBulletKeys.add(key);
+                }
+              }
+              if (orphanBulletKeys.size > 0) {
+                const liveDiskMem = await store.readDiskMemory(binding).catch(() => null);
+                if (liveDiskMem && liveDiskMem.content) {
+                  const memLines = liveDiskMem.content.split(/\r\n?|\n/u);
+                  const keptMemLines = memLines.filter((line) => {
+                    const key = normalizeMemoryBulletKey(line);
+                    return !key || !orphanBulletKeys.has(key);
+                  });
+                  const droppedCount = memLines.length - keptMemLines.length;
+                  if (droppedCount > 0) {
+                    const nextMem = keptMemLines.join("\n");
+                    const homeDir = assistantHome(stateDir, "personal").directory(binding);
+                    await replacePrivateFile(NodePath.join(homeDir, "MEMORY.md"), nextMem, {
+                      syncDir: true,
+                    });
+                    removedMemoryLines += droppedCount;
+                    const liveManifest = await store.readManifestRaw(binding.id).catch(() => null);
+                    if (liveManifest) {
+                      await store
+                        .writeManifest({
+                          ...liveManifest,
+                          currentRevision: sha256Hex(nextMem),
+                        })
+                        .catch(() => {});
+                    }
+                  }
+                }
+              }
+
+              // Scrub any main daily memory anchor lines carrying `claim:<removedClaimId>`.
+              const homeDir = assistantHome(stateDir, "personal").directory(binding);
+              const dailyDir = NodePath.join(homeDir, "memory");
+              const dailyFiles = await walkPrivateMarkdownFiles(dailyDir, 1).catch(() => []);
+              for (const { fullPath } of dailyFiles) {
+                const rawDaily = await readPrivateFile(fullPath, { maxBytes: 128 * 1024 }).catch(
+                  () => null,
+                );
+                if (!rawDaily) continue;
+                const dLines = rawDaily.split(/\r\n?|\n/u);
+                const dropIndices = new Set<number>();
+                for (let idx = 0; idx < dLines.length; idx += 1) {
+                  const line = dLines[idx]!;
+                  for (const m of line.matchAll(/\bclaim:([0-9a-f-]{36})\b/giu)) {
+                    if (removeIds.has(m[1]!.toLowerCase()) || removeIds.has(m[1]!)) {
+                      dropIndices.add(idx);
+                      break;
+                    }
+                  }
+                }
+                if (dropIndices.size > 0) {
+                  const preserved = removeSelectedLinesPreservingBytes(rawDaily, dropIndices);
+                  if (!preserved.content.trim()) {
+                    await NodeFSP.rm(fullPath, { force: true }).catch(() => {});
+                  } else {
+                    await replacePrivateFile(fullPath, preserved.content, { syncDir: true }).catch(
+                      () => {},
+                    );
+                  }
+                }
+              }
+            }
+          }
+          // Also scrub strictly-this-side-chat pending conflicts matching side exclusions.
+          const liveManifestForSide = await store.readManifestRaw(binding.id).catch(() => null);
+          if (liveManifestForSide && liveManifestForSide.pendingConflicts.length > 0) {
+            const keptConflicts = liveManifestForSide.pendingConflicts.filter((conflict) => {
+              const strictlyThisSide =
+                conflict.evidenceHandles.length > 0 &&
+                conflict.evidenceHandles.every((h) => h.threadId === storedPlan.threadId);
+              if (!strictlyThisSide) return true;
+              return !isConflictExcluded(conflict, updatedExclLookup);
+            });
+            if (keptConflicts.length !== liveManifestForSide.pendingConflicts.length) {
+              removedConflicts +=
+                liveManifestForSide.pendingConflicts.length - keptConflicts.length;
+              await store
+                .writeManifest({
+                  ...liveManifestForSide,
+                  pendingConflicts: keptConflicts,
+                })
+                .catch(() => {});
             }
           }
         }
@@ -2988,6 +3212,15 @@ export async function executeForgetSweep(input: {
               },
             );
           }
+          // Scrub any pending side-chat hub briefings matching newly recorded exclusions so
+          // forgotten side-chat summaries/reports disappear immediately before delivery.
+          await chatHubStore(stateDir)
+            .scrubForgotten(
+              binding.id,
+              updatedExclusionsStore,
+              storedPlan.scope === "side" ? storedPlan.threadId : undefined,
+            )
+            .catch(() => {});
         }
 
         return {

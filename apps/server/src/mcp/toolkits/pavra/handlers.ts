@@ -3,6 +3,7 @@ import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { isPavraAgentThread, isPavraPersonalThread } from "@t3tools/contracts/pavraAssistant";
 import * as Effect from "effect/Effect";
 
+import * as PavraChatService from "../../../pavra/PavraChatService.ts";
 import * as PavraDispatch from "../../../pavra/PavraDispatch.ts";
 import * as PavraMemoryService from "../../../pavra/PavraMemoryService.ts";
 import * as PavraPlanning from "../../../pavra/PavraPlanning.ts";
@@ -10,6 +11,7 @@ import { normalizeWorkerName } from "../../../pavra/taskLedger.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
+  PAVRA_CHAT_TOOL_NAME,
   PAVRA_GOAL_TOOL_NAME,
   PAVRA_MEMORY_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
@@ -198,6 +200,27 @@ const handlers = {
         ...(input.startLine === undefined ? {} : { startLine: input.startLine }),
         ...(input.endLine === undefined ? {} : { endLine: input.endLine }),
         ...(input.claimId === undefined ? {} : { claimId: input.claimId }),
+      });
+    }),
+  ),
+  pavra_chat: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const caller = yield* requirePavraCaller({
+        toolName: PAVRA_CHAT_TOOL_NAME,
+        allowed: isPavraPersonalThread,
+        roleLabel: "Pavra personal assistant chat",
+        threadDeniedMessage: "pavra_chat is only available to Pavra personal assistant chats.",
+      });
+      const chatHub = yield* PavraChatService.PavraChatMcp;
+      return yield* chatHub.run(caller.id, {
+        action: input.action,
+        ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
+        ...(input.limit === undefined ? {} : { limit: input.limit }),
+        ...(input.title === undefined ? {} : { title: input.title }),
+        ...(input.spaceId === undefined ? {} : { spaceId: input.spaceId }),
+        ...(input.initialPrompt === undefined ? {} : { initialPrompt: input.initialPrompt }),
+        ...(input.summary === undefined ? {} : { summary: input.summary }),
+        ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
       });
     }),
   ),

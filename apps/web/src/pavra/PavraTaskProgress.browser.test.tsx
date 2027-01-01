@@ -1033,17 +1033,19 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
       locale: "en" as const,
       openSideLabel: "Open side chat",
       cancelLabel: "Request cancellation",
-      manageNotice: "Started in a side chat. Open that chat to cancel or follow up.",
+      confirmTitle: "Request cancellation?",
+      manageNotice: "Started in a side chat. Open it for full history and goal links.",
     },
     {
       locale: "zh" as const,
       openSideLabel: "打开侧聊",
       cancelLabel: "请求取消",
-      manageNotice: "此任务由侧聊发起。请打开该侧聊以取消或继续跟进。",
+      confirmTitle: "请求取消任务？",
+      manageNotice: "此任务由侧聊发起。可打开该侧聊查看完整记录或关联目标。",
     },
   ])(
-    "renders Main Chat hub side-chat origin badge, 1-click Open side chat, and hides cancel for side-chat tasks ($locale)",
-    async ({ locale, openSideLabel, cancelLabel, manageNotice }) => {
+    "renders Main Chat hub side-chat origin badge, 1-click Open side chat, and unlocks cancel for side-chat tasks ($locale)",
+    async ({ locale, openSideLabel, cancelLabel, confirmTitle, manageNotice }) => {
       await page.viewport(VIEWPORT.width, VIEWPORT.height);
       const sourceRef = scopeThreadRef(HOST_ENV, MAIN_THREAD);
       const sideOriginTask: PavraTaskSummary = {
@@ -1059,7 +1061,7 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
       };
       const onOpenThread = vi.fn();
 
-      // Positive control: with canCancel={true}, Main Chat's own working task DOES show the
+      // Positive control: with canCancel={true}, Main Chat's own working task shows the
       // localized cancellation button by role.
       {
         using ownSeeded = seedRegistry({
@@ -1085,17 +1087,169 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
         void ownScreen;
       }
 
+      const cancelCalls: Array<{ readonly threadId: ThreadId; readonly taskId: string }> = [];
+      const target = new PrimaryConnectionTarget({
+        environmentId: HOST_ENV,
+        label: "Spark",
+        httpBaseUrl: "https://example.test",
+        wsBaseUrl: "wss://example.test",
+      });
+      const rpcSession = {
+        client: {
+          [WS_METHODS.pavraCancelTask]: (input: {
+            readonly threadId: ThreadId;
+            readonly taskId: string;
+          }) =>
+            Effect.sync(() => {
+              cancelCalls.push(input);
+            }),
+        },
+      };
+      const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (_envId, effect) =>
+        SubscriptionRef.make(Option.some(rpcSession)).pipe(
+          Effect.flatMap((sessionRef) =>
+            Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, {
+              target,
+              session: sessionRef,
+            } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"]),
+          ),
+        );
+      const envRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
+        run,
+      } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+      const sessionState = {
+        authenticated: true,
+        auth: { policy: "desktop-managed-local" },
+        sessionMethod: "bearer-session-token",
+        permissions: [
+          AuthAccessReadScope,
+          AuthAccessWriteScope,
+          AuthOrchestrationReadScope,
+          AuthOrchestrationOperateScope,
+          AuthFilesystemReadScope,
+          AuthFilesystemWriteScope,
+        ] as readonly AuthEnvironmentScope[],
+      } as unknown as AuthSessionState;
+      const httpClient = HttpClient.make((request) =>
+        Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(sessionState))),
+      );
+      const runtimeContext = Context.make(
+        EnvironmentRegistry.EnvironmentRegistry,
+        envRegistry,
+      ).pipe(Context.add(HttpClient.HttpClient, httpClient));
+      const preparedConnection = {
+        environmentId: HOST_ENV,
+        target,
+        httpBaseUrl: "https://example.test",
+        wsBaseUrl: "wss://example.test",
+        authMode: "none" as const,
+      };
+      const presentations = new Map<EnvironmentId, EnvironmentPresentation>([
+        [HOST_ENV, makePresentation(HOST_ENV, "Spark", HOST_CONFIG)],
+        [MEMBER_ENV, makePresentation(MEMBER_ENV, "Mac", MEMBER_CONFIG)],
+      ]);
+      const supervisorRef = scopeThreadRef(MEMBER_ENV, SUPERVISOR_THREAD);
+      const memberDetails = makeDetails([{ threadId: WORKER_THREAD, title: WORKER_TITLE }]);
+      const atoms: Array<Atom.Atom<unknown>> = [];
+      const seed = <A,>(atom: Atom.Atom<A>, value: A, skipInitialRun = false) => {
+        atoms.push(atom);
+        return skipInitialRun
+          ? Atom.initialValue(atom, value, { skipInitialRun: true })
+          : Atom.initialValue(atom, value);
+      };
+      const cancelRegistry = AtomRegistry.make({
+        initialValues: [
+          seed(connectionAtomRuntime, AsyncResult.success(runtimeContext as never), true),
+          seed(
+            environmentCatalog.catalogAtom,
+            AsyncResult.success({ isReady: true, entries: new Map() }),
+            true,
+          ),
+          seed(
+            environmentSession.preparedConnectionAtom(HOST_ENV),
+            AsyncResult.success(Option.some(preparedConnection as never)),
+            true,
+          ),
+          seed(
+            environmentSession.transportSessionAtom(HOST_ENV),
+            AsyncResult.success(Option.some(rpcSession as never)),
+            true,
+          ),
+          seed(
+            environmentSession.sessionStateAtom(HOST_ENV),
+            AsyncResult.success(sessionState),
+            true,
+          ),
+          seed(environmentPresentations.presentationsAtom, presentations),
+          seed(projectEnvironment.pavraTaskDetails.permissionAtom(HOST_ENV), true),
+          seed(projectEnvironment.pavraTaskDetails.permissionAtom(MEMBER_ENV), true),
+          seed(projectEnvironment.pavraCancelTask.permissionAtom(HOST_ENV), true),
+          seed(projectEnvironment.pavraFetchDelivery.permissionAtom(HOST_ENV), false),
+          seed(projectEnvironment.pavraAuthorizeDelivery.permissionAtom(HOST_ENV), false),
+          seed(projectEnvironment.pavraFetchDelivery.permissionAtom(MEMBER_ENV), false),
+          seed(projectEnvironment.pavraAuthorizeDelivery.permissionAtom(MEMBER_ENV), false),
+          seed(
+            projectEnvironment.pavraTaskDetailsAtom(supervisorRef, sideOriginTask),
+            AsyncResult.success(memberDetails),
+            true,
+          ),
+          seed(
+            projectEnvironment.pavraTaskDetailsAtom(sourceRef, sideOriginTask),
+            AsyncResult.success(makeDetails([HOST_STALE_WORKER])),
+            true,
+          ),
+        ],
+      });
+      for (const atom of atoms) cancelRegistry.mount(atom);
+      try {
+        await using screen = await render(
+          <RegistryContext value={cancelRegistry}>
+            <div className="p-4 space-y-4">
+              <PavraTaskMetadata
+                task={sideOriginTask}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              />
+              <TaskDialogHarness
+                threadRef={sourceRef}
+                task={sideOriginTask}
+                canCancel={true}
+                onOpenThread={onOpenThread}
+              />
+            </div>
+          </RegistryContext>,
+          { locale },
+        );
+
+        await expect.element(screen.getByText("Mac build chat").first()).toBeVisible();
+        await expect.element(screen.getByText(manageNotice)).toBeVisible();
+        // Phase 1B: with canCancel={true}, Main Chat unlocks Cancel for side-chat tasks
+        // while keeping the 1-click Open side chat button.
+        const cancelButton = page.getByRole("button", { name: cancelLabel });
+        await expect.element(cancelButton).toBeVisible();
+        expect(cancelButton.elements()).toHaveLength(1);
+        const openButtons = page.getByRole("button", { name: openSideLabel });
+        await expect.element(openButtons).toBeVisible();
+        expect(openButtons.elements()).toHaveLength(1);
+
+        // Clicking Request cancellation -> Confirm dispatches pavraCancelTask from Main Chat.
+        await cancelButton.click();
+        await expect.element(page.getByText(confirmTitle)).toBeVisible();
+        await page.getByRole("button", { name: cancelLabel }).click();
+        await vi.waitFor(() => {
+          expect(cancelCalls).toEqual([{ threadId: MAIN_THREAD, taskId: sideOriginTask.id }]);
+        });
+      } finally {
+        cancelRegistry.dispose();
+      }
+
+      // Also verify clicking 1-click Open side chat invokes onOpenThread with SIDE_THREAD.
       using seeded = seedRegistry({
         sourceRef,
         task: sideOriginTask,
       });
-      await using screen = await render(
+      await using openScreen = await render(
         <RegistryContext value={seeded.registry}>
           <div className="p-4 space-y-4">
-            <PavraTaskMetadata
-              task={sideOriginTask}
-              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
-            />
             <TaskDialogHarness
               threadRef={sourceRef}
               task={sideOriginTask}
@@ -1106,18 +1260,9 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
         </RegistryContext>,
         { locale },
       );
-
-      await expect.element(screen.getByText("Mac build chat").first()).toBeVisible();
-      await expect.element(screen.getByText(manageNotice)).toBeVisible();
-      // Even with canCancel={true}, Main Chat hides the localized cancel button for side-chat tasks,
-      // and renders exactly ONE Open side chat button.
-      expect(page.getByRole("button", { name: cancelLabel }).elements()).toHaveLength(0);
-      const openButtons = page.getByRole("button", { name: openSideLabel });
-      await expect.element(openButtons).toBeVisible();
-      expect(openButtons.elements()).toHaveLength(1);
-
-      await openButtons.click();
+      await page.getByRole("button", { name: openSideLabel }).click();
       expect(onOpenThread).toHaveBeenCalledWith(SIDE_THREAD, HOST_ENV);
+      void openScreen;
     },
   );
 

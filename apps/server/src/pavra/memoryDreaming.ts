@@ -1,6 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Deterministic 4-stage Dreaming consolidation pipeline (Snapshot -> Extract -> Consolidate/Validate -> Atomic Commit/Conflict Queue).
 import * as NodeCrypto from "node:crypto";
-import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { PAVRA_MEMORY_CHARS, PAVRA_MEMORY_LINES } from "@t3tools/contracts/pavraAssistant";
 import {
   PAVRA_MEMORY_CLAIMS_MAX,
@@ -18,6 +18,8 @@ import type { AssistantDigest } from "@t3tools/provider-core/server/textGenerati
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { isAssistantFileError, type Binding } from "./assistantHome.ts";
+import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
+import { chatPinStore } from "./chatPinStore.ts";
 import type { Exchange } from "./journalDigest.ts";
 import { conversationFile } from "./journalStore.ts";
 import {
@@ -38,6 +40,7 @@ import {
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import {
+  buildClaimExclusionFilter,
   buildExclusionLookup,
   confidenceForSalience,
   countMemoryLines,
@@ -74,6 +77,10 @@ export interface DreamingSignal {
 export interface DreamingSnapshot {
   readonly jobId: string;
   readonly bindingId: string;
+  readonly sourceKind?: "main" | "side_chat_idle";
+  readonly sourceThreadId?: ThreadId;
+  readonly sideExclusionEpoch?: number;
+  readonly nextDreamedMessageId?: string;
   readonly baseRevision: string;
   readonly exclusionEpoch: number;
   readonly currentMemory: string;
@@ -334,9 +341,12 @@ export async function buildDreamingSnapshot(input: {
     effectiveNowMs,
     claimMetaEntries,
   ).content;
+  const claimExcluded = buildClaimExclusionFilter(exclusionsStore, input.mainThreadId);
   return {
     jobId: NodeCrypto.randomUUID(),
     bindingId: input.binding.id,
+    sourceKind: "main",
+    sourceThreadId: input.mainThreadId,
     baseRevision: disk.revision,
     exclusionEpoch: manifest.exclusionEpoch ?? 0,
     currentMemory: filteredDiskMemory,
@@ -349,7 +359,259 @@ export async function buildDreamingSnapshot(input: {
     nextCursorLastId: newest.signalId,
     signals,
     activeClaims: claimsStore.claims.filter(
-      (c) => isClaimEffective(c, effectiveNowMs) && !isClaimExcluded(c, exclusions),
+      (c) => isClaimEffective(c, effectiveNowMs) && !claimExcluded(c),
+    ),
+    exclusions,
+    rejectedFingerprints: new Set(manifest.dreaming.rejectedCandidates.map((r) => r.fingerprint)),
+  };
+}
+
+/**
+ * Stage 1 (Side-Chat Idle Snapshot): freezes baseRevision, main + side exclusion epochs,
+ * per-side-chat watermark from durable `side-capture.json`, journal eligibility (autoNotes,
+ * notesAfter, ignored), paused windows, dual Forget exclusions (`binding:<id>` + `thread:<sideId>`),
+ * and oldest-first bounded signals preserving side-chat provenance.
+ */
+export async function buildSideChatDreamingSnapshot(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly sideThreadId: ThreadId;
+  readonly exchanges: readonly Exchange[];
+  readonly nowIso: string;
+}): Promise<DreamingSnapshot | null> {
+  const store = memoryVersionStore(input.stateDir);
+  await store.recoverPendingOnly(input.binding);
+  const [
+    manifest,
+    disk,
+    claimsStore,
+    claimMetaEntries,
+    exclusionsStore,
+    sideConv,
+    sideCapture,
+    workspace,
+    pinState,
+    sideExclusionEpoch,
+  ] = await Promise.all([
+    store.readManifestOrDefault(input.binding.id),
+    store.readDiskMemory(input.binding),
+    store.readClaims(input.binding.id),
+    store.readClaimMetaEntries(input.binding.id),
+    store.readExclusions(input.binding.id),
+    conversationFile(input.stateDir, input.binding, input.sideThreadId).read(),
+    store.readSideCapture(input.binding.id),
+    assistantWorkspaceStore(input.stateDir).read(input.binding),
+    chatPinStore(input.stateDir).read(input.binding.id),
+    store.readSideExclusionIndicator(input.binding.id, input.sideThreadId),
+  ]);
+
+  if (manifest.memoryPaused) return null;
+  if (pinState.deletedThreadIds.includes(input.sideThreadId)) return null;
+  const chat = workspace.chats.find((entry) => entry.threadId === input.sideThreadId);
+  if (!chat || chat.archived) return null;
+  if (!sideConv.preferences.autoNotes) return null;
+
+  const exclusions = buildExclusionLookup(exclusionsStore, input.sideThreadId);
+  const watermarkEntry = sideCapture.chats.find((entry) => entry.threadId === input.sideThreadId);
+  const watermarkMs = watermarkEntry?.lastDreamedAt ? Date.parse(watermarkEntry.lastDreamedAt) : -1;
+  const watermarkLastId =
+    watermarkEntry?.lastDreamedSignalId ??
+    (watermarkEntry?.lastDreamedMessageId
+      ? `message:${watermarkEntry.lastDreamedMessageId}`
+      : null);
+  const lastDreamedMessageId = watermarkEntry?.lastDreamedMessageId;
+  const ignoredSet = new Set(sideConv.ignored);
+  const notesAfterMs = sideConv.notesAfter
+    ? Date.parse(sideConv.notesAfter)
+    : Number.NEGATIVE_INFINITY;
+  const pausedRanges = manifest.pausedRanges;
+
+  const rawSignals: Array<Omit<DreamingSignal, "index">> = [];
+
+  for (const pair of input.exchanges) {
+    const requestMs = Date.parse(pair.request.updatedAt);
+    const seqMs = Date.parse(pair.answer.updatedAt);
+    if (!Number.isFinite(seqMs) || !Number.isFinite(requestMs)) continue;
+    if (Number.isFinite(notesAfterMs) && requestMs <= notesAfterMs) continue;
+    if (
+      isTimestampInPausedRange(requestMs, pausedRanges) ||
+      isTimestampInPausedRange(seqMs, pausedRanges)
+    ) {
+      continue;
+    }
+
+    const signalId = `message:${pair.request.messageId}`;
+    if (
+      lastDreamedMessageId !== undefined &&
+      (pair.request.messageId === lastDreamedMessageId ||
+        pair.answer.messageId === lastDreamedMessageId)
+    ) {
+      continue;
+    }
+    if (!isAfterCursor(seqMs, signalId, watermarkMs, watermarkLastId)) continue;
+
+    const derivedNoteId = taskKey("note", input.sideThreadId, pair.request.messageId);
+    if (ignoredSet.has(derivedNoteId) || ignoredSet.has(pair.request.messageId)) continue;
+
+    const reqHandle: PavraMemoryEvidenceHandle = {
+      sourceKind: "message",
+      threadId: input.sideThreadId,
+      messageId: pair.request.messageId,
+      observedAt: pair.answer.updatedAt,
+    };
+    const ansHandle: PavraMemoryEvidenceHandle = {
+      sourceKind: "message",
+      threadId: input.sideThreadId,
+      messageId: pair.answer.messageId,
+      observedAt: pair.answer.updatedAt,
+    };
+    const reqHandleHash = fingerprintSourceHandle(canonicalEvidenceHandleKey(reqHandle));
+    const ansHandleHash = fingerprintSourceHandle(canonicalEvidenceHandleKey(ansHandle));
+    if (
+      exclusions.sourceHandleHashes.has(reqHandleHash) ||
+      exclusions.sourceHandleHashes.has(ansHandleHash)
+    ) {
+      continue;
+    }
+    const sanitizedUser = stripSensitiveInput(pair.request.text);
+    const sanitizedAssistant = stripSensitiveInput(pair.answer.text);
+    if (!sanitizedUser || sanitizedUser.length < 4) continue;
+    if (
+      matchesExcludedContentHash(
+        pair.request.text,
+        exclusions.contentHashes,
+        exclusions.legacyContentHashes,
+      ) ||
+      matchesExcludedContentHash(
+        sanitizedUser,
+        exclusions.contentHashes,
+        exclusions.legacyContentHashes,
+      ) ||
+      matchesExcludedContentHash(
+        pair.answer.text,
+        exclusions.contentHashes,
+        exclusions.legacyContentHashes,
+      ) ||
+      (sanitizedAssistant &&
+        matchesExcludedContentHash(
+          sanitizedAssistant,
+          exclusions.contentHashes,
+          exclusions.legacyContentHashes,
+        )) ||
+      filterExcludedMemoryLines(pair.request.text, exclusions).removedCount > 0 ||
+      filterExcludedMemoryLines(pair.answer.text, exclusions).removedCount > 0
+    ) {
+      continue;
+    }
+    rawSignals.push({
+      signalId,
+      seqMs,
+      observedAt: pair.answer.updatedAt,
+      evidenceHandle: reqHandle,
+      userText: sanitizedUser.slice(0, 1200),
+      assistantText: sanitizedAssistant.slice(0, 800),
+    });
+  }
+
+  for (const note of sideConv.notes) {
+    if (ignoredSet.has(note.id)) continue;
+    const seqMs = Date.parse(note.updatedAt);
+    if (!Number.isFinite(seqMs)) continue;
+    if (Number.isFinite(notesAfterMs) && seqMs <= notesAfterMs) continue;
+    if (isTimestampInPausedRange(seqMs, pausedRanges)) continue;
+    const signalId = `note:${note.id}`;
+    if (!isAfterCursor(seqMs, signalId, watermarkMs, watermarkLastId)) continue;
+    const handle: PavraMemoryEvidenceHandle = {
+      sourceKind: "note",
+      threadId: input.sideThreadId,
+      noteId: note.id,
+      observedAt: note.updatedAt,
+    };
+    if (
+      exclusions.sourceHandleHashes.has(fingerprintSourceHandle(canonicalEvidenceHandleKey(handle)))
+    ) {
+      continue;
+    }
+    if (note.source.kind === "message") {
+      const originHash = fingerprintSourceHandle(
+        `message:${note.source.threadId}:${note.source.messageId}`,
+      );
+      if (exclusions.sourceHandleHashes.has(originHash)) continue;
+    }
+    const sanitized = stripSensitiveInput(note.summary);
+    if (
+      !sanitized ||
+      matchesExcludedContentHash(
+        note.summary,
+        exclusions.contentHashes,
+        exclusions.legacyContentHashes,
+      ) ||
+      matchesExcludedContentHash(
+        sanitized,
+        exclusions.contentHashes,
+        exclusions.legacyContentHashes,
+      ) ||
+      filterExcludedMemoryLines(note.summary, exclusions).removedCount > 0 ||
+      filterExcludedMemoryLines(sanitized, exclusions).removedCount > 0
+    ) {
+      continue;
+    }
+    rawSignals.push({
+      signalId,
+      seqMs,
+      observedAt: note.updatedAt,
+      evidenceHandle: handle,
+      userText: sanitized.slice(0, 500),
+    });
+  }
+
+  rawSignals.sort((a, b) => a.seqMs - b.seqMs || a.signalId.localeCompare(b.signalId));
+  const sliced = rawSignals.slice(0, MAX_SIGNALS_PER_RUN);
+  if (sliced.length === 0) return null;
+
+  const signals: DreamingSignal[] = sliced.map((row, index) => ({ ...row, index }));
+  const newest = signals[signals.length - 1]!;
+  let nextDreamedMessageId = lastDreamedMessageId;
+  for (let i = signals.length - 1; i >= 0; i -= 1) {
+    const sig = signals[i]!;
+    if (sig.evidenceHandle.sourceKind === "message" && sig.evidenceHandle.messageId) {
+      nextDreamedMessageId = sig.evidenceHandle.messageId;
+      break;
+    }
+  }
+
+  const nowMs = Date.parse(input.nowIso);
+  const effectiveNowMs = Number.isFinite(nowMs)
+    ? nowMs
+    : DateTime.toEpochMillis(DateTime.nowUnsafe());
+  const filteredDiskMemory = filterExpiredClaimLines(
+    filterExcludedMemoryLines(redactMemorySecrets(disk.content).text, exclusions).content,
+    claimsStore.claims,
+    effectiveNowMs,
+    claimMetaEntries,
+  ).content;
+  const claimExcluded = buildClaimExclusionFilter(exclusionsStore, input.sideThreadId);
+
+  return {
+    jobId: NodeCrypto.randomUUID(),
+    bindingId: input.binding.id,
+    sourceKind: "side_chat_idle",
+    sourceThreadId: input.sideThreadId,
+    sideExclusionEpoch,
+    ...(nextDreamedMessageId !== undefined ? { nextDreamedMessageId } : {}),
+    baseRevision: disk.revision,
+    exclusionEpoch: manifest.exclusionEpoch ?? 0,
+    currentMemory: filteredDiskMemory,
+    policyVersion: 1,
+    cursorAt: watermarkEntry?.lastDreamedAt ?? null,
+    cursorSeq: manifest.dreaming.cursorSeq,
+    cursorLastId: watermarkLastId,
+    nextCursorAt: newest.observedAt,
+    nextCursorSeq: manifest.dreaming.cursorSeq,
+    nextCursorLastId: newest.signalId,
+    signals,
+    activeClaims: claimsStore.claims.filter(
+      (c) => isClaimEffective(c, effectiveNowMs) && !claimExcluded(c),
     ),
     exclusions,
     rejectedFingerprints: new Set(manifest.dreaming.rejectedCandidates.map((r) => r.fingerprint)),
@@ -1451,6 +1713,7 @@ export async function commitDreamingPlan(input: {
   readonly startedAt: string;
   readonly nowIso: string;
   readonly nowDate: string;
+  readonly verifySideChatLive?: () => Promise<boolean>;
   readonly simulateCrashAfterStage?: () => Promise<void>;
 }): Promise<{ readonly summary: PavraDreamRunSummary; readonly manifest: MemoryManifest }> {
   return withBindingMemoryLock(input.stateDir, input.binding.id, async () => {
@@ -1458,7 +1721,11 @@ export async function commitDreamingPlan(input: {
     await store.recoverPendingOnly(input.binding);
     const manifest = await store.readManifestOrDefault(input.binding.id);
 
-    if (manifest.memoryPaused) {
+    const isSideDream =
+      input.snapshot.sourceKind === "side_chat_idle" && input.snapshot.sourceThreadId !== undefined;
+    const sideThreadId = isSideDream ? input.snapshot.sourceThreadId! : null;
+
+    const pausedResult = (message: string) => {
       const summary: PavraDreamRunSummary = {
         jobId: input.snapshot.jobId,
         startedAt: input.startedAt,
@@ -1468,25 +1735,62 @@ export async function commitDreamingPlan(input: {
         claimsAdded: 0,
         claimsSuperseded: 0,
         conflictsQueued: 0,
-        summary: "Skipped commit because memory was paused.",
+        summary: message,
       };
       return { summary, manifest };
+    };
+
+    if (manifest.memoryPaused) {
+      return pausedResult("Skipped commit because memory was paused.");
     }
 
     // Fence against Forget executing while Dreaming was in flight!
     if ((manifest.exclusionEpoch ?? 0) !== input.snapshot.exclusionEpoch) {
-      const summary: PavraDreamRunSummary = {
-        jobId: input.snapshot.jobId,
-        startedAt: input.startedAt,
-        finishedAt: input.nowIso,
-        outcome: "paused",
-        processedSignals: 0,
-        claimsAdded: 0,
-        claimsSuperseded: 0,
-        conflictsQueued: 0,
-        summary: "Skipped commit because forgotten items were updated while Dreaming ran.",
-      };
-      return { summary, manifest };
+      return pausedResult(
+        "Skipped commit because forgotten items were updated while Dreaming ran.",
+      );
+    }
+
+    // For `side_chat_idle` Dreaming, re-verify live side-chat ownership, registration,
+    // non-archived, non-deleted, autoNotes, notesAfter, and side exclusion epoch UNDER the lock!
+    if (isSideDream && sideThreadId !== null) {
+      if (input.verifySideChatLive) {
+        const liveOk = await input.verifySideChatLive().catch(() => false);
+        if (!liveOk) {
+          return pausedResult("Skipped commit because side chat is no longer active.");
+        }
+      }
+      const [liveWs, livePin, liveSideConv, liveSideEpoch] = await Promise.all([
+        assistantWorkspaceStore(input.stateDir).read(input.binding),
+        chatPinStore(input.stateDir).read(input.binding.id),
+        conversationFile(input.stateDir, input.binding, sideThreadId).read(),
+        store.readSideExclusionIndicator(input.binding.id, sideThreadId),
+      ]);
+      if (livePin.deletedThreadIds.includes(sideThreadId)) {
+        return pausedResult("Skipped commit because side chat was deleted.");
+      }
+      const liveChat = liveWs.chats.find((entry) => entry.threadId === sideThreadId);
+      if (!liveChat || liveChat.archived) {
+        return pausedResult("Skipped commit because side chat was archived.");
+      }
+      if (!liveSideConv.preferences.autoNotes) {
+        return pausedResult("Skipped commit because side-chat notes were disabled.");
+      }
+      if (
+        input.snapshot.sideExclusionEpoch !== undefined &&
+        liveSideEpoch !== input.snapshot.sideExclusionEpoch
+      ) {
+        return pausedResult("Skipped commit because side-chat forgotten items changed.");
+      }
+      if (liveSideConv.notesAfter) {
+        const liveAfterMs = Date.parse(liveSideConv.notesAfter);
+        if (
+          Number.isFinite(liveAfterMs) &&
+          input.snapshot.signals.some((sig) => sig.seqMs <= liveAfterMs)
+        ) {
+          return pausedResult("Skipped commit because side-chat notes cutoff changed.");
+        }
+      }
     }
 
     // Re-read exclusions, claims, and raw disk MEMORY.md under the binding lock BEFORE any
@@ -1496,17 +1800,21 @@ export async function commitDreamingPlan(input: {
       store.readClaims(input.binding.id),
       store.readClaimMetaEntries(input.binding.id),
     ]);
-    const liveExclusions = buildExclusionLookup(exclusionsStore, input.binding.threadId);
+    const mainLiveExclusions = buildExclusionLookup(exclusionsStore, input.binding.threadId);
+    const liveExclusions =
+      isSideDream && sideThreadId !== null
+        ? buildExclusionLookup(exclusionsStore, sideThreadId)
+        : mainLiveExclusions;
+    const existingClaimExcluded = buildClaimExclusionFilter(
+      exclusionsStore,
+      input.binding.threadId,
+    );
     const allowedNewClaims = input.plan.newClaims.filter(
       (claim) => !isClaimExcluded(claim, liveExclusions),
     );
     const allowedConflicts = input.plan.conflicts.filter(
       (conflict) => !isConflictExcluded(conflict, liveExclusions),
     );
-    const filteredMemory = filterExcludedMemoryLines(
-      redactMemorySecrets(input.plan.nextMemoryContent).text,
-      liveExclusions,
-    ).content;
 
     const disk = await store.readDiskMemory(input.binding);
     const nowMs = Date.parse(input.nowIso);
@@ -1514,7 +1822,7 @@ export async function commitDreamingPlan(input: {
       ? nowMs
       : DateTime.toEpochMillis(DateTime.nowUnsafe());
     const diskRedacted = redactMemorySecrets(disk.content);
-    const diskExcluded = filterExcludedMemoryLines(diskRedacted.text, liveExclusions);
+    const diskExcluded = filterExcludedMemoryLines(diskRedacted.text, mainLiveExclusions);
     const diskExpired = filterExpiredClaimLines(
       diskExcluded.content,
       currentClaimsStore.claims,
@@ -1525,6 +1833,50 @@ export async function commitDreamingPlan(input: {
       diskRedacted.redactedCount > 0 ||
       diskExcluded.removedCount > 0 ||
       diskExpired.removedCount > 0;
+
+    // For `side_chat_idle`, if side-only Forget hid unrelated Main-authored MEMORY.md lines from
+    // `snapshot.currentMemory`, merge ONLY the side-chat plan's newly added/superseded bullets onto
+    // `diskExpired.content` so side-only exclusions never strip unrelated Main lines!
+    let candidateMemoryContent = filterExcludedMemoryLines(
+      redactMemorySecrets(input.plan.nextMemoryContent).text,
+      liveExclusions,
+    ).content;
+    if (isSideDream && candidateMemoryContent !== input.snapshot.currentMemory) {
+      const sideHiddenFromDisk = filterExcludedMemoryLines(
+        diskExpired.content,
+        liveExclusions,
+      ).removedCount;
+      if (sideHiddenFromDisk > 0 && disk.revision === input.snapshot.baseRevision) {
+        const baseKeys = new Set(
+          input.snapshot.currentMemory
+            .split(/\r\n?|\n/u)
+            .map((line) => normalizeMemoryBulletKey(line))
+            .filter(Boolean),
+        );
+        const addedLines = candidateMemoryContent.split(/\r\n?|\n/u).filter((line) => {
+          const key = normalizeMemoryBulletKey(line);
+          return key.length > 0 && !baseKeys.has(key);
+        });
+        const existingDiskLines = disk.content.trimEnd()
+          ? disk.content.trimEnd().split(/\r\n?|\n/u)
+          : [];
+        const existingDiskKeys = new Set(
+          existingDiskLines.map((line) => normalizeMemoryBulletKey(line)).filter(Boolean),
+        );
+        const mergedLines = [...existingDiskLines];
+        for (const line of addedLines) {
+          const key = normalizeMemoryBulletKey(line);
+          if (!key || existingDiskKeys.has(key)) continue;
+          if (mergedLines.length >= PAVRA_MEMORY_LINES) break;
+          const nextJoined = [...mergedLines, line].join("\n");
+          if (nextJoined.length > PAVRA_MEMORY_CHARS) break;
+          mergedLines.push(line);
+          existingDiskKeys.add(key);
+        }
+        candidateMemoryContent = mergedLines.join("\n");
+      }
+    }
+    const filteredMemory = candidateMemoryContent;
     const memoryChanged =
       filteredMemory !== input.snapshot.currentMemory &&
       filteredMemory !== disk.content &&
@@ -1598,7 +1950,7 @@ export async function commitDreamingPlan(input: {
     const mergedClaimsAll: PavraMemoryClaim[] = [
       ...finalNewClaims,
       ...currentClaimsStore.claims
-        .filter((c) => !isClaimExcluded(c, liveExclusions))
+        .filter((c) => !existingClaimExcluded(c))
         .map((c) => {
           if (supersededIds.has(c.claimId)) {
             return { ...c, status: "superseded" as const, updatedAt: input.nowIso };
@@ -1645,7 +1997,9 @@ export async function commitDreamingPlan(input: {
         ...(claim.quote ? { quote: claim.quote } : {}),
         handleKey,
         claimId: claim.claimId,
-        entryId: sha256Hex(`${input.binding.threadId}|${handleKey}|${claim.claimId}`).slice(0, 16),
+        entryId: sha256Hex(
+          `${sideThreadId ?? input.binding.threadId}|${handleKey}|${claim.claimId}`,
+        ).slice(0, 16),
       });
     }
 
@@ -1717,9 +2071,13 @@ export async function commitDreamingPlan(input: {
       pendingConflicts: mergedConflicts,
       dreaming: {
         ...base.dreaming,
-        cursorAt: input.snapshot.nextCursorAt,
-        cursorSeq: input.snapshot.nextCursorSeq,
-        cursorLastId: input.snapshot.nextCursorLastId,
+        ...(isSideDream
+          ? {}
+          : {
+              cursorAt: input.snapshot.nextCursorAt,
+              cursorSeq: input.snapshot.nextCursorSeq,
+              cursorLastId: input.snapshot.nextCursorLastId,
+            }),
         lastRunAt: input.nowIso,
         lastRunSummary: summary,
         dailyRunDate: input.nowDate,
@@ -1768,8 +2126,10 @@ export async function commitDreamingPlan(input: {
       const safeCurrentFull =
         liveDiskContent !== null
           ? filterExpiredClaimLines(
-              filterExcludedMemoryLines(redactMemorySecrets(liveDiskContent).text, liveExclusions)
-                .content,
+              filterExcludedMemoryLines(
+                redactMemorySecrets(liveDiskContent).text,
+                mainLiveExclusions,
+              ).content,
               currentClaimsStore.claims,
               effectiveNowMs,
               claimMetaEntries,
@@ -1830,6 +2190,27 @@ export async function commitDreamingPlan(input: {
       };
       await store.writeManifest(fallbackManifest);
       return { summary: conflictSummary, manifest: fallbackManifest };
+    }
+
+    if (isSideDream && sideThreadId !== null) {
+      await store.updateSideCaptureUnlocked(input.binding.id, (current) => {
+        const existing = current.chats.find((entry) => entry.threadId === sideThreadId);
+        const updatedEntry = {
+          ...(existing ?? { threadId: sideThreadId }),
+          ...(input.snapshot.nextDreamedMessageId !== undefined
+            ? { lastDreamedMessageId: input.snapshot.nextDreamedMessageId }
+            : {}),
+          lastDreamedAt: input.snapshot.nextCursorAt as IsoDateTime,
+          lastDreamedSignalId: input.snapshot.nextCursorLastId,
+        };
+        return {
+          ...current,
+          chats: [
+            ...current.chats.filter((entry) => entry.threadId !== sideThreadId),
+            updatedEntry,
+          ],
+        };
+      });
     }
 
     return { summary, manifest: tx.manifest };

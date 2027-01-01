@@ -1,9 +1,11 @@
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as HttpServer from "effect/http/HttpServer";
 import { ServerRuntimeStartup } from "../serverRuntimeStartup.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
+import { PavraChatService } from "./PavraChatService.ts";
 import { PavraFamilyChat } from "./PavraFamilyChat.ts";
 import { isMemberPeerPairingRequest, makeMemberPeerPairingHandler } from "./PavraFleet.ts";
 import { PavraTaskEngine } from "./PavraTaskEngine.ts";
@@ -35,6 +37,10 @@ export const layer = Layer.effectDiscard(
     const handleMemberPeerPairing =
       network.role === "member" ? yield* makeMemberPeerPairingHandler(network) : null;
     const familyChat = network.role === "coordinator" ? yield* PavraFamilyChat : null;
+    const chatHub =
+      network.role === "coordinator"
+        ? yield* Effect.serviceOption(PavraChatService)
+        : Option.none();
     const run = Effect.runPromiseWith(yield* Effect.context<never>());
     const serve = Effect.gen(function* () {
       yield* startup.awaitCommandReady;
@@ -62,9 +68,13 @@ export const layer = Layer.effectDiscard(
             close();
           }),
       );
-      yield* (
-        familyChat ? Effect.all([engine.tick, familyChat.tick], { discard: true }) : engine.tick
-      ).pipe(Effect.repeat(Schedule.spaced("4 seconds")));
+      const tickEffects: Effect.Effect<void>[] = [engine.tick];
+      if (familyChat) tickEffects.push(familyChat.tick);
+      if (Option.isSome(chatHub))
+        tickEffects.push(chatHub.value.drainBriefings.pipe(Effect.ignore));
+      yield* Effect.all(tickEffects, { discard: true }).pipe(
+        Effect.repeat(Schedule.spaced("4 seconds")),
+      );
     });
     yield* serve.pipe(Effect.scoped, Effect.forkScoped);
   }),

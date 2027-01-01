@@ -44,7 +44,7 @@ export function pavraTaskCopy(resolve: M = mSource) {
     fromSideChat: resolve(msg("Side chat")),
     openSideChat: resolve(msg("Open side chat")),
     manageInSideChat: resolve(
-      msg("Started in a side chat. Open that chat to cancel or follow up."),
+      msg("Started in a side chat. Open it for full history and goal links."),
     ),
     retry: resolve(msg("Try again")),
     approveOnce: resolve(msg("Approve once")),

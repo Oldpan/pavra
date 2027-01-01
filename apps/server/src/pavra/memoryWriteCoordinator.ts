@@ -43,6 +43,7 @@ function createKeyedMutex() {
 const memoryLock = createKeyedMutex();
 const handoffLock = createKeyedMutex();
 const hubLock = createKeyedMutex();
+const chatHubLock = createKeyedMutex();
 
 const revocationGenerations = new Map<string, number>();
 const activeRevocationWrites = new Map<string, Set<Promise<void>>>();
@@ -187,4 +188,16 @@ export function withBindingHubLock<A>(
   fn: () => Promise<A>,
 ): Promise<A> {
   return hubLock.withLock(bindingKey(stateDir, bindingId), fn);
+}
+
+/**
+ * Shared per-binding write lock for chat-hub/<bindingId>.json mutations (Main Chat side-chat
+ * reports, idle summary handoffs, and idempotency records).
+ */
+export function withBindingChatHubLock<A>(
+  stateDir: string,
+  bindingId: string,
+  fn: () => Promise<A>,
+): Promise<A> {
+  return chatHubLock.withLock(bindingKey(stateDir, bindingId), fn);
 }

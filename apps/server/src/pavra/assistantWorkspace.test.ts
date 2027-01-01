@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import { afterEach, expect, it } from "@effect/vitest";
 import {
   CommandId,
+  IsoDateTime,
   MessageId,
   RunId,
   TurnItemId,
@@ -63,6 +64,8 @@ import { JournalWriter } from "./JournalWriter.ts";
 import { TopicNewsFetch } from "./topicNews.ts";
 import { conversationFile, pageFile, sharedFile } from "./journalStore.ts";
 import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
+import { chatHubStore } from "./chatHubStore.ts";
+import { memoryVersionStore } from "./memoryVersioning.ts";
 import { taskLedger } from "./taskLedger.ts";
 import {
   assistantHome,
@@ -180,6 +183,7 @@ interface HarnessOptions {
   readonly networkRole?: "coordinator" | "member";
   readonly pavraAssistantModel?: ModelSelection | null;
   readonly onLaunch?: (input: ThreadLaunchInput) => Effect.Effect<void>;
+  readonly allowSendToThread?: boolean;
 }
 
 const DEFAULT_MEMBER_SECRET = "33".repeat(32);
@@ -231,6 +235,11 @@ function makeHarness(options: HarnessOptions) {
   const receipts = new Set<CommandId>();
   const launchedInputs: ThreadLaunchInput[] = [];
   const dispatchedCommands: unknown[] = [];
+  const sentMessages: Array<{
+    readonly threadId: ThreadId;
+    readonly commandId: CommandId;
+    readonly text: string;
+  }> = [];
   const domainEventListeners = new Set<(event: unknown) => void>();
   const emitDomainEvent = (event: unknown) => {
     for (const listener of domainEventListeners) listener(event);
@@ -321,7 +330,21 @@ function makeHarness(options: HarnessOptions) {
         }
         return {} as never;
       }),
-    sendToThread: () => Effect.die("workspace must never send messages"),
+    sendToThread: (input: {
+      readonly threadId: ThreadId;
+      readonly commandId: CommandId;
+      readonly text: string;
+    }) =>
+      options.allowSendToThread
+        ? Effect.sync(() => {
+            receipts.add(input.commandId);
+            sentMessages.push({
+              threadId: input.threadId,
+              commandId: input.commandId,
+              text: input.text,
+            });
+          })
+        : Effect.die("workspace must never send messages"),
     streamDomainEvents: Stream.callback<unknown>((queue) =>
       Effect.acquireRelease(
         Effect.sync(() => {
@@ -406,6 +429,7 @@ function makeHarness(options: HarnessOptions) {
     receipts,
     launchedInputs,
     dispatchedCommands,
+    sentMessages,
     get shellSnapshotCalls() {
       return shellSnapshotCalls;
     },
@@ -995,6 +1019,7 @@ it.effect("exposes pavraWorkspace on standalone and coordinator hosts, never on 
       deliveries: true,
       directWorkers: true,
       machineNotes: true,
+      taskApprovals: true,
     });
     expect(
       Result.isFailure(
@@ -1075,6 +1100,7 @@ it.effect("exposes pavraWorkspace on standalone and coordinator hosts, never on 
       directWorkers: true,
       machineNotes: true,
       directDeliveries: true,
+      taskApprovals: true,
     });
 
     // Crash-safe compatibility: if a historical supervisor binding exists on disk, member still loads cleanly.
@@ -1679,7 +1705,8 @@ it.effect(
       expect(launchCall.delegatedFrom).toBeUndefined();
       expect(launchCall.linkOrigin).toBeUndefined();
 
-      // Side chat gets NO main-session memory, NO chat/space leaks, and gets bounded pavra_task guidance on a coordinator.
+      // Active side chat gets filtered shared MEMORY.md continuity (while keeping chat titles
+      // and main private notes isolated) and gets bounded pavra_task + pavra_chat guidance on a coordinator.
       const home = assistantHome(stateDir, "personal");
       const binding = yield* assistant.resolve("personal");
       const sideCwd = yield* Effect.promise(() => sideChatHome(stateDir, binding, sideChatId));
@@ -1692,9 +1719,10 @@ it.effect(
       };
       const sideTurnContext = yield* assistantTurnContext(turn);
       expect(yield* assistantTurnContext({ ...turn, validateOnly: true })).toBe("");
-      expect(sideTurnContext).not.toContain("TOP_SECRET_PERSONAL_NOTE");
+      expect(sideTurnContext).toContain("TOP_SECRET_PERSONAL_NOTE");
       expect(sideTurnContext).toContain("local host or linked members");
       expect(sideTurnContext).toContain("pavra_task");
+      expect(sideTurnContext).toContain("pavra_chat");
       expect(sideTurnContext).toContain("never substitute requested models/providers");
       expect(sideTurnContext).toContain("never leak MEMORY.md");
       expect(sideTurnContext).not.toContain("Trip ideas");
@@ -4408,6 +4436,133 @@ it.effect(
         );
         const corruptReadExit = yield* Effect.exit(assistant.request({ action: "open" }));
         expect(corruptReadExit._tag).toBe("Failure");
+      }),
+    ),
+);
+
+it.effect(
+  "Phase 1B hub createSideChatForHub: enforces Main-only creation, space validation, idempotency/conflict, initialPrompt dispatch with active model, and cleans up side-capture/chat-hub on deletion",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const stateDir = yield* Effect.promise(makeTempStateDir);
+        const configuredModel: ModelSelection = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-sonnet-4-5",
+        };
+        const harness = makeHarness({
+          stateDir,
+          pavraAssistantModel: configuredModel,
+          allowSendToThread: true,
+        });
+        const assistant = yield* harness.buildAssistant();
+        yield* assistant.provision;
+        const opened = yield* assistant.request({ action: "open" });
+
+        // Add a valid space to workspace.
+        yield* assistant.updateWorkspace({
+          threadId: opened.threadId,
+          revision: 0,
+          change: { action: "space", id: UUID_1, title: "Core Infra", projectId: null },
+        });
+
+        // 1. Create side chat with valid space + initialPrompt from Main Chat.
+        const created = yield* assistant.createSideChatForHub!({
+          callerThreadId: opened.threadId,
+          requestId: "hub-create-req-1",
+          title: "Profiler audit",
+          spaceId: UUID_1,
+          initialPrompt: "Inspect heap allocations in PavraChatService",
+        });
+        expect(created.created).toBe(true);
+        expect(created.dispatched).toBe(true);
+        expect(created.spaceId).toBe(UUID_1);
+        expect(harness.launchedInputs.at(-1)?.modelSelection).toEqual(configuredModel);
+        expect(harness.sentMessages).toHaveLength(1);
+        expect(harness.sentMessages[0]?.threadId).toBe(created.threadId);
+        expect(harness.sentMessages[0]?.text).toBe("Inspect heap allocations in PavraChatService");
+
+        // 2. Idempotent retry with identical requestId does NOT launch or re-send initialPrompt.
+        const launchesBefore = harness.launchedInputs.length;
+        const retried = yield* assistant.createSideChatForHub!({
+          callerThreadId: opened.threadId,
+          requestId: "hub-create-req-1",
+          title: "Profiler audit",
+          spaceId: UUID_1,
+          initialPrompt: "Inspect heap allocations in PavraChatService",
+        });
+        expect(retried.threadId).toBe(created.threadId);
+        expect(retried.created).toBe(false);
+        expect(harness.launchedInputs).toHaveLength(launchesBefore);
+        expect(harness.sentMessages).toHaveLength(1);
+
+        // 3. Conflicting params on same requestId, unknown spaceId, and side-chat recursion are all rejected!
+        expect(
+          Result.isFailure(
+            yield* Effect.result(
+              assistant.createSideChatForHub!({
+                callerThreadId: opened.threadId,
+                requestId: "hub-create-req-1",
+                title: "Different title",
+                spaceId: UUID_1,
+              }),
+            ),
+          ),
+        ).toBe(true);
+        expect(
+          Result.isFailure(
+            yield* Effect.result(
+              assistant.createSideChatForHub!({
+                callerThreadId: opened.threadId,
+                requestId: "hub-create-bad-space",
+                title: "Bad space",
+                spaceId: UUID_5,
+              }),
+            ),
+          ),
+        ).toBe(true);
+        expect(
+          Result.isFailure(
+            yield* Effect.result(
+              assistant.createSideChatForHub!({
+                callerThreadId: created.threadId,
+                requestId: "hub-create-recurse",
+                title: "Recursive side chat",
+                spaceId: null,
+              }),
+            ),
+          ),
+        ).toBe(true);
+
+        // 4. Deleting the side chat cleans up both side-capture.json and chat-hub/<bindingId>.json!
+        const memStore = memoryVersionStore(stateDir);
+        const hub = chatHubStore(stateDir);
+        yield* Effect.promise(() =>
+          memStore.updateSideCapture(opened.id, (cur) => ({
+            ...cur,
+            chats: [...cur.chats, { threadId: created.threadId, lastCapturedMessageId: "m-1" }],
+          })),
+        );
+        yield* Effect.promise(() =>
+          hub.recordExplicitReport(opened.id, {
+            originChatId: created.threadId,
+            originChatTitle: "Profiler audit",
+            requestId: "rep-before-del",
+            summary: "Heap spike traced to buffer cache",
+            nowIso: IsoDateTime.make("2026-12-25T10:00:00.000Z"),
+            nowMs: Date.parse("2026-12-25T10:00:00.000Z"),
+          }),
+        );
+        const curWs = Option.getOrThrow(yield* firstWorkspace(assistant, opened.threadId));
+        yield* assistant.updateWorkspace({
+          threadId: opened.threadId,
+          revision: curWs.revision,
+          change: { action: "deleteChat", targetThreadId: created.threadId },
+        });
+        const sideCapAfter = yield* Effect.promise(() => memStore.readSideCapture(opened.id));
+        expect(sideCapAfter.chats.some((c) => c.threadId === created.threadId)).toBe(false);
+        const hubAfter = yield* Effect.promise(() => hub.read(opened.id));
+        expect(hubAfter.pending.some((p) => p.originChatId === created.threadId)).toBe(false);
       }),
     ),
 );

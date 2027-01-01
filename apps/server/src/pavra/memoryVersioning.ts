@@ -70,6 +70,8 @@ const MAX_PENDING_TX_BYTES = 3 * 1024 * 1024;
 const MAX_REJECTED_CANDIDATES = 128;
 const MAX_EXCLUSIONS = 16_384;
 const MAX_PAUSED_RANGES = 128;
+const MAX_SIDE_CAPTURE_BYTES = 1024 * 1024;
+const MAX_SIDE_CAPTURE_ENTRIES = 1024;
 const INLINE_CONFLICT_PREVIEW_CHARS = 400;
 const REDACTED_SNAPSHOT_SUMMARY = "Memory snapshot (redacted after forget)";
 const CJK_RE = /[\u3400-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/u;
@@ -176,6 +178,27 @@ export const SideMemoryExclusionsStoreSchema = Schema.Struct({
   exclusions: Schema.Array(MemoryExclusionEntrySchema).check(Schema.isMaxLength(MAX_EXCLUSIONS)),
 });
 export type SideMemoryExclusionsStore = typeof SideMemoryExclusionsStoreSchema.Type;
+
+export const SideCaptureWatermarkSchema = Schema.Struct({
+  threadId: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(120)),
+  lastCapturedMessageId: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(320))),
+  lastCapturedAt: Schema.optionalKey(IsoDateTime),
+  lastDreamedMessageId: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(320))),
+  lastDreamedAt: Schema.optionalKey(IsoDateTime),
+  lastDreamedSignalId: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(320))),
+  lastBriefedMessageId: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(320))),
+  lastBriefedAt: Schema.optionalKey(IsoDateTime),
+});
+export type SideCaptureWatermark = typeof SideCaptureWatermarkSchema.Type;
+
+export const SideCaptureStoreSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  chats: Schema.Array(SideCaptureWatermarkSchema).check(
+    Schema.isMaxLength(MAX_SIDE_CAPTURE_ENTRIES),
+  ),
+});
+export type SideCaptureStore = typeof SideCaptureStoreSchema.Type;
 
 const StoredRetrievalEndpointSchema = Schema.Struct({
   enabled: Schema.Boolean,
@@ -364,6 +387,8 @@ const decodeSideExclusions = Schema.decodeUnknownSync(
 const encodeSideExclusions = Schema.encodeSync(
   Schema.fromJsonString(SideMemoryExclusionsStoreSchema),
 );
+const decodeSideCapture = Schema.decodeUnknownSync(Schema.fromJsonString(SideCaptureStoreSchema));
+const encodeSideCapture = Schema.encodeSync(Schema.fromJsonString(SideCaptureStoreSchema));
 const decodeRetrieval = Schema.decodeUnknownSync(
   Schema.fromJsonString(StoredRetrievalConfigSchema),
 );
@@ -416,6 +441,7 @@ export function memoryStatePaths(stateDir: string, bindingId: string) {
     exclusionsFile: NodePath.join(dir, "exclusions.json"),
     exclusionsOverflowFile: NodePath.join(dir, "exclusions-overflow.json"),
     sideExclusionsFile: NodePath.join(dir, "side-exclusions.json"),
+    sideCaptureFile: NodePath.join(dir, "side-capture.json"),
     retrievalConfigFile: NodePath.join(dir, "retrieval-config.json"),
     retrievalHealthFile: NodePath.join(dir, "retrieval-health.json"),
     versionFile: (versionId: string) => {
@@ -795,6 +821,36 @@ export function isClaimExcluded(claim: PavraMemoryClaim, lookup: ExclusionLookup
     }
   }
   return false;
+}
+
+/**
+ * Checks claim exclusions against both the caller's lookup AND any side-chat origin scope
+ * referenced in `claim.evidenceHandles`, so a claim sourced from a side chat is immediately
+ * suppressed everywhere when forgotten in either Main Chat or its originating side chat.
+ */
+export function buildClaimExclusionFilter(
+  store: MemoryExclusionsStore,
+  callerThreadId?: string,
+): (claim: PavraMemoryClaim) => boolean {
+  const callerLookup = buildExclusionLookup(store, callerThreadId);
+  const byOrigin = new Map<string, ExclusionLookup>();
+  if (callerThreadId) byOrigin.set(callerThreadId, callerLookup);
+  const lookupForOrigin = (originThreadId: string): ExclusionLookup => {
+    let cached = byOrigin.get(originThreadId);
+    if (!cached) {
+      cached = buildExclusionLookup(store, originThreadId);
+      byOrigin.set(originThreadId, cached);
+    }
+    return cached;
+  };
+  return (claim: PavraMemoryClaim): boolean => {
+    if (isClaimExcluded(claim, callerLookup)) return true;
+    for (const handle of claim.evidenceHandles) {
+      if (!handle.threadId || handle.threadId === callerThreadId) continue;
+      if (isClaimExcluded(claim, lookupForOrigin(handle.threadId))) return true;
+    }
+    return false;
+  };
 }
 
 export function isConflictExcluded(
@@ -4320,6 +4376,90 @@ export function memoryVersionStore(stateDir: string) {
     );
   }
 
+  async function readSideCaptureUnlocked(bindingId: string): Promise<{
+    readonly store: SideCaptureStore;
+    readonly exists: boolean;
+  }> {
+    try {
+      const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
+      const raw = await readPrivateFile(paths.sideCaptureFile, {
+        maxBytes: MAX_SIDE_CAPTURE_BYTES,
+        privateMode: true,
+      });
+      const parsed = decodeSideCapture(raw);
+      if (parsed.bindingId !== bindingId) {
+        throw new AssistantFileError({ message: "Side capture state belongs to another binding." });
+      }
+      return { store: parsed, exists: true };
+    } catch (cause) {
+      if (isMissingFileError(cause)) {
+        return { store: { version: 1, bindingId, chats: [] }, exists: false };
+      }
+      throw cause;
+    }
+  }
+
+  async function readSideCapture(bindingId: string): Promise<SideCaptureStore> {
+    return (await readSideCaptureUnlocked(bindingId)).store;
+  }
+
+  async function writeSideCaptureUnlocked(next: SideCaptureStore): Promise<SideCaptureStore> {
+    const paths = await ensureMemoryDirectoryChain(stateDir, next.bindingId, true);
+    const bounded: SideCaptureStore = {
+      version: 1,
+      bindingId: next.bindingId,
+      chats: next.chats.slice(-MAX_SIDE_CAPTURE_ENTRIES),
+    };
+    const encoded = encodeSideCapture(bounded) + "\n";
+    if (Buffer.byteLength(encoded, "utf8") > MAX_SIDE_CAPTURE_BYTES) {
+      throw new AssistantFileError({ message: "Side capture state exceeds storage limit." });
+    }
+    await replacePrivateFile(paths.sideCaptureFile, encoded, { syncDir: true });
+    return bounded;
+  }
+
+  async function updateSideCaptureUnlocked(
+    bindingId: string,
+    updater: (current: SideCaptureStore) => SideCaptureStore,
+  ): Promise<SideCaptureStore> {
+    const { store: current } = await readSideCaptureUnlocked(bindingId);
+    const next = updater(current);
+    if (next === current) return current;
+    return writeSideCaptureUnlocked(next);
+  }
+
+  async function updateSideCapture(
+    bindingId: string,
+    updater: (current: SideCaptureStore) => SideCaptureStore,
+  ): Promise<SideCaptureStore> {
+    return withBindingMemoryLock(stateDir, bindingId, () =>
+      updateSideCaptureUnlocked(bindingId, updater),
+    );
+  }
+
+  async function pruneSideCapture(
+    bindingId: string,
+    activeThreadIds: ReadonlySet<string>,
+  ): Promise<void> {
+    await withBindingMemoryLock(stateDir, bindingId, async () => {
+      const { store: current, exists } = await readSideCaptureUnlocked(bindingId);
+      if (!exists || current.chats.length === 0) return;
+      const kept = current.chats.filter((entry) => activeThreadIds.has(entry.threadId));
+      if (kept.length === current.chats.length) return;
+      await writeSideCaptureUnlocked({ ...current, chats: kept });
+    });
+  }
+
+  async function removeSideCapture(bindingId: string, threadId: string): Promise<void> {
+    await withBindingMemoryLock(stateDir, bindingId, async () => {
+      const { store: current, exists } = await readSideCaptureUnlocked(bindingId);
+      if (!exists || current.chats.length === 0) return;
+      const kept = current.chats.filter((entry) => entry.threadId !== threadId);
+      if (kept.length === current.chats.length) return;
+      await writeSideCaptureUnlocked({ ...current, chats: kept });
+    });
+  }
+
   async function readRetrievalConfig(bindingId: string): Promise<StoredRetrievalConfig> {
     try {
       const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
@@ -5848,6 +5988,11 @@ export function memoryVersionStore(stateDir: string) {
     writeExclusions,
     bumpSideExclusionEpochUnlocked,
     removeSideExclusions,
+    readSideCapture,
+    updateSideCaptureUnlocked,
+    updateSideCapture,
+    pruneSideCapture,
+    removeSideCapture,
     readRetrievalConfig,
     readRetrievalConfigSafe,
     readRetrievalHealth,

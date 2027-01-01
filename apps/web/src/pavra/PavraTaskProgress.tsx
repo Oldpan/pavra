@@ -964,7 +964,7 @@ export function PavraTaskDialog({
   const cancel = useAtomCommand(projectEnvironment.pavraCancelTask, { reportFailure: false });
   const [submitting, setSubmitting] = useState(false);
   const [failed, setFailed] = useState(false);
-  const allowed = !task.originChatId && canCancel && canCancelPavraTask(task.status);
+  const allowed = canCancel && canCancelPavraTask(task.status);
   const confirming = allowed && selection.confirm;
   const hasActionableInlineCard =
     approvalsEnabled &&

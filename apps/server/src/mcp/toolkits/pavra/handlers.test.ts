@@ -33,6 +33,7 @@ import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import { assistantHome, sideChatHome, sideChatProjectId } from "../../../pavra/assistantHome.ts";
 import { assistantWorkspaceStore } from "../../../pavra/assistantWorkspace.ts";
+import * as PavraChatService from "../../../pavra/PavraChatService.ts";
 import * as PavraDispatch from "../../../pavra/PavraDispatch.ts";
 import * as PavraMemoryService from "../../../pavra/PavraMemoryService.ts";
 import * as PavraPlanning from "../../../pavra/PavraPlanning.ts";
@@ -48,6 +49,7 @@ import { liveThreadShell, threadsLayerFor } from "../../McpToolAccess.testkit.ts
 import {
   PAVRA_AGENT_ALLOWED_TOOLS,
   PAVRA_BLOCKED_ORCHESTRATION_TOOLS,
+  PAVRA_CHAT_TOOL_NAME,
   PAVRA_GOAL_TOOL_NAME,
   PAVRA_MEMORY_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
@@ -473,6 +475,15 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         ),
         Layer.provide(
           Layer.succeed(
+            PavraChatService.PavraChatMcp,
+            PavraChatService.PavraChatMcp.of({
+              run: (callerThreadId, input) =>
+                Effect.succeed({ message: `chat:${callerThreadId}:${input.action}` }),
+            }),
+          ),
+        ),
+        Layer.provide(
+          Layer.succeed(
             McpHttpServer.McpClientAuthenticator,
             McpHttpServer.McpClientAuthenticator.of({
               authenticate: (request) => {
@@ -569,6 +580,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       const sideTools = (yield* side.listTools).map((tool) => tool.name);
       const spaceEditorTools = (yield* spaceEditor.listTools).map((tool) => tool.name);
       for (const personalTools of [sideTools, spaceEditorTools]) {
+        expect(personalTools).toContain(PAVRA_CHAT_TOOL_NAME);
         expect(personalTools).toContain(PAVRA_TASK_TOOL_NAME);
         expect(personalTools).toContain(PAVRA_GOAL_TOOL_NAME);
         expect(personalTools).toContain(PAVRA_REMINDER_TOOL_NAME);
@@ -601,6 +613,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
 
       const assistantTools = yield* assistant.listTools;
       const assistantNames = assistantTools.map((tool) => tool.name);
+      expect(assistantNames).toContain(PAVRA_CHAT_TOOL_NAME);
       expect(assistantNames).toContain(PAVRA_TASK_TOOL_NAME);
       expect(assistantNames).toContain(PAVRA_GOAL_TOOL_NAME);
       expect(assistantNames).toContain(PAVRA_REMINDER_TOOL_NAME);
@@ -654,6 +667,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
           expect(PAVRA_WORKER_ALLOWED_TOOLS.has(name), name).toBe(true);
         }
         for (const forbidden of [
+          PAVRA_CHAT_TOOL_NAME,
           PAVRA_TASK_TOOL_NAME,
           PAVRA_GOAL_TOOL_NAME,
           PAVRA_REMINDER_TOOL_NAME,
@@ -690,6 +704,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
             .result?.structuredContent,
         ).toEqual({ tools: [] });
         for (const denied of [
+          PAVRA_CHAT_TOOL_NAME,
           PAVRA_TASK_TOOL_NAME,
           "delegate_task",
           "t3_project_list",
@@ -716,6 +731,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
 
       const supervisorNames = (yield* supervisor.listTools).map((tool) => tool.name);
       expect(supervisorNames).toContain(PAVRA_TASK_TOOL_NAME);
+      expect(supervisorNames).not.toContain(PAVRA_CHAT_TOOL_NAME);
       expect(supervisorNames).not.toContain(PAVRA_GOAL_TOOL_NAME);
       expect(supervisorNames).not.toContain(PAVRA_REMINDER_TOOL_NAME);
       expect(supervisorNames).not.toContain(PAVRA_ROUTINE_TOOL_NAME);
@@ -759,6 +775,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       );
 
       expect((yield* assistantDeferred.listTools).map((t) => t.name).sort()).toEqual([
+        PAVRA_CHAT_TOOL_NAME,
         PAVRA_GOAL_TOOL_NAME,
         PAVRA_MEMORY_TOOL_NAME,
         PAVRA_REMINDER_TOOL_NAME,
@@ -767,6 +784,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         "tool_search",
       ]);
       expect((yield* assistantProxy.listTools).map((t) => t.name).sort()).toEqual([
+        PAVRA_CHAT_TOOL_NAME,
         PAVRA_GOAL_TOOL_NAME,
         PAVRA_MEMORY_TOOL_NAME,
         PAVRA_REMINDER_TOOL_NAME,
@@ -789,6 +807,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         }>;
       };
       expect(personalPavraSearch.tools.map((t) => t.name).sort()).toEqual([
+        PAVRA_CHAT_TOOL_NAME,
         PAVRA_GOAL_TOOL_NAME,
         PAVRA_MEMORY_TOOL_NAME,
         PAVRA_REMINDER_TOOL_NAME,
@@ -864,6 +883,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       expect(supervisorRemindSearch.tools.map((t) => t.name)).not.toContain("schedule_task");
 
       const devNames = (yield* dev.listTools).map((tool) => tool.name);
+      expect(devNames).not.toContain(PAVRA_CHAT_TOOL_NAME);
       expect(devNames).not.toContain(PAVRA_ROUTINE_TOOL_NAME);
       expect(devNames).not.toContain(PAVRA_TASK_TOOL_NAME);
       expect(devNames).not.toContain(PAVRA_GOAL_TOOL_NAME);
@@ -890,10 +910,47 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       expect(devRemindSearch.tools.map((t) => t.name)).not.toContain(PAVRA_REMINDER_TOOL_NAME);
       for (const restricted of [outside, peer, subagent]) {
         const names = (yield* restricted.listTools).map((t) => t.name);
+        expect(names).not.toContain(PAVRA_CHAT_TOOL_NAME);
         expect(names).not.toContain(PAVRA_TASK_TOOL_NAME);
         expect(names).not.toContain(PAVRA_GOAL_TOOL_NAME);
         expect(names).not.toContain(PAVRA_REMINDER_TOOL_NAME);
         expect(names).not.toContain(PAVRA_ROUTINE_TOOL_NAME);
+      }
+
+      const chatListRes = yield* assistant.call(PAVRA_CHAT_TOOL_NAME, { action: "list" });
+      expect(chatListRes.result?.isError).not.toBe(true);
+      expect(chatListRes.result?.structuredContent).toEqual({
+        message: `chat:${assistantThreadId}:list`,
+      });
+      const chatReportRes = yield* side.call(PAVRA_CHAT_TOOL_NAME, {
+        action: "report",
+        requestId: "chat-rep-1",
+        summary: "Found root cause in build cache",
+      });
+      expect(chatReportRes.result?.isError).not.toBe(true);
+      expect(chatReportRes.result?.structuredContent).toEqual({
+        message: `chat:${sideThreadId}:report`,
+      });
+      for (const forgedArgs of [
+        { action: "list", role: "personal" },
+        { action: "list", callerThreadId: sideThreadId },
+        { action: "list", environmentId: remoteEnv },
+      ]) {
+        const forged = yield* assistant.call(PAVRA_CHAT_TOOL_NAME, forgedArgs);
+        expect(forged.error?.message).toContain("Unknown argument");
+      }
+      for (const caller of [supervisor, dev, outside, peer, subagent]) {
+        const chatRes = yield* caller.call(PAVRA_CHAT_TOOL_NAME, { action: "list" });
+        expect(chatRes.error?.message).toContain("not found");
+      }
+      for (const staleCaller of [archivedAssistant, endedAssistant]) {
+        const staleChat = yield* staleCaller.call(PAVRA_CHAT_TOOL_NAME, { action: "list" });
+        expect(staleChat.result?.isError).toBe(true);
+        expect(
+          yield* decodeOutcome(
+            (staleChat.result?.content ?? []).map((part) => part.text ?? "").join(""),
+          ),
+        ).toMatchObject({ code: "parent_not_active" });
       }
 
       const notifyRes = yield* assistant.call(PAVRA_TASK_TOOL_NAME, {
@@ -1260,6 +1317,10 @@ it.effect(
           PavraMemoryService.PavraMemoryMcp,
           PavraMemoryService.PavraMemoryMcp.of({ query: () => Effect.die("unused") }),
         ),
+        Layer.succeed(
+          PavraChatService.PavraChatMcp,
+          PavraChatService.PavraChatMcp.of({ run: () => Effect.die("unused") }),
+        ),
         threadsLayerFor(baseShells),
       );
 
@@ -1392,11 +1453,20 @@ it.effect("rejects invalid callers and ambiguous plans before invoking planning 
           query: () => Effect.die("rejected calls must not reach memory"),
         }),
       ),
+      Layer.succeed(
+        PavraChatService.PavraChatMcp,
+        PavraChatService.PavraChatMcp.of({
+          run: () => Effect.die("rejected calls must not reach chat hub"),
+        }),
+      ),
       threadsLayerFor(baseShells),
     );
 
     const invokeDirect = (
-      toolName: typeof PAVRA_GOAL_TOOL_NAME | typeof PAVRA_REMINDER_TOOL_NAME,
+      toolName:
+        | typeof PAVRA_CHAT_TOOL_NAME
+        | typeof PAVRA_GOAL_TOOL_NAME
+        | typeof PAVRA_REMINDER_TOOL_NAME,
       scope: McpInvocationContext.McpInvocationScope,
       input: object,
     ) =>
@@ -1471,6 +1541,8 @@ it.effect("rejects invalid callers and ambiguous plans before invoking planning 
     ];
 
     for (const [label, scope, expectedCode] of rejectedCallers) {
+      const chatList = yield* invokeDirect(PAVRA_CHAT_TOOL_NAME, scope, { action: "list" });
+      expect(chatList.result, `chat:${label}`).toMatchObject({ code: expectedCode });
       const goalList = yield* invokeDirect(PAVRA_GOAL_TOOL_NAME, scope, { action: "list" });
       expect(goalList.result, `goal:${label}`).toMatchObject({ code: expectedCode });
       const remList = yield* invokeDirect(PAVRA_REMINDER_TOOL_NAME, scope, { action: "list" });
@@ -1676,6 +1748,7 @@ it("matches real registered T3 orchestration tool names in PAVRA_BLOCKED_ORCHEST
   for (const blocked of PAVRA_BLOCKED_ORCHESTRATION_TOOLS) {
     expect(realToolNames.has(blocked), blocked).toBe(true);
   }
+  expect(PAVRA_BLOCKED_ORCHESTRATION_TOOLS.has(PAVRA_CHAT_TOOL_NAME)).toBe(false);
   expect(PAVRA_BLOCKED_ORCHESTRATION_TOOLS.has(PAVRA_TASK_TOOL_NAME)).toBe(false);
   expect(PAVRA_BLOCKED_ORCHESTRATION_TOOLS.has(PAVRA_GOAL_TOOL_NAME)).toBe(false);
   expect(PAVRA_BLOCKED_ORCHESTRATION_TOOLS.has(PAVRA_REMINDER_TOOL_NAME)).toBe(false);

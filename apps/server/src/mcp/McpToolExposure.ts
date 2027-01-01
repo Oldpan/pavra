@@ -3,6 +3,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 
 import {
+  PAVRA_CHAT_TOOL_NAME,
   PAVRA_GOAL_TOOL_NAME,
   PAVRA_MEMORY_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
@@ -19,6 +20,7 @@ const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   "delegate_task",
   "task_status",
   PAVRA_TASK_TOOL_NAME,
+  PAVRA_CHAT_TOOL_NAME,
   PAVRA_GOAL_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
   PAVRA_ROUTINE_TOOL_NAME,

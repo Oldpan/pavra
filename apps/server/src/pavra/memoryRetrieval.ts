@@ -58,17 +58,18 @@ import {
   STANDING_IDENTITY_FILES,
 } from "./memoryStandingFiles.ts";
 import {
+  buildClaimExclusionFilter,
   buildExclusionLookup,
   buildExpiredClaimFingerprint,
   buildExpiredClaimIndex,
   filterExpiredClaimLinesWithIndex,
   isClaimEffective,
-  isClaimExcluded,
   memoryVersionStore,
   readExclusionEpoch,
   readMemoryPaused,
   readSideExclusionEpochsMap,
   retrievalConfigFingerprint,
+  type MemoryExclusionsStore,
   type StoredRetrievalConfig,
 } from "./memoryVersioning.ts";
 import {
@@ -1300,6 +1301,7 @@ async function loadScopedMemoryDocuments(input: {
       )
     : new Set<ThreadId>();
   const exclusions = buildExclusionLookup(exclusionsStore, threadId);
+  const claimExcluded = buildClaimExclusionFilter(exclusionsStore, threadId);
 
   const redactSafe = (raw: string): string => redactMemorySecrets(raw).text;
 
@@ -1310,7 +1312,7 @@ async function loadScopedMemoryDocuments(input: {
       versionStore.readClaimMetaEntries(binding.id),
     ]);
     for (const claim of claimsForStatus.claims) {
-      if (!isClaimEffective(claim, nowMs) || isClaimExcluded(claim, exclusions)) {
+      if (!isClaimEffective(claim, nowMs) || claimExcluded(claim)) {
         inactiveClaimIds.add(claim.claimId.toLowerCase());
       }
     }
@@ -1454,7 +1456,7 @@ async function loadScopedMemoryDocuments(input: {
 
     if (wants("claim")) {
       for (const claim of claimsForStatus.claims) {
-        if (!isClaimEffective(claim, nowMs) || isClaimExcluded(claim, exclusions)) continue;
+        if (!isClaimEffective(claim, nowMs) || claimExcluded(claim)) continue;
         const rawCombined = claim.quote ? `${claim.text} (${claim.quote})` : claim.text;
         const safeText = redactSafe(rawCombined).trim();
         if (!safeText) continue;
@@ -3204,10 +3206,8 @@ export async function getScopedMemoryRef(input: {
     };
   }
 
-  const exclusions = buildExclusionLookup(
-    await store.readExclusions(input.binding.id),
-    input.threadId,
-  );
+  const exclusionsStore = await store.readExclusions(input.binding.id);
+  const exclusions = buildExclusionLookup(exclusionsStore, input.threadId);
   const ref = input.ref.trim();
   const isSideCallerInitial =
     isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
@@ -3237,7 +3237,10 @@ export async function getScopedMemoryRef(input: {
 
   const finalizeGet = async (
     result: RetrievalGetResponse,
-    recheckTyped?: (liveExclusions: ExclusionLookup) => Promise<RecheckResult>,
+    recheckTyped?: (
+      liveExclusions: ExclusionLookup,
+      liveExclusionsStore: MemoryExclusionsStore,
+    ) => Promise<RecheckResult>,
     originThreadId?: ThreadId,
   ): Promise<RetrievalGetResponse> => {
     if (await readMemoryPaused(input.stateDir, input.binding.id)) {
@@ -3384,7 +3387,7 @@ export async function getScopedMemoryRef(input: {
             );
       let effectiveResult = result;
       if (recheckTyped) {
-        const recheck = await recheckTyped(liveExclusions);
+        const recheck = await recheckTyped(liveExclusions, liveExclusionsStore);
         if (recheck === false) {
           return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
         }
@@ -3486,21 +3489,22 @@ export async function getScopedMemoryRef(input: {
       store.readClaimMetaEntries(input.binding.id),
     ]);
     const initialExpiredIdx = buildExpiredClaimIndex(claims.claims, nowMs, claimMetaEntries);
+    const initialClaimExcluded = buildClaimExclusionFilter(exclusionsStore, input.threadId);
     const isClaimVisibleForGet = (
       candidate: PavraMemoryClaim,
       checkNowMs: number,
       expIdx: ReturnType<typeof buildExpiredClaimIndex>,
-      excl: ExclusionLookup,
+      isExcludedFn: (c: PavraMemoryClaim) => boolean,
     ): boolean =>
       isClaimEffective(candidate, checkNowMs) &&
       !expIdx.expiredClaimIds.has(candidate.claimId.toLowerCase()) &&
-      !isClaimExcluded(candidate, excl);
+      !isExcludedFn(candidate);
     const formatClaimGetPayload = (
       target: PavraMemoryClaim,
       allClaims: readonly PavraMemoryClaim[],
       checkNowMs: number,
       expIdx: ReturnType<typeof buildExpiredClaimIndex>,
-      excl: ExclusionLookup,
+      isExcludedFn: (c: PavraMemoryClaim) => boolean,
     ): string => {
       const predecessorVisible =
         target.supersedesClaimId !== undefined &&
@@ -3509,7 +3513,7 @@ export async function getScopedMemoryRef(input: {
             other.claimId === target.supersedesClaimId &&
             other.status !== "forgotten" &&
             isClaimNotExpiredForExplain(other, checkNowMs, expIdx) &&
-            !isClaimExcluded(other, excl),
+            !isExcludedFn(other),
         );
       return JSON.stringify({
         claimId: target.claimId,
@@ -3530,12 +3534,20 @@ export async function getScopedMemoryRef(input: {
       });
     };
     const claim = claims.claims.find(
-      (c) => c.claimId === claimId && isClaimVisibleForGet(c, nowMs, initialExpiredIdx, exclusions),
+      (c) =>
+        c.claimId === claimId &&
+        isClaimVisibleForGet(c, nowMs, initialExpiredIdx, initialClaimExcluded),
     );
     if (!claim) {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
-    const text = formatClaimGetPayload(claim, claims.claims, nowMs, initialExpiredIdx, exclusions);
+    const text = formatClaimGetPayload(
+      claim,
+      claims.claims,
+      nowMs,
+      initialExpiredIdx,
+      initialClaimExcluded,
+    );
     return finalizeGet(
       {
         paused: false,
@@ -3544,9 +3556,10 @@ export async function getScopedMemoryRef(input: {
         sourceKind: "claim",
         ...sliceLinesBounded(text, input.startLine, input.endLine),
       },
-      async (liveExclusions) => {
+      async (_liveExclusions, liveExclusionsStore) => {
+        const liveClaimExcluded = buildClaimExclusionFilter(liveExclusionsStore, input.threadId);
         // Re-check original typed claim + fresh claim metadata on any concurrent Forget or expiry!
-        if (isClaimExcluded(claim, liveExclusions)) return false;
+        if (liveClaimExcluded(claim)) return false;
         const [freshClaims, freshMeta, checkNowMs] = await Promise.all([
           store.readClaims(input.binding.id),
           store.readClaimMetaEntries(input.binding.id),
@@ -3556,7 +3569,7 @@ export async function getScopedMemoryRef(input: {
         const liveClaim = freshClaims.claims.find((c) => c.claimId === claimId);
         if (
           !liveClaim ||
-          !isClaimVisibleForGet(liveClaim, checkNowMs, freshExpiredIdx, liveExclusions)
+          !isClaimVisibleForGet(liveClaim, checkNowMs, freshExpiredIdx, liveClaimExcluded)
         ) {
           return false;
         }
@@ -3567,7 +3580,7 @@ export async function getScopedMemoryRef(input: {
             freshClaims.claims,
             checkNowMs,
             freshExpiredIdx,
-            liveExclusions,
+            liveClaimExcluded,
           ),
         };
       },
@@ -3855,14 +3868,14 @@ export async function explainScopedClaims(input: {
     endExclusionEpoch !== startExclusionEpoch || !sameSideEpochMap(endSideEpochs, startSideEpochs)
       ? await store.readExclusions(input.binding.id)
       : exclusionsStore;
-  const exclusions = buildExclusionLookup(liveExclusionsStore, input.threadId);
+  const claimExcluded = buildClaimExclusionFilter(liveExclusionsStore, input.threadId);
   const expiredIndex = buildExpiredClaimIndex(claimsStore.claims, effectiveNowMs, claimMetaEntries);
 
   const visibleClaims = claimsStore.claims.filter(
     (c) =>
       c.status !== "forgotten" &&
       isClaimNotExpiredForExplain(c, effectiveNowMs, expiredIndex) &&
-      !isClaimExcluded(c, exclusions),
+      !claimExcluded(c),
   );
   const claimById = new Map(visibleClaims.map((c) => [c.claimId, c]));
 
@@ -3963,7 +3976,7 @@ export async function explainScopedClaims(input: {
     }
   }
   const finalNowMs = await resolveRetrievalNowMs(input.nowMs, input.getNowMs);
-  const finalExclusions = buildExclusionLookup(finalExclusionsStore, input.threadId);
+  const finalClaimExcluded = buildClaimExclusionFilter(finalExclusionsStore, input.threadId);
   const finalExpiredIndex = buildExpiredClaimIndex(
     finalClaimsStore.claims,
     finalNowMs,
@@ -3973,7 +3986,7 @@ export async function explainScopedClaims(input: {
     (c) =>
       c.status !== "forgotten" &&
       isClaimNotExpiredForExplain(c, finalNowMs, finalExpiredIndex) &&
-      !isClaimExcluded(c, finalExclusions),
+      !finalClaimExcluded(c),
   );
   const finalClaimById = new Map(finalVisibleClaims.map((c) => [c.claimId, c]));
   const finalConflicts = finalManifest?.pendingConflicts ?? [];

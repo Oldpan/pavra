@@ -1599,6 +1599,73 @@ describe("agent session release on close", () => {
       expect(closedSessions).toHaveLength(2);
     }),
   );
+
+  it.effect(
+    "forbids shutdown=true whenever another thread holds a session on the device and rejects exclusive open on busy devices",
+    () =>
+      Effect.gen(function* () {
+        const { service, requests } = yield* fixture();
+        yield* service.configure({ enabled: true, agentAccessEnabled: true });
+        const ownerThread = ThreadId.make("owner-thread");
+        const secondThread = ThreadId.make("second-thread");
+        const workerThread = ThreadId.make("pavra-worker-thread");
+
+        const ownerSession = yield* openClaim(service, ownerThread);
+
+        // Exclusive open (used by Pavra workers) MUST fail without co-attaching onto ownerThread's device.
+        const exclusiveExit = yield* Effect.exit(
+          service.open(
+            {
+              threadId: workerThread,
+              hostId: ownerSession.hostId,
+              deviceId: ownerSession.deviceId,
+              platform: ownerSession.platform,
+            },
+            { exclusive: true },
+          ),
+        );
+        expect(Exit.isFailure(exclusiveExit)).toBe(true);
+        expect((yield* service.state).sessions.map((s) => s.threadId)).toEqual([ownerThread]);
+
+        // Normal dev thread can co-attach, after which forbidSharedShutdown=true (used by MCP device_close) MUST forbid shutdown=true.
+        yield* openClaim(service, secondThread, ownerSession.deviceId);
+        const sharedShutdownExit = yield* Effect.exit(
+          service.close(
+            {
+              threadId: secondThread,
+              hostId: ownerSession.hostId,
+              deviceId: ownerSession.deviceId,
+              shutdown: true,
+            },
+            { forbidSharedShutdown: true },
+          ),
+        );
+        expect(Exit.isFailure(sharedShutdownExit)).toBe(true);
+        expect(requests.some((url) => url.endsWith("/shutdown"))).toBe(false);
+        expect((yield* service.state).sessions).toHaveLength(2);
+
+        // Non-shutdown close releases only secondThread; once ownerThread is exclusive, shutdown succeeds.
+        yield* service.close({
+          threadId: secondThread,
+          hostId: ownerSession.hostId,
+          deviceId: ownerSession.deviceId,
+          shutdown: false,
+        });
+        expect((yield* service.state).sessions.map((s) => s.threadId)).toEqual([ownerThread]);
+
+        yield* service.close(
+          {
+            threadId: ownerThread,
+            hostId: ownerSession.hostId,
+            deviceId: ownerSession.deviceId,
+            shutdown: true,
+          },
+          { forbidSharedShutdown: true },
+        );
+        expect((yield* service.state).sessions).toHaveLength(0);
+        expect(requests.some((url) => url.endsWith("/shutdown"))).toBe(true);
+      }),
+  );
 });
 
 describe("locating a device id across hosts", () => {

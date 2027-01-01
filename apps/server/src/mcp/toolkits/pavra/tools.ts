@@ -138,7 +138,6 @@ const PavraTaskTool = Tool.make(PAVRA_TASK_TOOL_NAME, {
       }),
     ),
     handoffMode: Schema.optional(PavraWorkerHandoffMode),
-    autonomy: Schema.optional(PavraWorkerAutonomy),
     scope: Schema.optional(Schema.Literals(["all", "this_chat"])),
   }),
   success: Schema.Struct({

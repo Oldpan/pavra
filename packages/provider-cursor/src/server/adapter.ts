@@ -3119,19 +3119,19 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
           });
           const pavraAgent = isPavraAgentThread(turnInput.threadId);
           const suppressT3Orchestration = pavraAgent || pavraWorker;
-          const newText = suppressT3Orchestration
-            ? messageWithAttachments
-            : t3OrchestrationPrompt({
-                prompt: messageWithAttachments,
-                hasT3Mcp: mcpServers !== undefined,
-                hasDeviceTools,
-                hasBrowserTools,
-                orchestrationDelivered: delivered.orchestration,
-                deviceInstructionsDelivered: delivered.device,
-                browserInstructionsDelivered: delivered.browser,
-                providerInstructions: CURSOR_BACKGROUND_WAIT_INSTRUCTIONS,
-                providerInstructionsDelivered: delivered.backgroundWait,
-              });
+          const newText = t3OrchestrationPrompt({
+            prompt: messageWithAttachments,
+            hasT3Mcp: mcpServers !== undefined,
+            hasDeviceTools: !pavraAgent && hasDeviceTools,
+            hasBrowserTools: !pavraAgent && hasBrowserTools,
+            orchestrationDelivered: delivered.orchestration,
+            deviceInstructionsDelivered: delivered.device,
+            browserInstructionsDelivered: delivered.browser,
+            providerInstructions: CURSOR_BACKGROUND_WAIT_INSTRUCTIONS,
+            providerInstructionsDelivered: delivered.backgroundWait,
+            ...(pavraAgent ? { pavraAgent: true } : {}),
+            ...(pavraWorker ? { pavraWorker: true } : {}),
+          });
           const userText =
             interrupted === undefined
               ? newText

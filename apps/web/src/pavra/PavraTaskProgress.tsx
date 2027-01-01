@@ -8,6 +8,7 @@ import { useChatRoutines } from "./useAssistantAttention";
 import {
   buildPendingRequestAnswers,
   canCancelPavraTask,
+  canSubmitPendingInputInline,
   createTaskWorkerLinksAtom,
   isPavraTaskApprovalsSupported,
   pavraTaskStatusTone,
@@ -254,13 +255,19 @@ function PavraTaskPendingRequestCard({
 }) {
   const m = useMessages();
   const copy = pavraTaskCopy(m);
+  const registry = useContext(RegistryContext);
+  const refreshTasks = useAtomRefresh(projectEnvironment.pavraTasksAtom(threadRef));
   const respond = useAtomCommand(projectEnvironment.pavraRespondTaskRequest, {
     reportFailure: false,
   });
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [draft, setDraft] = useState<PavraPendingInputDraft>({});
-  const [fallbackText, setFallbackText] = useState("");
+
+  const refreshTaskState = () => {
+    refreshTasks();
+    registry.refresh(projectEnvironment.pavraTaskDetailsAtom(threadRef, taskId));
+  };
 
   const sendDecision = async (decision: PavraTaskRespondDecision) => {
     if (submitting) return;
@@ -279,11 +286,13 @@ function PavraTaskPendingRequestCard({
     setSubmitting(false);
     if (outcome._tag === "Failure") {
       setErrorMessage(copy.approvalFailed);
+      refreshTaskState();
     }
   };
 
-  const answers =
-    request.attention === "input" ? buildPendingRequestAnswers(request, draft, fallbackText) : null;
+  const isInput = request.attention === "input";
+  const inlineInputSupported = isInput && canSubmitPendingInputInline(request);
+  const answers = inlineInputSupported ? buildPendingRequestAnswers(request, draft) : null;
 
   const sendAnswers = async () => {
     if (submitting || !answers) return;
@@ -302,10 +311,10 @@ function PavraTaskPendingRequestCard({
     setSubmitting(false);
     if (outcome._tag === "Failure") {
       setErrorMessage(copy.inputFailed);
+      refreshTaskState();
     }
   };
 
-  const isInput = request.attention === "input";
   const allowForTask = !isInput && request.kind !== "mcp-elicitation";
 
   return (
@@ -360,7 +369,7 @@ function PavraTaskPendingRequestCard({
       )}
       {isInput ? (
         <div className="flex flex-col gap-2">
-          {request.questions && request.questions.length > 0 ? (
+          {inlineInputSupported && request.questions ? (
             request.questions.map((question) => {
               const selectedValues = draft[question.id] ?? [];
               const multi = question.multiSelect === true;
@@ -428,13 +437,7 @@ function PavraTaskPendingRequestCard({
               );
             })
           ) : (
-            <Input
-              size="compact"
-              disabled={submitting}
-              placeholder={copy.answerPlaceholder}
-              value={fallbackText}
-              onChange={(event) => setFallbackText(event.target.value)}
-            />
+            <p className="text-xs/4.5 text-muted-foreground">{copy.answerInWorkerThread}</p>
           )}
           {errorMessage && (
             <p role="alert" className="text-xs text-destructive-foreground">
@@ -442,14 +445,16 @@ function PavraTaskPendingRequestCard({
             </p>
           )}
           <div className="flex flex-wrap items-center gap-1.5">
-            <Button
-              size="xs"
-              variant="default"
-              disabled={submitting || !answers}
-              onClick={() => void sendAnswers()}
-            >
-              {submitting ? copy.sendingDecision : copy.submitAnswer}
-            </Button>
+            {inlineInputSupported && (
+              <Button
+                size="xs"
+                variant="default"
+                disabled={submitting || !answers}
+                onClick={() => void sendAnswers()}
+              >
+                {submitting ? copy.sendingDecision : copy.submitAnswer}
+              </Button>
+            )}
             <Button
               size="xs"
               variant="ghost-destructive"
@@ -948,11 +953,16 @@ export function PavraTaskDialog({
   const m = useMessages();
   const copy = pavraTaskCopy(m);
   const acopy = pavraActivityCopy(m);
+  const approvalsEnabled = usePavraTaskApprovalsEnabled(threadRef.environmentId);
   const cancel = useAtomCommand(projectEnvironment.pavraCancelTask, { reportFailure: false });
   const [submitting, setSubmitting] = useState(false);
   const [failed, setFailed] = useState(false);
   const allowed = !task.originChatId && canCancel && canCancelPavraTask(task.status);
   const confirming = allowed && selection.confirm;
+  const hasActionableInlineCard =
+    approvalsEnabled &&
+    task.pendingRequest !== undefined &&
+    (task.pendingRequest.attention !== "input" || canSubmitPendingInputInline(task.pendingRequest));
   const requestCancellation = async () => {
     if (submitting || !confirming) return;
     setSubmitting(true);
@@ -992,7 +1002,7 @@ export function PavraTaskDialog({
           {task.unreachable && (
             <p className="text-sm text-warning-foreground">{copy.unreachable}</p>
           )}
-          {!confirming && task.status === "waiting" && (
+          {!confirming && task.status === "waiting" && !hasActionableInlineCard && (
             <p className="text-sm text-muted-foreground">{acopy.taskHint}</p>
           )}
           {confirming ? (

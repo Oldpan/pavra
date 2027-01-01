@@ -11655,10 +11655,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const instructionState = {
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasT3Mcp: mcpSession !== undefined,
-            hasDeviceTools:
-              !suppressT3Orchestration && mcpSession?.capabilities?.has("device") === true,
-            hasBrowserTools:
-              !suppressT3Orchestration && mcpSession?.capabilities?.has("preview") === true,
+            hasDeviceTools: !pavraAgent && mcpSession?.capabilities?.has("device") === true,
+            hasBrowserTools: !pavraAgent && mcpSession?.capabilities?.has("preview") === true,
             ...(toolExposure === undefined ? {} : { toolExposure }),
             ...(pavraAgent ? { pavraAgent: true } : {}),
             ...(pavraWorker ? { pavraWorker: true } : {}),

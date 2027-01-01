@@ -129,7 +129,7 @@ export function clampWorkerAutonomy(
   requested: PavraWorkerAutonomy | undefined,
   maxRuntimeMode: RuntimeMode | undefined,
   supportedRuntimeModes?: ReadonlyArray<RuntimeMode>,
-): RuntimeMode {
+): RuntimeMode | null {
   let effective: RuntimeMode = requested ?? "approval-required";
   if (
     maxRuntimeMode !== undefined &&
@@ -144,12 +144,38 @@ export function clampWorkerAutonomy(
       const candidate = WORKER_AUTONOMY_ORDER[rank]!;
       if (supportedRuntimeModes.includes(candidate)) return candidate;
     }
-    return supportedRuntimeModes[0]!;
+    // Fail closed: never escalate above effective cap when no supported mode fits <= effective.
+    return null;
   }
   return effective;
 }
 
 const MAX_PENDING_REQUEST_WIRE_BYTES = 8_192;
+
+function truncateUtf8Bytes(text: string, maxUtf8Bytes: number): string {
+  if (maxUtf8Bytes <= 0) return "";
+  if (Buffer.byteLength(text, "utf8") <= maxUtf8Bytes) return text;
+  const ellipsis = "…";
+  const ellipsisBytes = Buffer.byteLength(ellipsis, "utf8");
+  const budget = maxUtf8Bytes - ellipsisBytes;
+  if (budget <= 0) return "";
+  let bytes = 0;
+  let end = 0;
+  while (end < text.length) {
+    const codePoint = text.codePointAt(end)!;
+    const charLen = codePoint > 0xffff ? 2 : 1;
+    const charBytes = codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
+    if (bytes + charBytes > budget) break;
+    bytes += charBytes;
+    end += charLen;
+  }
+  const sliced = text.slice(0, end).trimEnd();
+  return sliced ? `${sliced}${ellipsis}` : "";
+}
+
+function pendingRequestWireBytes(value: PavraTaskPendingRequest): number {
+  return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
 
 function sanitizeBoundedText(raw: string, maxUnits: number, multiline = false): string {
   const redacted = redactMemorySecrets(raw).text;
@@ -254,6 +280,7 @@ export function sanitizeWorkerPendingRequest(
   let commandText: string | undefined;
   let filePaths: readonly string[] | undefined;
   let questions: readonly PavraTaskPendingQuestion[] | undefined;
+  let inlineSubmitSupported: boolean | undefined;
 
   if (turnItem?.type === "approval_request") {
     if (turnItem.appName?.trim()) {
@@ -281,16 +308,28 @@ export function sanitizeWorkerPendingRequest(
       summary = reason || prompt || "Worker requested approval to continue.";
     }
   } else if (turnItem?.type === "user_input_request") {
+    let questionsIncomplete = turnItem.questions.length === 0 || turnItem.questions.length > 8;
     const mappedQuestions: PavraTaskPendingQuestion[] = [];
     for (const q of turnItem.questions.slice(0, 8)) {
+      const rawId = q.id.trim();
       const id = sanitizeBoundedText(q.id, 120);
       const question = sanitizeBoundedText(q.question, 600, true);
-      if (!id || !question) continue;
+      if (!id || !question || id !== rawId) {
+        questionsIncomplete = true;
+        continue;
+      }
       const header = q.header ? sanitizeBoundedText(q.header, 120) : undefined;
+      if (q.options && q.options.length > 12) {
+        questionsIncomplete = true;
+      }
       const options = q.options
         ?.slice(0, 12)
         .map((opt) => {
+          const rawLabel = opt.label.trim();
           const label = sanitizeBoundedText(opt.label, 120);
+          if (!label || label !== rawLabel) {
+            questionsIncomplete = true;
+          }
           const description = opt.description
             ? sanitizeBoundedText(opt.description, 240)
             : undefined;
@@ -310,15 +349,23 @@ export function sanitizeWorkerPendingRequest(
         ...(q.multiSelect === true ? { multiSelect: true } : {}),
       });
     }
-    if (mappedQuestions.length > 0) {
+    if (!questionsIncomplete && mappedQuestions.length > 0) {
       questions = mappedQuestions;
       const first = mappedQuestions[0]!;
       if (first.header) title = first.header;
       summary = sanitizeBoundedText(first.question, 600, true);
     } else {
-      summary = "Worker is waiting for your input.";
+      inlineSubmitSupported = false;
+      const firstQuestion = mappedQuestions[0];
+      if (firstQuestion?.header) title = firstQuestion.header;
+      summary = firstQuestion
+        ? sanitizeBoundedText(firstQuestion.question, 600, true)
+        : "Worker is waiting for your input.";
     }
   } else {
+    if (attention === "input") {
+      inlineSubmitSupported = false;
+    }
     summary =
       attention === "approval"
         ? "Worker requested approval to continue."
@@ -334,32 +381,89 @@ export function sanitizeWorkerPendingRequest(
     ...(commandText ? { command: commandText } : {}),
     ...(filePaths && filePaths.length > 0 ? { filePaths } : {}),
     ...(questions && questions.length > 0 ? { questions } : {}),
+    ...(inlineSubmitSupported === false ? { inlineSubmitSupported: false } : {}),
   };
 
-  // Enforce a strict UTF-8 wire budget so peer frames stay comfortably below 64 KiB.
-  if (Buffer.byteLength(JSON.stringify(built), "utf8") > MAX_PENDING_REQUEST_WIRE_BYTES) {
+  // Enforce a guaranteed hard <= 8,192 UTF-8 byte cap so peer Noise frames stay safely under 64 KiB.
+  if (pendingRequestWireBytes(built) > MAX_PENDING_REQUEST_WIRE_BYTES) {
+    // 1. Drop option descriptions first (never mutates option labels or drops question IDs).
+    if (built.questions) {
+      built = {
+        ...built,
+        questions: built.questions.map((q) => ({
+          ...q,
+          ...(q.options ? { options: q.options.map((opt) => ({ label: opt.label })) } : {}),
+        })),
+      };
+    }
+  }
+  if (pendingRequestWireBytes(built) > MAX_PENDING_REQUEST_WIRE_BYTES) {
+    // 2. Shrink command, filePaths, and summary progressively using UTF-8 byte budgets.
+    const { command: curCommand, filePaths: curFiles, ...rest } = built;
+    const shrunkCommand = curCommand ? truncateUtf8Bytes(curCommand, 600) : undefined;
+    const shrunkFiles = curFiles
+      ?.slice(0, 6)
+      .map((path) => truncateUtf8Bytes(path, 160))
+      .filter(Boolean);
+    built = {
+      ...rest,
+      summary: truncateUtf8Bytes(rest.summary, 600),
+      ...(shrunkCommand ? { command: shrunkCommand } : {}),
+      ...(shrunkFiles && shrunkFiles.length > 0 ? { filePaths: shrunkFiles } : {}),
+    };
+  }
+  if (pendingRequestWireBytes(built) > MAX_PENDING_REQUEST_WIRE_BYTES && built.questions) {
+    // 3. Shrink question headers/prompts while keeping every question ID and option label intact.
     built = {
       ...built,
-      summary: sanitizeBoundedText(built.summary, 400, true),
-      ...(built.command ? { command: sanitizeBoundedText(built.command, 400, true) } : {}),
-      ...(built.filePaths ? { filePaths: built.filePaths.slice(0, 6) } : {}),
-      ...(built.questions
-        ? {
-            questions: built.questions.slice(0, 4).map((q) => ({
-              id: q.id,
-              ...(q.header ? { header: sanitizeBoundedText(q.header, 80) } : {}),
-              question: sanitizeBoundedText(q.question, 240, true),
-              ...(q.options
-                ? {
-                    options: q.options
-                      .slice(0, 6)
-                      .map((opt) => ({ label: sanitizeBoundedText(opt.label, 80) })),
-                  }
-                : {}),
-              ...(q.multiSelect ? { multiSelect: true } : {}),
-            })),
-          }
-        : {}),
+      summary: truncateUtf8Bytes(built.summary, 240),
+      questions: built.questions.map((q) => ({
+        id: q.id,
+        question: truncateUtf8Bytes(q.question, 160),
+        ...(q.options ? { options: q.options.map((opt) => ({ label: opt.label })) } : {}),
+        ...(q.multiSelect ? { multiSelect: true } : {}),
+      })),
+    };
+  }
+  if (pendingRequestWireBytes(built) > MAX_PENDING_REQUEST_WIRE_BYTES && built.questions) {
+    // 4. If all required questions still cannot fit within 8 KiB, omit inline questions cleanly
+    // rather than truncating required question IDs into an unsubmittable form.
+    const { questions: _droppedQuestions, ...withoutQuestions } = built;
+    built = {
+      ...withoutQuestions,
+      inlineSubmitSupported: false,
+    };
+  }
+  // 5. Final guaranteed UTF-8 convergence loop (handles worst-case multibyte/escaped payloads).
+  let fieldBudget = 320;
+  while (pendingRequestWireBytes(built) > MAX_PENDING_REQUEST_WIRE_BYTES && fieldBudget >= 16) {
+    const { command: curCmd, filePaths: curFiles, ...rest } = built;
+    const nextCmd =
+      curCmd && fieldBudget >= 64 ? truncateUtf8Bytes(curCmd, fieldBudget) : undefined;
+    const nextFiles =
+      curFiles && fieldBudget >= 128
+        ? curFiles
+            .slice(0, 3)
+            .map((path) => truncateUtf8Bytes(path, Math.min(fieldBudget, 120)))
+            .filter(Boolean)
+        : undefined;
+    built = {
+      ...rest,
+      title: truncateUtf8Bytes(rest.title, Math.min(fieldBudget, 120)) || "Approval",
+      summary: truncateUtf8Bytes(rest.summary, fieldBudget),
+      ...(nextCmd ? { command: nextCmd } : {}),
+      ...(nextFiles && nextFiles.length > 0 ? { filePaths: nextFiles } : {}),
+    };
+    fieldBudget = Math.floor(fieldBudget / 2);
+  }
+  if (pendingRequestWireBytes(built) > MAX_PENDING_REQUEST_WIRE_BYTES) {
+    built = {
+      requestId: built.requestId,
+      attention: built.attention,
+      kind: built.kind,
+      title: built.attention === "input" ? "Input needed" : "Approval needed",
+      summary: "",
+      ...(built.attention === "input" ? { inlineSubmitSupported: false } : {}),
     };
   }
   return built;
@@ -747,12 +851,35 @@ export const makeNativeTasks = Effect.gen(function* () {
       .pipe(Effect.provideService(DispatchModeLimit, modes));
   });
 
+  const resolveWorkerRuntimeMode = Effect.fn("Pavra.resolveWorkerRuntimeMode")(function* (
+    requested: PavraWorkerAutonomy | undefined,
+    providerInstanceId?: string,
+  ) {
+    const liveProviders = yield* providers.getProviders;
+    const provider =
+      providerInstanceId !== undefined
+        ? liveProviders.find((entry) => entry.instanceId === providerInstanceId)
+        : undefined;
+    const clamped = clampWorkerAutonomy(
+      requested,
+      settings.managedPolicy?.limits?.maxRuntimeMode,
+      provider?.supportedRuntimeModes,
+    );
+    if (clamped === null) {
+      return yield* denied(
+        "The selected provider does not support a runtime mode allowed by this machine's policy.",
+      );
+    }
+    return clamped;
+  });
+
   const validateDirectDispatch = Effect.fn("Pavra.validateDirectDispatch")(function* (input: {
     readonly id: string;
     readonly kind: "project" | "sandbox";
     readonly projectId?: ProjectId | undefined;
     readonly requestedProviderInstanceId?: string | undefined;
     readonly requestedModel?: string | undefined;
+    readonly autonomy?: PavraWorkerAutonomy | undefined;
   }) {
     if (!network) return yield* denied("Bind this machine to a Pavra network first.");
     if (input.kind === "project") {
@@ -764,9 +891,13 @@ export const makeNativeTasks = Effect.gen(function* () {
         input.requestedProviderInstanceId,
         input.requestedModel,
       );
-      return { project, modelSelection, createdSandbox: false };
+      const runtimeMode = yield* resolveWorkerRuntimeMode(
+        input.autonomy,
+        modelSelection.instanceId,
+      );
+      return { project, modelSelection, runtimeMode, createdSandbox: false };
     }
-    // Validate explicit provider/model availability BEFORE creating the sandbox dir or project row.
+    // Validate explicit provider/model and runtime mode policy BEFORE creating the sandbox dir or project row.
     const sandboxProjectId = workerProjectId(input.id);
     const modelSelection = yield* resolveDirectModelSelection(
       sandboxProjectId,
@@ -775,32 +906,21 @@ export const makeNativeTasks = Effect.gen(function* () {
       input.requestedProviderInstanceId,
       input.requestedModel,
     );
+    const runtimeMode = yield* resolveWorkerRuntimeMode(input.autonomy, modelSelection.instanceId);
     const { project, createdSandbox } = yield* prepareSandboxProject(input.id);
-    return { project, modelSelection, createdSandbox };
-  });
-
-  const resolveWorkerRuntimeMode = Effect.fn("Pavra.resolveWorkerRuntimeMode")(function* (
-    requested: PavraWorkerAutonomy | undefined,
-    providerInstanceId?: string,
-  ) {
-    const liveProviders = yield* providers.getProviders;
-    const provider =
-      providerInstanceId !== undefined
-        ? liveProviders.find((entry) => entry.instanceId === providerInstanceId)
-        : undefined;
-    return clampWorkerAutonomy(
-      requested,
-      settings.managedPolicy?.limits?.maxRuntimeMode,
-      provider?.supportedRuntimeModes,
-    );
+    return { project, modelSelection, runtimeMode, createdSandbox };
   });
 
   const startDirectWorker = Effect.fn("Pavra.startDirectWorker")(function* (
     record: DirectWorkerRecord,
-    preValidated?: { readonly project: Project; readonly modelSelection: ModelSelection },
+    preValidated?: {
+      readonly project: Project;
+      readonly modelSelection: ModelSelection;
+      readonly runtimeMode: RuntimeMode;
+    },
   ) {
     if (!network) return yield* denied("Bind this machine to a Pavra network first.");
-    const { project, modelSelection } =
+    const { project, modelSelection, runtimeMode } =
       preValidated ??
       (yield* validateDirectDispatch({
         id: record.id,
@@ -810,8 +930,8 @@ export const makeNativeTasks = Effect.gen(function* () {
           ? { requestedProviderInstanceId: record.requestedProviderInstanceId }
           : {}),
         ...(record.requestedModel !== undefined ? { requestedModel: record.requestedModel } : {}),
+        ...(record.autonomy !== undefined ? { autonomy: record.autonomy } : {}),
       }));
-    const runtimeMode = yield* resolveWorkerRuntimeMode(record.autonomy, modelSelection.instanceId);
     const commandId = command(record.activeRequestKey);
     const existing = yield* threads.getThreadShell(record.threadId);
     if (existing || (yield* threads.hasReceipt(commandId))) {
@@ -821,7 +941,9 @@ export const makeNativeTasks = Effect.gen(function* () {
         (yield* threads.hasReceipt(commandId))
       ) {
         const { runs } = yield* threads.getThreadRecords(record.threadId, ["runs"]);
-        if (currentRun(runs, message(record.activeRequestKey))) return;
+        if (currentRun(runs, message(record.activeRequestKey))) {
+          return { runtimeMode: existing.runtimeMode };
+        }
       }
       return yield* denied("An earlier worker launch needs review. No second worker was started.");
     }
@@ -861,6 +983,7 @@ export const makeNativeTasks = Effect.gen(function* () {
         },
       })
       .pipe(Effect.provideService(AllowPavraThreadCreate, true));
+    return { runtimeMode };
   });
 
   const sendDirectFollowUp = Effect.fn("Pavra.sendDirectFollowUp")(function* (
@@ -926,7 +1049,9 @@ export const makeNativeTasks = Effect.gen(function* () {
     const commandId = command(requestKey);
     if (yield* threads.hasReceipt(commandId)) {
       const { runs } = yield* threads.getThreadRecords(record.threadId, ["runs"]);
-      if (currentRun(runs, message(requestKey))) return { settledBeforeSend: false as const };
+      if (currentRun(runs, message(requestKey))) {
+        return { settledBeforeSend: false as const, runtimeMode: shell.runtimeMode };
+      }
       return yield* denied("The previous follow-up delivery cannot be confirmed.");
     }
     if (options?.requireNonTerminal === true) {
@@ -953,7 +1078,21 @@ export const makeNativeTasks = Effect.gen(function* () {
       record.autonomy ?? shell.runtimeMode,
       shell.providerInstanceId,
     );
-    if (isRuntimeModeAbove(effectiveMode, shell.runtimeMode)) {
+    if (isRuntimeModeAbove(shell.runtimeMode, effectiveMode)) {
+      // Policy tightened or autonomy lowered: clamp shell.runtimeMode downward and fail closed if it fails.
+      yield* threads
+        .dispatch({
+          type: "thread.runtime-mode.set",
+          commandId: command("autonomy-clamp-" + requestKey),
+          threadId: record.threadId,
+          runtimeMode: effectiveMode,
+        })
+        .pipe(
+          Effect.mapError(() =>
+            denied("Could not lower worker runtime mode to match this machine's policy."),
+          ),
+        );
+    } else if (isRuntimeModeAbove(effectiveMode, shell.runtimeMode)) {
       yield* threads
         .dispatch({
           type: "thread.runtime-mode.set",
@@ -964,9 +1103,7 @@ export const makeNativeTasks = Effect.gen(function* () {
         .pipe(Effect.ignore);
     }
     const followUpModeLimit = {
-      runtimeMode: isRuntimeModeAbove(shell.runtimeMode, effectiveMode)
-        ? clampWorkerAutonomy(shell.runtimeMode, settings.managedPolicy?.limits?.maxRuntimeMode)
-        : effectiveMode,
+      runtimeMode: effectiveMode,
       interactionMode: modes.interactionMode,
     } as const;
     yield* threads
@@ -982,7 +1119,7 @@ export const makeNativeTasks = Effect.gen(function* () {
         creationSource: "server",
       })
       .pipe(Effect.provideService(DispatchModeLimit, followUpModeLimit));
-    return { settledBeforeSend: false as const };
+    return { settledBeforeSend: false as const, runtimeMode: effectiveMode };
   });
 
   const start = Effect.fn("Pavra.startWorker")(function* (
@@ -1278,11 +1415,31 @@ export const makeNativeTasks = Effect.gen(function* () {
       return yield* denied("This request must be answered directly inside the worker thread.");
     }
     const projection = yield* threads.getThreadProjection(record.threadId);
+    const activeRun = currentRun(projection.runs, message(record.activeRequestKey));
+    if (!activeRun || isSettled(activeRun)) {
+      return yield* badRequest("This worker turn is no longer active.");
+    }
     const liveReq = projection.runtimeRequests.find(
       (candidate) => candidate.id === input.requestId && candidate.status === "pending",
     );
+    const liveReqKindStr = liveReq ? (liveReq.kind as string) : "";
+    const liveReqUserOnly =
+      liveReq !== undefined &&
+      "userOnly" in liveReq &&
+      (liveReq as { readonly userOnly?: unknown }).userOnly === true;
+    if (
+      liveReqUserOnly ||
+      liveReqKindStr === "secret_request" ||
+      liveReqKindStr === "link_request"
+    ) {
+      return yield* denied("This request must be answered directly inside the worker thread.");
+    }
     if (
       !liveReq ||
+      (shell.pendingRuntimeRequest !== null && shell.pendingRuntimeRequest.id !== liveReq.id) ||
+      (activeRun.rootNodeId !== null &&
+        typeof liveReq.nodeId === "string" &&
+        liveReq.nodeId !== activeRun.rootNodeId) ||
       liveReq.kind === "dynamic_tool_call" ||
       liveReq.kind === "auth_refresh" ||
       liveReq.responseCapability.type === "not_resumable"
@@ -1294,6 +1451,22 @@ export const makeNativeTasks = Effect.gen(function* () {
       (item) =>
         (item.type === "approval_request" || item.type === "user_input_request") &&
         item.requestId === liveReq.id,
+    );
+    if (
+      turnItem !== undefined &&
+      typeof turnItem.runId === "string" &&
+      turnItem.runId !== activeRun.id
+    ) {
+      return yield* badRequest("This worker request does not belong to the active turn.");
+    }
+
+    const liveProviders = yield* providers.getProviders;
+    const provider = liveProviders.find((entry) => entry.instanceId === shell.providerInstanceId);
+    const maxRuntimeMode = settings.managedPolicy?.limits?.maxRuntimeMode;
+    const clampedCurrent = clampWorkerAutonomy(
+      record.autonomy ?? shell.runtimeMode,
+      maxRuntimeMode,
+      provider?.supportedRuntimeModes,
     );
 
     if (liveReq.kind === "user_input") {
@@ -1307,7 +1480,9 @@ export const makeNativeTasks = Effect.gen(function* () {
           createdBy: "user",
           creationSource: "server",
         });
-        return { upgradedAutonomy: undefined as PavraWorkerAutonomy | undefined };
+        return {
+          autonomy: clampedCurrent ?? ("approval-required" as const),
+        };
       }
       if (input.decision === "deny") {
         if (liveReq.responseCapability.type === "message") {
@@ -1328,7 +1503,9 @@ export const makeNativeTasks = Effect.gen(function* () {
             creationSource: "server",
           });
         }
-        return { upgradedAutonomy: undefined as PavraWorkerAutonomy | undefined };
+        return {
+          autonomy: clampedCurrent ?? ("approval-required" as const),
+        };
       }
       return yield* badRequest("Provide answers for this worker input request.");
     }
@@ -1340,10 +1517,27 @@ export const makeNativeTasks = Effect.gen(function* () {
       turnItem?.type === "approval_request" && turnItem.options?.length
         ? new Set(turnItem.options.map((opt) => opt.decision))
         : null;
+
+    // Compute policy-clamped targetMode FIRST so approve_for_task NEVER sends acceptForSession
+    // when managedPolicy or provider capabilities restrict the worker to approval-required (or clamping fails).
+    const clampedAuto =
+      input.decision === "approve_for_task"
+        ? clampWorkerAutonomy("auto", maxRuntimeMode, provider?.supportedRuntimeModes)
+        : null;
+    const allowSessionApproval =
+      input.decision === "approve_for_task" &&
+      clampedAuto !== null &&
+      clampedAuto !== "approval-required";
+    const targetMode: RuntimeMode = allowSessionApproval
+      ? clampedCurrent !== null && isRuntimeModeAbove(clampedCurrent, clampedAuto)
+        ? clampedCurrent
+        : clampedAuto
+      : (clampedCurrent ?? "approval-required");
+
     const mappedDecision: ProviderApprovalDecision =
       input.decision === "deny"
         ? "decline"
-        : input.decision === "approve_for_task"
+        : allowSessionApproval
           ? availableDecisions === null || availableDecisions.has("acceptForSession")
             ? "acceptForSession"
             : "accept"
@@ -1359,16 +1553,17 @@ export const makeNativeTasks = Effect.gen(function* () {
       creationSource: "server",
     });
 
-    let upgradedAutonomy: PavraWorkerAutonomy | undefined;
     if (input.decision === "approve_for_task") {
-      const targetMode = yield* resolveWorkerRuntimeMode("auto", shell.providerInstanceId);
-      const currentMode = yield* resolveWorkerRuntimeMode(
-        record.autonomy ?? shell.runtimeMode,
-        shell.providerInstanceId,
-      );
-      const nextMode = isRuntimeModeAbove(targetMode, currentMode) ? targetMode : currentMode;
-      upgradedAutonomy = nextMode;
-      if (isRuntimeModeAbove(nextMode, shell.runtimeMode)) {
+      if (isRuntimeModeAbove(shell.runtimeMode, targetMode)) {
+        yield* threads
+          .dispatch({
+            type: "thread.runtime-mode.set",
+            commandId: command(taskKey("autonomy-clamp", record.id, input.requestId)),
+            threadId: record.threadId,
+            runtimeMode: targetMode,
+          })
+          .pipe(Effect.ignore);
+      } else if (isRuntimeModeAbove(targetMode, shell.runtimeMode)) {
         // Apply immediately when the provider supports in-session runtime mode switches;
         // otherwise keep the grant on DirectWorkerRecord so follow-ups inherit it.
         yield* threads
@@ -1376,12 +1571,12 @@ export const makeNativeTasks = Effect.gen(function* () {
             type: "thread.runtime-mode.set",
             commandId: command(taskKey("autonomy", record.id, input.requestId)),
             threadId: record.threadId,
-            runtimeMode: nextMode,
+            runtimeMode: targetMode,
           })
           .pipe(Effect.ignore);
       }
     }
-    return { upgradedAutonomy };
+    return { autonomy: targetMode };
   });
 
   const archiveSettledDirectWorker = Effect.fn("Pavra.archiveSettledDirectWorker")(function* (

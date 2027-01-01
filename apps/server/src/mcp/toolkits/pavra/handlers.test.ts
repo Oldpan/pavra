@@ -698,13 +698,20 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
           "schedule_task",
           "t3_mcp_server_update",
           "t3_preview_list",
-          "t3_preview_close",
         ]) {
           const directCall = yield* worker.call(denied, {});
           expect(directCall.result?.isError === true || directCall.error !== undefined).toBe(true);
           const proxyCall = yield* workerProxy.call("tool_call", { name: denied, arguments: {} });
           expect(proxyCall.result?.isError === true || proxyCall.error !== undefined).toBe(true);
         }
+        // Thread-scoped t3_preview_close is allowed for Pavra workers (and still denied for Personal Assistant).
+        expect(PAVRA_WORKER_ALLOWED_TOOLS.has("t3_preview_close")).toBe(true);
+        expect(assistantNames).not.toContain("t3_preview_close");
+        const assistantPreviewClose = yield* assistant.call("t3_preview_close", {});
+        expect(
+          assistantPreviewClose.result?.isError === true ||
+            assistantPreviewClose.error !== undefined,
+        ).toBe(true);
       }
 
       const supervisorNames = (yield* supervisor.listTools).map((tool) => tool.name);
@@ -729,7 +736,6 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       expect(properties).toEqual([
         "acceptance",
         "action",
-        "autonomy",
         "constraints",
         "content",
         "expectedRevision",
@@ -745,6 +751,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         "verbatimUserExcerpt",
         "workerName",
       ]);
+      expect(properties).not.toContain("autonomy");
       expect(properties).not.toContain("fileNames");
       const routineTool = assistantTools.find((tool) => tool.name === PAVRA_ROUTINE_TOOL_NAME);
       expect(Object.keys(routineTool?.inputSchema?.properties ?? {})).toEqual(

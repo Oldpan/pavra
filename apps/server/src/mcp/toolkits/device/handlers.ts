@@ -6,6 +6,7 @@ import {
   type DeviceId,
   type DevicePlatform,
   type DeviceServiceState,
+  type DeviceSession,
   type DeviceSummary,
   DeviceToolUnavailableError,
   LOCAL_DEVICE_HOST_ID,
@@ -184,23 +185,80 @@ const failedHosts = <H extends { readonly id: DeviceHostId }>(
     return status?.status === "failed" && status.detail ? [{ host, detail: status.detail }] : [];
   });
 
+const isDeviceOwnedByOtherThread = (
+  state: {
+    readonly sessions: ReadonlyArray<DeviceSession>;
+    readonly bootingDevices?:
+      | ReadonlyArray<DeviceSummary & { readonly threadId: ThreadId }>
+      | undefined;
+  },
+  threadId: ThreadId,
+  device: Pick<DeviceSummary, "hostId" | "id" | "name" | "platform" | "physical">,
+): boolean =>
+  state.sessions.some(
+    (session) =>
+      session.threadId !== threadId &&
+      session.hostId === device.hostId &&
+      (session.deviceId === device.id ||
+        session.openedAs === device.id ||
+        (device.platform === "android" && !device.physical && session.openedAs === device.name)),
+  ) ||
+  (state.bootingDevices ?? []).some(
+    (booting) =>
+      booting.threadId !== threadId && booting.hostId === device.hostId && booting.id === device.id,
+  );
+
+const isDeviceHeldByOtherSession = Effect.fnUntraced(function* (
+  state: {
+    readonly sessions: ReadonlyArray<DeviceSession>;
+    readonly bootingDevices?:
+      | ReadonlyArray<DeviceSummary & { readonly threadId: ThreadId }>
+      | undefined;
+  },
+  threadId: ThreadId,
+  device: Pick<DeviceSummary, "hostId" | "id" | "name" | "platform" | "physical">,
+) {
+  if (isDeviceOwnedByOtherThread(state, threadId, device)) return true;
+  const devices = yield* DeviceService.DeviceService;
+  const claims = yield* devices.agentClaims({
+    threadId,
+    hostId: device.hostId,
+    deviceId: device.id,
+  });
+  return claims.length > 0;
+});
+
 const pickDevice = Effect.fn("handlers.pickDevice")(function* (
   state: {
     readonly hosts: ReadonlyArray<DeviceHostSummary>;
     readonly hostStatuses: DeviceServiceState["hostStatuses"];
     readonly devices: ReadonlyArray<DeviceSummary>;
+    readonly sessions: ReadonlyArray<DeviceSession>;
+    readonly bootingDevices?: DeviceServiceState["bootingDevices"];
   },
   input: {
     readonly deviceId?: DeviceId | undefined;
     readonly platform?: DevicePlatform | undefined;
     readonly hostId?: DeviceHostId | undefined;
+    readonly workerThreadId?: ThreadId | undefined;
   },
 ): Effect.fn.Return<DeviceSummary, DeviceToolUnavailableError, DeviceService.DeviceService> {
   if (input.deviceId !== undefined) {
     const { deviceId, hostId } = input;
     const devices = yield* DeviceService.DeviceService;
     const located = yield* devices.locateDevice({ deviceId, hostId }).pipe(mapLocateErrors);
-    if (Option.isSome(located)) return located.value;
+    if (Option.isSome(located)) {
+      if (
+        input.workerThreadId !== undefined &&
+        (yield* isDeviceHeldByOtherSession(state, input.workerThreadId, located.value))
+      ) {
+        return yield* new DeviceToolUnavailableError({
+          reason:
+            "This device is currently in use by another session. Open another device from device_list or wait.",
+        });
+      }
+      return located.value;
+    }
     const target =
       hostId === undefined
         ? undefined
@@ -217,12 +275,26 @@ const pickDevice = Effect.fn("handlers.pickDevice")(function* (
     });
   }
   const hostId = input.hostId ?? LOCAL_DEVICE_HOST_ID;
-  const candidates = state.devices.filter(
+  const hostCandidates = state.devices.filter(
     (device) =>
       device.hostId === hostId &&
       (input.platform === undefined || device.platform === input.platform),
   );
+  const candidates =
+    input.workerThreadId === undefined
+      ? hostCandidates
+      : yield* Effect.filter(hostCandidates, (device) =>
+          isDeviceHeldByOtherSession(state, input.workerThreadId!, device).pipe(
+            Effect.map((held) => !held),
+          ),
+        );
   if (candidates.length === 0) {
+    if (input.workerThreadId !== undefined && hostCandidates.length > 0) {
+      return yield* new DeviceToolUnavailableError({
+        reason:
+          "All matching devices are currently in use by another session. Call device_list or wait.",
+      });
+    }
     const [failure] = failedHosts(state, [{ id: hostId }]);
     return yield* new DeviceToolUnavailableError({
       reason:
@@ -251,7 +323,6 @@ const settleClaims = Effect.fn("handlers.settleClaims")(function* (opened: {
   readonly threadId: ThreadId;
   readonly hostId: DeviceHostId;
   readonly deviceId: DeviceId;
-  readonly redactHolders?: boolean;
 }) {
   const devices = yield* DeviceService.DeviceService;
   const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -264,11 +335,7 @@ const settleClaims = Effect.fn("handlers.settleClaims")(function* (opened: {
       Effect.option,
       Effect.map((shell) => {
         const thread = Option.getOrUndefined(shell);
-        holder = opened.redactHolders
-          ? "another session"
-          : thread
-            ? `'${slicePrefix(thread.title, 64)}' (${thread.id})`
-            : claim.threadId;
+        holder = thread ? `'${slicePrefix(thread.title, 64)}' (${thread.id})` : claim.threadId;
         return (
           Option.isSome(shell) &&
           (!thread ||
@@ -315,14 +382,22 @@ const handlers = {
             (hostId === undefined || session.hostId === hostId),
         )
         .map((session) => ({ hostId: session.hostId, deviceId: session.deviceId }));
+      const hostDevices = hostId
+        ? state.devices.filter((device) => device.hostId === hostId)
+        : state.devices;
+      const visibleDevices = isPavraWorkerScope(scope)
+        ? yield* Effect.filter(hostDevices, (device) =>
+            isDeviceHeldByOtherSession(state, scope.thread.threadId, device).pipe(
+              Effect.map((held) => !held),
+            ),
+          )
+        : hostDevices;
       return {
         hostStatuses: Object.fromEntries(
           Object.entries(state.hostStatuses).filter(([id]) => !hostId || id === hostId),
         ),
         hosts: hostId ? state.hosts.filter((host) => host.id === hostId) : state.hosts,
-        devices: hostId
-          ? state.devices.filter((device) => device.hostId === hostId)
-          : state.devices,
+        devices: visibleDevices,
         open,
       };
     }).pipe(Effect.mapError(toolError)),
@@ -344,7 +419,21 @@ const handlers = {
         });
       }
       const hostId = yield* resolveHostId(state.hosts, input.hostId);
-      const target = yield* pickDevice(state, { ...input, hostId });
+      const isWorker = isPavraWorkerScope(scope);
+      const target = yield* pickDevice(state, {
+        ...input,
+        hostId,
+        ...(isWorker ? { workerThreadId: scope.thread.threadId } : {}),
+      });
+      if (isWorker) {
+        const latestBeforeOpen = yield* devices.state;
+        if (yield* isDeviceHeldByOtherSession(latestBeforeOpen, scope.thread.threadId, target)) {
+          return yield* new DeviceToolUnavailableError({
+            reason:
+              "This device is currently in use by another session. Open another device from device_list or wait.",
+          });
+        }
+      }
       // Resolve consent and agent connectivity before booting or registering a session.
       if (!(yield* devices.agentReadinessIfSupported(target.hostId))) {
         return yield* new DeviceToolUnavailableError({
@@ -360,7 +449,10 @@ const handlers = {
             deviceId: target.id,
             platform: target.platform,
           },
-          { workspaceRoot: yield* threadWorkspaceRoot(scope.thread.threadId) },
+          {
+            workspaceRoot: yield* threadWorkspaceRoot(scope.thread.threadId),
+            ...(isWorker ? { exclusive: true } : {}),
+          },
         )
         .pipe(
           Effect.mapError((error) =>
@@ -368,7 +460,13 @@ const handlers = {
               ? new DeviceToolUnavailableError({
                   reason: `${DeviceService.isDeviceListFailedError(error.cause) ? error.cause.message : error.message} Call device_list to retry.`,
                 })
-              : error,
+              : error._tag === "DeviceOperationError" &&
+                  error.operation.startsWith("exclusive open")
+                ? new DeviceToolUnavailableError({
+                    reason:
+                      "This device is currently in use by another session. Open another device from device_list or wait.",
+                  })
+                : error,
           ),
         );
       const after = yield* devices.state;
@@ -383,8 +481,27 @@ const handlers = {
         hostId: session.hostId,
         deviceId: session.deviceId,
       };
-      const redactHolders = isPavraWorkerScope(scope);
-      const holders = yield* settleClaims({ ...opened, redactHolders });
+      let holders: ReadonlyArray<string> = [];
+      if (isWorker) {
+        // Pavra Workers MUST NEVER release another thread's claim or co-attach onto a shared device.
+        const heldByOther = yield* isDeviceHeldByOtherSession(after, scope.thread.threadId, device);
+        if (heldByOther) {
+          yield* devices
+            .close({
+              threadId: scope.thread.threadId,
+              hostId: session.hostId,
+              deviceId: session.deviceId,
+              shutdown: false,
+            })
+            .pipe(Effect.ignore);
+          return yield* new DeviceToolUnavailableError({
+            reason:
+              "This device is currently in use by another session. Open another device from device_list or wait.",
+          });
+        }
+      } else {
+        holders = yield* settleClaims(opened);
+      }
       const agent = yield* devices.agentTarget(opened);
       const hostKind = after.hosts.find((host) => host.id === device.hostId)?.kind;
       const targetArgs = [
@@ -407,11 +524,9 @@ const handlers = {
         quickStart: [
           ...(holders.length > 0
             ? [
-                redactHolders
-                  ? "Another session also has this device open and may be driving it. If a command fails with DEVICE_IN_USE, open another device from device_list or wait."
-                  : holders.length === 1
-                    ? `Thread ${holders[0]} also has this device open and may be driving it. If a command fails with DEVICE_IN_USE, open another device from device_list or wait for that thread.`
-                    : `Threads ${holders.join(", ")} also have this device open and may be driving it. If a command fails with DEVICE_IN_USE, open another device from device_list or wait for those threads.`,
+                holders.length === 1
+                  ? `Thread ${holders[0]} also has this device open and may be driving it. If a command fails with DEVICE_IN_USE, open another device from device_list or wait for that thread.`
+                  : `Threads ${holders.join(", ")} also have this device open and may be driving it. If a command fails with DEVICE_IN_USE, open another device from device_list or wait for those threads.`,
               ]
             : []),
           agentDeviceQuickStart(
@@ -459,6 +574,27 @@ const handlers = {
               : `Device ${input.deviceId} is not open in this thread. Call device_open first.`,
         });
       }
+      if (isPavraWorkerScope(scope)) {
+        const currentState = yield* devices.state;
+        const heldByOther =
+          currentState.sessions.some(
+            (session) =>
+              session.threadId !== threadId &&
+              session.hostId === target.hostId &&
+              session.deviceId === target.deviceId,
+          ) ||
+          (yield* devices.agentClaims({
+            threadId,
+            hostId: target.hostId,
+            deviceId: target.deviceId,
+          })).length > 0;
+        if (heldByOther) {
+          return yield* new DeviceToolUnavailableError({
+            reason:
+              "This device is currently in use by another session and cannot be captured by this worker.",
+          });
+        }
+      }
       const shot = yield* devices.screenshot(target);
       return {
         device: shot.device,
@@ -475,10 +611,11 @@ const handlers = {
       const scope = yield* requireDeviceAccess;
       const devices = yield* DeviceService.DeviceService;
       const deviceId = input.deviceId;
+      const currentState = yield* devices.state;
       const inputHostId =
         input.hostId === undefined
           ? undefined
-          : yield* resolveHostId((yield* devices.state).hosts, input.hostId);
+          : yield* resolveHostId(currentState.hosts, input.hostId);
       const open =
         deviceId === undefined
           ? Option.none()
@@ -486,12 +623,71 @@ const handlers = {
               .locateSession({ threadId: scope.thread.threadId, deviceId, hostId: inputHostId })
               .pipe(mapLocateErrors);
       const hostId = Option.isSome(open) ? open.value.hostId : inputHostId;
-      yield* devices.close({
-        threadId: scope.thread.threadId,
-        ...(hostId === undefined ? {} : { hostId }),
-        ...(deviceId === undefined ? {} : { deviceId }),
-        ...(input.shutdown === undefined ? {} : { shutdown: input.shutdown }),
-      });
+      if (isPavraWorkerScope(scope)) {
+        const ownedSessions =
+          deviceId !== undefined
+            ? Option.isSome(open)
+              ? [open.value]
+              : []
+            : currentState.sessions.filter(
+                (session) =>
+                  session.threadId === scope.thread.threadId &&
+                  (hostId === undefined || session.hostId === hostId),
+              );
+        if (deviceId !== undefined && ownedSessions.length === 0) {
+          return yield* new DeviceToolUnavailableError({
+            reason: `Device ${deviceId} is not open in this thread.`,
+          });
+        }
+        if (input.shutdown === true && ownedSessions.length === 0) {
+          return yield* new DeviceToolUnavailableError({
+            reason: "No device is open in this thread to shut down.",
+          });
+        }
+        for (const owned of ownedSessions) {
+          const sharedWithOther =
+            currentState.sessions.some(
+              (session) =>
+                session.threadId !== scope.thread.threadId &&
+                session.hostId === owned.hostId &&
+                session.deviceId === owned.deviceId,
+            ) ||
+            (yield* devices.agentClaims({
+              threadId: scope.thread.threadId,
+              hostId: owned.hostId,
+              deviceId: owned.deviceId,
+            })).length > 0;
+          if (sharedWithOther) {
+            return yield* new DeviceToolUnavailableError({
+              reason:
+                "This device is also held by another session and cannot be closed or shut down by this worker.",
+            });
+          }
+        }
+      }
+      const isWorker = isPavraWorkerScope(scope);
+      yield* devices
+        .close(
+          {
+            threadId: scope.thread.threadId,
+            ...(hostId === undefined ? {} : { hostId }),
+            ...(deviceId === undefined ? {} : { deviceId }),
+            ...(input.shutdown === undefined ? {} : { shutdown: input.shutdown }),
+          },
+          { forbidSharedShutdown: true, ...(isWorker ? { exclusiveOnly: true } : {}) },
+        )
+        .pipe(
+          Effect.mapError((error) =>
+            error._tag === "DeviceOperationError" &&
+            (error.operation.startsWith("shutdown (another session") ||
+              error.operation.startsWith("exclusive close"))
+              ? new DeviceToolUnavailableError({
+                  reason:
+                    "Cannot close or shut down this device while another session has it open.",
+                })
+              : error,
+          ),
+        );
       return {};
     }).pipe(Effect.mapError(toolError)),
   ),

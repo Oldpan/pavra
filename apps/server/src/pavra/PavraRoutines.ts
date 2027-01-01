@@ -186,7 +186,8 @@ export const make = Effect.gen(function* () {
     yield* files(() => goalLinks.write(binding, pruned)).pipe(Effect.ignore);
     return pruned;
   });
-  const readAutonomy = (binding: Pick<Binding, "id">) => files(() => autonomyStore.read(binding));
+  const readAutonomy = (binding: Pick<Binding, "id">, stored?: StoredRoutines) =>
+    files(() => autonomyStore.read(binding, stored));
   const writeAutonomy = (binding: Pick<Binding, "id">, next: StoredRoutineAutonomy) =>
     Effect.uninterruptible(files(() => autonomyStore.write(binding, next)));
   const writeGoalLinks = (binding: Pick<Binding, "id">, next: StoredRoutineGoalLinks) =>
@@ -235,9 +236,10 @@ export const make = Effect.gen(function* () {
   ) =>
     Effect.uninterruptible(
       Effect.gen(function* () {
+        // Two-phase crash-recoverable commit for both sidecars: stage pending files -> write
+        // routine ledger -> promote sidecars -> clear pending markers. A failed ledger write never
+        // mutates either sidecar, and a crash after ledger commit recovers on the next read.
         if (linksOverride !== undefined) {
-          // Two-phase crash-recoverable commit: stage pending links -> write routine ledger ->
-          // promote links -> clear pending marker. A failed ledger write never mutates goal-links.
           yield* files(() =>
             goalLinks.stagePending(binding, {
               expectedRevisions: next.revisions,
@@ -245,22 +247,43 @@ export const make = Effect.gen(function* () {
               links: linksOverride,
             }),
           );
-          const ledgerResult = yield* writeStoreOnly(binding, next).pipe(Effect.result);
-          if (Result.isFailure(ledgerResult)) {
+        }
+        if (autonomyOverride !== undefined) {
+          yield* files(() =>
+            autonomyStore.stagePending(binding, {
+              expectedRevisions: next.revisions,
+              ...(removedThreadIds?.length ? { removedThreadIds } : {}),
+              autonomy: autonomyOverride,
+            }),
+          ).pipe(
+            Effect.onError(() =>
+              linksOverride !== undefined
+                ? files(() => goalLinks.clearPending(binding)).pipe(Effect.ignore)
+                : Effect.void,
+            ),
+          );
+        }
+        const ledgerResult = yield* writeStoreOnly(binding, next).pipe(Effect.result);
+        if (Result.isFailure(ledgerResult)) {
+          if (linksOverride !== undefined) {
             yield* files(() => goalLinks.clearPending(binding)).pipe(Effect.ignore);
-            return yield* ledgerResult.failure;
           }
+          if (autonomyOverride !== undefined) {
+            yield* files(() => autonomyStore.clearPending(binding)).pipe(Effect.ignore);
+          }
+          return yield* ledgerResult.failure;
+        }
+        if (linksOverride !== undefined) {
           yield* writeGoalLinks(binding, linksOverride);
           yield* files(() => goalLinks.clearPending(binding)).pipe(Effect.ignore);
-        } else {
-          yield* writeStoreOnly(binding, next);
         }
         let effectiveAutonomy: StoredRoutineAutonomy;
         if (autonomyOverride !== undefined) {
           yield* writeAutonomy(binding, autonomyOverride);
+          yield* files(() => autonomyStore.clearPending(binding)).pipe(Effect.ignore);
           effectiveAutonomy = autonomyOverride;
         } else {
-          effectiveAutonomy = yield* readAutonomy(binding);
+          effectiveAutonomy = yield* readAutonomy(binding, next);
         }
         const projectedLinks = yield* readGoalLinks(binding, next, { forProjection: true });
         yield* publish(binding, next, projectedLinks, effectiveAutonomy, nowMs);
@@ -381,7 +404,7 @@ export const make = Effect.gen(function* () {
             const { binding } = yield* resolve(validatedThreadId);
             const stored = yield* loadStore(binding);
             const links = yield* readGoalLinks(binding, stored, { forProjection: true });
-            const autonomy = yield* readAutonomy(binding);
+            const autonomy = yield* readAutonomy(binding, stored);
             return {
               seq: broadcastSeq,
               snapshot: projectSnapshot(
@@ -411,7 +434,9 @@ export const make = Effect.gen(function* () {
                       ? event.goalLinks
                       : yield* readGoalLinks(binding, stored, { forProjection: true });
                   const autonomy =
-                    event.bindingId === binding.id ? event.autonomy : yield* readAutonomy(binding);
+                    event.bindingId === binding.id
+                      ? event.autonomy
+                      : yield* readAutonomy(binding, stored);
                   return projectSnapshot(
                     stored,
                     validatedThreadId,
@@ -476,7 +501,8 @@ export const make = Effect.gen(function* () {
         const projectedLinks = yield* readGoalLinks(caller.binding, stored, {
           forProjection: true,
         });
-        return projectSnapshot(stored, input.threadId, machines, projectedLinks);
+        const projectedAutonomy = yield* readAutonomy(caller.binding, stored);
+        return projectSnapshot(stored, input.threadId, machines, projectedLinks, projectedAutonomy);
       }
       const target = stored.routines.find(
         (row) => row.threadId === input.threadId && row.id === input.change.id,
@@ -554,7 +580,7 @@ export const make = Effect.gen(function* () {
       yield* files(() => manualRuns.write(caller.binding, nextManualState));
 
       const manualAutonomy = autonomyForRoutine(
-        yield* readAutonomy(caller.binding),
+        yield* readAutonomy(caller.binding, stored),
         target.threadId,
         target.id,
       );
@@ -629,7 +655,7 @@ export const make = Effect.gen(function* () {
         input.threadId,
         machines,
         projectedLinks,
-        yield* readAutonomy(caller.binding),
+        yield* readAutonomy(caller.binding, updated),
       );
     }
     if (
@@ -658,7 +684,7 @@ export const make = Effect.gen(function* () {
     if (input.change.action === "save") {
       yield* validateGoalExists(caller.binding, input.change.goalId);
     }
-    const autonomy = yield* readAutonomy(caller.binding);
+    const autonomy = yield* readAutonomy(caller.binding, stored);
     const outcome = applyRoutineChange(
       stored,
       input.threadId,
@@ -815,7 +841,7 @@ export const make = Effect.gen(function* () {
       }
     }
     const projectedLinks = yield* readGoalLinks(caller.binding, next, { forProjection: true });
-    const projectedAutonomy = yield* readAutonomy(caller.binding);
+    const projectedAutonomy = yield* readAutonomy(caller.binding, next);
     return projectSnapshot(next, input.threadId, machines, projectedLinks, projectedAutonomy);
   }, lock);
 
@@ -842,7 +868,7 @@ export const make = Effect.gen(function* () {
     const nowMs = DateTime.toEpochMillis(now);
     const stored = yield* loadStore(caller.binding, nowMs);
     const links = yield* readGoalLinks(caller.binding, stored);
-    const autonomy = yield* readAutonomy(caller.binding);
+    const autonomy = yield* readAutonomy(caller.binding, stored);
     const machines = boundMachinesOf(assistant.network);
     const outcome = proposeRoutine(stored, threadId, input, machines, nowIso);
     if (!outcome.ok) {
@@ -948,9 +974,20 @@ export const make = Effect.gen(function* () {
               routines: curLinks.routines.filter((r) => !retired.value.has(r.threadId)),
               proposals: curLinks.proposals.filter((p) => !retired.value.has(p.threadId)),
             };
-            const committed = yield* commitStore(binding.value, pruned, nowMs, prunedLinks, [
-              ...retired.value,
-            ]).pipe(Effect.result);
+            const curAutonomy = yield* readAutonomy(binding.value, current);
+            const prunedAutonomy: StoredRoutineAutonomy = {
+              ...curAutonomy,
+              routines: curAutonomy.routines.filter((r) => !retired.value.has(r.threadId)),
+              proposals: curAutonomy.proposals.filter((p) => !retired.value.has(p.threadId)),
+            };
+            const committed = yield* commitStore(
+              binding.value,
+              pruned,
+              nowMs,
+              prunedLinks,
+              [...retired.value],
+              prunedAutonomy,
+            ).pipe(Effect.result);
             if (Result.isFailure(committed)) {
               yield* dueHint.record(yield* dueHint.version, nowMs + FAILURE_BACKOFF_MS, nowMs);
               return;
@@ -1172,7 +1209,7 @@ export const make = Effect.gen(function* () {
           }
 
           const scheduledAutonomy = autonomyForRoutine(
-            yield* readAutonomy(binding.value),
+            yield* readAutonomy(binding.value, current),
             live.threadId,
             live.id,
           );

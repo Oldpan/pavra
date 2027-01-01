@@ -144,6 +144,8 @@ export const PavraTaskPendingRequest = Schema.Struct({
   questions: Schema.optionalKey(
     Schema.Array(PavraTaskPendingQuestion).check(Schema.isMaxLength(8)),
   ),
+  /** False when a user_input request has empty/truncated questions and must be answered in the worker thread. */
+  inlineSubmitSupported: Schema.optionalKey(Schema.Boolean),
 });
 export type PavraTaskPendingRequest = typeof PavraTaskPendingRequest.Type;
 

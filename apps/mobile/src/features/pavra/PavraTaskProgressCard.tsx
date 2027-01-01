@@ -8,6 +8,7 @@ import {
   buildPendingRequestAnswers,
   canCancelPavraTask,
   canConfirmPavraTaskCancellation,
+  canSubmitPendingInputInline,
   createTaskWorkerLinksAtom,
   isPavraTaskApprovalsSupported,
   isPavraTaskProgressSupported,
@@ -232,13 +233,19 @@ function PavraTaskPendingRequestCard({
 }) {
   const m = useMessages();
   const copy = pavraTaskCopy(m);
+  const registry = useContext(RegistryContext);
+  const refreshTasks = useAtomRefresh(projectEnvironment.pavraTasksAtom(threadRef));
   const respond = useAtomCommand(projectEnvironment.pavraRespondTaskRequest, {
     reportFailure: false,
   });
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [draft, setDraft] = useState<PavraPendingInputDraft>({});
-  const [fallbackText, setFallbackText] = useState("");
+
+  const refreshTaskState = () => {
+    refreshTasks();
+    registry.refresh(projectEnvironment.pavraTaskDetailsAtom(threadRef, taskId));
+  };
 
   const sendDecision = async (decision: PavraTaskRespondDecision) => {
     if (submitting) return;
@@ -257,11 +264,13 @@ function PavraTaskPendingRequestCard({
     setSubmitting(false);
     if (outcome._tag === "Failure") {
       setErrorMessage(copy.approvalFailed);
+      refreshTaskState();
     }
   };
 
-  const answers =
-    request.attention === "input" ? buildPendingRequestAnswers(request, draft, fallbackText) : null;
+  const isInput = request.attention === "input";
+  const inlineInputSupported = isInput && canSubmitPendingInputInline(request);
+  const answers = inlineInputSupported ? buildPendingRequestAnswers(request, draft) : null;
 
   const sendAnswers = async () => {
     if (submitting || !answers) return;
@@ -280,10 +289,10 @@ function PavraTaskPendingRequestCard({
     setSubmitting(false);
     if (outcome._tag === "Failure") {
       setErrorMessage(copy.inputFailed);
+      refreshTaskState();
     }
   };
 
-  const isInput = request.attention === "input";
   const allowForTask = !isInput && request.kind !== "mcp-elicitation";
 
   return (
@@ -339,7 +348,7 @@ function PavraTaskPendingRequestCard({
       ) : null}
       {isInput ? (
         <View className="gap-2">
-          {request.questions && request.questions.length > 0 ? (
+          {inlineInputSupported && request.questions ? (
             request.questions.map((question) => {
               const selectedValues = draft[question.id] ?? [];
               const multi = question.multiSelect === true;
@@ -417,13 +426,9 @@ function PavraTaskPendingRequestCard({
               );
             })
           ) : (
-            <TextInput
-              editable={!submitting}
-              placeholder={copy.answerPlaceholder}
-              value={fallbackText}
-              onChangeText={setFallbackText}
-              className="min-h-10 rounded-xl border border-border-subtle bg-card px-3 py-2 text-sm text-foreground"
-            />
+            <Text className="text-xs leading-relaxed text-foreground-secondary">
+              {copy.answerInWorkerThread}
+            </Text>
           )}
           {errorMessage ? (
             <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
@@ -431,13 +436,15 @@ function PavraTaskPendingRequestCard({
             </Text>
           ) : null}
           <View className="flex-row flex-wrap gap-2">
-            <Button
-              size="compact"
-              tone="primary"
-              label={submitting ? copy.sendingDecision : copy.submitAnswer}
-              disabled={submitting || !answers}
-              onPress={() => void sendAnswers()}
-            />
+            {inlineInputSupported ? (
+              <Button
+                size="compact"
+                tone="primary"
+                label={submitting ? copy.sendingDecision : copy.submitAnswer}
+                disabled={submitting || !answers}
+                onPress={() => void sendAnswers()}
+              />
+            ) : null}
             <Button
               size="compact"
               tone="danger"

@@ -8,6 +8,7 @@ import {
   CommandId,
   IsoDateTime,
   MessageId,
+  NodeId,
   ProjectId,
   RunId,
   RuntimeRequestId,
@@ -276,6 +277,9 @@ interface HarnessOptions {
     readonly threadId: ThreadId;
     readonly projectId: ProjectId;
   }) => Effect.Effect<void, OrchestrationDispatchCommandError>;
+  readonly onDispatch?: (
+    command: Record<string, unknown> & { readonly type: string; readonly threadId: ThreadId },
+  ) => Effect.Effect<void, OrchestrationDispatchCommandError>;
 }
 
 const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
@@ -605,7 +609,10 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
     dispatch: (
       command: Record<string, unknown> & { readonly type: string; readonly threadId: ThreadId },
     ) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
+        if (options.onDispatch) {
+          yield* options.onDispatch(command);
+        }
         dispatchedCommands.push(command);
         const thread = threadMap.get(command.threadId);
         if (!thread) return;
@@ -749,9 +756,20 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
       } as unknown as ProviderRegistry["Service"])
     : layerEmptyProviders;
 
+  let currentManagedPolicy: ManagedPolicySummary | undefined = options.managedPolicy;
+  const baseSettings = yield* ServerSettingsService.pipe(
+    Effect.provide(ServerSettingsService.layerTest(undefined, options.managedPolicy)),
+  );
+  const dynamicSettingsService = ServerSettingsService.of({
+    ...baseSettings,
+    get managedPolicy() {
+      return currentManagedPolicy;
+    },
+  });
+
   const dependencies = Layer.mergeAll(
     Layer.succeed(ServerConfig, serverConfig),
-    ServerSettingsService.layerTest(undefined, options.managedPolicy),
+    Layer.succeed(ServerSettingsService, dynamicSettingsService),
     Layer.succeed(ProjectService, projectService as ProjectService["Service"]),
     Layer.succeed(ThreadManagementService, threadService),
     Layer.succeed(ThreadLaunchService, launchService),
@@ -819,6 +837,9 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
     ensureThread,
     setPeerSender(next: PavraTaskEngine.PavraPeerSender) {
       peerSender = next;
+    },
+    setManagedPolicy(next: ManagedPolicySummary | undefined) {
+      currentManagedPolicy = next;
     },
     writeRawLedger: (data: unknown) =>
       Effect.promise(() => NodeFSP.writeFile(ledgerPath, JSON.stringify(data), { mode: 0o600 })),
@@ -14107,7 +14128,8 @@ it("sanitizes pending worker requests with secret redaction, userOnly filtering,
     } as unknown as OrchestrationV2RuntimeRequest),
   ).toBeUndefined();
 
-  // Huge user-input payload is truncated to stay strictly within the 8 KiB wire budget.
+  // Huge user-input payload (>8 questions or multibyte overflow) stays strictly within the 8 KiB
+  // UTF-8 wire cap and sets inlineSubmitSupported: false instead of dropping required question IDs.
   const hugeInput = sanitizeWorkerPendingRequest(
     {
       ...baseReq,
@@ -14132,15 +14154,128 @@ it("sanitizes pending worker requests with secret redaction, userOnly filtering,
   );
   expect(hugeInput).toBeDefined();
   expect(hugeInput?.attention).toBe("input");
-  expect(hugeInput?.questions?.length).toBeGreaterThan(0);
+  expect(hugeInput?.inlineSubmitSupported).toBe(false);
+  expect(hugeInput?.questions).toBeUndefined();
   expect(Buffer.byteLength(JSON.stringify(hugeInput), "utf8")).toBeLessThanOrEqual(8_192);
 
-  // Autonomy clamping enforces managedPolicy.limits.maxRuntimeMode and provider capabilities.
+  // Worst-case 4-byte emoji + 3-byte CJK payload is strictly capped <= 8,192 UTF-8 bytes.
+  const worstCaseUtf8 = sanitizeWorkerPendingRequest(
+    {
+      ...baseReq,
+      id: RuntimeRequestId.make("req-utf8-1"),
+      kind: "command",
+      payload: {},
+    } as unknown as OrchestrationV2RuntimeRequest,
+    {
+      id: "item-utf8-1",
+      type: "approval_request" as const,
+      requestId: RuntimeRequestId.make("req-utf8-1"),
+      requestKind: "command" as const,
+      appName: "🚀".repeat(80),
+      reason: "中文测试🎉".repeat(600),
+      prompt: "🔥命令".repeat(600),
+      pushHooks: {
+        files: Array.from({ length: 16 }, (_, i) => `/路径/文件_${i}_${"中".repeat(120)}.ts`),
+        commands: [],
+      },
+    } as unknown as OrchestrationV2TurnItem,
+  );
+  expect(worstCaseUtf8).toBeDefined();
+  expect(Buffer.byteLength(JSON.stringify(worstCaseUtf8), "utf8")).toBeLessThanOrEqual(8_192);
+
+  // Empty user_input questions mark inlineSubmitSupported: false (never fabricating `{ response }`).
+  const emptyInput = sanitizeWorkerPendingRequest(
+    {
+      ...baseReq,
+      id: RuntimeRequestId.make("req-empty-1"),
+      kind: "user_input",
+      payload: {},
+    } as unknown as OrchestrationV2RuntimeRequest,
+    {
+      id: "item-empty-1",
+      type: "user_input_request" as const,
+      requestId: RuntimeRequestId.make("req-empty-1"),
+      questions: [],
+    } as unknown as OrchestrationV2TurnItem,
+  );
+  expect(emptyInput?.inlineSubmitSupported).toBe(false);
+  expect(emptyInput?.questions).toBeUndefined();
+
+  // Shell-command credential redaction covers generic scheme URLs, auth/cookie headers, env vars, and CLI flags.
+  const probeCommands = [
+    "psql postgres://admin:PgSecret99@db.internal:5432/prod -c 'select 1'",
+    "mysql mysql://root:MyDbPass42@127.0.0.1:3306/app",
+    "redis-cli -u redis://:RedisPass77@cache.local:6379/0",
+    "mongosh mongodb+srv://svc:MongoPass88@cluster.example.net/db",
+    "amqp-consume --url amqp://rabbit:AmqpPass55@mq.internal:5672",
+    "sftp sftp://deploy:SftpPass33@files.internal/upload",
+    'curl -H "Authorization: Token tok_secret_987654" https://api.example.com/v1',
+    'curl -H "Proxy-Authorization: Basic dXNlcjpwYXNz" https://api.example.com/v1',
+    "curl -H 'Cookie: session=sess_secret_1; csrf=csrf_secret_2; sid=sid_secret_3' https://example.com",
+    "Set-Cookie: auth_sid=set_cookie_secret_9; Path=/; HttpOnly",
+    'AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY STRIPE_API_KEY=live_stripe_999 MY_APP_TOKEN="quoted_tok_123" DB_PASSWD=hunter2_pass GCP_CREDENTIAL=cred_secret_1 SVC_AUTH=auth_secret_2 ./deploy.sh',
+    "curl -u admin:CurlBasicPass https://example.com && curl --user=admin:CurlUserPass2 https://example.com",
+    "mysql -u root -pMySqlAttachedPass && psql --password=PgFlagPass && cli --password SpacedPass --token FlagTok123 --api-key FlagKey456 --secret FlagSec789",
+  ].join("\n");
+  const redactedCmd = sanitizeWorkerPendingRequest(baseReq, {
+    ...cmdTurnItem,
+    reason: "Run probe commands",
+    prompt: probeCommands,
+  } as unknown as OrchestrationV2TurnItem);
+  for (const leakedSecret of [
+    "PgSecret99",
+    "MyDbPass42",
+    "RedisPass77",
+    "MongoPass88",
+    "AmqpPass55",
+    "SftpPass33",
+    "tok_secret_987654",
+    "dXNlcjpwYXNz",
+    "sess_secret_1",
+    "csrf_secret_2",
+    "sid_secret_3",
+    "set_cookie_secret_9",
+    "wJalrXUtnFEMI",
+    "live_stripe_999",
+    "quoted_tok_123",
+    "hunter2_pass",
+    "cred_secret_1",
+    "auth_secret_2",
+    "CurlBasicPass",
+    "CurlUserPass2",
+    "MySqlAttachedPass",
+    "PgFlagPass",
+    "SpacedPass",
+    "FlagTok123",
+    "FlagKey456",
+    "FlagSec789",
+  ]) {
+    expect(redactedCmd?.command ?? "", leakedSecret).not.toContain(leakedSecret);
+    expect(redactedCmd?.summary ?? "", leakedSecret).not.toContain(leakedSecret);
+  }
+  // Safe non-secret shell flags remain intact.
+  const benignCmd = sanitizeWorkerPendingRequest(baseReq, {
+    ...cmdTurnItem,
+    reason: "Safe build command",
+    prompt:
+      "git push -u origin main && mkdir -p /tmp/build && docker run -p 8080:80 app && PWD=/tmp ls",
+  } as unknown as OrchestrationV2TurnItem);
+  expect(benignCmd?.command).toContain("git push -u origin main");
+  expect(benignCmd?.command).toContain("mkdir -p /tmp/build");
+  expect(benignCmd?.command).toContain("docker run -p 8080:80 app");
+  expect(benignCmd?.command).toContain("PWD=/tmp ls");
+
+  // Autonomy clamping enforces managedPolicy.limits.maxRuntimeMode, provider capabilities, and FAILS CLOSED (null) when no supported mode fits <= cap.
   expect(clampWorkerAutonomy("full-access", "auto-accept-edits")).toBe("auto-accept-edits");
   expect(clampWorkerAutonomy("auto", undefined, ["approval-required", "auto-accept-edits"])).toBe(
     "auto-accept-edits",
   );
   expect(clampWorkerAutonomy(undefined, undefined)).toBe("approval-required");
+  expect(clampWorkerAutonomy("approval-required", undefined, ["auto", "full-access"])).toBeNull();
+  expect(
+    clampWorkerAutonomy("full-access", "approval-required", ["auto", "full-access"]),
+  ).toBeNull();
+  expect(clampWorkerAutonomy(undefined, "approval-required", ["auto", "full-access"])).toBeNull();
 });
 
 it.effect(
@@ -14195,20 +14330,56 @@ it.effect(
           title: "Side B",
         });
 
-        // 1. Coordinator-local worker with requested full-access is clamped to managedPolicy ("auto-accept-edits")
-        //    and relays redacted approval request -> approve_for_task upgrades & clamps cleanly.
+        // 0. Non-routine LLM dispatch MUST NOT self-grant elevated autonomy (P2-2).
+        const deniedSelfGrant = yield* coordinator.engine
+          .run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "rogue-worker",
+            requestId: "req-self-grant-denied",
+            text: "Try to self-grant full access",
+            autonomy: "full-access",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(deniedSelfGrant)).toBe(true);
+        expect(coordinator.launchedWorkers).toHaveLength(0);
+
+        // 1. Coordinator-local routine with requested full-access is clamped to managedPolicy ("auto-accept-edits")
+        //    and persists the clamped value on DirectWorkerRecord & outbox, then relays redacted approval request.
         const localDispatched = decodeJson(
           (yield* coordinator.engine.run(personal.threadId, {
-            action: "dispatch",
+            action: "notify",
             machineId: coordinatorNetwork.id,
             projectId: sparkProj,
             workerName: "spark-runner",
             requestId: "req-local-approval-1",
             text: "Run spark tests",
             autonomy: "full-access",
+            routine: true,
           })).message,
         ) as { readonly taskId: string };
         expect(coordinator.launchedWorkers[0]?.runtimeMode).toBe("auto-accept-edits");
+        const localInitialDetails = yield* coordinator.engine.details(
+          personal.threadId,
+          localDispatched.taskId,
+        );
+        expect(localInitialDetails.autonomy).toBe("auto-accept-edits");
+
+        // Coordinator dispatch/notify idempotency preCheck rejects reusing requestId with different autonomy (P3-5).
+        const mismatchedAutonomyRetry = yield* coordinator.engine
+          .run(personal.threadId, {
+            action: "notify",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "spark-runner",
+            requestId: "req-local-approval-1",
+            text: "Run spark tests",
+            autonomy: "approval-required",
+            routine: true,
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(mismatchedAutonomyRetry)).toBe(true);
 
         const localWorkerThreadId = ThreadId.make("pavra-worker-" + localDispatched.taskId);
         const localThread = coordinator.threads.get(localWorkerThreadId)!;
@@ -14296,7 +14467,8 @@ it.effect(
         ).toBe(true);
         expect(localThread.runtimeMode).toBe("auto-accept-edits");
 
-        // 2. Remote Mac member worker launched by Side A with user-input pendingRequest:
+        // 2. Remote Mac member worker launched by Side A (defaults to approval-required; elevated autonomy
+        //    cannot be self-granted by dispatch) with user-input pendingRequest:
         //    relayed over peer directStatus to Side A and Main Chat hub, blocked for Side B,
         //    and answered from Main Chat hub via encrypted peer directRespond!
         const remoteDispatched = decodeJson(
@@ -14307,10 +14479,9 @@ it.effect(
             workerName: "mac-builder",
             requestId: "req-remote-input-1",
             text: "Build Mac artifact",
-            autonomy: "auto-accept-edits",
           })).message,
         ) as { readonly taskId: string };
-        expect(member.launchedWorkers[0]?.runtimeMode).toBe("auto-accept-edits");
+        expect(member.launchedWorkers[0]?.runtimeMode).toBe("approval-required");
 
         const remoteWorkerThreadId = ThreadId.make("pavra-worker-" + remoteDispatched.taskId);
         const remoteThread = member.threads.get(remoteWorkerThreadId)!;
@@ -14436,6 +14607,667 @@ it.effect(
           })
           .pipe(Effect.result);
         expect(Result.isFailure(secretRespond)).toBe(true);
+      }),
+    ),
+);
+
+it.effect(
+  "fails closed when provider supportedRuntimeModes exceeds policy, downgrades approve_for_task under approval-required policy, clamps sendDirectFollowUp downward, and rejects stale runId requests",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkSecret = "51".repeat(32);
+        const sparkProj = ProjectId.make("proj-spark-policy");
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          secretHex: sparkSecret,
+          projects: [sparkProj],
+          coordinatorGrantsV2: true,
+        });
+        const restrictedProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          displayName: "AutoOnly",
+          enabled: true,
+          installed: true,
+          availability: "available",
+          auth: { status: "authenticated" },
+          models: [{ slug: "claude-auto", name: "Claude Auto", isDefault: true, isCustom: false }],
+          supportedRuntimeModes: ["auto", "full-access"],
+        } as unknown as ServerProvider;
+        const normalProvider: ServerProvider = {
+          instanceId: ProviderInstanceId.make("codex"),
+          driver: ProviderDriverKind.make("codex"),
+          displayName: "Normal",
+          enabled: true,
+          installed: true,
+          availability: "available",
+          auth: { status: "authenticated" },
+          models: [{ slug: "gpt-normal", name: "GPT Normal", isDefault: true, isCustom: false }],
+          supportedRuntimeModes: ["approval-required", "auto-accept-edits", "auto", "full-access"],
+        } as unknown as ServerProvider;
+        let failDownwardModeSet = false;
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [{ id: sparkProj, title: "Policy Repo", deletedAt: null, archivedAt: null }],
+          providers: [restrictedProvider, normalProvider],
+          managedPolicy: {
+            organization: "Acme",
+            limits: { maxRuntimeMode: "approval-required" },
+          } as unknown as ManagedPolicySummary,
+          onDispatch: (cmd) =>
+            failDownwardModeSet && cmd.type === "thread.runtime-mode.set"
+              ? Effect.fail(
+                  new OrchestrationDispatchCommandError({
+                    message: "provider rejected runtime mode change",
+                  }),
+                )
+              : Effect.void,
+        });
+        const personal = coordinator.personalBinding!;
+
+        // 1. P1-2: Provider whose supportedRuntimeModes has NO mode <= approval-required MUST fail closed!
+        const failedClosed = yield* coordinator.engine
+          .run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "auto-only-worker",
+            requestId: "req-fail-closed-1",
+            text: "Should fail closed",
+            providerInstanceId: "claudeAgent",
+            model: "claude-auto",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(failedClosed)).toBe(true);
+        expect(Result.isFailure(failedClosed) ? failedClosed.failure.message : "").toContain(
+          "runtime mode",
+        );
+        expect(coordinator.launchedWorkers).toHaveLength(0);
+
+        // 2. P1-3: approve_for_task under maxRuntimeMode="approval-required" downgrades to single-action "accept" (NEVER acceptForSession) and clears autonomy.
+        const dispatched = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "strict-worker",
+            requestId: "req-strict-1",
+            text: "Run strict checks",
+            providerInstanceId: "codex",
+            model: "gpt-normal",
+          })).message,
+        ) as { readonly taskId: string };
+        const workerThreadId = ThreadId.make("pavra-worker-" + dispatched.taskId);
+        const workerThread = coordinator.threads.get(workerThreadId)!;
+        const now = DateTime.makeUnsafe("2026-12-26T00:00:00.000Z");
+
+        // P3-1: A pending request from a stale/mismatched nodeId or runId MUST be rejected!
+        const activeNodeId = NodeId.make("node-active-turn");
+        workerThread.runs[0] = { ...workerThread.runs[0]!, rootNodeId: activeNodeId };
+        const staleRunReqId = RuntimeRequestId.make("req-stale-run");
+        workerThread.pendingRuntimeRequest = {
+          id: staleRunReqId,
+          kind: "command",
+          createdAt: now,
+          userOnly: false,
+        };
+        workerThread.runtimeRequests = [
+          {
+            id: staleRunReqId,
+            nodeId: NodeId.make("node-from-other-turn"),
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "command",
+            status: "pending",
+            responseCapability: { type: "message" as const },
+            createdAt: now,
+            resolvedAt: null,
+          } as unknown as OrchestrationV2RuntimeRequest,
+        ];
+        const staleRunResp = yield* coordinator.engine
+          .respondTaskRequest({
+            threadId: personal.threadId,
+            taskId: dispatched.taskId,
+            requestId: staleRunReqId,
+            decision: "approve",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(staleRunResp)).toBe(true);
+
+        // Now attach a live request on the active run and send approve_for_task under approval-required policy.
+        const liveReqId = RuntimeRequestId.make("req-live-strict");
+        workerThread.pendingRuntimeRequest = {
+          id: liveReqId,
+          kind: "command",
+          createdAt: now,
+          userOnly: false,
+        };
+        workerThread.runtimeRequests = [
+          {
+            id: liveReqId,
+            nodeId: activeNodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "command",
+            status: "pending",
+            responseCapability: { type: "message" as const },
+            createdAt: now,
+            resolvedAt: null,
+          } as unknown as OrchestrationV2RuntimeRequest,
+        ];
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.respondTaskRequest({
+          threadId: personal.threadId,
+          taskId: dispatched.taskId,
+          requestId: liveReqId,
+          decision: "approve_for_task",
+        });
+        const respondCmd = coordinator.dispatchedCommands.find(
+          (cmd) => cmd.type === "runtime-request.respond" && cmd.requestId === liveReqId,
+        );
+        expect(respondCmd?.decision).toBe("accept");
+        expect(
+          coordinator.dispatchedCommands.some(
+            (cmd) => cmd.type === "runtime-request.respond" && cmd.decision === "acceptForSession",
+          ),
+        ).toBe(false);
+        const afterStrictApprove = yield* coordinator.engine.details(
+          personal.threadId,
+          dispatched.taskId,
+        );
+        expect(afterStrictApprove.autonomy).toBeUndefined();
+
+        // 3. P1-3: Policy tightening between Turn 1 and Turn 2 clamps shell.runtimeMode downward in sendDirectFollowUp and fails closed if lowering fails.
+        workerThread.runtimeMode = "full-access";
+        workerThread.runs[0] = { ...workerThread.runs[0]!, status: "completed" };
+        workerThread.messages.push({
+          id: MessageId.make("msg-t1-done"),
+          threadId: workerThreadId,
+          runId: workerThread.runs[0]!.id,
+          role: "assistant",
+          text: "Turn 1 complete",
+          streaming: false,
+          attachments: [],
+          createdAt: now,
+        } as unknown as OrchestrationV2ConversationMessage);
+        yield* coordinator.engine.tick;
+
+        failDownwardModeSet = true;
+        const failedLower = yield* coordinator.engine
+          .run(personal.threadId, {
+            action: "send",
+            taskId: dispatched.taskId,
+            requestId: "req-followup-fail-lower",
+            text: "Follow up while lowering fails",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(failedLower)).toBe(true);
+        expect(workerThread.runtimeMode).toBe("full-access");
+
+        failDownwardModeSet = false;
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "send",
+          taskId: dispatched.taskId,
+          requestId: "req-followup-clamp-ok",
+          text: "Follow up after policy tightened",
+        });
+        expect(workerThread.runtimeMode).toBe("approval-required");
+        const afterClampDetails = yield* coordinator.engine.details(
+          personal.threadId,
+          dispatched.taskId,
+        );
+        expect(afterClampDetails.autonomy).toBeUndefined();
+      }),
+    ),
+);
+
+it.effect(
+  "routes immediate settlement after localDirectRespond through full pipeline (result, deliveries, archive), omits stale Turn 1 result on Turn 2 waiting frames, and guards against cancel races",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkSecret = "61".repeat(32);
+        const macSecret = "62".repeat(32);
+        const macProj = ProjectId.make("proj-mac-settle");
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
+          projects: [macProj],
+          coordinatorDigest: "64".repeat(32),
+        });
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          secretHex: sparkSecret,
+          coordinatorGrantsV2: true,
+          members: [{ name: "Mac", secretHex: macSecret }],
+        });
+        const now = DateTime.makeUnsafe("2026-12-26T00:00:00.000Z");
+        let completeImmediatelyOnRespond = false;
+        let onRespondStarted: Effect.Effect<void> | undefined;
+        let releaseRespondGate: Deferred.Deferred<void> | undefined;
+
+        const macRepoDir = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-settle-repo-")),
+          ),
+          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          supervisorBinding: null,
+          projects: [
+            {
+              id: macProj,
+              title: "Mac Settle Repo",
+              workspaceRoot: macRepoDir,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+          onDispatch: (cmd) =>
+            Effect.gen(function* () {
+              if (cmd.type === "runtime-request.respond") {
+                if (onRespondStarted) yield* onRespondStarted;
+                if (releaseRespondGate) {
+                  yield* Deferred.await(releaseRespondGate);
+                }
+                if (completeImmediatelyOnRespond) {
+                  const thread = member.threads.get(cmd.threadId)!;
+                  const lastIdx = thread.runs.length - 1;
+                  const activeRun = thread.runs[lastIdx]!;
+                  thread.runs[lastIdx] = { ...activeRun, status: "completed" };
+                  thread.messages.push({
+                    id: MessageId.make(`msg-done-${lastIdx + 1}`),
+                    threadId: cmd.threadId,
+                    runId: activeRun.id,
+                    role: "assistant",
+                    text: `Fresh summary for turn ${lastIdx + 1}`,
+                    streaming: false,
+                    attachments: [],
+                    createdAt: now,
+                  } as unknown as OrchestrationV2ConversationMessage);
+                }
+              }
+            }),
+        });
+        const peerFrames: string[] = [];
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          peerSender: (_peer, body) =>
+            member.engine.receive(body).pipe(
+              Effect.tap((reply) =>
+                Effect.sync(() => {
+                  peerFrames.push(reply);
+                }),
+              ),
+            ),
+        });
+        const personal = coordinator.personalBinding!;
+
+        const dispatched = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: memberNetwork.id,
+            projectId: macProj,
+            workerName: "settle-worker",
+            requestId: "req-settle-turn1",
+            text: "Produce report on turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        const workerThreadId = ThreadId.make("pavra-worker-" + dispatched.taskId);
+        const workerThread = member.threads.get(workerThreadId)!;
+
+        // Create a deliverable file for Turn 1 in the project workspace.
+        const projectRoot = member.projects.get(macProj)!.workspaceRoot!;
+        const outputDir = NodePath.join(projectRoot, PAVRA_OUTPUT_DIR_NAME, dispatched.taskId);
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(outputDir, { recursive: true });
+          await NodeFSP.writeFile(NodePath.join(outputDir, "turn1.txt"), "turn 1 artifact", "utf8");
+        });
+
+        // Turn 1 enters waiting; responding causes immediate turn completion -> MUST settle via advanceDirectWorker!
+        const req1 = RuntimeRequestId.make("req-turn1-cmd");
+        workerThread.pendingRuntimeRequest = {
+          id: req1,
+          kind: "command",
+          createdAt: now,
+          userOnly: false,
+        };
+        workerThread.runtimeRequests = [
+          {
+            id: req1,
+            threadId: workerThreadId,
+            runId: workerThread.runs[0]!.id,
+            attemptId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeRequestId: null,
+            kind: "command",
+            status: "pending",
+            responseCapability: { type: "resumable" as const },
+            payload: {},
+            response: null,
+            createdAt: now,
+            resolvedAt: null,
+          } as unknown as OrchestrationV2RuntimeRequest,
+        ];
+        yield* coordinator.engine.tick;
+
+        completeImmediatelyOnRespond = true;
+        yield* coordinator.engine.respondTaskRequest({
+          threadId: personal.threadId,
+          taskId: dispatched.taskId,
+          requestId: req1,
+          decision: "approve",
+        });
+
+        // P1-4: Turn 1 MUST have recorded real summary, deliveries, AND auto-archived worker thread!
+        const turn1Details = yield* coordinator.engine.details(
+          personal.threadId,
+          dispatched.taskId,
+        );
+        expect(turn1Details.status).toBe("completed");
+        expect(turn1Details.result).toBe("Fresh summary for turn 1");
+        expect(turn1Details.deliveries?.map((d) => d.name)).toEqual(["turn1.txt"]);
+        expect(workerThread.archivedAt).not.toBeNull();
+        yield* coordinator.engine.tick;
+
+        // Turn 2 follow-up: put Turn 2 in waiting -> directStatus frame MUST omit Turn 1's result & deliveries (P2-1)!
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "send",
+          taskId: dispatched.taskId,
+          requestId: "req-settle-turn2",
+          text: "Do turn 2 work",
+        });
+        const req2 = RuntimeRequestId.make("req-turn2-cmd");
+        workerThread.pendingRuntimeRequest = {
+          id: req2,
+          kind: "command",
+          createdAt: now,
+          userOnly: false,
+        };
+        workerThread.runtimeRequests = [
+          {
+            id: req2,
+            threadId: workerThreadId,
+            runId: workerThread.runs[1]!.id,
+            attemptId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeRequestId: null,
+            kind: "command",
+            status: "pending",
+            responseCapability: { type: "resumable" as const },
+            payload: {},
+            response: null,
+            createdAt: now,
+            resolvedAt: null,
+          } as unknown as OrchestrationV2RuntimeRequest,
+        ];
+        peerFrames.length = 0;
+        yield* coordinator.engine.tick;
+        const waitingFrame = peerFrames
+          .map((raw) => decodeJson(raw) as Record<string, unknown>)
+          .find((frame) => frame.status === "waiting");
+        expect(waitingFrame).toBeDefined();
+        expect(waitingFrame?.result).toBeUndefined();
+        expect(waitingFrame?.deliveries).toBeUndefined();
+
+        // Respond to Turn 2 (completing immediately) -> MUST record Turn 2's fresh summary, NEVER Turn 1's stale summary!
+        yield* coordinator.engine.respondTaskRequest({
+          threadId: personal.threadId,
+          taskId: dispatched.taskId,
+          requestId: req2,
+          decision: "approve",
+        });
+        const turn2Details = yield* coordinator.engine.details(
+          personal.threadId,
+          dispatched.taskId,
+        );
+        expect(turn2Details.status).toBe("completed");
+        expect(turn2Details.result).toBe("Fresh summary for turn 2");
+        yield* coordinator.engine.tick;
+
+        // Turn 3 cancel race: cancel arrives while respondTaskRequest is in flight -> MUST NOT overwrite "cancelling"/"cancelled"!
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "send",
+          taskId: dispatched.taskId,
+          requestId: "req-settle-turn3",
+          text: "Do turn 3 work",
+        });
+        const req3 = RuntimeRequestId.make("req-turn3-cmd");
+        workerThread.pendingRuntimeRequest = {
+          id: req3,
+          kind: "command",
+          createdAt: now,
+          userOnly: false,
+        };
+        workerThread.runtimeRequests = [
+          {
+            id: req3,
+            threadId: workerThreadId,
+            runId: workerThread.runs[2]!.id,
+            attemptId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeRequestId: null,
+            kind: "command",
+            status: "pending",
+            responseCapability: { type: "resumable" as const },
+            payload: {},
+            response: null,
+            createdAt: now,
+            resolvedAt: null,
+          } as unknown as OrchestrationV2RuntimeRequest,
+        ];
+        yield* coordinator.engine.tick;
+
+        completeImmediatelyOnRespond = false;
+        const respondStarted = yield* Deferred.make<void>();
+        releaseRespondGate = yield* Deferred.make<void>();
+        onRespondStarted = Deferred.succeed(respondStarted, undefined).pipe(Effect.asVoid);
+        const respondFiber = yield* Effect.forkChild(
+          coordinator.engine
+            .respondTaskRequest({
+              threadId: personal.threadId,
+              taskId: dispatched.taskId,
+              requestId: req3,
+              decision: "approve",
+            })
+            .pipe(Effect.result),
+        );
+        yield* Deferred.await(respondStarted);
+        // Cancel while respond is blocked in-flight!
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "cancel",
+          taskId: dispatched.taskId,
+        });
+        yield* Deferred.succeed(releaseRespondGate, undefined);
+        yield* Fiber.join(respondFiber);
+        yield* coordinator.engine.tick;
+
+        const postCancelDetails = yield* coordinator.engine.details(
+          personal.threadId,
+          dispatched.taskId,
+        );
+        expect(["cancelling", "cancelled"]).toContain(postCancelDetails.status);
+      }),
+    ),
+);
+
+it.effect(
+  "propagates approved routine autonomy end-to-end from PavraRoutines through remote notify to member worker runtimeMode and populates pendingRequest on legacy promote-to-direct",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkSecret = "71".repeat(32);
+        const macSecret = "72".repeat(32);
+        const macProj = ProjectId.make("proj-mac-routine-e2e");
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
+          projects: [macProj],
+          coordinatorDigest: "74".repeat(32),
+        });
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          secretHex: sparkSecret,
+          coordinatorGrantsV2: true,
+          members: [{ name: "Mac", secretHex: macSecret }],
+        });
+        const now = DateTime.makeUnsafe("2026-12-10T00:00:00.000Z");
+        yield* TestClock.setTime(Date.parse("2026-12-10T00:00:00.000Z"));
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          supervisorBinding: null,
+          projects: [{ id: macProj, title: "Mac Routine Repo", deletedAt: null, archivedAt: null }],
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          peerSender: (_peer, body) => member.engine.receive(body),
+        });
+        const personal = coordinator.personalBinding!;
+
+        // Build REAL PavraRoutines wired to REAL coordinator PavraTaskEngine (ZERO mocking of engine.run!).
+        const scheduledJobs: Array<{ readonly name: string; readonly run: Effect.Effect<void> }> =
+          [];
+        const routines = yield* PavraRoutines.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(ServerConfig, coordinator.serverConfig),
+              Layer.succeed(PavraAssistant, coordinator.assistantService),
+              Layer.succeed(PavraTaskEngine.PavraTaskEngine, coordinator.engine),
+              Layer.succeed(
+                Scheduler.Scheduler,
+                Scheduler.Scheduler.of({
+                  register: (name, run) =>
+                    Effect.contextWith((context) => {
+                      scheduledJobs.push({
+                        name,
+                        run: run.pipe(Effect.provide(context), Effect.ignore),
+                      });
+                      return Effect.void;
+                    }),
+                }),
+              ),
+            ),
+          ),
+        );
+
+        // Propose and authorize a remote project routine with autonomy: "auto".
+        const proposed = yield* routines.propose(personal.threadId, {
+          machineId: memberNetwork.id,
+          projectId: macProj,
+          workerName: "nightly-auto",
+          text: "Run nightly checks on Mac",
+          autonomy: "auto",
+          schedule: {
+            repeat: "daily",
+            timeZone: "UTC",
+            startAt: "2026-12-10T01:00:00.000Z",
+          },
+          requestId: "routine-e2e-autonomy-1",
+        });
+        const initialSnap = yield* routines
+          .subscribe(personal.threadId)
+          .pipe(Stream.take(1), Stream.runHead);
+        const accepted = yield* routines.update({
+          threadId: personal.threadId,
+          revision: Option.getOrThrow(initialSnap).revision,
+          change: { action: "decide", id: proposed.id, decision: "accept" },
+        });
+        expect(accepted.items[0]?.autonomy).toBe("auto");
+
+        // Trigger the due routine tick and coordinator sync -> remote Mac worker MUST launch with runtimeMode="auto"!
+        yield* TestClock.setTime(Date.parse("2026-12-10T01:00:00.000Z"));
+        yield* scheduledJobs[0]!.run;
+        yield* coordinator.engine.tick;
+
+        expect(member.launchedWorkers).toHaveLength(1);
+        expect(member.launchedWorkers[0]?.runtimeMode).toBe("auto");
+        expect(member.launchedWorkers[0]?.projectId).toBe(macProj);
+        const taskId = member.launchedWorkers[0]!.pavraWorker!.taskId;
+        const details = yield* coordinator.engine.details(personal.threadId, taskId);
+        expect(details.autonomy).toBe("auto");
+
+        // Also verify remote sandbox routine (second remote notify branch) propagates autonomy too!
+        const sandboxRoutine = yield* routines.propose(personal.threadId, {
+          machineId: memberNetwork.id,
+          workerName: "sandbox-auto",
+          text: "Run sandbox routine on Mac",
+          autonomy: "auto-accept-edits",
+          schedule: {
+            repeat: "daily",
+            timeZone: "UTC",
+            startAt: "2026-12-10T02:00:00.000Z",
+          },
+          requestId: "routine-e2e-autonomy-sandbox",
+        });
+        const snap2 = yield* routines
+          .subscribe(personal.threadId)
+          .pipe(Stream.take(1), Stream.runHead);
+        yield* routines.update({
+          threadId: personal.threadId,
+          revision: Option.getOrThrow(snap2).revision,
+          change: { action: "decide", id: sandboxRoutine.id, decision: "accept" },
+        });
+        yield* TestClock.setTime(Date.parse("2026-12-10T02:00:00.000Z"));
+        yield* scheduledJobs[0]!.run;
+        yield* coordinator.engine.tick;
+
+        expect(member.launchedWorkers).toHaveLength(2);
+        expect(member.launchedWorkers[1]?.runtimeMode).toBe("auto-accept-edits");
+
+        // P3-6: Legacy notify promote-to-direct immediately populates pendingRequestsByTaskId from reply.pendingRequest.
+        const promoteNotify = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: memberNetwork.id,
+            requestId: "req-promote-pending-1",
+            text: "Promote with pending request",
+          })).message,
+        ) as { readonly taskId: string };
+        coordinator.setPeerSender((_peer, body) =>
+          Effect.sync(() => {
+            const req = decodeJson(body) as { readonly action: string; readonly id: string };
+            if (req.action === "notify" && req.id === promoteNotify.taskId) {
+              return encodeJson({
+                id: req.id,
+                status: "waiting",
+                workerName: "promoted-worker",
+                threadId: ThreadId.make("pavra-worker-" + req.id),
+                projectId: ProjectId.make("pavra-worker-" + req.id),
+                kind: "sandbox",
+                runGeneration: 0,
+                activeRequestKey: taskKey("direct-start", req.id),
+                pendingAttention: "approval",
+                pendingRequest: {
+                  requestId: "req-promoted-immediate",
+                  attention: "approval",
+                  kind: "command",
+                  title: "Run command",
+                  summary: "Needs immediate approval",
+                  command: "ls -la",
+                },
+              });
+            }
+            return encodeJson({ ok: true });
+          }),
+        );
+        yield* coordinator.engine.tick;
+        const promotedDetails = yield* coordinator.engine.details(
+          personal.threadId,
+          promoteNotify.taskId,
+        );
+        expect(promotedDetails.status).toBe("waiting");
+        expect(promotedDetails.pendingRequest?.requestId).toBe("req-promoted-immediate");
+        void now;
       }),
     ),
 );

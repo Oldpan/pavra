@@ -91,3 +91,75 @@ it.effect("list and close require the preview capability before closing a tab", 
     expect((yield* manager.list({ threadId })).sessions).toEqual([]);
   }),
 );
+
+it.effect("allows Pavra workers to close only preview tabs owned by their own thread", () =>
+  Effect.gen(function* () {
+    const workerThreadId = ThreadId.make("pavra-worker-preview-close");
+    const otherThreadId = ThreadId.make("thread-other-preview-owner");
+    const manager = yield* Preview.make.pipe(
+      Effect.provide(
+        Layer.merge(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-preview-worker-close-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+          NodeCrypto.layer,
+        ),
+      ),
+    );
+    const workerTab = yield* manager.open({
+      threadId: workerThreadId,
+      url: "http://localhost:3001",
+    });
+    const otherTab = yield* manager.open({
+      threadId: otherThreadId,
+      url: "http://localhost:3002",
+    });
+    const layerBase = Layer.mergeAll(
+      PreviewAutomationBroker.layer.pipe(
+        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+      Layer.succeed(Preview.PreviewManager, manager),
+      McpToolAccessTestkit.liveThreadsLayer,
+    );
+    const toolkit = yield* PreviewControlsToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(PreviewControlsHandlers.layer).pipe(
+          Layer.provide(layerBase),
+        ),
+      ),
+    );
+    const workerScope: McpInvocationContext.McpInvocationScope = {
+      environmentId: EnvironmentId.make("preview-controls-environment"),
+      requestNamespace: "preview-worker-session",
+      thread: {
+        threadId: workerThreadId,
+        providerSessionId: "preview-worker-session",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        pavraWorker: true,
+      },
+      client: undefined,
+      capabilities: new Set(["preview"]),
+      issuedAt: 0,
+    };
+    const closeTab = (tabId: typeof workerTab.tabId) =>
+      toolkit.handle("t3_preview_close", { tabId }).pipe(
+        Stream.unwrap,
+        Stream.runCollect,
+        Effect.map((parts) => parts.at(-1)?.result),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, workerScope),
+        Effect.provide(layerBase),
+      );
+
+    // Cannot close another thread's tab.
+    expect(yield* closeTab(otherTab.tabId)).toMatchObject({
+      _tag: "OrchestratorMcpFailure",
+      code: "capability_denied",
+    });
+    expect((yield* manager.list({ threadId: otherThreadId })).sessions).toEqual([otherTab]);
+
+    // Can close its own tab.
+    expect(yield* closeTab(workerTab.tabId)).toEqual({});
+    expect((yield* manager.list({ threadId: workerThreadId })).sessions).toEqual([]);
+    expect((yield* manager.list({ threadId: otherThreadId })).sessions).toEqual([otherTab]);
+  }),
+);

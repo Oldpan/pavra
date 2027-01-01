@@ -1407,7 +1407,7 @@ const ThreadComposerContent = memo(function ThreadComposerContent(
           </ComposerPopoverAnchor>
         ) : null}
 
-        {!personal &&
+        {!personalLocked &&
         selectedProviderStatus?.compatibilityAdvisory?.message &&
         (selectedProviderStatus.compatibilityAdvisory.status === "unsupported" ||
           selectedProviderStatus.compatibilityAdvisory.status === "broken") ? (

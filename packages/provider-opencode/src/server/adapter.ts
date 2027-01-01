@@ -1347,13 +1347,12 @@ export const makeOpenCodeAdapter = Effect.fn("makeOpenCodeAdapter")(function* (
         const pavraAgent = isPavraAgentThread(input.threadId);
         const pavraWorker = mcpSession?.pavraWorker === true || isPavraWorkerThread(input.threadId);
         const suppressT3Orchestration = pavraAgent || pavraWorker;
-        const orchestrationSystemPrompt = suppressT3Orchestration
-          ? undefined
-          : t3OrchestrationSystemPrompt(
-              hasT3Mcp,
-              mcpSession?.capabilities?.has("device") === true,
-              mcpSession?.capabilities?.has("preview") === true,
-            );
+        const orchestrationSystemPrompt = t3OrchestrationSystemPrompt(
+          hasT3Mcp,
+          !pavraAgent && mcpSession?.capabilities?.has("device") === true,
+          !pavraAgent && mcpSession?.capabilities?.has("preview") === true,
+          { pavraAgent, pavraWorker },
+        );
         if (hasT3Mcp) {
           yield* OpenCodeRuntime.runOpenCodeSdk("mcp.add", () =>
             client.mcp.add({

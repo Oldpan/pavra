@@ -216,6 +216,7 @@ export function routinesPaths(stateDir: string, bindingId: string) {
   const goalLinksFile = NodePath.join(directory, `${bindingId}.goal-links.json`);
   const goalLinksPendingFile = NodePath.join(directory, `${bindingId}.goal-links.pending.json`);
   const autonomyFile = NodePath.join(directory, `${bindingId}.autonomy.json`);
+  const autonomyPendingFile = NodePath.join(directory, `${bindingId}.autonomy.pending.json`);
   const manualRunsFile = NodePath.join(directory, `${bindingId}.manual-runs.json`);
   return {
     root,
@@ -224,6 +225,7 @@ export function routinesPaths(stateDir: string, bindingId: string) {
     goalLinksFile,
     goalLinksPendingFile,
     autonomyFile,
+    autonomyPendingFile,
     manualRunsFile,
   };
 }
@@ -244,17 +246,116 @@ const StoredRoutineAutonomySchema = Schema.Struct({
 });
 export type StoredRoutineAutonomy = typeof StoredRoutineAutonomySchema.Type;
 
+const PendingRoutineAutonomySchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  expectedRevisions: Schema.Record(ThreadId, NonNegativeInt),
+  removedThreadIds: Schema.optionalKey(Schema.Array(ThreadId)),
+  autonomy: StoredRoutineAutonomySchema,
+});
+
 const routineAutonomyJson = Schema.fromJsonString(StoredRoutineAutonomySchema);
 const decodeRoutineAutonomy = Schema.decodeUnknownSync(routineAutonomyJson);
 const encodeRoutineAutonomy = Schema.encodeSync(routineAutonomyJson);
+const pendingRoutineAutonomyJson = Schema.fromJsonString(PendingRoutineAutonomySchema);
+const decodePendingRoutineAutonomy = Schema.decodeUnknownSync(pendingRoutineAutonomyJson);
+const encodePendingRoutineAutonomy = Schema.encodeSync(pendingRoutineAutonomyJson);
 
 function defaultRoutineAutonomy(bindingId: string): StoredRoutineAutonomy {
   return { version: 1, bindingId, routines: [], proposals: [] };
 }
 
 export function routineAutonomyStore(stateDir: string) {
-  async function read(binding: Pick<Binding, "id">): Promise<StoredRoutineAutonomy> {
+  async function clearPending(binding: Pick<Binding, "id">): Promise<void> {
     const paths = routinesPaths(stateDir, binding.id);
+    await NodeFSP.rm(paths.autonomyPendingFile, { force: true }).catch(() => {});
+  }
+
+  async function stagePending(
+    binding: Pick<Binding, "id">,
+    input: {
+      readonly expectedRevisions: Readonly<Record<ThreadId, number>>;
+      readonly removedThreadIds?: readonly ThreadId[];
+      readonly autonomy: StoredRoutineAutonomy;
+    },
+  ): Promise<void> {
+    if (input.autonomy.bindingId !== binding.id) throw invalidFile();
+    const raw = encodePendingRoutineAutonomy({
+      version: 1,
+      bindingId: binding.id,
+      expectedRevisions: input.expectedRevisions,
+      ...(input.removedThreadIds?.length ? { removedThreadIds: input.removedThreadIds } : {}),
+      autonomy: input.autonomy,
+    });
+    if (utf8Encoder.encode(raw).length > 128 * 1024) throw invalidFile();
+    const paths = routinesPaths(stateDir, binding.id);
+    await ensureLocalDirectory(paths.root, true);
+    await ensureLocalDirectory(paths.directory, true);
+    await replacePrivateFile(paths.autonomyPendingFile, raw, { syncDir: true });
+  }
+
+  async function write(binding: Pick<Binding, "id">, data: StoredRoutineAutonomy): Promise<void> {
+    if (data.bindingId !== binding.id) throw invalidFile();
+    const raw = encodeRoutineAutonomy(data);
+    if (utf8Encoder.encode(raw).length > 128 * 1024) throw invalidFile();
+    const paths = routinesPaths(stateDir, binding.id);
+    await ensureLocalDirectory(paths.root, true);
+    await ensureLocalDirectory(paths.directory, true);
+    await replacePrivateFile(paths.autonomyFile, raw, { syncDir: true });
+  }
+
+  async function read(
+    binding: Pick<Binding, "id">,
+    stored?: StoredRoutines,
+  ): Promise<StoredRoutineAutonomy> {
+    const paths = routinesPaths(stateDir, binding.id);
+    // Recover any interrupted two-phase autonomy commit against the committed routine ledger so
+    // a crash during a downgrade (e.g. full-access -> approval-required) never leaves stale
+    // elevated autonomy on disk.
+    if (stored) {
+      let pendingRaw: string | null = null;
+      try {
+        await ensureLocalDirectory(paths.root);
+        await ensureLocalDirectory(paths.directory);
+        pendingRaw = await readPrivateFile(paths.autonomyPendingFile, {
+          maxBytes: 128 * 1024,
+          privateMode: true,
+        });
+      } catch (cause) {
+        if (!isMissingFileError(cause)) throw invalidFile();
+      }
+      if (pendingRaw !== null) {
+        let pending: typeof PendingRoutineAutonomySchema.Type;
+        try {
+          pending = decodePendingRoutineAutonomy(pendingRaw);
+        } catch {
+          await clearPending(binding);
+          pending = undefined as never;
+        }
+        if (pending) {
+          if (pending.bindingId !== binding.id) {
+            await clearPending(binding);
+          } else {
+            const revisionsMet = Object.entries(pending.expectedRevisions).every(
+              ([tid, rev]) => (stored.revisions[tid as ThreadId] ?? 0) >= rev,
+            );
+            const removalsMet =
+              !pending.removedThreadIds ||
+              pending.removedThreadIds.every(
+                (tid) =>
+                  !stored.routines.some((r) => r.threadId === tid) &&
+                  !stored.proposals.some((p) => p.threadId === tid),
+              );
+            if (revisionsMet && removalsMet) {
+              await write(binding, pending.autonomy);
+              await clearPending(binding);
+              return pending.autonomy;
+            }
+            await clearPending(binding);
+          }
+        }
+      }
+    }
     try {
       await ensureLocalDirectory(paths.root);
       await ensureLocalDirectory(paths.directory);
@@ -271,17 +372,7 @@ export function routineAutonomyStore(stateDir: string) {
     }
   }
 
-  async function write(binding: Pick<Binding, "id">, data: StoredRoutineAutonomy): Promise<void> {
-    if (data.bindingId !== binding.id) throw invalidFile();
-    const raw = encodeRoutineAutonomy(data);
-    if (utf8Encoder.encode(raw).length > 128 * 1024) throw invalidFile();
-    const paths = routinesPaths(stateDir, binding.id);
-    await ensureLocalDirectory(paths.root, true);
-    await ensureLocalDirectory(paths.directory, true);
-    await replacePrivateFile(paths.autonomyFile, raw, { syncDir: true });
-  }
-
-  return { read, write };
+  return { read, write, stagePending, clearPending };
 }
 
 const RoutineGoalLinkSchema = Schema.Struct({

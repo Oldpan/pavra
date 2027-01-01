@@ -779,7 +779,10 @@ function ModelPickerContent() {
       ? { ...descriptor, options: selectableProviderOptionChoices(descriptor) }
       : descriptor,
   );
-  const runtimeModes = assistant
+  const hideRuntimeModes =
+    assistant ||
+    (target !== null && !isDraftTarget(target) && isPavraPersonalThread(target.threadId));
+  const runtimeModes = hideRuntimeModes
     ? []
     : RUNTIME_MODE_CHOICES.filter(
         (choice) =>

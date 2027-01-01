@@ -11,6 +11,7 @@ import {
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
+import { isPavraAgentThread, isPavraWorkerThread } from "@t3tools/contracts/pavraAssistant";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { parseElicitationForm } from "@t3tools/provider-acp/server/elicitationForm";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
@@ -265,6 +266,7 @@ interface ThreadState {
   readonly nativeId: string;
   providerThread: OrchestrationV2ProviderThread;
   appThreadId: ThreadId;
+  pavraWorker?: boolean;
   /** False until Copilot has the session, which it gets with the first turn. */
   created: boolean;
   session: CopilotSessionHandle | null;
@@ -2253,6 +2255,12 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           Effect.map((settings) => settings.agentFeedback.mode),
           Effect.orElseSucceed(() => "off" as const),
         );
+        const pavraAgent = isPavraAgentThread(state.appThreadId);
+        const pavraWorker =
+          state.pavraWorker === true ||
+          mcp?.pavraWorker === true ||
+          isPavraWorkerThread(state.appThreadId);
+        const suppressT3Orchestration = pavraAgent || pavraWorker;
         const config: SessionConfig = {
           cwd: threadCwd,
           trusted: policy.runtimeMode === "full-access",
@@ -2264,14 +2272,16 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           systemMessage: [
             t3OrchestrationSystemPrompt(
               mcp !== undefined,
-              mcp?.capabilities?.has("device") === true,
-              mcp?.capabilities?.has("preview") === true,
+              !pavraAgent && mcp?.capabilities?.has("device") === true,
+              !pavraAgent && mcp?.capabilities?.has("preview") === true,
+              { pavraAgent, pavraWorker },
             ),
-            mcp === undefined ? undefined : BACKGROUND_WAIT_INSTRUCTIONS,
+            suppressT3Orchestration || mcp === undefined ? undefined : BACKGROUND_WAIT_INSTRUCTIONS,
             buildRuntimeInstructions({
               harness: "GitHub Copilot CLI",
-              agentFeedback: mcp === undefined ? "off" : agentFeedback,
+              agentFeedback: suppressT3Orchestration || mcp === undefined ? "off" : agentFeedback,
               runtimePolicy: policy,
+              ...(suppressT3Orchestration ? { pullRequestLinking: false } : {}),
             }),
           ]
             .filter((part) => part !== undefined)
@@ -2581,6 +2591,9 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         compactOnly: boolean,
       ) {
         const state = yield* register(turnInput.providerThread, turnInput.threadId, true);
+        if (turnInput.appThread.pavraWorker !== undefined) {
+          state.pavraWorker = true;
+        }
         if (state.turn !== null) {
           return yield* protocolError(
             `GitHub Copilot turn ${state.turn.providerTurnId} is still active`,

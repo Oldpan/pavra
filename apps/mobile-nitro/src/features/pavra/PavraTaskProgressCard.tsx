@@ -3,6 +3,7 @@ import {
   buildPendingRequestAnswers,
   canCancelPavraTask,
   canConfirmPavraTaskCancellation,
+  canSubmitPendingInputInline,
   createTaskWorkerLinksAtom,
   isPavraTaskApprovalsSupported,
   isPavraTaskProgressSupported,
@@ -25,9 +26,16 @@ import {
 } from "@t3tools/contracts/pavraAssistant";
 import { createMessageTimeFormatter } from "@t3tools/shared/messageTimestamp";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
-import { ScrollView, ScrollViewContent, Text, TextInput, View } from "nitro-ui-renderer";
+import {
+  ScrollView,
+  ScrollViewContent,
+  Text,
+  TextInput,
+  type TextInputRef,
+  View,
+} from "nitro-ui-renderer";
 
 import { useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import { useIsFocused } from "../../lib/screenState.ts";
@@ -203,6 +211,47 @@ function useSupportsApprovals(threadRef: ScopedThreadRef) {
   return canRespond && isPavraTaskApprovalsSupported(config);
 }
 
+function ControlledNitroTextInput({
+  value,
+  placeholder,
+  disabled,
+  onChangeText,
+}: {
+  readonly value: string;
+  readonly placeholder: string;
+  readonly disabled: boolean;
+  readonly onChangeText: (text: string) => void;
+}) {
+  const theme = useTheme();
+  const inputRef = useRef<TextInputRef>(null);
+  const lastTextRef = useRef(value);
+  useLayoutEffect(() => {
+    if (value !== lastTextRef.current) {
+      lastTextRef.current = value;
+      inputRef.current?.setText(value);
+    }
+  }, [value]);
+  return (
+    <TextInput
+      ref={inputRef}
+      placeholder={placeholder}
+      defaultValue={value}
+      onTextChanged={(change) => {
+        if (change.text === lastTextRef.current) return;
+        lastTextRef.current = change.text;
+        onChangeText(change.text);
+      }}
+      onBeforeTextChange={(edit) => (disabled ? edit.text : edit.proposedText)}
+      layout={{ height: 40, paddingLeft: 10, paddingRight: 10, borderWidth: 1 }}
+      style={{
+        background: theme.inputBackground,
+        borderColor: theme.inputBorder,
+        cornerRadius: 10,
+      }}
+    />
+  );
+}
+
 function PavraTaskPendingRequestCard({
   threadRef,
   taskId,
@@ -216,10 +265,11 @@ function PavraTaskPendingRequestCard({
 }) {
   const theme = useTheme();
   const copy = pavraTaskCopy(useMessages());
+  const registry = useContext(RegistryContext);
+  const refreshTasks = useAtomRefresh(projectEnvironment.pavraTasksAtom(threadRef));
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [draft, setDraft] = useState<PavraPendingInputDraft>({});
-  const [fallbackText, setFallbackText] = useState("");
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
@@ -227,6 +277,11 @@ function PavraTaskPendingRequestCard({
       mounted.current = false;
     };
   }, []);
+
+  const refreshTaskState = () => {
+    refreshTasks();
+    registry.refresh(projectEnvironment.pavraTaskDetailsAtom(threadRef, taskId));
+  };
 
   const sendDecision = async (decision: PavraTaskRespondDecision) => {
     if (submitting) return;
@@ -251,11 +306,13 @@ function PavraTaskPendingRequestCard({
     setSubmitting(false);
     if (outcome._tag === "Failure") {
       setErrorMessage(copy.approvalFailed);
+      refreshTaskState();
     }
   };
 
-  const answers =
-    request.attention === "input" ? buildPendingRequestAnswers(request, draft, fallbackText) : null;
+  const isInput = request.attention === "input";
+  const inlineInputSupported = isInput && canSubmitPendingInputInline(request);
+  const answers = inlineInputSupported ? buildPendingRequestAnswers(request, draft) : null;
 
   const sendAnswers = async () => {
     if (submitting || !answers) return;
@@ -280,10 +337,10 @@ function PavraTaskPendingRequestCard({
     setSubmitting(false);
     if (outcome._tag === "Failure") {
       setErrorMessage(copy.inputFailed);
+      refreshTaskState();
     }
   };
 
-  const isInput = request.attention === "input";
   const allowForTask = !isInput && request.kind !== "mcp-elicitation";
 
   return (
@@ -314,10 +371,15 @@ function PavraTaskPendingRequestCard({
         ) : null}
       </View>
       {request.command ? (
-        <View layout={{ padding: 8 }} style={{ background: theme.card, cornerRadius: 8 }}>
-          <Text fontSize={11} color={theme.foreground} numberOfLines={0}>
-            {request.command}
+        <View layout={{ gap: 2 }}>
+          <Text fontSize={11} fontWeight="medium" color={theme.muted}>
+            {copy.commandLabel}
           </Text>
+          <View layout={{ padding: 8 }} style={{ background: theme.card, cornerRadius: 8 }}>
+            <Text fontSize={11} color={theme.foreground} numberOfLines={0}>
+              {request.command}
+            </Text>
+          </View>
         </View>
       ) : null}
       {request.filePaths && request.filePaths.length > 0 ? (
@@ -334,12 +396,22 @@ function PavraTaskPendingRequestCard({
       ) : null}
       {isInput ? (
         <View layout={{ gap: 8 }}>
-          {request.questions && request.questions.length > 0 ? (
+          {inlineInputSupported && request.questions ? (
             request.questions.map((question) => {
               const selectedValues = draft[question.id] ?? [];
               const multi = question.multiSelect === true;
+              const optionLabels = new Set((question.options ?? []).map((opt) => opt.label));
+              const customValue =
+                !multi && selectedValues.length === 1 && !optionLabels.has(selectedValues[0]!)
+                  ? selectedValues[0]!
+                  : "";
               return (
                 <View key={question.id} layout={{ gap: 6 }}>
+                  {question.header ? (
+                    <Text fontSize={11} fontWeight="medium" color={theme.muted} numberOfLines={0}>
+                      {question.header}
+                    </Text>
+                  ) : null}
                   <Text
                     fontSize={12}
                     fontWeight="medium"
@@ -375,39 +447,26 @@ function PavraTaskPendingRequestCard({
                     </View>
                   ) : null}
                   {!question.options || question.options.length === 0 || !multi ? (
-                    <TextInput
+                    <ControlledNitroTextInput
                       placeholder={copy.answerPlaceholder}
-                      defaultValue=""
-                      onTextChanged={(change) =>
-                        setDraft((current) =>
-                          setPendingQuestionText(current, question.id, change.text),
-                        )
+                      disabled={submitting}
+                      value={
+                        question.options && question.options.length > 0
+                          ? customValue
+                          : (selectedValues[0] ?? "")
                       }
-                      onBeforeTextChange={(edit) => (submitting ? edit.text : edit.proposedText)}
-                      layout={{ height: 40, paddingLeft: 10, paddingRight: 10, borderWidth: 1 }}
-                      style={{
-                        background: theme.inputBackground,
-                        borderColor: theme.inputBorder,
-                        cornerRadius: 10,
-                      }}
+                      onChangeText={(text) =>
+                        setDraft((current) => setPendingQuestionText(current, question.id, text))
+                      }
                     />
                   ) : null}
                 </View>
               );
             })
           ) : (
-            <TextInput
-              placeholder={copy.answerPlaceholder}
-              defaultValue=""
-              onTextChanged={(change) => setFallbackText(change.text)}
-              onBeforeTextChange={(edit) => (submitting ? edit.text : edit.proposedText)}
-              layout={{ height: 40, paddingLeft: 10, paddingRight: 10, borderWidth: 1 }}
-              style={{
-                background: theme.inputBackground,
-                borderColor: theme.inputBorder,
-                cornerRadius: 10,
-              }}
-            />
+            <Text fontSize={12} lineHeight={17} color={theme.secondary} numberOfLines={0}>
+              {copy.answerInWorkerThread}
+            </Text>
           )}
           {errorMessage ? (
             <Text fontSize={12} color={theme.danger} numberOfLines={0}>
@@ -415,13 +474,15 @@ function PavraTaskPendingRequestCard({
             </Text>
           ) : null}
           <View layout={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            <Button
-              label={submitting ? copy.sendingDecision : copy.submitAnswer}
-              tone="primary"
-              compact
-              disabled={submitting || !answers}
-              onPress={() => void sendAnswers()}
-            />
+            {inlineInputSupported ? (
+              <Button
+                label={submitting ? copy.sendingDecision : copy.submitAnswer}
+                tone="primary"
+                compact
+                disabled={submitting || !answers}
+                onPress={() => void sendAnswers()}
+              />
+            ) : null}
             <Button
               label={copy.deny}
               tone="danger"

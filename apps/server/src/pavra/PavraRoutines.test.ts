@@ -39,7 +39,12 @@ import type { PavraTaskInput } from "./PavraDispatch.ts";
 import * as PavraRoutines from "./PavraRoutines.ts";
 import { PavraTaskEngine } from "./PavraTaskEngine.ts";
 import { routineDispatchRequestId } from "./routinesLogic.ts";
-import { routinesPaths, routinesStore, type StoredRoutines } from "./routinesStore.ts";
+import {
+  routineAutonomyStore,
+  routinesPaths,
+  routinesStore,
+  type StoredRoutines,
+} from "./routinesStore.ts";
 import { taskKey } from "./taskLedger.ts";
 
 const isDispatchError = Schema.is(OrchestrationDispatchCommandError);
@@ -2443,6 +2448,167 @@ describe("PavraRoutines service", () => {
           text: "Run auto-edit lint fix",
           autonomy: "auto-accept-edits",
         });
+      }),
+  );
+
+  it.effect(
+    "recovers interrupted autonomy downgrade via two-phase pending file, prunes retired thread autonomy, and preserves autonomy on reconciled runNow early return",
+    () =>
+      Effect.gen(function* () {
+        const stateDir = yield* Effect.promise(makeTempStateDir);
+        const h = makeHarness({ stateDir });
+        yield* TestClock.setTime(Date.parse("2026-12-10T00:00:00.000Z"));
+        const { service, registered } = yield* h.buildRoutinesWithManualScheduler();
+        const schedule: PavraRoutineSchedule = {
+          repeat: "daily",
+          timeZone: "UTC",
+          startAt: "2026-12-10T01:00:00.000Z",
+        };
+
+        // 1. Create a full-access routine on MAIN_THREAD and a full-access routine on SIDE_THREAD.
+        const mainProp = yield* service.propose(MAIN_THREAD, {
+          machineId: MAC_ID,
+          text: "Main elevated routine",
+          autonomy: "full-access",
+          schedule,
+          requestId: "routine-main-elevated",
+        });
+        const mainSnap0 = Option.getOrThrow(yield* firstSnapshot(service, MAIN_THREAD));
+        const mainConfirmed = yield* service.update({
+          threadId: MAIN_THREAD,
+          revision: mainSnap0.revision,
+          change: { action: "decide", id: mainProp.id, decision: "accept" },
+        });
+        const mainRoutineId = mainConfirmed.items[0]!.id;
+        expect(mainConfirmed.items[0]?.autonomy).toBe("full-access");
+
+        const sideProp = yield* service.propose(SIDE_THREAD, {
+          machineId: MAC_ID,
+          text: "Side elevated routine",
+          autonomy: "auto",
+          schedule,
+          requestId: "routine-side-elevated",
+        });
+        const sideSnap0 = Option.getOrThrow(yield* firstSnapshot(service, SIDE_THREAD));
+        yield* service.update({
+          threadId: SIDE_THREAD,
+          revision: sideSnap0.revision,
+          change: { action: "decide", id: sideProp.id, decision: "accept" },
+        });
+
+        // 2. Simulate crash mid-downgrade: routines.json committed the downgraded revision, live
+        //    autonomy.json STILL has full-access, while autonomy.pending.json has the downgraded state!
+        const aStore = routineAutonomyStore(stateDir);
+        const primaryBefore = yield* Effect.promise(() =>
+          routinesStore(stateDir).read({ id: BINDING_ID }),
+        );
+        const bumpedRevs = {
+          ...primaryBefore.revisions,
+          [MAIN_THREAD]: (primaryBefore.revisions[MAIN_THREAD] ?? 0) + 1,
+        };
+        const currentAutonomy = yield* Effect.promise(() => aStore.read({ id: BINDING_ID }));
+        yield* Effect.promise(() =>
+          aStore.stagePending(
+            { id: BINDING_ID },
+            {
+              expectedRevisions: bumpedRevs,
+              autonomy: {
+                ...currentAutonomy,
+                routines: currentAutonomy.routines.filter(
+                  (entry) => !(entry.threadId === MAIN_THREAD && entry.id === mainRoutineId),
+                ),
+              },
+            },
+          ),
+        );
+        yield* Effect.promise(() =>
+          routinesStore(stateDir).write(
+            { id: BINDING_ID },
+            { ...primaryBefore, revisions: bumpedRevs },
+          ),
+        );
+        // Next read MUST atomically promote the pending downgrade and clear stale full-access!
+        const recoveredSnap = Option.getOrThrow(yield* firstSnapshot(service, MAIN_THREAD));
+        expect(recoveredSnap.items[0]?.autonomy).toBeUndefined();
+        const diskAutonomyAfterRecover = yield* Effect.promise(() =>
+          aStore.read({ id: BINDING_ID }),
+        );
+        expect(
+          diskAutonomyAfterRecover.routines.some(
+            (r) => r.threadId === MAIN_THREAD && r.id === mainRoutineId,
+          ),
+        ).toBe(false);
+
+        // 3. Re-upgrade MAIN_THREAD routine to "auto", simulate pending manual run that already
+        //    landed in engine, and verify reconciled runNow early return preserves autonomy!
+        const upgradedSnap = yield* service.update({
+          threadId: MAIN_THREAD,
+          revision: recoveredSnap.revision,
+          change: {
+            action: "save",
+            id: mainRoutineId,
+            machineId: MAC_ID,
+            text: "Main elevated routine",
+            autonomy: "auto",
+            schedule,
+            confirmed: true,
+          },
+        });
+        expect(upgradedSnap.items[0]?.autonomy).toBe("auto");
+        const manualReqId =
+          "routine-manual-" +
+          taskKey(
+            "routine-manual",
+            BINDING_ID,
+            MAIN_THREAD,
+            mainRoutineId,
+            String(upgradedSnap.revision),
+          );
+        const manualTaskId = "9".repeat(64);
+        h.tasksById.set(manualTaskId, {
+          id: manualTaskId,
+          threadId: MAIN_THREAD,
+          machineId: MAC_ID,
+          requestId: manualReqId,
+          text: "Main elevated routine",
+          status: "completed",
+        });
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            routinesPaths(stateDir, BINDING_ID).manualRunsFile,
+            JSON.stringify({
+              version: 1,
+              bindingId: BINDING_ID,
+              pending: [
+                {
+                  threadId: MAIN_THREAD,
+                  routineId: mainRoutineId,
+                  revision: upgradedSnap.revision,
+                  requestId: manualReqId,
+                  machineId: MAC_ID,
+                  startedAt: "2026-12-10T00:05:00.000Z",
+                },
+              ],
+            }),
+            { mode: 0o600 },
+          ),
+        );
+        const reconciledSnap = yield* service.update({
+          threadId: MAIN_THREAD,
+          revision: upgradedSnap.revision,
+          change: { action: "runNow", id: mainRoutineId },
+        });
+        expect(reconciledSnap.items[0]?.autonomy).toBe("auto");
+
+        // 4. Retire SIDE_THREAD and run due routines -> SIDE_THREAD must be pruned from autonomy.json!
+        h.conversations.get(SIDE_THREAD)!.deleted = true;
+        yield* TestClock.setTime(Date.parse("2026-12-10T01:00:00.000Z"));
+        yield* registered[0]!.run;
+        const diskAutonomyAfterPrune = yield* Effect.promise(() => aStore.read({ id: BINDING_ID }));
+        expect(diskAutonomyAfterPrune.routines.some((r) => r.threadId === SIDE_THREAD)).toBe(false);
+        expect(diskAutonomyAfterPrune.proposals.some((p) => p.threadId === SIDE_THREAD)).toBe(
+          false,
+        );
       }),
   );
 });

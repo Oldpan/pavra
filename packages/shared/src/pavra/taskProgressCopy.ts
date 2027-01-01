@@ -52,6 +52,7 @@ export function pavraTaskCopy(resolve: M = mSource) {
     deny: resolve(msg("Deny")),
     submitAnswer: resolve(msg("Send answer")),
     answerPlaceholder: resolve(msg("Type your answer…")),
+    answerInWorkerThread: resolve(msg("Open the worker thread to answer this request.")),
     approvalFailed: resolve(msg("Could not send your decision.")),
     inputFailed: resolve(msg("Could not send your answer.")),
     approvalNeeded: resolve(msg("Approval needed")),

@@ -27,6 +27,7 @@ import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 import { EnvironmentRpcUnavailableError } from "../rpc/client.ts";
 import {
   buildPendingRequestAnswers,
+  canSubmitPendingInputInline,
   createTaskWorkerLinksAtom,
   isPavraMemberSupervisor,
   isPavraTaskApprovalsSupported,
@@ -2010,7 +2011,20 @@ describe("Pavra task approval helpers", () => {
       title: "Confirm?",
       summary: "Provide confirmation",
     };
+    expect(canSubmitPendingInputInline(fallbackReq)).toBe(false);
     expect(buildPendingRequestAnswers(fallbackReq, {}, "   ")).toBeNull();
-    expect(buildPendingRequestAnswers(fallbackReq, {}, "yes")).toEqual({ response: "yes" });
+    expect(buildPendingRequestAnswers(fallbackReq, {}, "yes")).toBeNull();
+
+    const truncatedReq = {
+      requestId: "req-truncated",
+      attention: "input" as const,
+      kind: "user-input" as const,
+      title: "Many questions",
+      summary: "Too many questions to render inline",
+      questions: [{ id: "q1", question: "First?" }],
+      inlineSubmitSupported: false,
+    };
+    expect(canSubmitPendingInputInline(truncatedReq)).toBe(false);
+    expect(buildPendingRequestAnswers(truncatedReq, { q1: ["yes"] }, "")).toBeNull();
   });
 });

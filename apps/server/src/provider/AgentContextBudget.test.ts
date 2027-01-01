@@ -750,6 +750,39 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
           const openCodeWorkerPrompt = t3OrchestrationSystemPrompt(true, true, true, {
             pavraWorker: true,
           });
+          const copilotWorkerPrompt = t3OrchestrationSystemPrompt(true, true, true, {
+            pavraAgent: false,
+            pavraWorker: true,
+          });
+          const copilotPersonalPrompt = t3OrchestrationSystemPrompt(true, true, true, {
+            pavraAgent: true,
+            pavraWorker: false,
+          });
+
+          // Verify every provider adapter wires Pavra worker browser/device instructions without
+          // short-circuiting on `suppressT3Orchestration`.
+          const repoRoot = path.resolve(
+            path.dirname(new URL(import.meta.url).pathname),
+            "../../../..",
+          );
+          const adapterFiles = [
+            "packages/provider-acp/src/server/adapter.ts",
+            "packages/provider-cursor/src/server/adapter.ts",
+            "packages/provider-opencode/src/server/adapter.ts",
+            "packages/provider-opencode/src/server/v2/adapter.ts",
+            "packages/provider-copilot/src/server/adapter.ts",
+          ] as const;
+          for (const relPath of adapterFiles) {
+            const source = yield* fs.readFileString(path.join(repoRoot, relPath));
+            expect(source, relPath).toContain("pavraWorker");
+            expect(source, relPath).toContain("pavraAgent");
+            expect(source, relPath).not.toMatch(
+              /hasDeviceTools:\s*!suppressT3Orchestration|hasBrowserTools:\s*!suppressT3Orchestration/,
+            );
+            expect(source, relPath).not.toMatch(
+              /suppressT3Orchestration\s*\?\s*(?:undefined|messageWithAttachments)\s*:\s*t3Orchestration/,
+            );
+          }
 
           expect(utf8Bytes(claudePersonalAppend)).toBeLessThanOrEqual(1_200);
           expect(utf8Bytes(codexPersonalAppend)).toBeLessThanOrEqual(1_000);
@@ -769,6 +802,9 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
           expect(cursorWorkerPrompt).toContain("device_open");
           expect(openCodeWorkerPrompt).toContain("preview_status");
           expect(openCodeWorkerPrompt).toContain("device_open");
+          expect(copilotWorkerPrompt).toContain("preview_status");
+          expect(copilotWorkerPrompt).toContain("device_open");
+          expect(copilotPersonalPrompt).toBeUndefined();
           // Personal Assistant remains strictly free of browser/device/orchestration instructions.
           for (const promptText of [claudePersonalAppend, codexPersonalAppend, acpPersonalPrompt]) {
             expect(promptText).not.toContain("orchestrator_capabilities");
@@ -785,6 +821,7 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
             acpWorkerPrompt,
             cursorWorkerPrompt,
             openCodeWorkerPrompt ?? "",
+            copilotWorkerPrompt ?? "",
           ]) {
             expect(promptText).not.toContain("orchestrator_capabilities");
             expect(promptText).not.toContain("delegate_task");

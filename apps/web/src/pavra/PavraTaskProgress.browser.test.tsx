@@ -18,6 +18,7 @@ import {
   type AuthSessionState,
 } from "@t3tools/contracts/auth";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   PAVRA_ASSISTANT_THREAD_PREFIX,
@@ -36,6 +37,7 @@ import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -1146,12 +1148,22 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
         httpBaseUrl: "https://example.test",
         wsBaseUrl: "wss://example.test",
       });
+      let failNextRespond = false;
+      let refreshedTasks: readonly PavraTaskSummary[] = [];
+      let refreshedDetails: PavraTaskDetails | null = null;
       const rpcSession = {
         client: {
           [WS_METHODS.pavraRespondTaskRequest]: (input: PavraTaskRespondInput) =>
-            Effect.sync(() => {
-              respondCalls.push(input);
-            }),
+            failNextRespond
+              ? Effect.fail(new OrchestrationDispatchCommandError({ message: "stale request" }))
+              : Effect.sync(() => {
+                  respondCalls.push(input);
+                }),
+          [WS_METHODS.pavraSubscribeTasks]: () => Stream.make(refreshedTasks),
+          [WS_METHODS.pavraTaskDetails]: () =>
+            refreshedDetails
+              ? Effect.succeed(refreshedDetails)
+              : Effect.fail(new OrchestrationDispatchCommandError({ message: "no details" })),
         },
       };
       const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (_envId, effect) =>
@@ -1239,7 +1251,11 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
         },
       };
 
-      const makeSeeded = (tasks: readonly PavraTaskSummary[], hostConfig: TestServerConfig) => {
+      const makeSeeded = (
+        tasks: readonly PavraTaskSummary[],
+        hostConfig: TestServerConfig,
+        extraInitialValues?: ReadonlyArray<ReturnType<typeof Atom.initialValue>>,
+      ) => {
         const presentations = new Map<EnvironmentId, EnvironmentPresentation>([
           [HOST_ENV, makePresentation(HOST_ENV, "Spark", hostConfig)],
         ]);
@@ -1280,6 +1296,7 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
             seed(projectEnvironment.pavraFetchDelivery.permissionAtom(HOST_ENV), false),
             seed(projectEnvironment.pavraAuthorizeDelivery.permissionAtom(HOST_ENV), false),
             seed(projectEnvironment.pavraTasksAtom(sourceRef), AsyncResult.success(tasks), true),
+            ...(extraInitialValues ?? []),
           ],
         });
         for (const atom of atoms) registry.mount(atom);
@@ -1366,6 +1383,130 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
         expect(screen.getByRole("button", { name: approveOnceLabel }).elements()).toHaveLength(0);
       } finally {
         legacyRegistry.dispose();
+      }
+
+      // 4. Truncated/unsubmittable user_input omits Send answer form and shows open-worker notice.
+      const truncatedInputTask: PavraTaskSummary = {
+        ...makeTaskSummary(),
+        id: "f".repeat(64),
+        status: "waiting",
+        pendingAttention: "input",
+        pendingRequest: {
+          requestId: "req-truncated-input",
+          attention: "input",
+          kind: "user-input",
+          title: "Many questions",
+          summary: "Too many questions for inline reply",
+          inlineSubmitSupported: false,
+        },
+      };
+      const truncatedRegistry = makeSeeded([truncatedInputTask], approvalHostConfig);
+      try {
+        await using screen = await render(
+          <RegistryContext value={truncatedRegistry}>
+            <PavraTaskProgress
+              tasksSupported={true}
+              threadRef={sourceRef}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              onOpenThread={() => {}}
+            />
+          </RegistryContext>,
+          { locale },
+        );
+        await expect
+          .element(
+            screen.getByText(
+              locale === "zh"
+                ? "请打开工作线程回复此请求。"
+                : "Open the worker thread to answer this request.",
+            ),
+          )
+          .toBeVisible();
+        expect(screen.getByRole("button", { name: sendAnswerLabel }).elements()).toHaveLength(0);
+        await expect.element(screen.getByRole("button", { name: denyLabel })).toBeVisible();
+      } finally {
+        truncatedRegistry.dispose();
+      }
+
+      // 5. PavraTaskDialog hides redundant taskHint when actionable inline approval card is present,
+      //    and failed pavraRespondTaskRequest triggers task/details refresh so stale cards clear cleanly.
+      failNextRespond = true;
+      const clearedApprovalTask: PavraTaskSummary = {
+        ...makeTaskSummary(),
+        id: approvalTask.id,
+        status: "working",
+        ...(approvalTask.originChatId !== undefined
+          ? { originChatId: approvalTask.originChatId }
+          : {}),
+        ...(approvalTask.originChatTitle !== undefined
+          ? { originChatTitle: approvalTask.originChatTitle }
+          : {}),
+      };
+      refreshedTasks = [clearedApprovalTask];
+      refreshedDetails = {
+        id: approvalTask.id,
+        machineId: approvalTask.machineId,
+        machineName: approvalTask.machineName,
+        status: "working",
+        text: approvalTask.title,
+        result: null,
+        workers: [],
+      };
+      const refreshDetailsAtom = projectEnvironment.pavraTaskDetailsAtom(sourceRef, approvalTask);
+      const dialogRegistry = makeSeeded([approvalTask], approvalHostConfig, [
+        Atom.initialValue(
+          refreshDetailsAtom,
+          AsyncResult.success({
+            id: approvalTask.id,
+            machineId: approvalTask.machineId,
+            machineName: approvalTask.machineName,
+            status: "waiting" as const,
+            text: approvalTask.title,
+            result: null,
+            workers: [],
+            pendingAttention: "approval" as const,
+            ...(approvalTask.pendingRequest !== undefined
+              ? { pendingRequest: approvalTask.pendingRequest }
+              : {}),
+          }),
+          { skipInitialRun: true },
+        ),
+      ]);
+      dialogRegistry.mount(refreshDetailsAtom);
+      const originalRefresh = dialogRegistry.refresh.bind(dialogRegistry);
+      let refreshCount = 0;
+      vi.spyOn(dialogRegistry, "refresh").mockImplementation((atom: Atom.Atom<unknown>) => {
+        refreshCount += 1;
+        return originalRefresh(atom);
+      });
+      try {
+        await using screen = await render(
+          <RegistryContext value={dialogRegistry}>
+            <PavraTaskProgress
+              tasksSupported={true}
+              threadRef={sourceRef}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              onOpenThread={() => {}}
+            />
+          </RegistryContext>,
+          { locale },
+        );
+        await screen.getByRole("button", { name: new RegExp(approvalTask.title) }).click();
+        const dialog = page.getByRole("dialog");
+        await expect.element(dialog).toBeVisible();
+        // Actionable inline card is rendered inside the dialog; redundant generic taskHint is hidden.
+        expect(dialog.element().textContent).not.toContain(
+          locale === "zh" ? "在对应机器上确认或处理。" : "Approve or answer on the machine.",
+        );
+        await dialog.getByRole("button", { name: approveOnceLabel }).click();
+        // Failed respond triggers task/details refresh and clears the stale approval card cleanly.
+        await expect
+          .poll(() => dialog.getByRole("button", { name: approveOnceLabel }).elements().length)
+          .toBe(0);
+        expect(refreshCount).toBeGreaterThan(0);
+      } finally {
+        failNextRespond = false;
+        dialogRegistry.dispose();
       }
     },
   );

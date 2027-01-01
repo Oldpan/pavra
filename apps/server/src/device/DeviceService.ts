@@ -1,4 +1,5 @@
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { isPavraWorkerThread } from "@t3tools/contracts/pavraAssistant";
 import {
   type DeviceActionInput,
   type DeviceCloseInput,
@@ -242,7 +243,13 @@ export class DeviceService extends Context.Service<
       input: DeviceOpenInput,
       context?: DeviceHost.DeviceOpenContext,
     ) => Effect.Effect<DeviceSession, DeviceError>;
-    readonly close: (input: DeviceCloseInput) => Effect.Effect<void, DeviceError>;
+    readonly close: (
+      input: DeviceCloseInput,
+      options?: {
+        readonly forbidSharedShutdown?: boolean | undefined;
+        readonly exclusiveOnly?: boolean | undefined;
+      },
+    ) => Effect.Effect<void, DeviceError>;
     readonly stopLocalHelpers: Effect.Effect<void>;
     readonly shutdown: (input: DeviceShutdownInput) => Effect.Effect<void, DeviceError>;
     readonly detail: (input: DeviceDetailInput) => Effect.Effect<DeviceDetail, DeviceError>;
@@ -1019,6 +1026,31 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     }
   });
 
+  const hasOtherThreadSessionOnDevice = (
+    state: DeviceServiceState,
+    threadId: ThreadId,
+    hostId: DeviceHostId,
+    deviceId: DeviceId,
+    aliasId?: DeviceId,
+    device?: Pick<DeviceSummary, "name" | "platform" | "physical">,
+  ): boolean =>
+    state.sessions.some(
+      (session) =>
+        session.threadId !== threadId &&
+        session.hostId === hostId &&
+        (session.deviceId === deviceId ||
+          session.openedAs === deviceId ||
+          (aliasId !== undefined &&
+            (session.deviceId === aliasId || session.openedAs === aliasId)) ||
+          (device?.platform === "android" && !device.physical && session.openedAs === device.name)),
+    ) ||
+    (state.bootingDevices ?? []).some(
+      (booting) =>
+        booting.threadId !== threadId &&
+        booting.hostId === hostId &&
+        (booting.id === deviceId || (aliasId !== undefined && booting.id === aliasId)),
+    );
+
   const open: DeviceService["Service"]["open"] = Effect.fn("DeviceService.open")(
     function* (input, context) {
       const host = yield* resolveHost(input.hostId);
@@ -1045,6 +1077,25 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           : Effect.fail(error);
       if (!device) {
         return yield* missingAfterRefresh(state, host.id, input.deviceId, input.platform);
+      }
+      if (context?.exclusive === true) {
+        const latestState = (yield* SynchronizedRef.get(stateRef)).state;
+        if (
+          hasOtherThreadSessionOnDevice(
+            latestState,
+            input.threadId,
+            host.id,
+            device.id,
+            input.deviceId,
+            device,
+          )
+        ) {
+          return yield* new DeviceOperationError({
+            operation: "exclusive open (device is in use by another session)",
+            reason: "command_failed",
+            cause: { hostId: host.id, deviceId: device.id },
+          });
+        }
       }
       // Hosts that route their own streams never encode emulator video with serve-emu's ffmpeg.
       if (device.platform === "android" && !device.physical && !ready.upstream) {
@@ -1151,6 +1202,25 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
               hostLabel: host.label,
               reason: "Host configuration changed. Retry the operation.",
             });
+          if (context?.exclusive === true) {
+            const lockedState = (yield* SynchronizedRef.get(stateRef)).state;
+            if (
+              hasOtherThreadSessionOnDevice(
+                lockedState,
+                input.threadId,
+                session.hostId,
+                session.deviceId,
+                session.openedAs,
+                device,
+              )
+            ) {
+              return yield* new DeviceOperationError({
+                operation: "exclusive open (device is in use by another session)",
+                reason: "command_failed",
+                cause: { hostId: session.hostId, deviceId: session.deviceId },
+              });
+            }
+          }
           yield* publish((current) => {
             const replaced = current.sessions.find(
               (existing) =>
@@ -1211,7 +1281,9 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   });
 
   const close: DeviceService["Service"]["close"] = Effect.fn("DeviceService.close")(
-    function* (input) {
+    function* (input, options) {
+      const exclusiveOnly = options?.exclusiveOnly === true || isPavraWorkerThread(input.threadId);
+      const forbidSharedShutdown = options?.forbidSharedShutdown === true || exclusiveOnly;
       // Open publishes under the same lock; an old close must not release a reopened claim.
       const closing = yield* lifecycleLock.withPermit(
         Effect.gen(function* () {
@@ -1230,6 +1302,30 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
               reason: "command_failed",
               cause: { hostId: input.hostId, deviceId: input.deviceId },
             });
+          const sharedWithOtherThread = state.sessions.some(
+            (session) =>
+              session.threadId !== input.threadId &&
+              closing.some(
+                (closed) =>
+                  closed.hostId === session.hostId && closed.deviceId === session.deviceId,
+              ),
+          );
+          if (exclusiveOnly && sharedWithOtherThread) {
+            return yield* new DeviceOperationError({
+              operation:
+                "exclusive close (another session holds this device, so close was rejected)",
+              reason: "command_failed",
+              cause: { hostId: input.hostId, deviceId: input.deviceId },
+            });
+          }
+          if (input.shutdown && forbidSharedShutdown && sharedWithOtherThread) {
+            return yield* new DeviceOperationError({
+              operation:
+                "shutdown (another session holds this device, so no shutdown was attempted)",
+              reason: "command_failed",
+              cause: { hostId: input.hostId, deviceId: input.deviceId },
+            });
+          }
           const ending = input.shutdown
             ? state.sessions.filter((session) =>
                 closing.some(

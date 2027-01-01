@@ -11,10 +11,41 @@ const PEM_PRIVATE_KEY_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gu;
 const KNOWN_SECRET_TOKEN_RE =
   /\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/gu;
-const BEARER_HEADER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]{12,}=*/giu;
-const BASIC_AUTH_URL_RE = /(https?:\/\/)([^\s/@:'"]+:[^\s/@'"]+)@/giu;
+const BEARER_HEADER_RE = /\b(Bearer|Basic)\s+(?!\[REDACTED)[A-Za-z0-9._~+/-]{8,}=*/giu;
+// Generic RFC 3986 scheme://user:pass@host and scheme://:pass@host (postgres, mysql, redis, mongodb+srv, amqp, sftp, http(s), etc.).
+const AUTH_URL_RE = /([a-z][a-z0-9+.-]{1,24}:\/\/)([^\s/@:'"`\\]*:[^\s/@'"`\\]+)@/giu;
 const PAVRA_PAIRING_URL_RE =
   /(?:pavra(?:-next(?:-dev)?)?:\/\/\S+|https?:\/\/[^\s]*\.pavra\.invalid\S*)/giu;
+// Quoted HTTP auth/cookie headers (e.g., curl -H "Authorization: Token ..." or -H 'Cookie: a=1; b=2').
+const QUOTED_AUTH_HEADER_RE =
+  /(["'`])((?:proxy-)?authorization|cookie|set-cookie|x-api-key|x-auth-token)(\s*:\s*)([^"'`\r\n]+)\1/giu;
+// Full standalone HTTP header lines (start of line).
+const LINE_AUTH_HEADER_RE =
+  /(^|[\r\n])([ \t]*(?:(?:proxy-)?authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*)([^\r\n]+)/giu;
+// Unquoted inline Authorization / Proxy-Authorization headers (including `Token <val>`, `Bearer <val>`, `Basic <val>`, etc.).
+const INLINE_AUTH_HEADER_RE =
+  /(\b(?:proxy-)?authorization\s*:\s*)([A-Za-z0-9._-]+[ \t]+[^\s"'`;,&|]+|[^\s"'`;,&|]+)/giu;
+// Unquoted inline Cookie / Set-Cookie lists (multi-cookie `;`-separated values).
+const INLINE_COOKIE_HEADER_RE =
+  /(\b(?:set-)?cookie\s*:\s*)([^\s"'`&|;]+(?:\s*;\s*[^\s"'`&|;]+)*)/giu;
+// Shell/env assignments matching *_SECRET*, *_TOKEN*, *_PASSWORD*, *_PASSWD*, *_KEY*, *_CREDENTIAL*, *_AUTH*, *_PWD, etc.
+const ENV_SECRET_ASSIGN_RE =
+  /(^|[\s;|&(])((?:export\s+)?(?:[A-Za-z_][A-Za-z0-9_]*_(?:secret|token|password|passwd|key|credential|auth|pwd)[A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*(?:secret|token|password|passwd|apikey|credential|auth)[A-Za-z0-9_]*)\s*=\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|`([^`\r\n]*)`|([^\s;|&)'"`]+))/giu;
+// CLI auth flags: -u user:pass, --user user:pass, --proxy-user user:pass (requires `:` to avoid false positives like `git push -u origin main`).
+const CLI_USER_PASS_FLAG_RE =
+  /(^|[\s;|&(])((?:--(?:proxy-)?user(?:=|\s+)|-u\s*))(?:"([^"\r\n]*:[^"\r\n]*)"|'([^'\r\n]*:[^'\r\n]*)'|`([^`\r\n]*:[^`\r\n]*)`|([^\s;|&)'"`]*:[^\s;|&)'"`]*))/giu;
+// CLI secret flags: --password, --passwd, --pass, --token, --api-key, --secret, --cookie, etc.
+const CLI_SECRET_FLAG_RE =
+  /(^|[\s;|&(])(--(?:(?:proxy-)?pass(?:word|wd)?|(?:auth-|access-|refresh-|bearer-)?token|api-?key|(?:client-)?secret|cookie)(?:=|\s+))(?:"([^"\r\n]+)"|'([^'\r\n]+)'|`([^`\r\n]+)`|([^\s;|&)'"`]+))/giu;
+// Attached MySQL-style -p<secret> (not `-p <arg>` and not pure port numbers like `-p8080:80` or `-p22`).
+const CLI_ATTACHED_PASS_FLAG_RE =
+  /(^|[\s;|&(])(-p)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|`([^`\r\n]+)`|(?![0-9]+(?::[0-9]+)?(?:[\s;|&)]|$))([^\s;|&)'"`]{2,}))/gu;
+// Spaced password flags for tools whose -p/-P takes a password argument.
+const CLI_SPACED_PASS_FLAG_RE =
+  /(\b(?:sshpass|unzip|7z)\s+-[pP]\s+)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|`([^`\r\n]+)`|([^\s;|&)'"`]+))/giu;
+// curl -b 'a=1; b=2' / -b a=1 (requires `=` to avoid false positives like `git checkout -b branch`).
+const CLI_COOKIE_SHORT_FLAG_RE =
+  /(^|[\s;|&(])(-b\s+)(?:"([^"\r\n]*=[^"\r\n]*)"|'([^'\r\n]*=[^'\r\n]*)'|([^\s;|&)'"`]*=[^\s;|&)'"`]*))/gu;
 const SECRET_FIELD_NAMES =
   "(?:password|passwd|passcode|api[ _-]?key|apikey|access[ _-]?token|refresh[ _-]?token|client[ _-]?secret|secret(?:[ _-]?key)?|auth(?:orization)?|cookie|set-cookie|x-api-key|pairing[ _-]?code|private[ _-]?key|token|私钥|密钥|密码|口令|验证码|配对码)";
 const QUOTED_LABELED_SECRET_RE = new RegExp(
@@ -26,24 +57,137 @@ const LABELED_SECRET_RE = new RegExp(
   "giu",
 );
 
+function replaceQuotedOrBareCapture(
+  full: string,
+  lead: string,
+  prefix: string,
+  dq: string | undefined,
+  sq: string | undefined,
+  bt: string | undefined,
+  bare: string | undefined,
+  onRedacted: () => void,
+): string {
+  const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : bt !== undefined ? "`" : "";
+  const val = dq ?? sq ?? bt ?? bare ?? "";
+  if (!val || val.startsWith("[REDACTED")) return full;
+  onRedacted();
+  return `${lead}${prefix}${quote}[REDACTED]${quote}`;
+}
+
 function applySingleLineRedactions(input: string, initialRedactedCount: number): RedactionResult {
   let redactedCount = initialRedactedCount;
+  const bump = () => {
+    redactedCount += 1;
+  };
   let text = input.replace(KNOWN_SECRET_TOKEN_RE, () => {
     redactedCount += 1;
     return "[REDACTED_TOKEN]";
-  });
-  text = text.replace(BEARER_HEADER_RE, (_, scheme: string) => {
-    redactedCount += 1;
-    return `${scheme} [REDACTED]`;
-  });
-  text = text.replace(BASIC_AUTH_URL_RE, (_, proto: string) => {
-    redactedCount += 1;
-    return `${proto}[REDACTED]@`;
   });
   text = text.replace(PAVRA_PAIRING_URL_RE, () => {
     redactedCount += 1;
     return "[REDACTED_PAIRING_LINK]";
   });
+  text = text.replace(AUTH_URL_RE, (_, proto: string) => {
+    redactedCount += 1;
+    return `${proto}[REDACTED]@`;
+  });
+  text = text.replace(
+    QUOTED_AUTH_HEADER_RE,
+    (full, quote: string, header: string, sep: string, value: string) => {
+      if (value.trim().startsWith("[REDACTED")) return full;
+      redactedCount += 1;
+      return `${quote}${header}${sep}[REDACTED]${quote}`;
+    },
+  );
+  text = text.replace(LINE_AUTH_HEADER_RE, (full, lead: string, prefix: string, value: string) => {
+    if (value.trim().startsWith("[REDACTED")) return full;
+    redactedCount += 1;
+    return `${lead}${prefix}[REDACTED]`;
+  });
+  text = text.replace(INLINE_AUTH_HEADER_RE, (full, prefix: string, value: string) => {
+    if (value.trim().startsWith("[REDACTED")) return full;
+    redactedCount += 1;
+    return `${prefix}[REDACTED]`;
+  });
+  text = text.replace(INLINE_COOKIE_HEADER_RE, (full, prefix: string, value: string) => {
+    if (value.trim().startsWith("[REDACTED")) return full;
+    redactedCount += 1;
+    return `${prefix}[REDACTED]`;
+  });
+  text = text.replace(BEARER_HEADER_RE, (_, scheme: string) => {
+    redactedCount += 1;
+    return `${scheme} [REDACTED]`;
+  });
+  text = text.replace(
+    ENV_SECRET_ASSIGN_RE,
+    (
+      full,
+      lead: string,
+      prefix: string,
+      dq: string | undefined,
+      sq: string | undefined,
+      bt: string | undefined,
+      bare: string | undefined,
+    ) => replaceQuotedOrBareCapture(full, lead, prefix, dq, sq, bt, bare, bump),
+  );
+  text = text.replace(
+    CLI_USER_PASS_FLAG_RE,
+    (
+      full,
+      lead: string,
+      prefix: string,
+      dq: string | undefined,
+      sq: string | undefined,
+      bt: string | undefined,
+      bare: string | undefined,
+    ) => replaceQuotedOrBareCapture(full, lead, prefix, dq, sq, bt, bare, bump),
+  );
+  text = text.replace(
+    CLI_SECRET_FLAG_RE,
+    (
+      full,
+      lead: string,
+      prefix: string,
+      dq: string | undefined,
+      sq: string | undefined,
+      bt: string | undefined,
+      bare: string | undefined,
+    ) => replaceQuotedOrBareCapture(full, lead, prefix, dq, sq, bt, bare, bump),
+  );
+  text = text.replace(
+    CLI_ATTACHED_PASS_FLAG_RE,
+    (
+      full,
+      lead: string,
+      prefix: string,
+      dq: string | undefined,
+      sq: string | undefined,
+      bt: string | undefined,
+      bare: string | undefined,
+    ) => replaceQuotedOrBareCapture(full, lead, prefix, dq, sq, bt, bare, bump),
+  );
+  text = text.replace(
+    CLI_SPACED_PASS_FLAG_RE,
+    (
+      full,
+      prefix: string,
+      dq: string | undefined,
+      sq: string | undefined,
+      bt: string | undefined,
+      bare: string | undefined,
+    ) => replaceQuotedOrBareCapture(full, "", prefix, dq, sq, bt, bare, bump),
+  );
+  text = text.replace(
+    CLI_COOKIE_SHORT_FLAG_RE,
+    (
+      full,
+      lead: string,
+      prefix: string,
+      dq: string | undefined,
+      sq: string | undefined,
+      bare: string | undefined,
+    ) => replaceQuotedOrBareCapture(full, lead, prefix, dq, sq, undefined, bare, bump),
+  );
   text = text.replace(
     QUOTED_LABELED_SECRET_RE,
     (full, prefix: string, quote: string, value: string) => {

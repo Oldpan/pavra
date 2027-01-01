@@ -10,9 +10,11 @@ import { useSheetStackOptions } from "../layout/nested-stacks";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ProviderOptionDescriptor, ProviderOptionSelection } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { isPavraPersonalThread } from "@t3tools/contracts/pavraAssistant";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
+import { resolvePersonalThreadModelSelection } from "@t3tools/shared/pavra/assistantModel";
 import {
   modelFavoriteChanges,
   modelPreferencesMigrationPatch,
@@ -1378,7 +1380,14 @@ export function ExistingThreadSettingsRouteScreen({
     selectedEnvironmentRuntime?.serverConfig ?? null,
     selectedThreadCwd,
   );
-  const modelSelection = draftSettings.modelSelection ?? selectedThread.modelSelection;
+  const baseModelSelection = isPavraPersonalThread(selectedThread.id)
+    ? (resolvePersonalThreadModelSelection(
+        serverConfig,
+        selectedThread.modelSelection,
+        selectedThread.projectId,
+      ) ?? selectedThread.modelSelection)
+    : selectedThread.modelSelection;
+  const modelSelection = draftSettings.modelSelection ?? baseModelSelection;
   const lockedProviderInstanceId = threadAllowsProviderSwitch({
     thread: selectedThread,
     projection: structure?.projection,

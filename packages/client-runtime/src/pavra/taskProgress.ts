@@ -108,16 +108,24 @@ export function setPendingQuestionText(
   return { ...draft, [questionId]: [text] };
 }
 
+export function canSubmitPendingInputInline(request: PavraTaskPendingRequest): boolean {
+  return (
+    request.attention === "input" &&
+    request.inlineSubmitSupported !== false &&
+    Array.isArray(request.questions) &&
+    request.questions.length > 0
+  );
+}
+
 export function buildPendingRequestAnswers(
   request: PavraTaskPendingRequest,
   draft: PavraPendingInputDraft,
-  fallbackText: string,
+  _fallbackText?: string,
 ): PavraTaskRespondAnswers | null {
-  const questions = request.questions;
-  if (!questions || questions.length === 0) {
-    const trimmed = fallbackText.trim();
-    return trimmed.length > 0 ? { response: trimmed } : null;
+  if (!canSubmitPendingInputInline(request)) {
+    return null;
   }
+  const questions = request.questions!;
   const answers: Record<string, string | readonly string[]> = {};
   for (const question of questions) {
     const values = (draft[question.id] ?? [])

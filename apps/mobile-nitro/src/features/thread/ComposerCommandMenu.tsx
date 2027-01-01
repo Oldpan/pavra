@@ -912,7 +912,7 @@ function MenuPopover(props: {
                 },
                 m,
               ),
-              ...(personal ? [] : modelItems(props.options, props.providers, pathQuery)),
+              ...(personalLocked ? [] : modelItems(props.options, props.providers, pathQuery)),
               ...matchComposerProjectItems({
                 projects,
                 environmentId,

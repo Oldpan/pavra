@@ -45,6 +45,7 @@ import { connectionAtomRuntime } from "~/connection/runtime";
 import "~/index.css";
 import { environmentPresentations } from "~/state/presentation";
 import { projectEnvironment } from "~/state/projects";
+import { serverEnvironment } from "~/state/server";
 import { environmentSession } from "~/state/session";
 import { render } from "../../test/render";
 import { AssistantActivityDialog } from "./AssistantActivity";
@@ -175,6 +176,8 @@ function makeJournal(): PavraJournal {
 function makeRegistry(input: {
   readonly routines?: PavraRoutinesSnapshot;
   readonly journal?: PavraJournal;
+  readonly permissions?: readonly AuthEnvironmentScope[];
+  readonly hostRole?: "coordinator" | "member";
   readonly onRoutineUpdate?: (change: PavraRoutineChange) => void;
   readonly onJournalUpdate?: (change: PavraJournalChange) => void;
 }) {
@@ -193,13 +196,23 @@ function makeRegistry(input: {
     pavraProactiveOutreach: true,
     pavraMuse: true,
     pavraHost: {
-      role: "coordinator",
+      role: input.hostRole ?? "coordinator",
       id: MACHINE_LOCAL,
       name: "Spark",
       taskProgress: true,
       sideChatTasks: true,
       routines: true,
     },
+    ...(input.hostRole === "member"
+      ? {
+          pavraMachine: {
+            role: "member",
+            id: MACHINE_LOCAL,
+            name: "Member Mac",
+            supervisorThreadId: ThreadId.make("pavra-supervisor-member"),
+          },
+        }
+      : {}),
   } as unknown as ServerConfig;
 
   const rpcSession = {
@@ -240,7 +253,7 @@ function makeRegistry(input: {
     authenticated: true,
     auth: { policy: "desktop-managed-local" },
     sessionMethod: "bearer-session-token",
-    permissions: FULL_SCOPES,
+    permissions: input.permissions ?? FULL_SCOPES,
   } as unknown as AuthSessionState;
   const httpClient = HttpClient.make((request) =>
     Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(sessionState))),
@@ -292,6 +305,7 @@ function makeRegistry(input: {
         true,
       ),
       seed(environmentSession.sessionStateAtom(ENV_ID), AsyncResult.success(sessionState), true),
+      seed(serverEnvironment.configValueAtom(ENV_ID), serverConfig, true),
       seed(environmentPresentations.presentationsAtom, presentations),
       seed(projectEnvironment.pavraTasksAtom(threadRef), AsyncResult.success([]), true),
       ...(input.routines
@@ -437,6 +451,84 @@ describe("Phase 2A Web UI: Goal Detail linked routines and Activity Proactive Ou
       await expect.element(page.getByText("Heartbeat checked")).toBeVisible();
     } finally {
       await screen.unmount();
+    }
+  });
+
+  it("hides Check heartbeat now in read-only sessions and hides proactive outreach card on member hosts", async () => {
+    const journalChanges: PavraJournalChange[] = [];
+    const journal = makeJournal();
+    const readOnlyRegistry = makeRegistry({
+      journal,
+      routines: { threadId: MAIN_THREAD, revision: 1, items: [], proposals: [] },
+      permissions: [AuthAccessReadScope, AuthOrchestrationReadScope],
+      onJournalUpdate: (change) => journalChanges.push(change),
+    });
+    const session: AssistantSession = {
+      threadRef: scopeThreadRef(ENV_ID, MAIN_THREAD),
+      workspace: makeWorkspace(),
+      tasksSupported: true,
+      routinesSupported: true,
+      journalSupported: true,
+      proactiveSupported: true,
+      proactiveOutreachSupported: true,
+      museSupported: true,
+      openWork: () => {},
+      save: async () => true,
+      edit: () => {},
+      openSpace: () => {},
+      openChat: () => {},
+      openSource: () => {},
+      discuss: () => {},
+      draft: () => {},
+    };
+
+    const readOnlyScreen = await render(
+      <RegistryContext value={readOnlyRegistry}>
+        <ToastProvider>
+          <AssistantActivityDialog
+            session={session}
+            tasksSupported
+            timestampFormat="24-hour"
+            editIdentity={() => {}}
+            onClose={() => {}}
+          />
+        </ToastProvider>
+      </RegistryContext>,
+    );
+
+    try {
+      await expect.element(page.getByText("Proactive outreach & Heartbeat")).toBeVisible();
+      expect(page.getByRole("button", { name: "Check heartbeat now" }).elements()).toHaveLength(0);
+      expect(journalChanges).toEqual([]);
+    } finally {
+      await readOnlyScreen.unmount();
+    }
+
+    const memberRegistry = makeRegistry({
+      journal,
+      routines: { threadId: MAIN_THREAD, revision: 1, items: [], proposals: [] },
+      hostRole: "member",
+      onJournalUpdate: (change) => journalChanges.push(change),
+    });
+    const memberScreen = await render(
+      <RegistryContext value={memberRegistry}>
+        <ToastProvider>
+          <AssistantActivityDialog
+            session={session}
+            tasksSupported
+            timestampFormat="24-hour"
+            editIdentity={() => {}}
+            onClose={() => {}}
+          />
+        </ToastProvider>
+      </RegistryContext>,
+    );
+
+    try {
+      expect(page.getByText("Proactive outreach & Heartbeat").elements()).toHaveLength(0);
+      expect(page.getByRole("button", { name: "Check heartbeat now" }).elements()).toHaveLength(0);
+    } finally {
+      await memberScreen.unmount();
     }
   });
 

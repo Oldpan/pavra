@@ -33,6 +33,41 @@ export type NitroSpaceProposalActionMode =
   | "ready_without_editor"
   | "actionable";
 
+export type NitroIdeaActionMode = "building" | "ready" | "execute" | "read_only";
+
+/**
+ * Computes the action UI mode for an Idea row in Mobile-Nitro, hiding mutating Execute/Retry
+ * controls in read-only sessions (`canExecute === false`) while keeping navigation for ready items.
+ */
+export function resolveNitroIdeaActionMode(
+  item: Pick<PavraJournal["ideas"][number], "buildStatus" | "resultRef">,
+  options: { readonly busy?: boolean; readonly canExecute: boolean },
+): NitroIdeaActionMode {
+  if (options.busy === true || item.buildStatus === "in_progress") {
+    return "building";
+  }
+  if (item.buildStatus === "ready" && item.resultRef !== undefined) {
+    return "ready";
+  }
+  return options.canExecute ? "execute" : "read_only";
+}
+
+/**
+ * Computes which mutating Goal Detail controls are permitted in Mobile-Nitro.
+ */
+export function resolveNitroGoalActionPermissions(input: {
+  readonly canStudyGoal: boolean;
+  readonly canDecideSuggestion: boolean;
+}): {
+  readonly showStudyNow: boolean;
+  readonly showSuggestionActions: boolean;
+} {
+  return {
+    showStudyNow: input.canStudyGoal,
+    showSuggestionActions: input.canDecideSuggestion,
+  };
+}
+
 /**
  * Computes the action UI mode for a Space proposal card in Mobile-Nitro so a ready proposal
  * NEVER falls back to Build/Dismiss buttons when `editorThreadId` is absent.

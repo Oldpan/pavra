@@ -46,7 +46,9 @@ import {
   isPavraExecutableIdeasSupported,
   isPavraGoalBookkeepingSupported,
   isPavraInteractiveSpacesSupported,
+  isPavraProactiveOutreachSupported,
 } from "../pavra/capabilities.ts";
+import { isPavraTaskApprovalsSupported } from "../pavra/taskProgress.ts";
 import { recordObservedMemoryRevision, resetObservedMemoryRevisions } from "../pavra/memory.ts";
 
 export type {
@@ -567,7 +569,8 @@ export function createProjectEnvironmentAtoms<R, E>(
             ? requireCapability(
                 registry,
                 environmentId,
-                (config) => config.pavraProactiveOutreach === true && config.pavraJournal === true,
+                (config) =>
+                  isPavraProactiveOutreachSupported(config) && config.pavraJournal === true,
                 "Proactive heartbeat capability is unavailable.",
               )
             : MUSE_JOURNAL_ACTIONS.has(input.change.action)
@@ -737,6 +740,13 @@ export function createProjectEnvironmentAtoms<R, E>(
         key: ({ environmentId, input }) =>
           JSON.stringify([environmentId, input.taskId, input.requestId]),
       },
+      execute: (input, registry, environmentId) =>
+        requireCapability(
+          registry,
+          environmentId,
+          (config) => isPavraTaskApprovalsSupported(config),
+          "Task approvals capability is unavailable.",
+        ).pipe(Effect.andThen(() => requestGuarded(WS_METHODS.pavraRespondTaskRequest, input))),
     }),
     pavraFamilyAdmin: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:pavra:family-admin",

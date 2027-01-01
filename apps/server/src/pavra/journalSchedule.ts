@@ -1847,7 +1847,11 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 const news = topicBatch(before, refreshed.next, topic.id, newsGuidance);
                 if (news) {
                   if (writerBudget > 0) writerBudget--;
-                  const entries = yield* input.writer.write(binding.projectId, news.prompt);
+                  const entries = yield* input.writer.write(
+                    binding.projectId,
+                    news.prompt,
+                    binding.threadId,
+                  );
                   if (entries === null) {
                     modelUnavailable = true;
                   } else {
@@ -1900,6 +1904,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                   const rawNotes = yield* input.writer.write(
                     binding.projectId,
                     liveNotesBatch.prompt,
+                    binding.threadId,
                   );
                   if (rawNotes === null) modelUnavailable = true;
                   noteDigests = liveNotesBatch.match(rawNotes);
@@ -2254,6 +2259,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                       const rawEditorial = yield* input.writer.write(
                         binding.projectId,
                         liveEditorialBatch.prompt,
+                        binding.threadId,
                       );
                       if (rawEditorial === null) modelUnavailable = true;
                       const editorialDigests = liveEditorialBatch.match(rawEditorial);
@@ -2731,6 +2737,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                   const rawEntries = yield* input.writer.write(
                     binding.projectId,
                     liveRegenBatch.prompt,
+                    binding.threadId,
                   );
                   if (rawEntries === null) modelUnavailable = true;
                   const finishedAt = DateTime.formatIso(yield* DateTime.now);

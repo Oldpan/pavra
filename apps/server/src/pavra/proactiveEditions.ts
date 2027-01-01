@@ -1,7 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Muse 04 §3.3 proactive cadence policy (PROACTIVE_PREFERENCES.md parser + daily edition budget + proactivity ledger, independent of explicit user reminders).
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import { IsoDateTime, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { PavraProactiveBudget } from "@t3tools/contracts/pavraJournal";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
@@ -15,7 +15,13 @@ import {
   replacePrivateFile,
   workspacePaths,
 } from "./assistantHome.ts";
+import { textMatchesExclusionLookup, type ExclusionLookup } from "./memoryRedaction.ts";
 import { readStandingIdentityFile } from "./memoryStandingFiles.ts";
+import {
+  buildExclusionLookup,
+  mergeExclusionLookups,
+  type MemoryExclusionsStore,
+} from "./memoryVersioning.ts";
 import {
   feedTasteFile,
   StoredEditorialProvenanceSchema,
@@ -29,7 +35,10 @@ import {
   type StoredIdeaExecutionEntry,
 } from "./ideaExecutionsStore.ts";
 import { conversationFile } from "./journalStore.ts";
-import { withBindingProactiveEditionsLock } from "./memoryWriteCoordinator.ts";
+import {
+  withBindingProactiveEditionsLock,
+  withBindingProactiveOutreachLock,
+} from "./memoryWriteCoordinator.ts";
 import { taskKey } from "./taskLedger.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
@@ -55,6 +64,8 @@ const PendingEditionRecordSchema = Schema.Struct({
   expectedConvSequence: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   entry: EditionRecordSchema,
   summary: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(200))),
+  originThreadId: Schema.optionalKey(ThreadId),
+  originThreadIds: Schema.optionalKey(Schema.Array(ThreadId).check(Schema.isMaxLength(16))),
   addedFeedIds: Schema.optionalKey(
     Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128))).check(
       Schema.isMaxLength(32),
@@ -79,7 +90,10 @@ const PendingEditionRecordSchema = Schema.Struct({
 const ProactivityChangeSchema = Schema.Struct({
   at: IsoDateTime,
   summary: Schema.String.check(Schema.isMaxLength(200)),
+  originThreadId: Schema.optionalKey(ThreadId),
+  originThreadIds: Schema.optionalKey(Schema.Array(ThreadId).check(Schema.isMaxLength(16))),
 });
+export type StoredProactivityChange = typeof ProactivityChangeSchema.Type;
 
 const StoredProactiveEditionsSchema = Schema.Struct({
   version: Schema.Literal(1),
@@ -224,6 +238,53 @@ function isMinuteInQuietWindow(
     : minuteOfDay >= quietFrom || minuteOfDay < quietUntil;
 }
 
+function normalizeExtraTerms(
+  forgottenTerms?: string | readonly string[],
+): readonly string[] | undefined {
+  if (typeof forgottenTerms === "string") {
+    const trimmed = forgottenTerms.trim();
+    return trimmed ? [trimmed] : undefined;
+  }
+  return forgottenTerms && forgottenTerms.length > 0 ? forgottenTerms : undefined;
+}
+
+function collectOrigins(
+  originThreadId?: ThreadId,
+  originThreadIds?: readonly ThreadId[],
+): readonly ThreadId[] {
+  const out: ThreadId[] = [];
+  if (originThreadId) out.push(originThreadId);
+  if (originThreadIds) {
+    for (const tid of originThreadIds) {
+      if (!out.includes(tid)) out.push(tid);
+    }
+  }
+  return out.slice(0, 16);
+}
+
+function formatOriginFields(
+  originThreadId?: ThreadId,
+  originThreadIds?: readonly ThreadId[],
+): {
+  readonly originThreadId?: ThreadId;
+  readonly originThreadIds?: readonly ThreadId[];
+} {
+  const origins = collectOrigins(originThreadId, originThreadIds);
+  if (origins.length === 0) return {};
+  if (origins.length === 1) return { originThreadId: origins[0]! };
+  return { originThreadId: origins[0]!, originThreadIds: origins };
+}
+
+function originsIntersect(
+  targets: ReadonlySet<ThreadId>,
+  originThreadId?: ThreadId,
+  originThreadIds?: readonly ThreadId[],
+): boolean {
+  if (originThreadId !== undefined && targets.has(originThreadId)) return true;
+  if (originThreadIds?.some((tid) => targets.has(tid))) return true;
+  return false;
+}
+
 export function proactiveEditionsStore(stateDir: string, binding: Binding, threadId?: ThreadId) {
   const { root } = workspacePaths(stateDir, binding.id);
   const journalsDir = NodePath.join(root, "journals");
@@ -256,19 +317,25 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
     await NodeFSP.rm(pendingPath, { force: true }).catch(() => {});
   };
 
-  const readRawUnlocked = async (): Promise<StoredProactiveEditions> => {
+  const readRawWithStatusUnlocked = async (): Promise<{
+    readonly state: StoredProactiveEditions;
+    readonly exists: boolean;
+  }> => {
     try {
       await ensureDirs(false);
       const raw = await readPrivateFile(filePath, { maxBytes: MAX_BYTES, privateMode: true });
       const parsed = decode(raw);
       if (parsed.bindingId !== binding.id) throw invalid();
-      return parsed;
+      return { state: parsed, exists: true };
     } catch (cause) {
-      if (isMissingFileError(cause)) return initial;
+      if (isMissingFileError(cause)) return { state: initial, exists: false };
       // Fail closed on corrupt edition ledger so cadence caps cannot reset to zero.
       throw invalid();
     }
   };
+
+  const readRawUnlocked = async (): Promise<StoredProactiveEditions> =>
+    (await readRawWithStatusUnlocked()).state;
 
   const writeUnlocked = async (next: StoredProactiveEditions): Promise<void> => {
     if (next.bindingId !== binding.id) throw invalid();
@@ -340,14 +407,18 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
           );
           let nextLedger = current;
           if (!alreadyRecorded) {
+            const originFields = formatOriginFields(
+              pending.originThreadId,
+              pending.originThreadIds,
+            );
             nextLedger = {
               ...current,
               editions: [pending.entry, ...current.editions].slice(0, 64),
               changes: pending.summary
-                ? [{ at: pending.entry.at, summary: pending.summary }, ...current.changes].slice(
-                    0,
-                    64,
-                  )
+                ? [
+                    { at: pending.entry.at, summary: pending.summary, ...originFields },
+                    ...current.changes,
+                  ].slice(0, 64)
                 : current.changes,
             };
             await writeUnlocked(nextLedger);
@@ -436,6 +507,8 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
       readonly urgent: boolean;
       readonly itemCount: number;
       readonly summary?: string;
+      readonly originThreadId?: ThreadId;
+      readonly originThreadIds?: readonly ThreadId[];
       readonly addedFeedIds?: readonly string[];
       readonly addedIdeaIds?: readonly string[];
       readonly editorialLinks?: readonly StoredEditorialProvenance[];
@@ -443,6 +516,7 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
       readonly ideaExecMeta?: readonly StoredIdeaExecutionEntry[];
     }): Promise<void> {
       return withBindingProactiveEditionsLock(stateDir, binding.id, async () => {
+        const originFields = formatOriginFields(input.originThreadId, input.originThreadIds);
         const raw = encodePending({
           version: 1,
           bindingId: binding.id,
@@ -454,6 +528,7 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
             itemCount: Math.max(0, input.itemCount),
           },
           ...(input.summary ? { summary: input.summary.slice(0, 200) } : {}),
+          ...originFields,
           ...(input.addedFeedIds && input.addedFeedIds.length > 0
             ? { addedFeedIds: input.addedFeedIds.slice(0, 32) }
             : {}),
@@ -543,14 +618,22 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
         return { allowed: true, policy };
       });
     },
-    recordDecisionChange(at: string, summary: string): Promise<void> {
+    recordDecisionChange(
+      at: string,
+      summary: string,
+      options?: {
+        readonly originThreadId?: ThreadId;
+        readonly originThreadIds?: readonly ThreadId[];
+      },
+    ): Promise<void> {
       const clean = summary.replace(/\s+/gu, " ").trim().slice(0, 200);
       if (!clean) return Promise.resolve();
+      const originFields = formatOriginFields(options?.originThreadId, options?.originThreadIds);
       return withBindingProactiveEditionsLock(stateDir, binding.id, async () => {
         const ledger = await readRawUnlocked();
         const next: StoredProactiveEditions = {
           ...ledger,
-          changes: [{ at, summary: clean }, ...ledger.changes].slice(0, 64),
+          changes: [{ at, summary: clean, ...originFields }, ...ledger.changes].slice(0, 64),
         };
         await writeUnlocked(next);
       });
@@ -561,6 +644,8 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
       readonly urgent: boolean;
       readonly itemCount: number;
       readonly summary?: string;
+      readonly originThreadId?: ThreadId;
+      readonly originThreadIds?: readonly ThreadId[];
       readonly keepPending?: boolean;
       readonly receiptKey?: string;
     }): Promise<void> {
@@ -572,6 +657,7 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
           }
           return;
         }
+        const originFields = formatOriginFields(input.originThreadId, input.originThreadIds);
         const next: StoredProactiveEditions = {
           ...ledger,
           editions: [
@@ -585,10 +671,10 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
             ...ledger.editions,
           ].slice(0, 64),
           changes: input.summary
-            ? [{ at: input.at, summary: input.summary.slice(0, 200) }, ...ledger.changes].slice(
-                0,
-                64,
-              )
+            ? [
+                { at: input.at, summary: input.summary.slice(0, 200), ...originFields },
+                ...ledger.changes,
+              ].slice(0, 64)
             : ledger.changes,
         };
         await writeUnlocked(next);
@@ -597,7 +683,132 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
         }
       });
     },
-    projectBudget(nowIso: string, convSequence?: number): Promise<PavraProactiveBudget> {
+    scrubForgotten(
+      exclusionsStore: MemoryExclusionsStore,
+      scopeThreadId?: ThreadId,
+      forgottenTerms?: string | readonly string[],
+    ): Promise<number> {
+      return withBindingProactiveEditionsLock(stateDir, binding.id, async () => {
+        const extraTerms = normalizeExtraTerms(forgottenTerms);
+        const matchOpts = extraTerms ? { extraTerms } : undefined;
+        const scopeLookup = buildExclusionLookup(exclusionsStore, scopeThreadId);
+        const lookupForOrigins = (
+          originThreadId?: ThreadId,
+          originThreadIds?: readonly ThreadId[],
+        ): ExclusionLookup => {
+          let combined = scopeLookup;
+          for (const tid of collectOrigins(originThreadId, originThreadIds)) {
+            combined = mergeExclusionLookups(combined, buildExclusionLookup(exclusionsStore, tid));
+          }
+          return combined;
+        };
+
+        let scrubbed = 0;
+        const { state: ledger, exists } = await readRawWithStatusUnlocked();
+        if (exists && ledger.changes.length > 0) {
+          const scopeSet = scopeThreadId ? new Set<ThreadId>([scopeThreadId]) : null;
+          const keptChanges = ledger.changes.filter((change) => {
+            if (
+              scopeSet &&
+              originsIntersect(scopeSet, change.originThreadId, change.originThreadIds)
+            ) {
+              return false;
+            }
+            const lookup = lookupForOrigins(change.originThreadId, change.originThreadIds);
+            return !textMatchesExclusionLookup(change.summary, lookup, matchOpts);
+          });
+          const dropped = ledger.changes.length - keptChanges.length;
+          if (dropped > 0) {
+            await writeUnlocked({ ...ledger, changes: keptChanges });
+            scrubbed += dropped;
+          }
+        }
+
+        // Also scrub staged pending edition summary if present so pending recovery never restores
+        // forgotten text!
+        try {
+          await ensureDirs(false);
+          const pendingRaw = await readPrivateFile(pendingPath, {
+            maxBytes: MAX_BYTES,
+            privateMode: true,
+          });
+          const pending = decodePending(pendingRaw);
+          if (pending.bindingId === binding.id && pending.summary) {
+            const scopeSet = scopeThreadId ? new Set<ThreadId>([scopeThreadId]) : null;
+            const originHit =
+              scopeSet !== null &&
+              originsIntersect(scopeSet, pending.originThreadId, pending.originThreadIds);
+            const lookup = lookupForOrigins(pending.originThreadId, pending.originThreadIds);
+            if (originHit || textMatchesExclusionLookup(pending.summary, lookup, matchOpts)) {
+              const {
+                summary: _s,
+                originThreadId: _o,
+                originThreadIds: _os,
+                ...restPending
+              } = pending;
+              await replacePrivateFile(pendingPath, encodePending(restPending), { syncDir: true });
+              scrubbed += 1;
+            }
+          }
+        } catch (cause) {
+          if (!isMissingFileError(cause)) {
+            // Best-effort pending scrub on corrupt pending file.
+          }
+        }
+
+        return scrubbed;
+      });
+    },
+    pruneSideOrigin(retired: ThreadId | ReadonlySet<ThreadId>): Promise<number> {
+      const retiredSet = typeof retired === "string" ? new Set<ThreadId>([retired]) : retired;
+      if (retiredSet.size === 0) return Promise.resolve(0);
+      return withBindingProactiveEditionsLock(stateDir, binding.id, async () => {
+        let pruned = 0;
+        const { state: ledger, exists } = await readRawWithStatusUnlocked();
+        if (exists && ledger.changes.length > 0) {
+          const keptChanges = ledger.changes.filter(
+            (change) =>
+              !originsIntersect(retiredSet, change.originThreadId, change.originThreadIds),
+          );
+          const dropped = ledger.changes.length - keptChanges.length;
+          if (dropped > 0) {
+            await writeUnlocked({ ...ledger, changes: keptChanges });
+            pruned += dropped;
+          }
+        }
+        try {
+          await ensureDirs(false);
+          const pendingRaw = await readPrivateFile(pendingPath, {
+            maxBytes: MAX_BYTES,
+            privateMode: true,
+          });
+          const pending = decodePending(pendingRaw);
+          if (
+            pending.bindingId === binding.id &&
+            originsIntersect(retiredSet, pending.originThreadId, pending.originThreadIds)
+          ) {
+            const {
+              summary: _s,
+              originThreadId: _o,
+              originThreadIds: _os,
+              ...restPending
+            } = pending;
+            await replacePrivateFile(pendingPath, encodePending(restPending), { syncDir: true });
+            pruned += 1;
+          }
+        } catch (cause) {
+          if (!isMissingFileError(cause)) {
+            // Best-effort pending prune.
+          }
+        }
+        return pruned;
+      });
+    },
+    projectBudget(
+      nowIso: string,
+      convSequence?: number,
+      options?: { readonly filterChange?: (change: StoredProactivityChange) => boolean },
+    ): Promise<PavraProactiveBudget> {
       return withBindingProactiveEditionsLock(stateDir, binding.id, async () => {
         const [ledger, policy] = await Promise.all([
           readUnlocked(convSequence).catch(() => initial),
@@ -607,15 +818,18 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
         const todayCount = ledger.editions.filter(
           (e) => localEditionDateSlug(e.at) === todaySlug,
         ).length;
+        const visibleChanges = (
+          options?.filterChange ? ledger.changes.filter(options.filterChange) : ledger.changes
+        )
+          .slice(0, 10)
+          .map((entry) => ({ at: entry.at, summary: entry.summary }));
         return {
           dailyEditionsUsed: todayCount,
           dailyEditionsMax: policy.dailyEditionsMax,
           urgentEditionsMax: policy.urgentEditionsMax,
           ...(policy.quietHoursLabel ? { quietHoursLabel: policy.quietHoursLabel } : {}),
           lastEditionAt: ledger.editions[0]?.at ?? null,
-          ...(ledger.changes.length > 0
-            ? { recentOutreachChanges: ledger.changes.slice(0, 10) }
-            : {}),
+          ...(visibleChanges.length > 0 ? { recentOutreachChanges: visibleChanges } : {}),
         };
       });
     },
@@ -645,6 +859,7 @@ const SentOutreachFingerprintSchema = Schema.Struct({
   kind: Schema.Literals(["morning", "midday", "evening", "adhoc"]),
   urgent: Schema.Boolean,
   delivered: Schema.Boolean,
+  originThreadId: Schema.optionalKey(ThreadId),
 });
 
 const RecentOutreachDeliverySchema = Schema.Struct({
@@ -654,6 +869,8 @@ const RecentOutreachDeliverySchema = Schema.Struct({
   urgent: Schema.Boolean,
   summary: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(280)),
   reason: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)),
+  originThreadId: Schema.optionalKey(ThreadId),
+  originThreadIds: Schema.optionalKey(Schema.Array(ThreadId).check(Schema.isMaxLength(16))),
 });
 
 const StoredProactiveOutreachSchema = Schema.Struct({
@@ -719,21 +936,29 @@ export function proactiveOutreachStore(stateDir: string) {
     return paths;
   }
 
-  async function read(bindingId: string): Promise<StoredProactiveOutreach> {
+  async function readUnlockedWithStatus(
+    bindingId: string,
+  ): Promise<{ readonly state: StoredProactiveOutreach; readonly exists: boolean }> {
     const paths = proactiveOutreachPaths(stateDir, bindingId);
     try {
       await ensureDirs(bindingId, false);
       const raw = await readPrivateFile(paths.file, { maxBytes: MAX_BYTES, privateMode: true });
       const parsed = decodeOutreach(raw);
       if (parsed.bindingId !== bindingId) throw invalid();
-      return parsed;
+      return { state: parsed, exists: true };
     } catch (cause) {
-      if (isMissingFileError(cause)) return defaultProactiveOutreachState(bindingId);
+      if (isMissingFileError(cause)) {
+        return { state: defaultProactiveOutreachState(bindingId), exists: false };
+      }
       throw invalid();
     }
   }
 
-  async function write(bindingId: string, data: StoredProactiveOutreach): Promise<void> {
+  async function readUnlocked(bindingId: string): Promise<StoredProactiveOutreach> {
+    return (await readUnlockedWithStatus(bindingId)).state;
+  }
+
+  async function writeUnlocked(bindingId: string, data: StoredProactiveOutreach): Promise<void> {
     if (data.bindingId !== bindingId) throw invalid();
     const raw = encodeOutreach(data);
     if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw invalid();
@@ -741,5 +966,126 @@ export function proactiveOutreachStore(stateDir: string) {
     await replacePrivateFile(paths.file, raw, { syncDir: true });
   }
 
-  return { read, write };
+  function read(bindingId: string): Promise<StoredProactiveOutreach> {
+    return withBindingProactiveOutreachLock(stateDir, bindingId, () => readUnlocked(bindingId));
+  }
+
+  function write(bindingId: string, data: StoredProactiveOutreach): Promise<void> {
+    return withBindingProactiveOutreachLock(stateDir, bindingId, () =>
+      writeUnlocked(bindingId, data),
+    );
+  }
+
+  function update(
+    bindingId: string,
+    mutate: (current: StoredProactiveOutreach) => StoredProactiveOutreach | null,
+  ): Promise<{ readonly state: StoredProactiveOutreach; readonly changed: boolean }> {
+    return withBindingProactiveOutreachLock(stateDir, bindingId, async () => {
+      const current = await readUnlocked(bindingId);
+      const next = mutate(current);
+      if (next === null) return { state: current, changed: false };
+      await writeUnlocked(bindingId, next);
+      return { state: next, changed: true };
+    });
+  }
+
+  function scrubForgotten(
+    bindingId: string,
+    exclusionsStore: MemoryExclusionsStore,
+    scopeThreadId?: ThreadId,
+    forgottenTerms?: string | readonly string[],
+  ): Promise<number> {
+    return withBindingProactiveOutreachLock(stateDir, bindingId, async () => {
+      const { state: current, exists } = await readUnlockedWithStatus(bindingId);
+      if (!exists) return 0;
+      const extraTerms = normalizeExtraTerms(forgottenTerms);
+      const matchOpts = extraTerms ? { extraTerms } : undefined;
+      const scopeLookup = buildExclusionLookup(exclusionsStore, scopeThreadId);
+      const scopeSet = scopeThreadId ? new Set<ThreadId>([scopeThreadId]) : null;
+      const lookupForOrigins = (
+        originThreadId?: ThreadId,
+        originThreadIds?: readonly ThreadId[],
+      ): ExclusionLookup => {
+        let combined = scopeLookup;
+        for (const tid of collectOrigins(originThreadId, originThreadIds)) {
+          combined = mergeExclusionLookups(combined, buildExclusionLookup(exclusionsStore, tid));
+        }
+        return combined;
+      };
+
+      const keptDeliveries = current.recentDeliveries.filter((delivery) => {
+        if (
+          scopeSet &&
+          originsIntersect(scopeSet, delivery.originThreadId, delivery.originThreadIds)
+        ) {
+          return false;
+        }
+        const lookup = lookupForOrigins(delivery.originThreadId, delivery.originThreadIds);
+        return (
+          !textMatchesExclusionLookup(delivery.summary, lookup, matchOpts) &&
+          !textMatchesExclusionLookup(delivery.reason, lookup, matchOpts)
+        );
+      });
+      const removedDeliveries = current.recentDeliveries.length - keptDeliveries.length;
+
+      const keptFingerprints = scopeSet
+        ? current.sentFingerprints.filter(
+            (fp) => fp.originThreadId === undefined || !scopeSet.has(fp.originThreadId),
+          )
+        : current.sentFingerprints;
+      const removedFingerprints = current.sentFingerprints.length - keptFingerprints.length;
+
+      let nextReason = current.lastDecisionReason;
+      let reasonScrubbed = false;
+      if (
+        nextReason !== null &&
+        (removedDeliveries > 0 || textMatchesExclusionLookup(nextReason, scopeLookup, matchOpts))
+      ) {
+        nextReason = null;
+        reasonScrubbed = true;
+      }
+
+      if (removedDeliveries === 0 && removedFingerprints === 0 && !reasonScrubbed) {
+        return 0;
+      }
+      await writeUnlocked(bindingId, {
+        ...current,
+        lastDecisionReason: nextReason,
+        sentFingerprints: keptFingerprints,
+        recentDeliveries: keptDeliveries,
+      });
+      return removedDeliveries + removedFingerprints + (reasonScrubbed ? 1 : 0);
+    });
+  }
+
+  function pruneSideOrigin(
+    bindingId: string,
+    retired: ThreadId | ReadonlySet<ThreadId>,
+  ): Promise<number> {
+    const retiredSet = typeof retired === "string" ? new Set<ThreadId>([retired]) : retired;
+    if (retiredSet.size === 0) return Promise.resolve(0);
+    return withBindingProactiveOutreachLock(stateDir, bindingId, async () => {
+      const { state: current, exists } = await readUnlockedWithStatus(bindingId);
+      if (!exists) return 0;
+      const keptDeliveries = current.recentDeliveries.filter(
+        (delivery) =>
+          !originsIntersect(retiredSet, delivery.originThreadId, delivery.originThreadIds),
+      );
+      const removedDeliveries = current.recentDeliveries.length - keptDeliveries.length;
+      const keptFingerprints = current.sentFingerprints.filter(
+        (fp) => fp.originThreadId === undefined || !retiredSet.has(fp.originThreadId),
+      );
+      const removedFingerprints = current.sentFingerprints.length - keptFingerprints.length;
+      if (removedDeliveries === 0 && removedFingerprints === 0) return 0;
+      await writeUnlocked(bindingId, {
+        ...current,
+        lastDecisionReason: removedDeliveries > 0 ? null : current.lastDecisionReason,
+        sentFingerprints: keptFingerprints,
+        recentDeliveries: keptDeliveries,
+      });
+      return removedDeliveries + removedFingerprints;
+    });
+  }
+
+  return { read, write, update, scrubForgotten, pruneSideOrigin };
 }

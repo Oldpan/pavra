@@ -25,6 +25,7 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import { backgroundBudgetStore, type PavraBackgroundObjective } from "./backgroundBudgetStore.ts";
 import { redactMemorySecrets } from "./memoryRedaction.ts";
 import { readMemoryPaused } from "./memoryVersioning.ts";
+import { onSideChatRetired } from "./memoryWriteCoordinator.ts";
 
 export interface BackgroundToolDefinition {
   readonly name: string;
@@ -266,23 +267,31 @@ export const make = Effect.gen(function* () {
     Effect.acquireUseRelease(
       Effect.gen(function* () {
         const signal = yield* Deferred.make<void>();
+        const services = yield* Effect.context<never>();
+        const runSync = Effect.runSyncWith(services);
         let set = activeCancels.get(bindingId);
         if (!set) {
           set = new Set();
           activeCancels.set(bindingId, set);
         }
         set.add(signal);
-        return signal;
+        const unsubscribeRetired = onSideChatRetired(stateDir, (retiredBindingId) => {
+          if (retiredBindingId !== bindingId) return;
+          bindingCancelEpoch.set(bindingId, epochOf(bindingId) + 1);
+          runSync(Deferred.succeed(signal, undefined).pipe(Effect.ignore));
+        });
+        return { signal, unsubscribeRetired };
       }),
-      (signal) =>
+      ({ signal }) =>
         Effect.raceFirst(
           effect(signal),
           Deferred.await(signal).pipe(
             Effect.as<BackgroundRunResult<A>>({ ok: false, reason: "cancelled" }),
           ),
         ),
-      (signal) =>
+      ({ signal, unsubscribeRetired }) =>
         Effect.sync(() => {
+          unsubscribeRetired();
           const set = activeCancels.get(bindingId);
           if (!set) return;
           set.delete(signal);

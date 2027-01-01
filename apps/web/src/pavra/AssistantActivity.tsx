@@ -1,3 +1,4 @@
+import { isPavraProactiveOutreachSupported } from "@t3tools/client-runtime/pavra/capabilities";
 import { groupEntriesByDate } from "@t3tools/client-runtime/pavra/pavraDateGrouping";
 import { routineFailures } from "@t3tools/client-runtime/pavra/workspace";
 import { AssistantWorkNotice } from "./AssistantWorkNotice";
@@ -79,6 +80,7 @@ import { useNowAfter } from "~/hooks/useDeadline";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { cn } from "~/lib/utils";
 import { projectEnvironment } from "~/state/projects";
+import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useThreadShell } from "~/state/entities";
 import { textDirection } from "~/textDirection";
@@ -143,9 +145,20 @@ function ActivityDialogView({
   const canReadWorkOverview = useAtomValue(
     projectEnvironment.pavraWorkOverview.permissionAtom(session.threadRef.environmentId),
   );
+  const canUpdateJournal = useAtomValue(
+    projectEnvironment.pavraUpdateJournal.permissionAtom(session.threadRef.environmentId),
+  );
+  const serverConfig = useAtomValue(
+    serverEnvironment.configValueAtom(session.threadRef.environmentId),
+  );
   const isMainChat = session.threadRef.threadId === session.workspace.mainThreadId;
+  const proactiveOutreachAllowed =
+    serverConfig !== null
+      ? isPavraProactiveOutreachSupported(serverConfig)
+      : session.proactiveOutreachSupported === true;
   const proactiveOutreachEnabled =
-    isMainChat && session.proactiveOutreachSupported === true && session.journalSupported === true;
+    isMainChat && proactiveOutreachAllowed && session.journalSupported === true;
+  const canCheckHeartbeatNow = proactiveOutreachEnabled && canUpdateJournal;
   const journalAtom = proactiveOutreachEnabled
     ? projectEnvironment.pavraJournalAtom(session.threadRef)
     : noJournalAtom;
@@ -162,7 +175,7 @@ function ActivityDialogView({
   const [heartbeatBusy, setHeartbeatBusy] = useState(false);
   const [heartbeatFeedback, setHeartbeatFeedback] = useState<"checked" | "failed" | null>(null);
   const checkHeartbeatNow = async () => {
-    if (heartbeatBusy || !journalSnapshot) return;
+    if (!canCheckHeartbeatNow || heartbeatBusy || !journalSnapshot) return;
     setHeartbeatBusy(true);
     setHeartbeatFeedback(null);
     const outcome = await updateJournal({
@@ -699,27 +712,32 @@ function ActivityDialogView({
                       </div>
                     )}
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      disabled={heartbeatBusy}
-                      onClick={() => void checkHeartbeatNow()}
-                    >
-                      <RefreshCwIcon aria-hidden className={cn(heartbeatBusy && "animate-spin")} />
-                      {heartbeatBusy ? pcopy.heartbeatChecking : pcopy.heartbeatCheckNow}
-                    </Button>
-                    {heartbeatFeedback === "checked" && (
-                      <span role="status" className="text-xs text-muted-foreground">
-                        {pcopy.heartbeatChecked}
-                      </span>
-                    )}
-                    {heartbeatFeedback === "failed" && (
-                      <span role="alert" className="text-xs text-destructive-foreground">
-                        {pcopy.heartbeatCheckFailed}
-                      </span>
-                    )}
-                  </div>
+                  {canCheckHeartbeatNow && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={heartbeatBusy}
+                        onClick={() => void checkHeartbeatNow()}
+                      >
+                        <RefreshCwIcon
+                          aria-hidden
+                          className={cn(heartbeatBusy && "animate-spin")}
+                        />
+                        {heartbeatBusy ? pcopy.heartbeatChecking : pcopy.heartbeatCheckNow}
+                      </Button>
+                      {heartbeatFeedback === "checked" && (
+                        <span role="status" className="text-xs text-muted-foreground">
+                          {pcopy.heartbeatChecked}
+                        </span>
+                      )}
+                      {heartbeatFeedback === "failed" && (
+                        <span role="alert" className="text-xs text-destructive-foreground">
+                          {pcopy.heartbeatCheckFailed}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </section>
               )}
 

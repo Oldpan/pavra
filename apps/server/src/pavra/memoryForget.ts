@@ -29,13 +29,15 @@ import { feedTasteFile } from "./feedTasteStore.ts";
 import { goalBookkeepingStore } from "./goalBookkeepingStore.ts";
 import { pruneTrackingForGoalChange } from "./goalChecks.ts";
 import { goalMetaStore } from "./goalMetaStore.ts";
+import { heartbeatStore } from "./heartbeatStore.ts";
 import { ideaExecutionsStore } from "./ideaExecutionsStore.ts";
 import { spaceAppsStore } from "./spaceAppsStore.ts";
 import { spaceProposalsStore } from "./spaceProposalsStore.ts";
 import { spaceStateStore } from "./spaceStateStore.ts";
 import { conversationFile, sharedFile } from "./journalStore.ts";
 import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
-import { proactiveEditionsStore } from "./proactiveEditions.ts";
+import { proactiveEditionsStore, proactiveOutreachStore } from "./proactiveEditions.ts";
+import { taskHubStore } from "./taskHubStore.ts";
 import {
   canonicalEvidenceHandleKey,
   claimIdHandleHashes,
@@ -2000,10 +2002,9 @@ export async function executeForgetSweep(input: {
     return newExclusions;
   };
 
-  // Read-only pre-flight validation of ALL memory/claim/note/journal/exclusion targets (including
-  // exclusion capacity!) BEFORE mutating workspace items, so a stale preview or full exclusion
-  // table NEVER removes saved excerpts or goals before rejecting (while preserving strict global
-  // lock order `PavraAssistant.serial -> withBindingMemoryLock`)!
+  // Pre-flight validate memory/journal/exclusion targets BEFORE mutating workspace items so
+  // stale previews or capacity limits reject cleanly while preserving the acyclic lock order
+  // (Assistant.serial [3] -> withBindingMemoryLock [4] -> Journal.serial [5] -> leaf locks [6]).
   if (hasWorkspaceTargets) {
     await withBindingMemoryLock(stateDir, binding.id, async () => {
       const store = memoryVersionStore(stateDir);
@@ -3860,6 +3861,26 @@ export async function executeForgetSweep(input: {
               .catch(() => {});
           }
           await spaceProposalsStore(stateDir)
+            .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
+            .catch(() => {});
+          // Scrub Phase 2A Heartbeat, Proactive Outreach, Proactive Editions, and Phase 1B Task Hub
+          // sidecars across BOTH Main Forget and Side-Chat Forget so forgotten or side-origin
+          // summaries/findings/deliveries/notices vanish immediately from disk and UI!
+          await heartbeatStore(stateDir)
+            .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
+            .catch(() => {});
+          await proactiveOutreachStore(stateDir)
+            .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
+            .catch(() => {});
+          await proactiveEditionsStore(stateDir, binding, binding.threadId)
+            .scrubForgotten(updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
+            .catch(() => {});
+          if (sideScopeThreadId !== undefined) {
+            await proactiveEditionsStore(stateDir, binding, sideScopeThreadId)
+              .scrubForgotten(updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
+              .catch(() => {});
+          }
+          await taskHubStore(stateDir)
             .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
             .catch(() => {});
 

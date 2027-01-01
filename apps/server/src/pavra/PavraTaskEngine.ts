@@ -55,9 +55,14 @@ import {
   fingerprintSourceHandle,
   matchesExcludedContentHash,
   redactMemorySecrets,
+  textMatchesExclusionLookup,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
-import { buildExclusionLookup, memoryVersionStore } from "./memoryVersioning.ts";
+import {
+  buildExclusionLookup,
+  memoryVersionStore,
+  type MemoryExclusionsStore,
+} from "./memoryVersioning.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraDispatch, type PavraTaskInput } from "./PavraDispatch.ts";
 import {
@@ -1626,7 +1631,9 @@ export const make = Effect.gen(function* () {
           exclusionLookup.contentHashes,
           exclusionLookup.legacyContentHashes,
         ) ||
-        filterExcludedMemoryLines(redacted, exclusionLookup).removedCount > 0
+        filterExcludedMemoryLines(redacted, exclusionLookup).removedCount > 0 ||
+        textMatchesExclusionLookup(raw, exclusionLookup) ||
+        textMatchesExclusionLookup(redacted, exclusionLookup)
       );
     };
 
@@ -1649,7 +1656,10 @@ export const make = Effect.gen(function* () {
         return "[Content omitted per memory exclusion]";
       }
       const filtered = filterExcludedMemoryLines(redacted, exclusionLookup);
-      return filtered.content.trim() || "[Content omitted per memory exclusion]";
+      const keptLines = filtered.content
+        .split(/\r\n?|\n/u)
+        .filter((line) => !line.trim() || !textMatchesExclusionLookup(line, exclusionLookup));
+      return keptLines.join("\n").trim() || "[Content omitted per memory exclusion]";
     };
 
     const redactedRoutineName =
@@ -1739,7 +1749,33 @@ export const make = Effect.gen(function* () {
       // Transient lookup failure -> defer; confirmed deletion -> no briefing needed.
       return { ok: authoritative };
     }
-    const baseNotice = buildPendingHubNoticeForRow(row, event, originInfo.title, yield* nowIso);
+    const exclusionsStore = yield* Effect.tryPromise({
+      try: () => memoryExclusionsStorage.readExclusions(binding.id),
+      catch: () => null,
+    }).pipe(Effect.orElseSucceed(() => null));
+    if (exclusionsStore === null) {
+      // Fail closed when exclusions storage cannot be read so forgotten text never enters taskHubStore.
+      return { ok: false };
+    }
+    const exclusionLookup = buildExclusionLookup(exclusionsStore, row.assistant);
+    if (row.routine !== true) {
+      if (
+        exclusionLookup.sourceHandleHashes.has(fingerprintSourceHandle(`task:${row.id}`)) ||
+        textMatchesExclusionLookup(row.text, exclusionLookup) ||
+        textMatchesExclusionLookup(row.result, exclusionLookup) ||
+        textMatchesExclusionLookup(row.workerName, exclusionLookup) ||
+        textMatchesExclusionLookup(originInfo.title, exclusionLookup) ||
+        textMatchesExclusionLookup(options?.titleOverride, exclusionLookup) ||
+        textMatchesExclusionLookup(options?.summaryOverride, exclusionLookup)
+      ) {
+        return { ok: true };
+      }
+    }
+    const safeOriginTitle =
+      row.routine === true && textMatchesExclusionLookup(originInfo.title, exclusionLookup)
+        ? "Side chat"
+        : originInfo.title;
+    const baseNotice = buildPendingHubNoticeForRow(row, event, safeOriginTitle, yield* nowIso);
     const compactedTitle =
       options?.titleOverride !== undefined ? compactHubText(options.titleOverride, 120) : undefined;
     const compactedOverride =
@@ -1751,6 +1787,14 @@ export const make = Effect.gen(function* () {
       ...(compactedTitle !== undefined ? { title: compactedTitle } : {}),
       ...(compactedOverride !== undefined ? { summary: compactedOverride } : {}),
     });
+    if (
+      textMatchesExclusionLookup(notice.title, exclusionLookup) ||
+      textMatchesExclusionLookup(notice.summary, exclusionLookup) ||
+      textMatchesExclusionLookup(notice.workerName, exclusionLookup) ||
+      textMatchesExclusionLookup(notice.originChatTitle, exclusionLookup)
+    ) {
+      return { ok: true };
+    }
     const enqueued = yield* Effect.tryPromise({
       try: () => hubStorage.enqueuePending(binding.id, notice),
       catch: () => null,
@@ -1922,6 +1966,23 @@ export const make = Effect.gen(function* () {
       if (row.routine !== true && resolveEffectiveHandoffMode(handoffState, row.id) === "silent") {
         continue;
       }
+      const enqueueExclusions = yield* Effect.tryPromise({
+        try: () => memoryExclusionsStorage.readExclusions(binding.id),
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null));
+      if (enqueueExclusions === null) continue;
+      const enqueueLookup = buildExclusionLookup(enqueueExclusions, row.assistant);
+      if (row.routine !== true) {
+        if (
+          enqueueLookup.sourceHandleHashes.has(fingerprintSourceHandle(`task:${row.id}`)) ||
+          textMatchesExclusionLookup(row.text, enqueueLookup) ||
+          textMatchesExclusionLookup(row.result, enqueueLookup) ||
+          textMatchesExclusionLookup(row.workerName, enqueueLookup) ||
+          textMatchesExclusionLookup(originInfo.title, enqueueLookup)
+        ) {
+          continue;
+        }
+      }
       const eventKey = buildHubEventKey({
         taskId: row.id,
         activeRequestKey: row.activeRequestKey,
@@ -1929,10 +1990,14 @@ export const make = Effect.gen(function* () {
         event,
       });
       if (isHubEventKnown(hubState, eventKey)) continue;
+      const safeWaitingOriginTitle =
+        row.routine === true && textMatchesExclusionLookup(originInfo.title, enqueueLookup)
+          ? "Side chat"
+          : originInfo.title;
       const baseWaitingNotice = buildPendingHubNoticeForRow(
         noticeRow,
         event,
-        originInfo.title,
+        safeWaitingOriginTitle,
         yield* nowIso,
       );
       const compactedRoutineSummary =
@@ -1946,6 +2011,14 @@ export const make = Effect.gen(function* () {
             ...(compactedRoutineSummary !== undefined ? { summary: compactedRoutineSummary } : {}),
           })
         : baseWaitingNotice;
+      if (
+        textMatchesExclusionLookup(notice.title, enqueueLookup) ||
+        textMatchesExclusionLookup(notice.summary, enqueueLookup) ||
+        textMatchesExclusionLookup(notice.workerName, enqueueLookup) ||
+        textMatchesExclusionLookup(notice.originChatTitle, enqueueLookup)
+      ) {
+        continue;
+      }
       const updated = yield* Effect.tryPromise({
         try: () => hubStorage.enqueuePending(binding.id, notice),
         catch: () => null,
@@ -2006,8 +2079,48 @@ export const make = Effect.gen(function* () {
     }
 
     // 3. Deliver each eligible pending hub briefing idempotently to Main Chat, dropping obsolete
-    // waiting alerts (including superseded earlier turns) or muted/retired notices without spam.
+    // waiting alerts (including superseded earlier turns) or muted/retired/excluded notices without spam.
+    const isHubNoticeExcluded = (
+      notice: PendingHubNotice,
+      liveRow: Outbox | undefined,
+      originTitle: string | undefined,
+      exclusionsStore: MemoryExclusionsStore,
+    ): boolean => {
+      const lookup = buildExclusionLookup(exclusionsStore, notice.originChatId);
+      if (liveRow?.routine === true) {
+        // Routine notices are already origin-redacted by sanitizeRoutineOutputForOrigin; check
+        // only the persisted notice fields so redacted alerts deliver while pre-Forget ones prune.
+        const routineFields: ReadonlyArray<string | undefined> = [
+          notice.title,
+          notice.summary,
+          notice.workerName,
+          notice.originChatTitle,
+        ];
+        return routineFields.some((field) => textMatchesExclusionLookup(field, lookup));
+      }
+      if (lookup.sourceHandleHashes.has(fingerprintSourceHandle(`task:${notice.taskId}`))) {
+        return true;
+      }
+      const fields: ReadonlyArray<string | undefined> = [
+        notice.title,
+        notice.summary,
+        notice.workerName,
+        notice.originChatTitle,
+        originTitle,
+        liveRow?.text,
+        liveRow?.result ?? undefined,
+        liveRow?.workerName,
+      ];
+      return fields.some((field) => textMatchesExclusionLookup(field, lookup));
+    };
+
+    const step3Exclusions = yield* Effect.tryPromise({
+      try: () => memoryExclusionsStorage.readExclusions(binding.id),
+      catch: () => null,
+    }).pipe(Effect.orElseSucceed(() => null));
+
     const staleCandidates: PendingHubNotice[] = [];
+    const excludedEventKeys = new Set<string>();
     const outboxById = new Map(step3Ledger.outbox.map((row) => [row.id, row] as const));
     for (const entry of hubState.pending) {
       const originInfo = sideChats.get(entry.originChatId);
@@ -2017,6 +2130,12 @@ export const make = Effect.gen(function* () {
       if (liveRow?.routine === true && step3ReportModes === null) continue;
       if (isPendingHubEntryStale(entry, liveRow, step3Handoff, step3ReportModes)) {
         staleCandidates.push(entry);
+        continue;
+      }
+      // Fail closed if memory exclusions could not be read; prune cleanly if excluded!
+      if (step3Exclusions === null) continue;
+      if (isHubNoticeExcluded(entry, liveRow, originInfo.title, step3Exclusions)) {
+        excludedEventKeys.add(entry.eventKey);
         continue;
       }
       if (!liveRow) continue;
@@ -2056,10 +2175,25 @@ export const make = Effect.gen(function* () {
       ) {
         continue;
       }
+      // Re-check live Forget exclusions immediately before posting to Main Chat (fail-closed).
+      const preSendExclusions = yield* Effect.tryPromise({
+        try: () => memoryExclusionsStorage.readExclusions(binding.id),
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null));
+      if (preSendExclusions === null) continue;
+      if (isHubNoticeExcluded(entry, liveRow, originInfo.title, preSendExclusions)) {
+        excludedEventKeys.add(entry.eventKey);
+        continue;
+      }
+      const preSendLookup = buildExclusionLookup(preSendExclusions, entry.originChatId);
+      const safeOriginTitle =
+        liveRow.routine === true && textMatchesExclusionLookup(originInfo.title, preSendLookup)
+          ? "Side chat"
+          : summarizeTaskTitle(redactMemorySecrets(originInfo.title).text);
       const receiptKey = buildHubReceiptKey(entry.eventKey);
       const message = formatMainChatHubBriefing({
         ...entry,
-        originChatTitle: summarizeTaskTitle(redactMemorySecrets(originInfo.title).text),
+        originChatTitle: safeOriginTitle,
       });
       const tellResult = yield* Effect.result(
         native.tell("personal", binding.threadId, receiptKey, message, {
@@ -2084,6 +2218,30 @@ export const make = Effect.gen(function* () {
       }
       if (assistant.notifyChatActivity) {
         yield* assistant.notifyChatActivity(binding.threadId).pipe(Effect.ignore);
+      }
+    }
+    if (excludedEventKeys.size > 0) {
+      const clearExcludedOutcome = yield* Effect.result(
+        locked(
+          Effect.gen(function* () {
+            const latest = yield* load;
+            for (const row of latest.outbox) {
+              if (
+                row.pendingHubEventKey !== undefined &&
+                excludedEventKeys.has(row.pendingHubEventKey)
+              ) {
+                const { pendingHubEventKey: _cleared, ...rest } = row;
+                yield* putOutbox(rest, false);
+              }
+            }
+          }),
+        ),
+      );
+      if (Result.isSuccess(clearExcludedOutcome)) {
+        yield* Effect.tryPromise({
+          try: () => hubStorage.dropPending(binding.id, excludedEventKeys),
+          catch: () => null,
+        }).pipe(Effect.ignore);
       }
     }
     if (staleCandidates.length > 0) {

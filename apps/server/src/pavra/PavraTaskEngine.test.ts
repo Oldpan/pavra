@@ -86,7 +86,7 @@ import {
   routinesPaths,
   routinesStore,
 } from "./routinesStore.ts";
-import { normalizeMemoryMatchText } from "./memoryRedaction.ts";
+import { fingerprintMemoryContent, normalizeMemoryMatchText } from "./memoryRedaction.ts";
 import { memoryVersionStore } from "./memoryVersioning.ts";
 import { PAVRA_OUTPUT_DIR_NAME, encodeBase64, sha256Hex } from "./taskDelivery.ts";
 import {
@@ -16859,6 +16859,208 @@ it.effect(
         expect(
           coordinator.sentMessages.some((m) => m.text.includes("Silent routine Turn 2 follow-up")),
         ).toBe(true);
+      }),
+    ),
+);
+
+it.effect(
+  "Cross-Phase P1-2: PavraTaskEngine suppresses and prunes taskHubStore briefings matching live main or side-chat Forget exclusions (including CJK) while delivering clean side-chat briefings",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const projId = ProjectId.make("proj-coord-p12-hub");
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          projects: [projId],
+          coordinatorGrantsV2: true,
+        });
+        const wsRoot = yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-p12-hub-"))),
+          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [
+            {
+              id: projId,
+              title: "CoordRepo",
+              deletedAt: null,
+              archivedAt: null,
+              workspaceRoot: wsRoot,
+            },
+          ],
+        });
+        const personal = coordinator.personalBinding!;
+        const sideExcludedMain = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`,
+        );
+        const sideExcludedSide = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`,
+        );
+        const sideClean = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}cccccccc-cccc-4ccc-8ccc-cccccccccccc`,
+        );
+        coordinator.registerSideChat(
+          sideExcludedMain,
+          ProjectId.make(`pavra-home-side-${personal.id}-aaaaaaaa`),
+          { title: "BlueWhale Secret Chat" },
+        );
+        coordinator.registerSideChat(
+          sideExcludedSide,
+          ProjectId.make(`pavra-home-side-${personal.id}-bbbbbbbb`),
+          { title: "Internal Ops Chat" },
+        );
+        coordinator.registerSideChat(
+          sideClean,
+          ProjectId.make(`pavra-home-side-${personal.id}-cccccccc`),
+          { title: "Clean Release Chat" },
+        );
+
+        // Dispatch 3 tasks across the 3 side chats and settle all 3 while hub delivery is staged.
+        const tMainExcl = decodeJson(
+          (yield* coordinator.engine.run(sideExcludedMain, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: projId,
+            workerName: "worker-bluewhale",
+            requestId: "p12-hub-main-excl",
+            text: "Audit 机密项目蓝鲸 deployment metrics",
+          })).message,
+        ) as { readonly taskId: string };
+        const tSideExcl = decodeJson(
+          (yield* coordinator.engine.run(sideExcludedSide, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: projId,
+            workerName: "worker-secret-phoenix",
+            requestId: "p12-hub-side-excl",
+            text: "Inspect secret-phoenix-42 config",
+          })).message,
+        ) as { readonly taskId: string };
+        const tClean = decodeJson(
+          (yield* coordinator.engine.run(sideClean, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: projId,
+            workerName: "worker-clean-docs",
+            requestId: "p12-hub-clean",
+            text: "Check public release notes formatting",
+          })).message,
+        ) as { readonly taskId: string };
+
+        yield* coordinator.engine.tick;
+
+        // Pre-seed pending hub notices in taskHubStore for the 2 excluded tasks BEFORE recording
+        // exclusions (simulating a task that completed before Forget ran) and complete all 3 workers.
+        const hub = taskHubStore(coordinator.serverConfig.stateDir);
+        const mainExclKey = buildHubEventKey({
+          taskId: tMainExcl.taskId,
+          activeRequestKey: taskKey("direct-start", tMainExcl.taskId),
+          turnSeq: 0,
+          event: "completed",
+        });
+        const sideExclKey = buildHubEventKey({
+          taskId: tSideExcl.taskId,
+          activeRequestKey: taskKey("direct-start", tSideExcl.taskId),
+          turnSeq: 0,
+          event: "completed",
+        });
+        yield* Effect.promise(() =>
+          hub.enqueuePending(personal.id, {
+            eventKey: mainExclKey,
+            taskId: tMainExcl.taskId,
+            originChatId: sideExcludedMain,
+            originChatTitle: "BlueWhale Secret Chat",
+            machineId: coordinatorNetwork.id,
+            machineName: "Spark",
+            workerName: "worker-bluewhale",
+            title: "Audit 机密项目蓝鲸 deployment metrics",
+            status: "completed",
+            event: "completed",
+            summary: "机密项目蓝鲸 finished audit",
+            createdAt: IsoDateTime.make("2026-12-26T10:00:00.000Z"),
+          }),
+        );
+        yield* Effect.promise(() =>
+          hub.enqueuePending(personal.id, {
+            eventKey: sideExclKey,
+            taskId: tSideExcl.taskId,
+            originChatId: sideExcludedSide,
+            originChatTitle: "Internal Ops Chat",
+            machineId: coordinatorNetwork.id,
+            machineName: "Spark",
+            workerName: "worker-secret-phoenix",
+            title: "Inspect secret-phoenix-42 config",
+            status: "completed",
+            event: "completed",
+            summary: "Checked secret-phoenix-42 settings",
+            createdAt: IsoDateTime.make("2026-12-26T10:00:00.000Z"),
+          }),
+        );
+
+        // Record Main Forget exclusion for CJK phrase "机密项目蓝鲸" and Side-Chat Forget exclusion
+        // for "secret-phoenix-42" on sideExcludedSide.
+        const memStore = memoryVersionStore(coordinator.serverConfig.stateDir);
+        yield* Effect.promise(() =>
+          memStore.writeExclusions({
+            version: 1,
+            bindingId: personal.id,
+            exclusions: [
+              {
+                id: "19191919-1919-4191-8191-191919191919",
+                scopeKey: `binding:${personal.id}`,
+                contentHash: fingerprintMemoryContent("机密项目蓝鲸"),
+                normalizedV2: true,
+                createdAt: IsoDateTime.make("2026-12-26T10:01:00.000Z"),
+              },
+              {
+                id: "20202020-2020-4202-8202-202020202020",
+                scopeKey: `thread:${sideExcludedSide}`,
+                contentHash: fingerprintMemoryContent("secret-phoenix-42"),
+                normalizedV2: true,
+                createdAt: IsoDateTime.make("2026-12-26T10:01:00.000Z"),
+              },
+            ],
+          }),
+        );
+
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + tMainExcl.taskId),
+          taskKey("direct-start", tMainExcl.taskId),
+          "completed",
+          "机密项目蓝鲸 finished audit",
+        );
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + tSideExcl.taskId),
+          taskKey("direct-start", tSideExcl.taskId),
+          "completed",
+          "Checked secret-phoenix-42 settings",
+        );
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + tClean.taskId),
+          taskKey("direct-start", tClean.taskId),
+          "completed",
+          "Release notes look clean",
+        );
+
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+
+        const mainHubMsgs = coordinator.sentMessages.filter(
+          (m) =>
+            m.threadId === personal.threadId &&
+            String(m.messageId).startsWith("pavra-message-hub-"),
+        );
+        expect(mainHubMsgs).toHaveLength(1);
+        expect(mainHubMsgs[0]?.text).toContain(tClean.taskId);
+        expect(mainHubMsgs[0]?.text).not.toContain("机密项目蓝鲸");
+        expect(mainHubMsgs[0]?.text).not.toContain("secret-phoenix-42");
+
+        // Both excluded pending notices MUST have been pruned cleanly from taskHubStore!
+        const hubAfter = yield* Effect.promise(() => hub.read(personal.id));
+        expect(hubAfter.pending.some((p) => p.taskId === tMainExcl.taskId)).toBe(false);
+        expect(hubAfter.pending.some((p) => p.taskId === tSideExcl.taskId)).toBe(false);
       }),
     ),
 );

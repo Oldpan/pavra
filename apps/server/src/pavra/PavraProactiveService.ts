@@ -33,12 +33,15 @@ import {
   matchesExcludedContentHash,
   redactMemorySecrets,
   sha256Hex,
+  textMatchesExclusionLookup,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import {
   buildConflictExclusionFilter,
   buildExclusionLookup,
   memoryVersionStore,
+  mergeExclusionLookups,
+  readExclusionEpoch,
   readMemoryPaused,
   type MemoryExclusionsStore,
 } from "./memoryVersioning.ts";
@@ -101,6 +104,7 @@ interface OutreachCandidate {
   readonly priority: number;
   readonly title: string;
   readonly detail: string;
+  readonly originThreadId?: ThreadId | undefined;
 }
 
 const ProactiveSelectorOutputSchema = Schema.Union([
@@ -133,7 +137,13 @@ function sanitizeProactiveText(
   if (!redacted) return null;
   if (
     matchesExcludedContentHash(raw, exclusions.contentHashes, exclusions.legacyContentHashes) ||
-    matchesExcludedContentHash(redacted, exclusions.contentHashes, exclusions.legacyContentHashes)
+    matchesExcludedContentHash(
+      redacted,
+      exclusions.contentHashes,
+      exclusions.legacyContentHashes,
+    ) ||
+    textMatchesExclusionLookup(raw, exclusions) ||
+    textMatchesExclusionLookup(redacted, exclusions)
   ) {
     return null;
   }
@@ -149,11 +159,36 @@ function isProactiveTextExcluded(raw: string, exclusions: ExclusionLookup): bool
   if (!redacted) return false;
   if (
     matchesExcludedContentHash(raw, exclusions.contentHashes, exclusions.legacyContentHashes) ||
-    matchesExcludedContentHash(redacted, exclusions.contentHashes, exclusions.legacyContentHashes)
+    matchesExcludedContentHash(
+      redacted,
+      exclusions.contentHashes,
+      exclusions.legacyContentHashes,
+    ) ||
+    textMatchesExclusionLookup(raw, exclusions) ||
+    textMatchesExclusionLookup(redacted, exclusions)
   ) {
     return true;
   }
   return filterExcludedMemoryLines(redacted, exclusions).removedCount > 0;
+}
+
+function proactiveExclusionsScopeKey(
+  storeData: MemoryExclusionsStore,
+  scopeThreadId?: ThreadId,
+): string {
+  const targetThreadScope = scopeThreadId ? `thread:${scopeThreadId}` : null;
+  return storeData.exclusions
+    .filter((entry) =>
+      targetThreadScope === null
+        ? !entry.scopeKey.startsWith("thread:")
+        : entry.scopeKey === targetThreadScope || !entry.scopeKey.startsWith("thread:"),
+    )
+    .map(
+      (entry) =>
+        `${entry.scopeKey}:${entry.id}:${entry.contentHash ?? ""}:${entry.sourceHandleHash ?? ""}:${entry.createdAt}`,
+    )
+    .sort()
+    .join("|");
 }
 
 function isAnyProactiveHandleExcluded(
@@ -313,9 +348,14 @@ export const make = Effect.gen(function* () {
     const archivedChats = new Set<ThreadId>(
       workspace.chats.filter((c) => c.archived).map((c) => c.threadId),
     );
+    const activeSideChats = new Set<ThreadId>(
+      workspace.chats
+        .filter((c) => !c.archived && !deletedThreads.has(c.threadId))
+        .map((c) => c.threadId),
+    );
 
     const pushCandidate = (
-      raw: Omit<OutreachCandidate, "title" | "detail"> & {
+      raw: Omit<OutreachCandidate, "title" | "detail" | "originThreadId"> & {
         readonly title: string;
         readonly detail: string;
       },
@@ -323,16 +363,24 @@ export const make = Effect.gen(function* () {
       handles: readonly string[] = [],
     ) => {
       if (seen.has(raw.fingerprint)) return;
+      if (originThreadId !== undefined && originThreadId !== binding.threadId) {
+        if (!activeSideChats.has(originThreadId)) return;
+      }
       const lookup = lookupFor(originThreadId);
       if (isAnyProactiveHandleExcluded(lookup, handles)) return;
       const safeTitle = sanitizeProactiveText(raw.title, lookup, 140);
       const safeDetail = sanitizeProactiveText(raw.detail, lookup, 320);
       if (!safeTitle || !safeDetail) return;
       seen.add(raw.fingerprint);
+      const sideOrigin =
+        originThreadId !== undefined && originThreadId !== binding.threadId
+          ? originThreadId
+          : undefined;
       candidates.push({
         ...raw,
         title: safeTitle,
         detail: safeDetail,
+        ...(sideOrigin !== undefined ? { originThreadId: sideOrigin } : {}),
       });
     };
 
@@ -353,7 +401,9 @@ export const make = Effect.gen(function* () {
       return false;
     };
 
-    // 1. Actionable HEARTBEAT.md findings (freshly passed + recent un-expired stored findings).
+    // 1. Actionable HEARTBEAT.md findings (freshly passed + recent un-expired stored findings),
+    // strictly validating side-chat `originThreadId` against live active/unarchived side chats AND
+    // that side chat's exclusions (in addition to main exclusions).
     for (const finding of extraHeartbeatFindings) {
       pushCandidate(
         {
@@ -364,7 +414,7 @@ export const make = Effect.gen(function* () {
           title: finding.title,
           detail: finding.detail,
         },
-        binding.threadId,
+        finding.originThreadId ?? binding.threadId,
       );
     }
     const storedHb = yield* Effect.tryPromise({
@@ -385,7 +435,7 @@ export const make = Effect.gen(function* () {
             title: finding.title,
             detail: finding.detail,
           },
-          binding.threadId,
+          finding.originThreadId ?? binding.threadId,
         );
       }
     }
@@ -743,22 +793,16 @@ export const make = Effect.gen(function* () {
           };
         }
         if (isMainChatActiveForPresenceGuard(mainShell, nowMs)) {
-          const prev = yield* Effect.tryPromise({
-            try: () => outreachStore.read(binding.id),
-            catch: () => null,
-          }).pipe(Effect.orElseSucceed(() => null));
-          if (prev) {
-            yield* Effect.tryPromise({
-              try: () =>
-                outreachStore.write(binding.id, {
-                  ...prev,
-                  lastRunAt: nowIso,
-                  lastDecision: "deferred_active_chat",
-                  lastDecisionReason: "Deferred while Main Chat is active.",
-                }),
-              catch: () => undefined,
-            }).pipe(Effect.ignore);
-          }
+          yield* Effect.tryPromise({
+            try: () =>
+              outreachStore.update(binding.id, (prev) => ({
+                ...prev,
+                lastRunAt: nowIso,
+                lastDecision: "deferred_active_chat",
+                lastDecisionReason: "Deferred while Main Chat is active.",
+              })),
+            catch: () => undefined,
+          }).pipe(Effect.ignore);
           return {
             outcome: "deferred_active_chat",
             reason: "Deferred while Main Chat is active or recently used.",
@@ -787,7 +831,6 @@ export const make = Effect.gen(function* () {
           };
         }
         const [exclusionsStore, outreachState, mainConv, workspace, pinState] = loadedState;
-        const exclusions = buildExclusionLookup(exclusionsStore, binding.threadId);
 
         // Stage 1: Researcher
         const allCandidates = yield* collectCandidates(
@@ -810,12 +853,12 @@ export const make = Effect.gen(function* () {
         if (freshCandidates.length === 0) {
           yield* Effect.tryPromise({
             try: () =>
-              outreachStore.write(binding.id, {
-                ...outreachState,
+              outreachStore.update(binding.id, (latest) => ({
+                ...latest,
                 lastRunAt: nowIso,
                 lastDecision: "no_signal",
                 lastDecisionReason: "No new proactive signals.",
-              }),
+              })),
             catch: () => undefined,
           }).pipe(Effect.ignore);
           return {
@@ -825,6 +868,138 @@ export const make = Effect.gen(function* () {
             candidateCount: 0,
           };
         }
+
+        // Capture pre-LLM main & contributing side-chat exclusion epochs and active set so
+        // mid-flight Forget or side-chat archive/delete aborts cleanly (fail-closed).
+        const contributingSideChats = new Set<ThreadId>();
+        for (const candidate of freshCandidates) {
+          if (candidate.originThreadId && candidate.originThreadId !== binding.threadId) {
+            contributingSideChats.add(candidate.originThreadId);
+          }
+        }
+        const preMainEpoch = yield* Effect.tryPromise({
+          try: () => readExclusionEpoch(stateDir, binding.id),
+          catch: () => -1,
+        }).pipe(Effect.orElseSucceed(() => -1));
+        if (preMainEpoch < 0) {
+          return {
+            outcome: "error",
+            reason: "Could not read memory exclusion epoch.",
+            delivered: false,
+            candidateCount: freshCandidates.length,
+          };
+        }
+        const preMainExclKey = proactiveExclusionsScopeKey(exclusionsStore);
+        const preSideFences = new Map<
+          ThreadId,
+          { readonly indicator: number; readonly exclKey: string }
+        >();
+        for (const sideTid of contributingSideChats) {
+          const indicator = yield* Effect.tryPromise({
+            try: () => memStore.readSideExclusionIndicator(binding.id, sideTid),
+            catch: () => -1,
+          }).pipe(Effect.orElseSucceed(() => -1));
+          if (indicator < 0) {
+            return {
+              outcome: "error",
+              reason: "Could not read side-chat exclusion state.",
+              delivered: false,
+              candidateCount: freshCandidates.length,
+            };
+          }
+          preSideFences.set(sideTid, {
+            indicator,
+            exclKey: proactiveExclusionsScopeKey(exclusionsStore, sideTid),
+          });
+        }
+
+        const verifyLivePrivacyFence = Effect.fnUntraced(function* () {
+          const pausedLive = yield* Effect.tryPromise({
+            try: () => readMemoryPaused(stateDir, binding.id),
+            catch: () => true,
+          }).pipe(Effect.orElseSucceed(() => true));
+          if (pausedLive) {
+            return { ok: false as const, outcome: "paused" as const, reason: "Memory is paused." };
+          }
+          const liveSnapshot = yield* Effect.tryPromise({
+            try: async () => {
+              const [liveMainEpoch, liveExclusionsStore, liveWorkspace, livePinState] =
+                await Promise.all([
+                  readExclusionEpoch(stateDir, binding.id),
+                  memStore.readExclusions(binding.id),
+                  wsStore.read(binding),
+                  pinStore.read(binding.id),
+                ]);
+              const liveSideIndicators = new Map<ThreadId, number>();
+              for (const sideTid of contributingSideChats) {
+                liveSideIndicators.set(
+                  sideTid,
+                  await memStore.readSideExclusionIndicator(binding.id, sideTid),
+                );
+              }
+              return {
+                liveMainEpoch,
+                liveExclusionsStore,
+                liveWorkspace,
+                livePinState,
+                liveSideIndicators,
+              };
+            },
+            catch: () => null,
+          }).pipe(Effect.orElseSucceed(() => null));
+          if (liveSnapshot === null || liveSnapshot.liveMainEpoch < 0) {
+            return {
+              ok: false as const,
+              outcome: "skipped" as const,
+              reason: "Could not verify live privacy state before delivery.",
+            };
+          }
+          if (
+            liveSnapshot.liveMainEpoch !== preMainEpoch ||
+            proactiveExclusionsScopeKey(liveSnapshot.liveExclusionsStore) !== preMainExclKey
+          ) {
+            return {
+              ok: false as const,
+              outcome: "skipped" as const,
+              reason: "Aborted because memory exclusions changed during outreach evaluation.",
+            };
+          }
+          const liveDeleted = new Set<ThreadId>(liveSnapshot.livePinState.deletedThreadIds);
+          const liveActiveSides = new Set<ThreadId>(
+            liveSnapshot.liveWorkspace.chats
+              .filter((c) => !c.archived && !liveDeleted.has(c.threadId))
+              .map((c) => c.threadId),
+          );
+          let combinedLookup = buildExclusionLookup(
+            liveSnapshot.liveExclusionsStore,
+            binding.threadId,
+          );
+          for (const [sideTid, preFence] of preSideFences) {
+            const liveInd = liveSnapshot.liveSideIndicators.get(sideTid) ?? -1;
+            if (
+              !liveActiveSides.has(sideTid) ||
+              liveInd < 0 ||
+              liveInd !== preFence.indicator ||
+              proactiveExclusionsScopeKey(liveSnapshot.liveExclusionsStore, sideTid) !==
+                preFence.exclKey
+            ) {
+              return {
+                ok: false as const,
+                outcome: "skipped" as const,
+                reason:
+                  "Aborted because a contributing side chat changed or was retired during outreach evaluation.",
+              };
+            }
+            combinedLookup = mergeExclusionLookups(
+              combinedLookup,
+              buildExclusionLookup(liveSnapshot.liveExclusionsStore, sideTid),
+            );
+          }
+          return {
+            ok: true as const,
+            combinedLookup,
+          };
+        });
 
         // Stage 2: Selector (LLM via PavraBackgroundRunner with deterministic high-signal fallback)
         const selectorPrompt = [
@@ -857,26 +1032,50 @@ export const make = Effect.gen(function* () {
           ...(input.manual !== undefined ? { manual: input.manual } : {}),
         });
 
-        // Abort immediately on pause or cancellation without running deterministic fallback
-        // or mutating outreach/edition stores!
-        const pausedAfterLlm = yield* Effect.tryPromise({
-          try: () => readMemoryPaused(stateDir, binding.id),
-          catch: () => true,
-        }).pipe(Effect.orElseSucceed(() => true));
+        // Abort immediately on pause, cancellation, mid-flight Forget, or contributing side-chat
+        // archive/delete WITHOUT running deterministic fallback or mutating outreach/edition stores!
         if (
-          pausedAfterLlm ||
-          (!llmSelection.ok &&
-            (llmSelection.reason === "paused" || llmSelection.reason === "cancelled"))
+          !llmSelection.ok &&
+          (llmSelection.reason === "paused" || llmSelection.reason === "cancelled")
         ) {
+          const pausedAfterCancel = yield* Effect.tryPromise({
+            try: () => readMemoryPaused(stateDir, binding.id),
+            catch: () => true,
+          }).pipe(Effect.orElseSucceed(() => true));
           return {
             outcome: "paused",
             reason:
-              !llmSelection.ok && llmSelection.reason === "cancelled" && !pausedAfterLlm
+              llmSelection.reason === "cancelled" && !pausedAfterCancel
                 ? "Proactive outreach run was cancelled."
                 : "Memory is paused.",
             delivered: false,
             candidateCount: freshCandidates.length,
           };
+        }
+        const postLlmFence = yield* verifyLivePrivacyFence();
+        if (!postLlmFence.ok) {
+          return {
+            outcome: postLlmFence.outcome,
+            reason: postLlmFence.reason,
+            delivered: false,
+            candidateCount: freshCandidates.length,
+          };
+        }
+        const liveCombinedExclusions = postLlmFence.combinedLookup;
+
+        if (llmSelection.ok) {
+          const llmTextExcluded =
+            isProactiveTextExcluded(llmSelection.value.reason, liveCombinedExclusions) ||
+            (llmSelection.value.decision === "deliver" &&
+              isProactiveTextExcluded(llmSelection.value.summary, liveCombinedExclusions));
+          if (llmTextExcluded) {
+            return {
+              outcome: "skipped",
+              reason: "Aborted because outreach selector output matched live exclusions.",
+              delivered: false,
+              candidateCount: freshCandidates.length,
+            };
+          }
         }
 
         const candidateByFp = new Map(freshCandidates.map((c) => [c.fingerprint, c] as const));
@@ -902,21 +1101,40 @@ export const make = Effect.gen(function* () {
           }
         }
 
+        const selectedSideOrigins = Array.from(
+          new Set(
+            effectiveSelected.flatMap((c) =>
+              c.originThreadId && c.originThreadId !== binding.threadId ? [c.originThreadId] : [],
+            ),
+          ),
+        );
+        const sideOriginOpts =
+          selectedSideOrigins.length === 1
+            ? { originThreadId: selectedSideOrigins[0]! }
+            : selectedSideOrigins.length > 1
+              ? {
+                  originThreadId: selectedSideOrigins[0]!,
+                  originThreadIds: selectedSideOrigins,
+                }
+              : undefined;
+
         if (selection.decision === "skip" || effectiveSelected.length === 0) {
           const safeReason =
-            sanitizeProactiveText(selection.reason, exclusions, 200) ?? "Skipped by selector.";
+            sanitizeProactiveText(selection.reason, liveCombinedExclusions, 200) ??
+            "Skipped by selector.";
           yield* Effect.tryPromise({
             try: () =>
-              outreachStore.write(binding.id, {
-                ...outreachState,
+              outreachStore.update(binding.id, (latest) => ({
+                ...latest,
                 lastRunAt: nowIso,
                 lastDecision: "skipped",
                 lastDecisionReason: safeReason,
-              }),
+              })),
             catch: () => undefined,
           }).pipe(Effect.ignore);
           yield* Effect.tryPromise({
-            try: () => editionsStore.recordDecisionChange(nowIso, `Skipped: ${safeReason}`),
+            try: () =>
+              editionsStore.recordDecisionChange(nowIso, `Skipped: ${safeReason}`, sideOriginOpts),
             catch: () => undefined,
           }).pipe(Effect.ignore);
           yield* notifyChanged;
@@ -931,9 +1149,10 @@ export const make = Effect.gen(function* () {
         // Server-side urgency cap: the LLM selector can NEVER escalate non-urgent signals past
         // quiet hours or into the urgent budget slot.
         const effectiveUrgent = selection.urgent && effectiveSelected.some((c) => c.urgent);
-        const safeSummary = sanitizeProactiveText(selection.summary, exclusions, 280);
+        const safeSummary = sanitizeProactiveText(selection.summary, liveCombinedExclusions, 280);
         const safeReason =
-          sanitizeProactiveText(selection.reason, exclusions, 200) ?? "Actionable update.";
+          sanitizeProactiveText(selection.reason, liveCombinedExclusions, 200) ??
+          "Actionable update.";
         if (!safeSummary) {
           return {
             outcome: "skipped",
@@ -953,12 +1172,12 @@ export const make = Effect.gen(function* () {
         if (!effectiveUrgent && quietNow && !input.manual) {
           yield* Effect.tryPromise({
             try: () =>
-              outreachStore.write(binding.id, {
-                ...outreachState,
+              outreachStore.update(binding.id, (latest) => ({
+                ...latest,
                 lastRunAt: nowIso,
                 lastDecision: "deferred_quiet_hours",
                 lastDecisionReason: "Deferred during quiet hours.",
-              }),
+              })),
             catch: () => undefined,
           }).pipe(Effect.ignore);
           yield* Effect.tryPromise({
@@ -966,6 +1185,7 @@ export const make = Effect.gen(function* () {
               editionsStore.recordDecisionChange(
                 nowIso,
                 "Deferred proactive update until after quiet hours.",
+                sideOriginOpts,
               ),
             catch: () => undefined,
           }).pipe(Effect.ignore);
@@ -1009,16 +1229,16 @@ export const make = Effect.gen(function* () {
               : "Daily proactive edition budget reached.";
           yield* Effect.tryPromise({
             try: () =>
-              outreachStore.write(binding.id, {
-                ...outreachState,
+              outreachStore.update(binding.id, (latest) => ({
+                ...latest,
                 lastRunAt: nowIso,
                 lastDecision: reasonCode,
                 lastDecisionReason: msgText,
-              }),
+              })),
             catch: () => undefined,
           }).pipe(Effect.ignore);
           yield* Effect.tryPromise({
-            try: () => editionsStore.recordDecisionChange(nowIso, msgText),
+            try: () => editionsStore.recordDecisionChange(nowIso, msgText, sideOriginOpts),
             catch: () => undefined,
           }).pipe(Effect.ignore);
           yield* notifyChanged;
@@ -1030,15 +1250,13 @@ export const make = Effect.gen(function* () {
           };
         }
 
-        // Re-verify pause + presence immediately before committing & delivering.
-        const stillPaused = yield* Effect.tryPromise({
-          try: () => readMemoryPaused(stateDir, binding.id),
-          catch: () => true,
-        }).pipe(Effect.orElseSucceed(() => true));
-        if (stillPaused) {
+        // Re-verify pause, live exclusions/epochs, contributing side chats, and presence
+        // immediately before committing & delivering!
+        const preSendFence = yield* verifyLivePrivacyFence();
+        if (!preSendFence.ok) {
           return {
-            outcome: "paused",
-            reason: "Memory paused before delivery.",
+            outcome: preSendFence.outcome,
+            reason: preSendFence.reason,
             delivered: false,
             candidateCount: freshCandidates.length,
           };
@@ -1078,6 +1296,14 @@ export const make = Effect.gen(function* () {
             reason: safeReason,
             selected: effectiveSelected,
           });
+          if (isProactiveTextExcluded(text, preSendFence.combinedLookup)) {
+            return {
+              outcome: "skipped",
+              reason: "Aborted because outreach message matched live exclusions before delivery.",
+              delivered: false,
+              candidateCount: freshCandidates.length,
+            };
+          }
           const sendRes = yield* Effect.result(
             threads
               .sendToThread({
@@ -1114,34 +1340,36 @@ export const make = Effect.gen(function* () {
               urgent: effectiveUrgent,
               itemCount: effectiveSelected.length,
               summary: safeSummary.slice(0, 200),
+              ...sideOriginOpts,
               keepPending: true,
               receiptKey,
             }),
           catch: () => undefined,
         }).pipe(Effect.ignore);
 
-        const nextSentFingerprints = [
-          ...effectiveSelected.map((c) => ({
-            fingerprint: c.fingerprint,
-            at: nowIso,
-            kind: selection.kind,
-            urgent: effectiveUrgent,
-            delivered: true,
-          })),
-          ...outreachState.sentFingerprints.filter(
-            (existing) => !sortedFingerprints.includes(existing.fingerprint),
-          ),
-        ].slice(0, 128);
-
         yield* Effect.tryPromise({
           try: () =>
-            outreachStore.write(binding.id, {
-              ...outreachState,
+            outreachStore.update(binding.id, (latest) => ({
+              ...latest,
               lastRunAt: nowIso,
               lastDeliveredAt: nowIso,
               lastDecision: "delivered",
               lastDecisionReason: safeReason,
-              sentFingerprints: nextSentFingerprints,
+              sentFingerprints: [
+                ...effectiveSelected.map((c) => ({
+                  fingerprint: c.fingerprint,
+                  at: nowIso,
+                  kind: selection.kind,
+                  urgent: effectiveUrgent,
+                  delivered: true,
+                  ...(c.originThreadId && c.originThreadId !== binding.threadId
+                    ? { originThreadId: c.originThreadId }
+                    : {}),
+                })),
+                ...latest.sentFingerprints.filter(
+                  (existing) => !sortedFingerprints.includes(existing.fingerprint),
+                ),
+              ].slice(0, 128),
               recentDeliveries: [
                 {
                   id: deliveryId,
@@ -1150,10 +1378,11 @@ export const make = Effect.gen(function* () {
                   urgent: effectiveUrgent,
                   summary: safeSummary,
                   reason: safeReason,
+                  ...sideOriginOpts,
                 },
-                ...outreachState.recentDeliveries,
+                ...latest.recentDeliveries,
               ].slice(0, 20),
-            }),
+            })),
           catch: () => undefined,
         }).pipe(Effect.ignore);
 

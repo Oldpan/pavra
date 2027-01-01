@@ -27,6 +27,9 @@ export function SpaceProposalBanner({ session }: { readonly session: AssistantSe
   const canBuild = useAtomValue(
     projectEnvironment.pavraBuildSpaceProposal.permissionAtom(session.threadRef.environmentId),
   );
+  const canDismiss = useAtomValue(
+    projectEnvironment.pavraDismissSpaceProposal.permissionAtom(session.threadRef.environmentId),
+  );
   const proposalsAtom =
     supported && canBuild
       ? projectEnvironment.pavraSpaceProposalsAtom(session.threadRef)
@@ -64,7 +67,7 @@ export function SpaceProposalBanner({ session }: { readonly session: AssistantSe
   };
 
   const handleDismiss = async (proposalId: string) => {
-    if (busyIds.has(proposalId)) return;
+    if (!canDismiss || busyIds.has(proposalId)) return;
     setBusyIds((prev) => new Set(prev).add(proposalId));
     const outcome = await dismissProposal({
       environmentId: session.threadRef.environmentId,
@@ -163,12 +166,14 @@ export function SpaceProposalBanner({ session }: { readonly session: AssistantSe
                 label={isFailed ? copy.spaceProposalRetry : copy.spaceProposalBuild}
                 onPress={() => void handleBuild(proposal.proposalId)}
               />
-              <Button
-                size="compact"
-                tone="text"
-                label={copy.spaceProposalDismiss}
-                onPress={() => void handleDismiss(proposal.proposalId)}
-              />
+              {canDismiss ? (
+                <Button
+                  size="compact"
+                  tone="text"
+                  label={copy.spaceProposalDismiss}
+                  onPress={() => void handleDismiss(proposal.proposalId)}
+                />
+              ) : null}
             </>
           )}
         </View>

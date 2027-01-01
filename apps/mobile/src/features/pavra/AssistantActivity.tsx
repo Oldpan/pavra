@@ -1,3 +1,4 @@
+import { isPavraProactiveOutreachSupported } from "@t3tools/client-runtime/pavra/capabilities";
 import { groupEntriesByDate } from "@t3tools/client-runtime/pavra/pavraDateGrouping";
 import { routineFailures } from "@t3tools/client-runtime/pavra/workspace";
 import { AssistantWorkNotice } from "./AssistantWorkNotice";
@@ -61,6 +62,7 @@ import { SheetScrollView } from "../../components/ui/SheetScrollView";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { useNowAfter, useNowMinuteMs } from "../../lib/clock";
 import { cn } from "../../lib/cn";
+import { useEnvironmentServerConfig } from "../../state/entities";
 import { useEnvironments } from "../../state/environments";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -221,9 +223,18 @@ export function AssistantActivitySheet({
   const canReadWorkOverview = useAtomValue(
     projectEnvironment.pavraWorkOverview.permissionAtom(session.threadRef.environmentId),
   );
+  const canUpdateJournal = useAtomValue(
+    projectEnvironment.pavraUpdateJournal.permissionAtom(session.threadRef.environmentId),
+  );
+  const serverConfig = useEnvironmentServerConfig(session.threadRef.environmentId);
   const isMainChat = session.threadRef.threadId === session.workspace.mainThreadId;
+  const proactiveOutreachAllowed =
+    serverConfig !== null
+      ? isPavraProactiveOutreachSupported(serverConfig)
+      : session.proactiveOutreachSupported === true;
   const proactiveOutreachEnabled =
-    isMainChat && session.proactiveOutreachSupported === true && session.journalSupported === true;
+    isMainChat && proactiveOutreachAllowed && session.journalSupported === true;
+  const canCheckHeartbeatNow = proactiveOutreachEnabled && canUpdateJournal;
   const journalProgress = useAtomValue(
     proactiveOutreachEnabled
       ? projectEnvironment.pavraJournalAtom(session.threadRef)
@@ -241,7 +252,7 @@ export function AssistantActivitySheet({
   const [heartbeatBusy, setHeartbeatBusy] = useState(false);
   const [heartbeatFeedback, setHeartbeatFeedback] = useState<"checked" | "failed" | null>(null);
   const checkHeartbeatNow = async () => {
-    if (heartbeatBusy || !journalSnapshot) return;
+    if (!canCheckHeartbeatNow || heartbeatBusy || !journalSnapshot) return;
     setHeartbeatBusy(true);
     setHeartbeatFeedback(null);
     const outcome = await updateJournalCommand({
@@ -837,26 +848,31 @@ export function AssistantActivitySheet({
                           })}
                       </View>
                     ) : null}
-                    <View className="flex-row flex-wrap items-center justify-between gap-2 pt-0.5">
-                      <Button
-                        size="compact"
-                        tone="secondary"
-                        icon="arrow.clockwise"
-                        label={heartbeatBusy ? pCopy.heartbeatChecking : pCopy.heartbeatCheckNow}
-                        loading={heartbeatBusy}
-                        disabled={heartbeatBusy}
-                        onPress={() => void checkHeartbeatNow()}
-                      />
-                      {heartbeatFeedback === "checked" ? (
-                        <Text className="text-xs text-foreground-secondary">
-                          {pCopy.heartbeatChecked}
-                        </Text>
-                      ) : heartbeatFeedback === "failed" ? (
-                        <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
-                          {pCopy.heartbeatCheckFailed}
-                        </Text>
-                      ) : null}
-                    </View>
+                    {canCheckHeartbeatNow ? (
+                      <View className="flex-row flex-wrap items-center justify-between gap-2 pt-0.5">
+                        <Button
+                          size="compact"
+                          tone="secondary"
+                          icon="arrow.clockwise"
+                          label={heartbeatBusy ? pCopy.heartbeatChecking : pCopy.heartbeatCheckNow}
+                          loading={heartbeatBusy}
+                          disabled={heartbeatBusy}
+                          onPress={() => void checkHeartbeatNow()}
+                        />
+                        {heartbeatFeedback === "checked" ? (
+                          <Text className="text-xs text-foreground-secondary">
+                            {pCopy.heartbeatChecked}
+                          </Text>
+                        ) : heartbeatFeedback === "failed" ? (
+                          <Text
+                            accessibilityRole="alert"
+                            className="text-xs text-danger-foreground"
+                          >
+                            {pCopy.heartbeatCheckFailed}
+                          </Text>
+                        ) : null}
+                      </View>
+                    ) : null}
                   </View>
                 ) : null}
 

@@ -647,6 +647,9 @@ function SpacePageSheetInner({
   );
   const spaceAppThreadRef = resolveSpaceAppThreadRef(session, page?.editorThreadId);
   const interactiveEnabled = session.interactiveSpacesSupported === true;
+  const canUpdateSpaceApp = useAtomValue(
+    projectEnvironment.pavraUpdateSpaceApp.permissionAtom(spaceAppThreadRef.environmentId),
+  );
   const appAtom = interactiveEnabled
     ? projectEnvironment.pavraSpaceAppAtom(spaceAppThreadRef, space.id)
     : IDLE_SPACE_APP_ATOM;
@@ -679,7 +682,7 @@ function SpacePageSheetInner({
     change: PavraSpaceAppChange,
     revision?: string,
   ): Promise<PavraSpaceAppSnapshot | null> => {
-    if (!interactiveEnabled) return null;
+    if (!interactiveEnabled || !canUpdateSpaceApp) return null;
     const isStateMutation = change.action === "setState" || change.action === "patchState";
     if (!isStateMutation) setAppBusy(true);
     const previousRevision = streamApp?.revision ?? null;
@@ -1016,7 +1019,7 @@ function SpacePageSheetInner({
                   onPress={() => void exportHtml()}
                 />
               ) : null}
-              {currentApp && spaceApp && !draft ? (
+              {canUpdateSpaceApp && currentApp && spaceApp && !draft ? (
                 <Button
                   size="compact"
                   tone="text"
@@ -1186,36 +1189,41 @@ function SpacePageSheetInner({
                       context={spaceApp.context}
                       readOnly
                     />
-                    <View className="flex-row flex-wrap items-center gap-2">
-                      <Button
-                        size="compact"
-                        tone="contrast"
-                        label={pCopy.spacePublishApp}
-                        disabled={mutation.busy || appBusy}
-                        onPress={() => {
-                          if (!spaceApp.proposal) return;
-                          void submitAppChange(
-                            {
-                              action: "publishApp",
-                              html: spaceApp.proposal.html,
-                              ...(spaceApp.proposal.summary
-                                ? { summary: spaceApp.proposal.summary }
-                                : {}),
-                            },
-                            spaceApp.revision,
-                          );
-                        }}
-                      />
-                      <Button
-                        size="compact"
-                        tone="text"
-                        label={jCopy.dismiss}
-                        disabled={mutation.busy || appBusy}
-                        onPress={() =>
-                          void submitAppChange({ action: "dismissAppProposal" }, spaceApp.revision)
-                        }
-                      />
-                    </View>
+                    {canUpdateSpaceApp ? (
+                      <View className="flex-row flex-wrap items-center gap-2">
+                        <Button
+                          size="compact"
+                          tone="contrast"
+                          label={pCopy.spacePublishApp}
+                          disabled={mutation.busy || appBusy}
+                          onPress={() => {
+                            if (!spaceApp.proposal) return;
+                            void submitAppChange(
+                              {
+                                action: "publishApp",
+                                html: spaceApp.proposal.html,
+                                ...(spaceApp.proposal.summary
+                                  ? { summary: spaceApp.proposal.summary }
+                                  : {}),
+                              },
+                              spaceApp.revision,
+                            );
+                          }}
+                        />
+                        <Button
+                          size="compact"
+                          tone="text"
+                          label={jCopy.dismiss}
+                          disabled={mutation.busy || appBusy}
+                          onPress={() =>
+                            void submitAppChange(
+                              { action: "dismissAppProposal" },
+                              spaceApp.revision,
+                            )
+                          }
+                        />
+                      </View>
+                    ) : null}
                   </View>
                 ) : null}
 
@@ -1277,6 +1285,7 @@ function SpacePageSheetInner({
                         html={currentApp.html}
                         state={spaceApp.state}
                         context={spaceApp.context}
+                        readOnly={!canUpdateSpaceApp}
                         onGetContext={fetchLiveContext}
                         onSetState={async (nextState) => {
                           const res = await submitAppChange({
@@ -1355,7 +1364,7 @@ function SpacePageSheetInner({
                                     context={spaceApp.context}
                                     readOnly
                                   />
-                                  {!isCurrent ? (
+                                  {canUpdateSpaceApp && !isCurrent ? (
                                     <Button
                                       size="compact"
                                       tone="secondary"

@@ -1,6 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Private 0o600 O_NOFOLLOW atomic heartbeat sidecar and HEARTBEAT.md checklist parser.
 import * as NodePath from "node:path";
-import { IsoDateTime, NonNegativeInt } from "@t3tools/contracts/baseSchemas";
+import { IsoDateTime, NonNegativeInt, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Schema from "effect/Schema";
 import {
   AssistantFileError,
@@ -9,7 +9,18 @@ import {
   readPrivateFile,
   replacePrivateFile,
 } from "./assistantHome.ts";
-import { redactMemorySecrets, sha256Hex } from "./memoryRedaction.ts";
+import {
+  redactMemorySecrets,
+  sha256Hex,
+  textMatchesExclusionLookup,
+  type ExclusionLookup,
+} from "./memoryRedaction.ts";
+import {
+  buildExclusionLookup,
+  mergeExclusionLookups,
+  type MemoryExclusionsStore,
+} from "./memoryVersioning.ts";
+import { withBindingHeartbeatLock } from "./memoryWriteCoordinator.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
 const hex64 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
@@ -52,6 +63,7 @@ export const StoredHeartbeatFindingSchema = Schema.Struct({
   urgency: HeartbeatFindingUrgencySchema,
   title: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(140)),
   detail: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(400)),
+  originThreadId: Schema.optionalKey(ThreadId),
   firstSeenAt: IsoDateTime,
   lastSeenAt: IsoDateTime,
   lastNotifiedAt: Schema.NullOr(IsoDateTime),
@@ -100,6 +112,7 @@ export interface HeartbeatCandidateFinding {
   readonly urgency: HeartbeatFindingUrgency;
   readonly title: string;
   readonly detail: string;
+  readonly originThreadId?: ThreadId | undefined;
 }
 
 const INTERVAL_UNIT_PATTERN =
@@ -258,11 +271,13 @@ export function filterFreshHeartbeatFindings(input: {
     const withinDedupeTtl =
       existing !== undefined && Number.isFinite(lastRefMs) && input.nowMs - lastRefMs < ttlMs;
 
+    const effectiveOrigin = candidate.originThreadId ?? existing?.originThreadId;
     if (!withinDedupeTtl) {
       fresh.push({
         ...candidate,
         title: safeTitle,
         detail: safeDetail,
+        ...(effectiveOrigin !== undefined ? { originThreadId: effectiveOrigin } : {}),
       });
     }
 
@@ -272,6 +287,7 @@ export function filterFreshHeartbeatFindings(input: {
       urgency: candidate.urgency,
       title: safeTitle,
       detail: safeDetail,
+      ...(effectiveOrigin !== undefined ? { originThreadId: effectiveOrigin } : {}),
       firstSeenAt: existing?.firstSeenAt ?? input.nowIso,
       lastSeenAt: input.nowIso,
       lastNotifiedAt:
@@ -313,6 +329,16 @@ export function defaultHeartbeatState(bindingId: string): StoredHeartbeatState {
   };
 }
 
+function normalizeExtraTerms(
+  forgottenTerms?: string | readonly string[],
+): readonly string[] | undefined {
+  if (typeof forgottenTerms === "string") {
+    const trimmed = forgottenTerms.trim();
+    return trimmed ? [trimmed] : undefined;
+  }
+  return forgottenTerms && forgottenTerms.length > 0 ? forgottenTerms : undefined;
+}
+
 export function heartbeatStore(stateDir: string) {
   async function ensureDirs(bindingId: string, create: boolean) {
     const paths = heartbeatPaths(stateDir, bindingId);
@@ -321,21 +347,29 @@ export function heartbeatStore(stateDir: string) {
     return paths;
   }
 
-  async function read(bindingId: string): Promise<StoredHeartbeatState> {
+  async function readUnlockedWithStatus(
+    bindingId: string,
+  ): Promise<{ readonly state: StoredHeartbeatState; readonly exists: boolean }> {
     const paths = heartbeatPaths(stateDir, bindingId);
     try {
       await ensureDirs(bindingId, false);
       const raw = await readPrivateFile(paths.file, { maxBytes: MAX_BYTES, privateMode: true });
       const parsed = decode(raw);
       if (parsed.bindingId !== bindingId) throw invalid();
-      return parsed;
+      return { state: parsed, exists: true };
     } catch (cause) {
-      if (isMissingFileError(cause)) return defaultHeartbeatState(bindingId);
+      if (isMissingFileError(cause)) {
+        return { state: defaultHeartbeatState(bindingId), exists: false };
+      }
       throw invalid();
     }
   }
 
-  async function write(bindingId: string, data: StoredHeartbeatState): Promise<void> {
+  async function readUnlocked(bindingId: string): Promise<StoredHeartbeatState> {
+    return (await readUnlockedWithStatus(bindingId)).state;
+  }
+
+  async function writeUnlocked(bindingId: string, data: StoredHeartbeatState): Promise<void> {
     if (data.bindingId !== bindingId) throw invalid();
     const raw = encode(data);
     if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw invalid();
@@ -343,5 +377,119 @@ export function heartbeatStore(stateDir: string) {
     await replacePrivateFile(paths.file, raw, { syncDir: true });
   }
 
-  return { read, write };
+  function read(bindingId: string): Promise<StoredHeartbeatState> {
+    return withBindingHeartbeatLock(stateDir, bindingId, () => readUnlocked(bindingId));
+  }
+
+  function write(bindingId: string, data: StoredHeartbeatState): Promise<void> {
+    return withBindingHeartbeatLock(stateDir, bindingId, () => writeUnlocked(bindingId, data));
+  }
+
+  function update(
+    bindingId: string,
+    mutate: (current: StoredHeartbeatState) => StoredHeartbeatState | null,
+  ): Promise<{ readonly state: StoredHeartbeatState; readonly changed: boolean }> {
+    return withBindingHeartbeatLock(stateDir, bindingId, async () => {
+      const current = await readUnlocked(bindingId);
+      const next = mutate(current);
+      if (next === null) return { state: current, changed: false };
+      await writeUnlocked(bindingId, next);
+      return { state: next, changed: true };
+    });
+  }
+
+  function scrubForgotten(
+    bindingId: string,
+    exclusionsStore: MemoryExclusionsStore,
+    scopeThreadId?: ThreadId,
+    forgottenTerms?: string | readonly string[],
+  ): Promise<number> {
+    return withBindingHeartbeatLock(stateDir, bindingId, async () => {
+      const { state: current, exists } = await readUnlockedWithStatus(bindingId);
+      if (!exists) return 0;
+      const extraTerms = normalizeExtraTerms(forgottenTerms);
+      const matchOpts = extraTerms ? { extraTerms } : undefined;
+      const scopeLookup = buildExclusionLookup(exclusionsStore, scopeThreadId);
+      const lookupByThread = new Map<string, ExclusionLookup>();
+      const getLookup = (tid?: ThreadId): ExclusionLookup => {
+        if (!tid) return scopeLookup;
+        const key = `${scopeThreadId ?? "*"}::${tid}`;
+        let cached = lookupByThread.get(key);
+        if (!cached) {
+          cached = mergeExclusionLookups(scopeLookup, buildExclusionLookup(exclusionsStore, tid));
+          lookupByThread.set(key, cached);
+        }
+        return cached;
+      };
+
+      const keptFindings = current.recentFindings.filter((finding) => {
+        if (scopeThreadId !== undefined && finding.originThreadId === scopeThreadId) {
+          return false;
+        }
+        const lookup = getLookup(finding.originThreadId);
+        if (
+          textMatchesExclusionLookup(finding.title, lookup, matchOpts) ||
+          textMatchesExclusionLookup(finding.detail, lookup, matchOpts)
+        ) {
+          return false;
+        }
+        return true;
+      });
+      const removedFindings = current.recentFindings.length - keptFindings.length;
+
+      let nextSummary = current.lastSummary;
+      let summaryScrubbed = false;
+      if (
+        nextSummary !== null &&
+        (removedFindings > 0 || textMatchesExclusionLookup(nextSummary, scopeLookup, matchOpts))
+      ) {
+        nextSummary = null;
+        summaryScrubbed = true;
+      }
+
+      if (removedFindings === 0 && !summaryScrubbed) return 0;
+      const nextStatus: HeartbeatStatus =
+        current.lastStatus === "actionable" && keptFindings.length === 0
+          ? "quiet"
+          : current.lastStatus;
+      await writeUnlocked(bindingId, {
+        ...current,
+        lastStatus: nextStatus,
+        lastSummary: nextSummary,
+        recentFindings: keptFindings,
+      });
+      return removedFindings + (summaryScrubbed ? 1 : 0);
+    });
+  }
+
+  function pruneSideOrigin(
+    bindingId: string,
+    retired: ThreadId | ReadonlySet<ThreadId>,
+  ): Promise<number> {
+    const retiredSet = typeof retired === "string" ? new Set<ThreadId>([retired]) : retired;
+    if (retiredSet.size === 0) return Promise.resolve(0);
+    return withBindingHeartbeatLock(stateDir, bindingId, async () => {
+      const { state: current, exists } = await readUnlockedWithStatus(bindingId);
+      if (!exists) return 0;
+      const keptFindings = current.recentFindings.filter(
+        (finding) =>
+          finding.originThreadId === undefined || !retiredSet.has(finding.originThreadId),
+      );
+      const removedFindings = current.recentFindings.length - keptFindings.length;
+      if (removedFindings === 0) return 0;
+      const nextStatus: HeartbeatStatus =
+        current.lastStatus === "actionable" && keptFindings.length === 0
+          ? "quiet"
+          : current.lastStatus;
+      await writeUnlocked(bindingId, {
+        ...current,
+        lastStatus: nextStatus,
+        lastSummary: null,
+        recentFindings: keptFindings,
+      });
+      return removedFindings;
+    });
+  }
+
+  return { read, write, update, scrubForgotten, pruneSideOrigin };
 }

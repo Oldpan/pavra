@@ -32,6 +32,7 @@ import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { AssistantFileError, type Binding } from "./assistantHome.ts";
 import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
+import { chatPinStore } from "./chatPinStore.ts";
 import type { JournalForgetRequest, JournalForgetResult } from "./memoryForget.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraBackgroundRunner } from "./PavraBackgroundRunner.ts";
@@ -79,8 +80,12 @@ import {
   readMemoryPaused,
   type MemoryExclusionsStore,
 } from "./memoryVersioning.ts";
-import { onFeedTasteStoreChanged } from "./memoryWriteCoordinator.ts";
-import { proactiveEditionsStore, proactiveOutreachStore } from "./proactiveEditions.ts";
+import { onFeedTasteStoreChanged, onSideChatRetired } from "./memoryWriteCoordinator.ts";
+import {
+  proactiveEditionsStore,
+  proactiveOutreachStore,
+  type StoredProactivityChange,
+} from "./proactiveEditions.ts";
 import { changePage, pageProposal, proposePage } from "./spacePage.ts";
 import { appProposal, spaceAppsStore } from "./spaceAppsStore.ts";
 import { makeSchedule } from "./journalSchedule.ts";
@@ -133,10 +138,16 @@ export const make = Effect.gen(function* () {
   const proactiveOpt = yield* Effect.serviceOption(PavraProactiveService);
   const random = yield* SecureRandom.SecureRandom;
   const store = assistantWorkspaceStore(stateDir);
+  const pinStore = chatPinStore(stateDir);
   const hbStore = heartbeatStore(stateDir);
   const outreachStore = proactiveOutreachStore(stateDir);
   const ideaExecStore = ideaExecutionsStore(stateDir);
   const versionStore = memoryVersionStore(stateDir);
+  // Global lock order (memoryWriteCoordinator.ts): `pageSerial` (Rank 2) handles Space Page
+  // mutations and may call PavraAssistant (Rank 3) or leaf locks (Rank 6), never `serial` (Rank 5).
+  // `serial` (Rank 5) handles journal/shared/Forget mutations and may acquire only Rank 6 leaf locks.
+  const pageSerial = yield* Semaphore.make(1);
+  const pageLock = pageSerial.withPermits(1);
   const serial = yield* Semaphore.make(1);
   const lock = serial.withPermits(1);
   // Wake-ups contain no content. Even a slow subscriber always rereads the current
@@ -155,11 +166,27 @@ export const make = Effect.gen(function* () {
       ),
     { bufferSize: 1, strategy: "sliding" },
   );
+  const externalSideRetiredChanges = Stream.callback<void>(
+    (queue) =>
+      Effect.acquireRelease(
+        Effect.sync(() =>
+          onSideChatRetired(stateDir, () => {
+            Queue.offerUnsafe(queue, undefined);
+          }),
+        ),
+        (unsubscribe) => Effect.sync(unsubscribe),
+      ),
+    { bufferSize: 1, strategy: "sliding" },
+  );
   const wake = Stream.unwrap(
     Effect.gen(function* () {
       const subscription = yield* PubSub.subscribe(changed);
       const localStream = Stream.fromSubscription(subscription);
-      const extraStreams: Stream.Stream<void>[] = [localStream, externalFeedTasteChanges];
+      const extraStreams: Stream.Stream<void>[] = [
+        localStream,
+        externalFeedTasteChanges,
+        externalSideRetiredChanges,
+      ];
       if (Option.isSome(heartbeatOpt)) extraStreams.push(heartbeatOpt.value.changes);
       if (Option.isSome(proactiveOpt)) extraStreams.push(proactiveOpt.value.changes);
       const merged = Stream.mergeAll(extraStreams, { concurrency: extraStreams.length });
@@ -220,10 +247,74 @@ export const make = Effect.gen(function* () {
             const now = yield* DateTime.now;
             const nowMs = DateTime.toEpochMillis(now);
             const nowIso = DateTime.formatIso(now);
-            const baseBudget = yield* files(() =>
-              proactiveStore.projectBudget(nowIso, local.sequence),
-            );
             const isMainChat = threadId === caller.binding.threadId;
+
+            // Read live exclusions and pin state fail-closed so forgotten or archived/deleted
+            // side-chat text NEVER projects into Activity UI (`heartbeatLastSummary` or
+            // `recentOutreachChanges`), even if storage is unreadable or un-scrubbed.
+            const privacyGuard = yield* Effect.tryPromise({
+              try: () =>
+                Promise.all([
+                  versionStore.readExclusions(caller.binding.id),
+                  pinStore.read(caller.binding.id),
+                ]),
+              catch: () => null,
+            }).pipe(Effect.orElseSucceed(() => null));
+
+            const inactiveSideChats = new Set<ThreadId>();
+            let projectionExclusions: ReturnType<typeof buildExclusionLookup> | null = null;
+            if (privacyGuard !== null) {
+              const [exclusionsStore, pinState] = privacyGuard;
+              for (const tid of pinState.deletedThreadIds) {
+                inactiveSideChats.add(tid);
+              }
+              for (const chat of current.chats) {
+                if (chat.archived) {
+                  inactiveSideChats.add(chat.threadId);
+                }
+              }
+              let combined = buildExclusionLookup(exclusionsStore, threadId);
+              if (isMainChat) {
+                // Include exclusions from active side chats AND any side-scoped exclusion entry
+                // so side-chat forgotten terms never surface in Main Chat Activity summaries.
+                for (const chat of current.chats) {
+                  combined = mergeExclusionLookups(
+                    combined,
+                    buildExclusionLookup(exclusionsStore, chat.threadId),
+                  );
+                }
+                for (const excl of exclusionsStore.exclusions) {
+                  if (excl.scopeKey.startsWith("thread:")) {
+                    const sideTid = excl.scopeKey.slice("thread:".length) as ThreadId;
+                    combined = mergeExclusionLookups(
+                      combined,
+                      buildExclusionLookup(exclusionsStore, sideTid),
+                    );
+                  }
+                }
+              }
+              projectionExclusions = combined;
+            }
+
+            const filterOutreachChange = (change: StoredProactivityChange): boolean => {
+              if (projectionExclusions === null) return false;
+              if (
+                change.originThreadId !== undefined &&
+                inactiveSideChats.has(change.originThreadId)
+              ) {
+                return false;
+              }
+              if (change.originThreadIds?.some((tid) => inactiveSideChats.has(tid))) {
+                return false;
+              }
+              return !textMatchesExclusionLookup(change.summary, projectionExclusions);
+            };
+
+            const baseBudget = yield* files(() =>
+              proactiveStore.projectBudget(nowIso, local.sequence, {
+                filterChange: filterOutreachChange,
+              }),
+            );
             let proactiveBudget = baseBudget;
             if (isMainChat) {
               const [hbState, outreachState] = yield* Effect.tryPromise({
@@ -234,6 +325,18 @@ export const make = Effect.gen(function* () {
                   ]),
                 catch: () => [null, null] as const,
               }).pipe(Effect.orElseSucceed(() => [null, null] as const));
+              const safeHeartbeatSummary =
+                hbState?.lastSummary &&
+                projectionExclusions !== null &&
+                !hbState.recentFindings.some(
+                  (f) =>
+                    (f.originThreadId !== undefined && inactiveSideChats.has(f.originThreadId)) ||
+                    textMatchesExclusionLookup(f.title, projectionExclusions) ||
+                    textMatchesExclusionLookup(f.detail, projectionExclusions),
+                ) &&
+                !textMatchesExclusionLookup(hbState.lastSummary, projectionExclusions)
+                  ? hbState.lastSummary
+                  : null;
               proactiveBudget = {
                 ...baseBudget,
                 ...(hbState
@@ -243,7 +346,7 @@ export const make = Effect.gen(function* () {
                       heartbeatNextRunAt: hbState.nextRunAt,
                       heartbeatIntervalMinutes: hbState.intervalMinutes,
                       heartbeatChecklistCount: hbState.checklistCount,
-                      heartbeatLastSummary: hbState.lastSummary,
+                      heartbeatLastSummary: safeHeartbeatSummary,
                     }
                   : {}),
                 ...(outreachState
@@ -1361,7 +1464,7 @@ export const make = Effect.gen(function* () {
 
   const subscribePage = (threadId: ThreadId, spaceId: string) =>
     Stream.zipLatest(wake, assistant.subscribeWorkspace(threadId)).pipe(
-      Stream.mapEffect(() => lock(checkProposal(threadId, spaceId))),
+      Stream.mapEffect(() => pageLock(checkProposal(threadId, spaceId))),
       Stream.changesWith(samePage),
     );
 
@@ -1406,7 +1509,7 @@ export const make = Effect.gen(function* () {
       );
     }
     return pageView(binding, workspace, space, next);
-  }, lock);
+  }, pageLock);
 
   const removeForgottenItems = Effect.fn("PavraJournal.removeForgottenItems")(function* (
     binding: Binding,
@@ -1622,7 +1725,7 @@ export const make = Effect.gen(function* () {
     recent,
     saveLocal,
     notify,
-    checkProposal: (threadId, spaceId) => lock(checkProposal(threadId, spaceId)),
+    checkProposal: (threadId, spaceId) => pageLock(checkProposal(threadId, spaceId)),
   });
   return PavraJournalService.of({
     subscribe,

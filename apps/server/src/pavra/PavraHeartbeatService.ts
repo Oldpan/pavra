@@ -1,4 +1,4 @@
-import type { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
 import type { PavraSource } from "@t3tools/contracts/pavraWorkspace";
 import * as Context from "effect/Context";
@@ -34,12 +34,15 @@ import {
   fingerprintSourceHandle,
   matchesExcludedContentHash,
   redactMemorySecrets,
+  textMatchesExclusionLookup,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import { readDailyMemoryChunks, readStandingIdentityFile } from "./memoryStandingFiles.ts";
 import {
   buildExclusionLookup,
   memoryVersionStore,
+  mergeExclusionLookups,
+  readExclusionEpoch,
   readMemoryPaused,
   type MemoryExclusionsStore,
 } from "./memoryVersioning.ts";
@@ -87,6 +90,7 @@ const HeartbeatLlmOutputSchema = Schema.Struct({
       key: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(120)),
       title: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(140)),
       detail: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(400)),
+      originThreadId: Schema.optionalKey(ThreadId),
     }),
   ).check(Schema.isMaxLength(10)),
 });
@@ -108,7 +112,13 @@ function sanitizeSignalText(
   if (!redacted) return null;
   if (
     matchesExcludedContentHash(raw, exclusions.contentHashes, exclusions.legacyContentHashes) ||
-    matchesExcludedContentHash(redacted, exclusions.contentHashes, exclusions.legacyContentHashes)
+    matchesExcludedContentHash(
+      redacted,
+      exclusions.contentHashes,
+      exclusions.legacyContentHashes,
+    ) ||
+    textMatchesExclusionLookup(raw, exclusions) ||
+    textMatchesExclusionLookup(redacted, exclusions)
   ) {
     return null;
   }
@@ -145,11 +155,36 @@ function isTextExcluded(raw: string, exclusions: ExclusionLookup): boolean {
   if (!redacted) return false;
   if (
     matchesExcludedContentHash(raw, exclusions.contentHashes, exclusions.legacyContentHashes) ||
-    matchesExcludedContentHash(redacted, exclusions.contentHashes, exclusions.legacyContentHashes)
+    matchesExcludedContentHash(
+      redacted,
+      exclusions.contentHashes,
+      exclusions.legacyContentHashes,
+    ) ||
+    textMatchesExclusionLookup(raw, exclusions) ||
+    textMatchesExclusionLookup(redacted, exclusions)
   ) {
     return true;
   }
   return filterExcludedMemoryLines(redacted, exclusions).removedCount > 0;
+}
+
+function heartbeatExclusionsScopeKey(
+  storeData: MemoryExclusionsStore,
+  scopeThreadId?: ThreadId,
+): string {
+  const targetThreadScope = scopeThreadId ? `thread:${scopeThreadId}` : null;
+  return storeData.exclusions
+    .filter((entry) =>
+      targetThreadScope === null
+        ? !entry.scopeKey.startsWith("thread:")
+        : entry.scopeKey === targetThreadScope || !entry.scopeKey.startsWith("thread:"),
+    )
+    .map(
+      (entry) =>
+        `${entry.scopeKey}:${entry.id}:${entry.contentHash ?? ""}:${entry.sourceHandleHash ?? ""}:${entry.createdAt}`,
+    )
+    .sort()
+    .join("|");
 }
 
 interface HeartbeatSignalBundle {
@@ -157,6 +192,7 @@ interface HeartbeatSignalBundle {
     readonly id: string;
     readonly title: string;
     readonly dueReminder: boolean;
+    readonly sourceOriginThreadId?: ThreadId;
     readonly reminderOriginThreadId?: ThreadId;
     readonly watchOriginThreadId?: ThreadId;
     readonly progress?: string;
@@ -193,8 +229,110 @@ interface HeartbeatSignalBundle {
   }[];
 }
 
+function collectHeartbeatContributingSideChats(
+  signals: HeartbeatSignalBundle,
+  mainThreadId: ThreadId,
+): ReadonlySet<ThreadId> {
+  const sides = new Set<ThreadId>();
+  const add = (tid?: ThreadId) => {
+    if (tid !== undefined && tid !== mainThreadId) sides.add(tid);
+  };
+  for (const task of signals.tasks) add(task.originThreadId);
+  for (const routine of signals.routines) add(routine.originThreadId);
+  for (const goal of signals.goals) {
+    add(goal.sourceOriginThreadId);
+    add(goal.reminderOriginThreadId);
+    add(goal.watchOriginThreadId);
+  }
+  return sides;
+}
+
+function resolveHeartbeatLlmFindingOrigin(
+  item: {
+    readonly category: HeartbeatCandidateFinding["category"];
+    readonly key: string;
+    readonly title: string;
+    readonly detail: string;
+    readonly originThreadId?: ThreadId | undefined;
+  },
+  signals: HeartbeatSignalBundle,
+  mainThreadId: ThreadId,
+  contributingSideChats: ReadonlySet<ThreadId>,
+): ThreadId | undefined {
+  if (
+    item.originThreadId !== undefined &&
+    item.originThreadId !== mainThreadId &&
+    contributingSideChats.has(item.originThreadId)
+  ) {
+    return item.originThreadId;
+  }
+  const haystack = `${item.key} ${item.title} ${item.detail}`.toLowerCase();
+  for (const task of signals.tasks) {
+    if (task.originThreadId === mainThreadId) continue;
+    if (
+      haystack.includes(task.id.toLowerCase()) ||
+      (task.workerName && haystack.includes(task.workerName.toLowerCase())) ||
+      (task.title.length >= 4 && haystack.includes(task.title.toLowerCase()))
+    ) {
+      return task.originThreadId;
+    }
+  }
+  for (const routine of signals.routines) {
+    if (routine.originThreadId === mainThreadId) continue;
+    if (
+      haystack.includes(routine.id.toLowerCase()) ||
+      (routine.title.length >= 4 && haystack.includes(routine.title.toLowerCase()))
+    ) {
+      return routine.originThreadId;
+    }
+  }
+  for (const goal of signals.goals) {
+    const goalSide =
+      goal.reminderOriginThreadId && goal.reminderOriginThreadId !== mainThreadId
+        ? goal.reminderOriginThreadId
+        : goal.watchOriginThreadId && goal.watchOriginThreadId !== mainThreadId
+          ? goal.watchOriginThreadId
+          : goal.sourceOriginThreadId && goal.sourceOriginThreadId !== mainThreadId
+            ? goal.sourceOriginThreadId
+            : undefined;
+    if (!goalSide) continue;
+    if (
+      haystack.includes(goal.id.toLowerCase()) ||
+      (goal.title.length >= 4 && haystack.includes(goal.title.toLowerCase()))
+    ) {
+      return goalSide;
+    }
+  }
+  if (item.category === "task") {
+    const taskOrigins = new Set(signals.tasks.map((t) => t.originThreadId));
+    if (taskOrigins.size === 1) {
+      const only = taskOrigins.values().next().value;
+      if (only && only !== mainThreadId) return only;
+    }
+  } else if (item.category === "routine") {
+    const routineOrigins = new Set(signals.routines.map((r) => r.originThreadId));
+    if (routineOrigins.size === 1) {
+      const only = routineOrigins.values().next().value;
+      if (only && only !== mainThreadId) return only;
+    }
+  } else if (item.category === "goal" || item.category === "reminder") {
+    const goalOrigins = new Set<ThreadId>();
+    for (const g of signals.goals) {
+      if (g.reminderOriginThreadId) goalOrigins.add(g.reminderOriginThreadId);
+      if (g.watchOriginThreadId) goalOrigins.add(g.watchOriginThreadId);
+      if (g.sourceOriginThreadId) goalOrigins.add(g.sourceOriginThreadId);
+    }
+    if (goalOrigins.size === 1) {
+      const only = goalOrigins.values().next().value;
+      if (only && only !== mainThreadId) return only;
+    }
+  }
+  return undefined;
+}
+
 function buildDeterministicHeartbeatFindings(
   signals: HeartbeatSignalBundle,
+  mainThreadId: ThreadId,
   lookupFor: (originThreadId?: ThreadId) => ExclusionLookup,
 ): readonly HeartbeatCandidateFinding[] {
   const findings: HeartbeatCandidateFinding[] = [];
@@ -210,12 +348,15 @@ function buildDeterministicHeartbeatFindings(
     const safeTitle = sanitizeSignalText(title, exclusions, 140);
     const safeDetail = sanitizeSignalText(detail, exclusions, 400);
     if (!safeTitle || !safeDetail) return;
+    const sideOrigin =
+      originThreadId !== undefined && originThreadId !== mainThreadId ? originThreadId : undefined;
     findings.push({
       fingerprint: fingerprintHeartbeatFinding(category, stableKey, safeDetail),
       category,
       urgency,
       title: safeTitle,
       detail: safeDetail,
+      ...(sideOrigin !== undefined ? { originThreadId: sideOrigin } : {}),
     });
   };
 
@@ -249,7 +390,7 @@ function buildDeterministicHeartbeatFindings(
         `goal-reminder:${goal.id}`,
         `Overdue reminder: ${goal.title}`,
         `Goal reminder for "${goal.title}" is due.`,
-        goal.reminderOriginThreadId,
+        goal.reminderOriginThreadId ?? goal.sourceOriginThreadId,
       );
     }
     if (goal.hasAlert || goal.progress === "behind" || goal.progress === "atRisk") {
@@ -259,7 +400,7 @@ function buildDeterministicHeartbeatFindings(
         `goal-status:${goal.id}:${goal.progress ?? "alert"}`,
         `Goal ${goal.progress === "atRisk" ? "at risk" : "behind"}: ${goal.title}`,
         `${goal.stalledTasks} stalled, ${goal.failedTasks} failed, ${goal.waitingTasks} waiting task(s).`,
-        goal.watchOriginThreadId,
+        goal.watchOriginThreadId ?? goal.sourceOriginThreadId,
       );
     }
   }
@@ -383,10 +524,21 @@ export const make = Effect.gen(function* () {
           !isGoalExcludedIn(goal, c.threadId),
       );
       const watchOrigin = watch?.threadId ?? latestCheck?.threadId;
+      const sourceOriginThreadId =
+        goal.source?.kind === "message" && goal.source.threadId !== binding.threadId
+          ? goal.source.threadId
+          : undefined;
+      if (
+        sourceOriginThreadId &&
+        (deletedThreads.has(sourceOriginThreadId) || archivedChats.has(sourceOriginThreadId))
+      ) {
+        continue;
+      }
       goals.push({
         id: goal.id,
         title: safeTitle,
         dueReminder,
+        ...(sourceOriginThreadId ? { sourceOriginThreadId } : {}),
         ...(reminderOrigin ? { reminderOriginThreadId: reminderOrigin } : {}),
         ...(watchOrigin ? { watchOriginThreadId: watchOrigin } : {}),
         ...(latestCheck ? { progress: latestCheck.progress } : {}),
@@ -742,6 +894,47 @@ export const make = Effect.gen(function* () {
     const [workspace, pinState] = workspaceAndPins;
 
     const signals = yield* gatherSignals(binding, workspace, pinState, exclusionsStore, lookupFor);
+    const contributingSideChats = collectHeartbeatContributingSideChats(signals, binding.threadId);
+    const preMainEpoch = yield* Effect.tryPromise({
+      try: () => readExclusionEpoch(stateDir, binding.id),
+      catch: () => -1,
+    }).pipe(Effect.orElseSucceed(() => -1));
+    if (preMainEpoch < 0) {
+      return {
+        status: "error",
+        reason: "Could not read memory exclusion epoch.",
+        freshFindings: [],
+        totalEvaluatedFindings: 0,
+        state: prevState,
+        usedModel: false,
+      };
+    }
+    const preMainExclKey = heartbeatExclusionsScopeKey(exclusionsStore);
+    const preSideFences = new Map<
+      ThreadId,
+      { readonly indicator: number; readonly exclKey: string }
+    >();
+    for (const sideTid of contributingSideChats) {
+      const indicator = yield* Effect.tryPromise({
+        try: () => memStore.readSideExclusionIndicator(binding.id, sideTid),
+        catch: () => -1,
+      }).pipe(Effect.orElseSucceed(() => -1));
+      if (indicator < 0) {
+        return {
+          status: "error",
+          reason: "Could not read side-chat exclusion state.",
+          freshFindings: [],
+          totalEvaluatedFindings: 0,
+          state: prevState,
+          usedModel: false,
+        };
+      }
+      preSideFences.set(sideTid, {
+        indicator,
+        exclKey: heartbeatExclusionsScopeKey(exclusionsStore, sideTid),
+      });
+    }
+
     const tools = buildReadOnlyTools(binding, signals, exclusions);
     const llmRun = yield* runner.runToolLoop({
       bindingId: binding.id,
@@ -753,7 +946,8 @@ export const make = Effect.gen(function* () {
         "Inspect the owner's checklist and coordinator signals using only the allowlisted read-only tools if needed.",
         "Never invent issues. Return status='quiet' and findings=[] when everything looks healthy or unchanged.",
         "Return status='actionable' with concise findings ONLY when something genuinely requires the owner's attention.",
-        'Final JSON schema: {"status":"quiet"|"actionable","summary":"optional <=280 chars","findings":[{"category":"goal"|"task"|"routine"|"reminder"|"machine"|"checklist","urgency":"normal"|"urgent","key":"stable-id","title":"...","detail":"..."}]}',
+        "If a finding originates from a side chat signal, preserve its originThreadId in the finding object.",
+        'Final JSON schema: {"status":"quiet"|"actionable","summary":"optional <=280 chars","findings":[{"category":"goal"|"task"|"routine"|"reminder"|"machine"|"checklist","urgency":"normal"|"urgent","key":"stable-id","title":"...","detail":"...","originThreadId":"optional-side-thread-id"}]}',
       ].join("\n"),
       initialContext: encodeJson({
         checkedAt: nowIso,
@@ -772,8 +966,9 @@ export const make = Effect.gen(function* () {
       manual: options.manual,
     });
 
-    // Abort immediately on pause or cancellation without running deterministic fallback,
-    // persisting actionable findings, or calling proactive outreach!
+    // Abort immediately on pause, cancellation, mid-flight Forget, or contributing side-chat
+    // archive/delete WITHOUT running deterministic fallback, persisting findings, or calling
+    // proactive outreach!
     const pausedAfterLlm = yield* Effect.tryPromise({
       try: () => readMemoryPaused(stateDir, binding.id),
       catch: () => true,
@@ -795,19 +990,144 @@ export const make = Effect.gen(function* () {
       };
     }
 
+    const postLlmCheck = yield* Effect.tryPromise({
+      try: async () => {
+        const [liveMainEpoch, liveExclusionsStore, liveWorkspace, livePinState] = await Promise.all(
+          [
+            readExclusionEpoch(stateDir, binding.id),
+            memStore.readExclusions(binding.id),
+            wsStore.read(binding),
+            pinStore.read(binding.id),
+          ],
+        );
+        const liveSideIndicators = new Map<ThreadId, number>();
+        for (const sideTid of contributingSideChats) {
+          liveSideIndicators.set(
+            sideTid,
+            await memStore.readSideExclusionIndicator(binding.id, sideTid),
+          );
+        }
+        return {
+          liveMainEpoch,
+          liveExclusionsStore,
+          liveWorkspace,
+          livePinState,
+          liveSideIndicators,
+        };
+      },
+      catch: () => null,
+    }).pipe(Effect.orElseSucceed(() => null));
+    if (postLlmCheck === null || postLlmCheck.liveMainEpoch < 0) {
+      return {
+        status: "skipped",
+        reason: "Could not verify live privacy state after heartbeat evaluation.",
+        freshFindings: [],
+        totalEvaluatedFindings: 0,
+        state: prevState,
+        usedModel: false,
+      };
+    }
+    const { liveMainEpoch, liveExclusionsStore, liveWorkspace, livePinState, liveSideIndicators } =
+      postLlmCheck;
+    if (
+      liveMainEpoch !== preMainEpoch ||
+      heartbeatExclusionsScopeKey(liveExclusionsStore) !== preMainExclKey
+    ) {
+      return {
+        status: "skipped",
+        reason: "Aborted because memory exclusions changed during heartbeat evaluation.",
+        freshFindings: [],
+        totalEvaluatedFindings: 0,
+        state: prevState,
+        usedModel: false,
+      };
+    }
+    const liveDeletedThreads = new Set<ThreadId>(livePinState.deletedThreadIds);
+    const liveActiveSideChats = new Set<ThreadId>(
+      liveWorkspace.chats
+        .filter((c) => !c.archived && !liveDeletedThreads.has(c.threadId))
+        .map((c) => c.threadId),
+    );
+    for (const [sideTid, preFence] of preSideFences) {
+      const liveInd = liveSideIndicators.get(sideTid) ?? -1;
+      if (
+        !liveActiveSideChats.has(sideTid) ||
+        liveInd < 0 ||
+        liveInd !== preFence.indicator ||
+        heartbeatExclusionsScopeKey(liveExclusionsStore, sideTid) !== preFence.exclKey
+      ) {
+        return {
+          status: "skipped",
+          reason:
+            "Aborted because a contributing side chat changed or was retired during heartbeat evaluation.",
+          freshFindings: [],
+          totalEvaluatedFindings: 0,
+          state: prevState,
+          usedModel: false,
+        };
+      }
+    }
+
+    const liveLookupCache = new Map<string, ExclusionLookup>();
+    const liveLookupFor = (originThreadId?: ThreadId): ExclusionLookup => {
+      const target = originThreadId ?? binding.threadId;
+      let cached = liveLookupCache.get(target);
+      if (!cached) {
+        cached = buildExclusionLookup(liveExclusionsStore, target);
+        liveLookupCache.set(target, cached);
+      }
+      return cached;
+    };
+    let combinedLiveExclusions = liveLookupFor(binding.threadId);
+    for (const sideTid of contributingSideChats) {
+      combinedLiveExclusions = mergeExclusionLookups(
+        combinedLiveExclusions,
+        liveLookupFor(sideTid),
+      );
+    }
+
     let evaluatedFindings: HeartbeatCandidateFinding[];
     let rawSummary: string | null = null;
     const usedModel = llmRun.ok;
 
     if (llmRun.ok) {
       rawSummary = llmRun.value.summary ?? null;
+      if (rawSummary && isTextExcluded(rawSummary, combinedLiveExclusions)) {
+        return {
+          status: "skipped",
+          reason: "Aborted because heartbeat summary matched live exclusions.",
+          freshFindings: [],
+          totalEvaluatedFindings: 0,
+          state: prevState,
+          usedModel: false,
+        };
+      }
       if (llmRun.value.status === "quiet" || llmRun.value.findings.length === 0) {
         evaluatedFindings = [];
       } else {
         evaluatedFindings = [];
         for (const item of llmRun.value.findings) {
-          const safeTitle = sanitizeSignalText(item.title, exclusions, 140);
-          const safeDetail = sanitizeSignalText(item.detail, exclusions, 400);
+          const originThreadId = resolveHeartbeatLlmFindingOrigin(
+            item,
+            signals,
+            binding.threadId,
+            contributingSideChats,
+          );
+          const itemLookup = originThreadId
+            ? mergeExclusionLookups(combinedLiveExclusions, liveLookupFor(originThreadId))
+            : combinedLiveExclusions;
+          if (isTextExcluded(item.title, itemLookup) || isTextExcluded(item.detail, itemLookup)) {
+            return {
+              status: "skipped",
+              reason: "Aborted because heartbeat finding matched live exclusions.",
+              freshFindings: [],
+              totalEvaluatedFindings: 0,
+              state: prevState,
+              usedModel: false,
+            };
+          }
+          const safeTitle = sanitizeSignalText(item.title, itemLookup, 140);
+          const safeDetail = sanitizeSignalText(item.detail, itemLookup, 400);
           if (!safeTitle || !safeDetail) continue;
           evaluatedFindings.push({
             fingerprint: fingerprintHeartbeatFinding(item.category, item.key, safeDetail),
@@ -815,18 +1135,26 @@ export const make = Effect.gen(function* () {
             urgency: item.urgency,
             title: safeTitle,
             detail: safeDetail,
+            ...(originThreadId !== undefined ? { originThreadId } : {}),
           });
         }
       }
     } else {
       // Deterministic zero-LLM fallback for obvious failed/waiting tasks, overdue reminders,
       // stalled/at-risk goals, and unacknowledged routine failures.
-      evaluatedFindings = [...buildDeterministicHeartbeatFindings(signals, lookupFor)];
+      evaluatedFindings = [
+        ...buildDeterministicHeartbeatFindings(signals, binding.threadId, liveLookupFor),
+      ];
     }
+
+    const latestBeforeWrite = yield* Effect.tryPromise({
+      try: () => store.read(binding.id),
+      catch: () => prevState,
+    }).pipe(Effect.orElseSucceed(() => prevState));
 
     const { fresh, nextRecent } = filterFreshHeartbeatFindings({
       candidates: evaluatedFindings,
-      recent: prevState.recentFindings,
+      recent: latestBeforeWrite.recentFindings,
       nowIso,
       nowMs,
       markNotified: Option.isNone(proactiveOpt),
@@ -834,11 +1162,11 @@ export const make = Effect.gen(function* () {
 
     const nextStatus: HeartbeatStatus = fresh.length > 0 ? "actionable" : "quiet";
     const safeSummary =
-      (rawSummary ? sanitizeSignalText(rawSummary, exclusions, 280) : null) ??
+      (rawSummary ? sanitizeSignalText(rawSummary, combinedLiveExclusions, 280) : null) ??
       (fresh.length > 0
         ? (sanitizeSignalText(
             `${fresh.length} actionable item(s): ${fresh[0]!.title}`,
-            exclusions,
+            combinedLiveExclusions,
             280,
           ) ?? `${fresh.length} actionable item(s).`)
         : evaluatedFindings.length > 0
@@ -878,16 +1206,19 @@ export const make = Effect.gen(function* () {
         const deliveredSet = new Set(
           outreachRes.success.deliveredFingerprints ?? fresh.map((item) => item.fingerprint),
         );
-        finalState = {
-          ...finalState,
-          recentFindings: finalState.recentFindings.map((entry) =>
-            deliveredSet.has(entry.fingerprint) ? { ...entry, lastNotifiedAt: nowIso } : entry,
-          ),
-        };
-        yield* Effect.tryPromise({
-          try: () => store.write(binding.id, finalState),
-          catch: () => undefined,
-        }).pipe(Effect.ignore);
+        const updatedAfterOutreach = yield* Effect.tryPromise({
+          try: () =>
+            store.update(binding.id, (latest) => ({
+              ...latest,
+              recentFindings: latest.recentFindings.map((entry) =>
+                deliveredSet.has(entry.fingerprint) ? { ...entry, lastNotifiedAt: nowIso } : entry,
+              ),
+            })),
+          catch: () => null,
+        }).pipe(Effect.orElseSucceed(() => null));
+        if (updatedAfterOutreach) {
+          finalState = updatedAfterOutreach.state;
+        }
         yield* notifyChanged;
       }
     }

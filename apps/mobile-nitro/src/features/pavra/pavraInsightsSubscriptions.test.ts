@@ -9,6 +9,8 @@ import {
   IDLE_MEMORY_ATOM,
   IDLE_SPACE_PROPOSALS_ATOM,
   IDLE_WORKSPACE_ATOM,
+  resolveNitroGoalActionPermissions,
+  resolveNitroIdeaActionMode,
   resolveNitroSpaceProposalActionMode,
   selectInsightsSubscriptionAtoms,
 } from "./pavraInsightsSubscriptions.ts";
@@ -232,5 +234,48 @@ describe("resolveNitroSpaceProposalActionMode", () => {
     );
     expect(resolveNitroSpaceProposalActionMode({ status: "proposed" })).toBe("actionable");
     expect(resolveNitroSpaceProposalActionMode({ status: "failed" })).toBe("actionable");
+  });
+});
+
+describe("read-only permission gates for Mobile-Nitro Ideas & Goals detail views", () => {
+  it("hides Execute/Retry actions in read-only sessions while preserving ready navigation and building status", () => {
+    expect(resolveNitroIdeaActionMode({}, { canExecute: false })).toBe("read_only");
+    expect(resolveNitroIdeaActionMode({ buildStatus: "failed" }, { canExecute: false })).toBe(
+      "read_only",
+    );
+    expect(resolveNitroIdeaActionMode({ buildStatus: "in_progress" }, { canExecute: false })).toBe(
+      "building",
+    );
+    expect(
+      resolveNitroIdeaActionMode(
+        {
+          buildStatus: "ready",
+          resultRef: {
+            kind: "side_chat",
+            threadId: ThreadId.make("pavra-side-22222222-2222-4222-8222-222222222222"),
+          },
+        },
+        { canExecute: false },
+      ),
+    ).toBe("ready");
+    expect(resolveNitroIdeaActionMode({}, { canExecute: true })).toBe("execute");
+    expect(resolveNitroIdeaActionMode({ buildStatus: "failed" }, { canExecute: true })).toBe(
+      "execute",
+    );
+  });
+
+  it("gates Study now and suggestion Accept/Dismiss independently on their RPC permissions", () => {
+    expect(
+      resolveNitroGoalActionPermissions({ canStudyGoal: false, canDecideSuggestion: false }),
+    ).toEqual({ showStudyNow: false, showSuggestionActions: false });
+    expect(
+      resolveNitroGoalActionPermissions({ canStudyGoal: true, canDecideSuggestion: false }),
+    ).toEqual({ showStudyNow: true, showSuggestionActions: false });
+    expect(
+      resolveNitroGoalActionPermissions({ canStudyGoal: false, canDecideSuggestion: true }),
+    ).toEqual({ showStudyNow: false, showSuggestionActions: true });
+    expect(
+      resolveNitroGoalActionPermissions({ canStudyGoal: true, canDecideSuggestion: true }),
+    ).toEqual({ showStudyNow: true, showSuggestionActions: true });
   });
 });

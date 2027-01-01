@@ -195,6 +195,9 @@ export function AssistantGoalDetailDialog({
   const canStudyGoal = useAtomValue(
     projectEnvironment.pavraStudyGoalNow.permissionAtom(session.threadRef.environmentId),
   );
+  const canDecideSuggestion = useAtomValue(
+    projectEnvironment.pavraDecideGoalSuggestion.permissionAtom(session.threadRef.environmentId),
+  );
   const studyGoalCommand = useAtomCommand(projectEnvironment.pavraStudyGoalNow, {
     reportFailure: false,
   });
@@ -294,7 +297,8 @@ export function AssistantGoalDetailDialog({
     suggestion: PavraGoalSuggestion,
     decision: "accept" | "dismiss",
   ) => {
-    if (!bookkeepingEnabled || !canStudyGoal || archived || decidingSuggestionId !== null) return;
+    if (!bookkeepingEnabled || !canDecideSuggestion || archived || decidingSuggestionId !== null)
+      return;
     setDecidingSuggestionId(suggestion.suggestionId);
     const outcome = await decideSuggestionCommand({
       environmentId: session.threadRef.environmentId,
@@ -845,7 +849,7 @@ export function AssistantGoalDetailDialog({
                               {sugg.reason}
                             </p>
                             <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
-                              {sugg.status === "pending" && !archived && canStudyGoal ? (
+                              {sugg.status === "pending" && !archived && canDecideSuggestion ? (
                                 <>
                                   <Button
                                     size="xs"

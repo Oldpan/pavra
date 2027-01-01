@@ -16,7 +16,17 @@ import {
   readPrivateFile,
   replacePrivateFile,
 } from "./assistantHome.ts";
-import { redactMemorySecrets, sha256Hex } from "./memoryRedaction.ts";
+import {
+  fingerprintSourceHandle,
+  redactMemorySecrets,
+  sha256Hex,
+  textMatchesExclusionLookup,
+} from "./memoryRedaction.ts";
+import {
+  buildExclusionLookup,
+  mergeExclusionLookups,
+  type MemoryExclusionsStore,
+} from "./memoryVersioning.ts";
 import { withBindingHubLock } from "./memoryWriteCoordinator.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
@@ -280,7 +290,8 @@ export function taskHubStore(stateDir: string) {
   ): Promise<StoredTaskHubState> =>
     withBindingHubLock(stateDir, bindingId, async () => {
       if (retired.size === 0) return readUnlocked(bindingId);
-      const current = await readUnlocked(bindingId);
+      const { state: current, exists } = await readUnlockedWithStatus(bindingId);
+      if (!exists) return current;
       const nextPending = current.pending.filter((item) => !retired.has(item.originChatId));
       const nextDelivered = current.delivered.filter((item) => !retired.has(item.originChatId));
       if (
@@ -298,6 +309,78 @@ export function taskHubStore(stateDir: string) {
       return next;
     });
 
+  const pruneSideOrigin = (
+    bindingId: string,
+    retired: ThreadId | ReadonlySet<ThreadId>,
+  ): Promise<number> => {
+    const retiredSet = typeof retired === "string" ? new Set<ThreadId>([retired]) : retired;
+    if (retiredSet.size === 0) return Promise.resolve(0);
+    return withBindingHubLock(stateDir, bindingId, async () => {
+      const { state: current, exists } = await readUnlockedWithStatus(bindingId);
+      if (!exists) return 0;
+      const nextPending = current.pending.filter((item) => !retiredSet.has(item.originChatId));
+      const nextDelivered = current.delivered.filter((item) => !retiredSet.has(item.originChatId));
+      const removed =
+        current.pending.length -
+        nextPending.length +
+        (current.delivered.length - nextDelivered.length);
+      if (removed === 0) return 0;
+      await writeUnlocked({
+        ...current,
+        pending: nextPending,
+        delivered: nextDelivered,
+      });
+      return removed;
+    });
+  };
+
+  const scrubForgotten = (
+    bindingId: string,
+    exclusionsStore: MemoryExclusionsStore,
+    scopeThreadId?: ThreadId,
+    forgottenTerms?: string | readonly string[],
+  ): Promise<number> =>
+    withBindingHubLock(stateDir, bindingId, async () => {
+      const { state: current, exists } = await readUnlockedWithStatus(bindingId);
+      if (!exists || current.pending.length === 0) return 0;
+      const extraTerms =
+        typeof forgottenTerms === "string"
+          ? forgottenTerms.trim()
+            ? [forgottenTerms.trim()]
+            : undefined
+          : forgottenTerms && forgottenTerms.length > 0
+            ? forgottenTerms
+            : undefined;
+      const matchOpts = extraTerms ? { extraTerms } : undefined;
+      const scopeLookup = buildExclusionLookup(exclusionsStore, scopeThreadId);
+      const keptPending = current.pending.filter((item) => {
+        if (scopeThreadId !== undefined && item.originChatId === scopeThreadId) {
+          return false;
+        }
+        const lookup = mergeExclusionLookups(
+          scopeLookup,
+          buildExclusionLookup(exclusionsStore, item.originChatId),
+        );
+        if (lookup.sourceHandleHashes.has(fingerprintSourceHandle(`task:${item.taskId}`))) {
+          return false;
+        }
+        const fields: ReadonlyArray<string | undefined> = [
+          item.title,
+          item.summary,
+          item.workerName,
+          item.originChatTitle,
+        ];
+        return !fields.some((field) => textMatchesExclusionLookup(field, lookup, matchOpts));
+      });
+      const removed = current.pending.length - keptPending.length;
+      if (removed === 0) return 0;
+      await writeUnlocked({
+        ...current,
+        pending: keptPending,
+      });
+      return removed;
+    });
+
   return {
     read,
     readWithStatus,
@@ -305,6 +388,8 @@ export function taskHubStore(stateDir: string) {
     markDelivered,
     dropPending,
     pruneRetiredOrigins,
+    pruneSideOrigin,
+    scrubForgotten,
   };
 }
 

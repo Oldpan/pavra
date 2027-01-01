@@ -38,7 +38,7 @@ export function SpaceProposalCard({
   readonly proposal: PavraSpaceProposal;
   readonly busy?: boolean;
   readonly onBuild: (proposalId: string) => void;
-  readonly onDismiss: (proposalId: string) => void;
+  readonly onDismiss?: (proposalId: string) => void;
   readonly onOpenSpace: (spaceId: string) => void;
   readonly onOpenEditor?: (editorThreadId: PavraSpaceProposal["editorThreadId"]) => void;
 }) {
@@ -142,10 +142,16 @@ export function SpaceProposalCard({
               )}
               {isFailed ? copy.spaceProposalRetry : copy.spaceProposalBuild}
             </Button>
-            <Button size="xs" variant="ghost-muted" onClick={() => onDismiss(proposal.proposalId)}>
-              <XIcon aria-hidden className="size-3.5" />
-              {copy.spaceProposalDismiss}
-            </Button>
+            {onDismiss && (
+              <Button
+                size="xs"
+                variant="ghost-muted"
+                onClick={() => onDismiss(proposal.proposalId)}
+              >
+                <XIcon aria-hidden className="size-3.5" />
+                {copy.spaceProposalDismiss}
+              </Button>
+            )}
           </>
         )}
       </div>
@@ -158,6 +164,9 @@ export function SpaceProposalBanner({ session }: { readonly session: AssistantSe
   const supported = session.interactiveSpacesSupported === true;
   const canBuild = useAtomValue(
     projectEnvironment.pavraBuildSpaceProposal.permissionAtom(session.threadRef.environmentId),
+  );
+  const canDismiss = useAtomValue(
+    projectEnvironment.pavraDismissSpaceProposal.permissionAtom(session.threadRef.environmentId),
   );
   const proposalsAtom =
     supported && canBuild
@@ -194,7 +203,7 @@ export function SpaceProposalBanner({ session }: { readonly session: AssistantSe
   };
 
   const handleDismiss = async (proposalId: string) => {
-    if (busyIds.has(proposalId)) return;
+    if (!canDismiss || busyIds.has(proposalId)) return;
     setBusyIds((prev) => new Set(prev).add(proposalId));
     const outcome = await dismissProposal({
       environmentId: session.threadRef.environmentId,
@@ -221,7 +230,7 @@ export function SpaceProposalBanner({ session }: { readonly session: AssistantSe
           proposal={proposal}
           busy={busyIds.has(proposal.proposalId)}
           onBuild={(id) => void handleBuild(id)}
-          onDismiss={(id) => void handleDismiss(id)}
+          {...(canDismiss ? { onDismiss: (id: string) => void handleDismiss(id) } : {})}
           onOpenSpace={(spaceId) => session.openSpace(spaceId, { openPage: true })}
           onOpenEditor={(editorThreadId) => {
             if (editorThreadId) session.openChat(editorThreadId);

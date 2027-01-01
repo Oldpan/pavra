@@ -117,6 +117,7 @@ import {
   goalSnapshotFingerprint,
   workspaceSnapshotHash,
 } from "./goalMetaStore.ts";
+import { heartbeatStore } from "./heartbeatStore.ts";
 import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
 import { readStandingIdentityFile } from "./memoryStandingFiles.ts";
 import {
@@ -131,7 +132,7 @@ import { removeSideChatMemoryDir } from "./memoryStandingFiles.ts";
 import { buildExclusionLookup, memoryVersionStore } from "./memoryVersioning.ts";
 import { emitSideChatRetired } from "./memoryWriteCoordinator.ts";
 import { readNetwork, type PavraNetwork } from "./network.ts";
-import { proactiveEditionsStore } from "./proactiveEditions.ts";
+import { proactiveEditionsStore, proactiveOutreachStore } from "./proactiveEditions.ts";
 import { spaceAppsStore } from "./spaceAppsStore.ts";
 import { spaceProposalsStore } from "./spaceProposalsStore.ts";
 import { spaceStateStore } from "./spaceStateStore.ts";
@@ -406,6 +407,9 @@ export const make = Effect.gen(function* () {
       binding.projectId,
     );
     if (validatedDefault !== null) return validatedDefault.selection;
+    if (providerList.length === 0 && settings.pavraAssistantModel !== null) {
+      return settings.pavraAssistantModel;
+    }
     return initialSelection(
       binding,
       settings,
@@ -809,6 +813,18 @@ export const make = Effect.gen(function* () {
         routineReportModeStore(config.stateDir).pruneRetiredThreads(
           binding,
           new Set([targetThreadId]),
+        ),
+      ).pipe(Effect.asVoid, Effect.result),
+      files(() => heartbeatStore(config.stateDir).pruneSideOrigin(binding.id, targetThreadId)).pipe(
+        Effect.asVoid,
+        Effect.result,
+      ),
+      files(() =>
+        proactiveOutreachStore(config.stateDir).pruneSideOrigin(binding.id, targetThreadId),
+      ).pipe(Effect.asVoid, Effect.result),
+      files(() =>
+        proactiveEditionsStore(config.stateDir, binding, binding.threadId).pruneSideOrigin(
+          targetThreadId,
         ),
       ).pipe(Effect.asVoid, Effect.result),
     ]);
@@ -1439,7 +1455,7 @@ export const make = Effect.gen(function* () {
       const input = yield* decodeWorkspaceUpdate(rawInput).pipe(
         Effect.mapError(() => failed("Invalid workspace update.")),
       );
-      const { binding, project } = yield* resolveRole("personal");
+      const { binding, project, thread } = yield* resolveRole("personal");
       const rawStored = yield* files(() => workspaceStore.read(binding));
       const stored = yield* recoverInterruptedDeletions(binding, rawStored);
       yield* authorizeWorkspaceCaller(binding, stored, input.threadId);
@@ -1927,10 +1943,10 @@ export const make = Effect.gen(function* () {
               return yield* failed("That chat folder is unavailable. Start a new chat instead.");
             }
             if (!existingShell) {
-              const modelSelection = yield* resolveAssistantModelSelection(
-                "personal",
+              const modelSelection = yield* resolveHubSideChatModelSelection(
                 binding,
                 project,
+                thread.modelSelection,
               );
               yield* launch
                 .launch({
@@ -2038,6 +2054,25 @@ export const make = Effect.gen(function* () {
           yield* files(() => workspaceStore.write(binding, outcome.next));
           if (change.action === "chat" && change.archived === true) {
             emitSideChatRetired(config.stateDir, binding.id, change.threadId);
+            yield* Effect.all([
+              files(() =>
+                heartbeatStore(config.stateDir).pruneSideOrigin(binding.id, change.threadId),
+              ).pipe(Effect.ignore),
+              files(() =>
+                proactiveOutreachStore(config.stateDir).pruneSideOrigin(
+                  binding.id,
+                  change.threadId,
+                ),
+              ).pipe(Effect.ignore),
+              files(() =>
+                proactiveEditionsStore(config.stateDir, binding, binding.threadId).pruneSideOrigin(
+                  change.threadId,
+                ),
+              ).pipe(Effect.ignore),
+              files(() =>
+                taskHubStore(config.stateDir).pruneSideOrigin(binding.id, change.threadId),
+              ).pipe(Effect.ignore),
+            ]);
           }
           if (goalMetaPatch) {
             yield* files(() =>

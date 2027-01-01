@@ -1,4 +1,8 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Shared process-wide per-binding FIFO mutexes for memory and task handoff sidecar mutations.
+// Strict acyclic lock rank order (caller rank MUST be < callee rank):
+// 1a (Memory/Heartbeat/GoalBookkeeping/journalSchedule) -> 1b (Proactive) -> 2 (Journal.pageSerial)
+// -> 3 (Assistant.serial) -> 4 (memoryLock -> revocationWrite) -> 5 (Journal.serial)
+// -> 6a (proactiveEditions / TaskEngine.serial) -> 6b (remaining per-binding leaf locks).
 import * as NodeAsyncHooks from "node:async_hooks";
 import * as NodePath from "node:path";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -46,6 +50,8 @@ const handoffLock = createKeyedMutex();
 const hubLock = createKeyedMutex();
 const chatHubLock = createKeyedMutex();
 const backgroundBudgetLock = createKeyedMutex();
+const heartbeatLock = createKeyedMutex();
+const proactiveOutreachLock = createKeyedMutex();
 const proactiveEditionsLock = createKeyedMutex();
 const routineReportLock = createKeyedMutex();
 const ideaExecutionsLock = createKeyedMutex();
@@ -264,6 +270,30 @@ export function withBindingBackgroundBudgetLock<A>(
   fn: () => Promise<A>,
 ): Promise<A> {
   return backgroundBudgetLock.withLock(bindingKey(stateDir, bindingId), fn);
+}
+
+/**
+ * Shared per-binding FIFO write lock for heartbeat/<bindingId>.json mutations across
+ * PavraHeartbeatService, PavraProactiveService, PavraJournalService, PavraAssistant, and memoryForget.
+ */
+export function withBindingHeartbeatLock<A>(
+  stateDir: string,
+  bindingId: string,
+  fn: () => Promise<A>,
+): Promise<A> {
+  return heartbeatLock.withLock(bindingKey(stateDir, bindingId), fn);
+}
+
+/**
+ * Shared per-binding FIFO write lock for proactive-outreach/<bindingId>.json mutations across
+ * PavraProactiveService, PavraJournalService, PavraAssistant, and memoryForget.
+ */
+export function withBindingProactiveOutreachLock<A>(
+  stateDir: string,
+  bindingId: string,
+  fn: () => Promise<A>,
+): Promise<A> {
+  return proactiveOutreachLock.withLock(bindingKey(stateDir, bindingId), fn);
 }
 
 /**

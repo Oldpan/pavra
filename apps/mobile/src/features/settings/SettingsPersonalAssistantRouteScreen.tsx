@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { isPavraProactiveOutreachSupported } from "@t3tools/client-runtime/pavra/capabilities";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -143,7 +144,7 @@ function AssistantSection({ target }: { readonly target: MobilePavraPersonalTarg
           onPress={() => void refreshModels()}
         />
       ) : null}
-      {config?.pavraProactiveOutreach === true ? (
+      {isPavraProactiveOutreachSupported(config) ? (
         <ListActionRow
           icon="bell.badge"
           label={pCopy.proactiveOutreachTitle}

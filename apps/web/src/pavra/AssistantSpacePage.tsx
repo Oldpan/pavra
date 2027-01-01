@@ -391,6 +391,9 @@ function AuthorizedSpacePageBoundary({
   // alongside its Space Editor chat.
   const spaceAppThreadRef = resolveSpaceAppThreadRef(session, activePage?.editorThreadId);
   const interactiveEnabled = session.interactiveSpacesSupported === true;
+  const canUpdateSpaceApp = useAtomValue(
+    projectEnvironment.pavraUpdateSpaceApp.permissionAtom(spaceAppThreadRef.environmentId),
+  );
   const appAtom = interactiveEnabled
     ? projectEnvironment.pavraSpaceAppAtom(spaceAppThreadRef, space.id)
     : IDLE_SPACE_APP_ATOM;
@@ -425,7 +428,7 @@ function AuthorizedSpacePageBoundary({
     change: PavraSpaceAppChange,
     revision?: string,
   ): Promise<PavraSpaceAppSnapshot | null> => {
-    if (!interactiveEnabled) return null;
+    if (!interactiveEnabled || !canUpdateSpaceApp) return null;
     const isStateMutation = change.action === "setState" || change.action === "patchState";
     if (!isStateMutation) {
       if (inFlightRef.current || busy) return null;
@@ -518,6 +521,7 @@ function AuthorizedSpacePageBoundary({
         progressTag={progress._tag}
         page={activePage}
         spaceApp={activeApp}
+        canUpdateSpaceApp={canUpdateSpaceApp}
         busy={busy}
         actionFailed={actionFailed}
         timestampFormat={timestampFormat}
@@ -700,6 +704,7 @@ function SpacePageFullView({
   progressTag,
   page,
   spaceApp,
+  canUpdateSpaceApp,
   busy,
   actionFailed,
   timestampFormat,
@@ -716,6 +721,7 @@ function SpacePageFullView({
   readonly progressTag: "Initial" | "Success" | "Failure";
   readonly page: PavraSpacePage | null;
   readonly spaceApp: PavraSpaceAppSnapshot | null;
+  readonly canUpdateSpaceApp: boolean;
   readonly busy: boolean;
   readonly actionFailed: boolean;
   readonly timestampFormat: TimestampFormat;
@@ -1063,35 +1069,39 @@ function SpacePageFullView({
                 />
               </div>
               <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                <Button
-                  size="xs"
-                  disabled={busy}
-                  onClick={() => {
-                    if (!spaceApp.proposal) return;
-                    void onSubmitAppChange(
-                      {
-                        action: "publishApp",
-                        html: spaceApp.proposal.html,
-                        ...(spaceApp.proposal.summary
-                          ? { summary: spaceApp.proposal.summary }
-                          : {}),
-                      },
-                      spaceApp.revision,
-                    );
-                  }}
-                >
-                  {pcopy.spacePublishApp}
-                </Button>
-                <Button
-                  size="xs"
-                  variant="ghost-muted"
-                  disabled={busy}
-                  onClick={() =>
-                    void onSubmitAppChange({ action: "dismissAppProposal" }, spaceApp.revision)
-                  }
-                >
-                  {jcopy.dismiss}
-                </Button>
+                {canUpdateSpaceApp && (
+                  <>
+                    <Button
+                      size="xs"
+                      disabled={busy}
+                      onClick={() => {
+                        if (!spaceApp.proposal) return;
+                        void onSubmitAppChange(
+                          {
+                            action: "publishApp",
+                            html: spaceApp.proposal.html,
+                            ...(spaceApp.proposal.summary
+                              ? { summary: spaceApp.proposal.summary }
+                              : {}),
+                          },
+                          spaceApp.revision,
+                        );
+                      }}
+                    >
+                      {pcopy.spacePublishApp}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost-muted"
+                      disabled={busy}
+                      onClick={() =>
+                        void onSubmitAppChange({ action: "dismissAppProposal" }, spaceApp.revision)
+                      }
+                    >
+                      {jcopy.dismiss}
+                    </Button>
+                  </>
+                )}
                 {spaceApp.editorThreadId && (
                   <Button
                     size="xs"
@@ -1330,20 +1340,23 @@ function SpacePageFullView({
                           </span>
                         )}
                       </div>
-                      <Button
-                        size="xs"
-                        variant="ghost-muted"
-                        disabled={busy}
-                        onClick={() => setSwitchToMarkdownConfirm(true)}
-                      >
-                        {pcopy.spaceSwitchToMarkdown}
-                      </Button>
+                      {canUpdateSpaceApp && (
+                        <Button
+                          size="xs"
+                          variant="ghost-muted"
+                          disabled={busy}
+                          onClick={() => setSwitchToMarkdownConfirm(true)}
+                        >
+                          {pcopy.spaceSwitchToMarkdown}
+                        </Button>
+                      )}
                     </div>
                     <InteractiveSpaceFrame
                       title={space.title}
                       html={currentAppVersion.html}
                       state={spaceApp.state}
                       context={spaceApp.context}
+                      readOnly={!canUpdateSpaceApp}
                       onGetContext={onFetchSpaceContext}
                       onSetState={async (nextState) => {
                         const res = await onSubmitAppChange({
@@ -1504,63 +1517,64 @@ function SpacePageFullView({
                                 context={spaceApp.context}
                                 readOnly
                               />
-                              {previewedAppVersion.version !== currentAppVersion.version && (
-                                <div className="mt-3 border-t border-border/60 pt-3">
-                                  {restoreAppConfirm?.version === previewedAppVersion.version ? (
-                                    <div className="flex flex-col gap-2.5 rounded-xl border border-warning/35 bg-warning/8 p-3">
-                                      <p className="text-xs leading-relaxed text-foreground">
-                                        {pcopy.spaceAppRestoreHint}
-                                      </p>
-                                      <div className="flex flex-wrap items-center justify-end gap-1.5">
-                                        <Button
-                                          size="xs"
-                                          variant="outline"
-                                          disabled={busy}
-                                          onClick={() => setRestoreAppConfirm(null)}
-                                        >
-                                          {copy.cancel}
-                                        </Button>
-                                        <Button
-                                          size="xs"
-                                          disabled={busy}
-                                          onClick={async () => {
-                                            const res = await onSubmitAppChange(
-                                              {
-                                                action: "restoreApp",
-                                                version: previewedAppVersion.version,
-                                              },
-                                              restoreAppConfirm.baseRevision,
-                                            );
-                                            if (res) {
-                                              setRestoreAppConfirm(null);
-                                              setSelectedAppVersion(null);
-                                              setAppHistoryOpen(false);
-                                            }
-                                          }}
-                                        >
-                                          <RotateCcwIcon aria-hidden />
-                                          {jcopy.restore}
-                                        </Button>
+                              {canUpdateSpaceApp &&
+                                previewedAppVersion.version !== currentAppVersion.version && (
+                                  <div className="mt-3 border-t border-border/60 pt-3">
+                                    {restoreAppConfirm?.version === previewedAppVersion.version ? (
+                                      <div className="flex flex-col gap-2.5 rounded-xl border border-warning/35 bg-warning/8 p-3">
+                                        <p className="text-xs leading-relaxed text-foreground">
+                                          {pcopy.spaceAppRestoreHint}
+                                        </p>
+                                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+                                          <Button
+                                            size="xs"
+                                            variant="outline"
+                                            disabled={busy}
+                                            onClick={() => setRestoreAppConfirm(null)}
+                                          >
+                                            {copy.cancel}
+                                          </Button>
+                                          <Button
+                                            size="xs"
+                                            disabled={busy}
+                                            onClick={async () => {
+                                              const res = await onSubmitAppChange(
+                                                {
+                                                  action: "restoreApp",
+                                                  version: previewedAppVersion.version,
+                                                },
+                                                restoreAppConfirm.baseRevision,
+                                              );
+                                              if (res) {
+                                                setRestoreAppConfirm(null);
+                                                setSelectedAppVersion(null);
+                                                setAppHistoryOpen(false);
+                                              }
+                                            }}
+                                          >
+                                            <RotateCcwIcon aria-hidden />
+                                            {jcopy.restore}
+                                          </Button>
+                                        </div>
                                       </div>
-                                    </div>
-                                  ) : (
-                                    <Button
-                                      size="xs"
-                                      variant="outline"
-                                      disabled={busy}
-                                      onClick={() =>
-                                        setRestoreAppConfirm({
-                                          version: previewedAppVersion.version,
-                                          baseRevision: spaceApp.revision,
-                                        })
-                                      }
-                                    >
-                                      <RotateCcwIcon aria-hidden />
-                                      {jcopy.restore}
-                                    </Button>
-                                  )}
-                                </div>
-                              )}
+                                    ) : (
+                                      <Button
+                                        size="xs"
+                                        variant="outline"
+                                        disabled={busy}
+                                        onClick={() =>
+                                          setRestoreAppConfirm({
+                                            version: previewedAppVersion.version,
+                                            baseRevision: spaceApp.revision,
+                                          })
+                                        }
+                                      >
+                                        <RotateCcwIcon aria-hidden />
+                                        {jcopy.restore}
+                                      </Button>
+                                    )}
+                                  </div>
+                                )}
                             </div>
                           )}
                         </div>

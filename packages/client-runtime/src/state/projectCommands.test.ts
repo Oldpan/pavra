@@ -183,6 +183,11 @@ it.effect(
               rpcCalls += 1;
               return {};
             }),
+          [WS_METHODS.pavraRespondTaskRequest]: () =>
+            Effect.sync(() => {
+              rpcCalls += 1;
+              return undefined;
+            }),
         },
       } as unknown as RpcSession.RpcSession;
       const state: SupervisorConnectionState = {
@@ -263,9 +268,11 @@ it.effect(
       );
       const memberConfig = {
         pavraJournal: true,
+        pavraProactiveOutreach: true,
         pavraExecutableIdeas: true,
         pavraGoalBookkeeping: true,
         pavraInteractiveSpaces: true,
+        pavraTaskApprovals: false,
         pavraMachine: {
           role: "member",
           id: "b".repeat(64),
@@ -275,9 +282,11 @@ it.effect(
       } as unknown as ServerConfig;
       const coordinatorConfig = {
         pavraJournal: true,
+        pavraProactiveOutreach: true,
         pavraExecutableIdeas: true,
         pavraGoalBookkeeping: true,
         pavraInteractiveSpaces: true,
+        pavraTaskApprovals: true,
         pavraMachine: {
           role: "coordinator",
           id: "a".repeat(64),
@@ -361,6 +370,33 @@ it.effect(
         })
         .pipe(Effect.exit);
       expect(Exit.isFailure(dismissExit)).toBe(true);
+
+      // Member host MUST also reject checkHeartbeatNow (even with pavraProactiveOutreach: true)
+      // and pavraRespondTaskRequest (when pavraTaskApprovals is absent/false)!
+      const hbExit = yield* projects.pavraUpdateJournal
+        .run(registry, {
+          environmentId: TARGET.environmentId,
+          input: {
+            threadId: mainThread,
+            revision: "rev-1",
+            change: { action: "checkHeartbeatNow" },
+          },
+        })
+        .pipe(Effect.exit);
+      expect(Exit.isFailure(hbExit)).toBe(true);
+
+      const respondExit = yield* projects.pavraRespondTaskRequest
+        .run(registry, {
+          environmentId: TARGET.environmentId,
+          input: {
+            threadId: mainThread,
+            taskId: "d".repeat(64),
+            requestId: "req-1",
+            decision: "approve",
+          },
+        })
+        .pipe(Effect.exit);
+      expect(Exit.isFailure(respondExit)).toBe(true);
       expect(rpcCalls).toBe(0);
 
       // Coordinator host MUST permit all RPCs!
@@ -386,6 +422,14 @@ it.effect(
           change: { action: "executeIdea", itemId: "a".repeat(64) },
         },
       });
+      yield* projects.pavraUpdateJournal.run(registry, {
+        environmentId: TARGET.environmentId,
+        input: {
+          threadId: mainThread,
+          revision: "rev-1",
+          change: { action: "checkHeartbeatNow" },
+        },
+      });
       yield* projects.pavraUpdateSpaceApp.run(registry, {
         environmentId: TARGET.environmentId,
         input: { threadId: mainThread, spaceId, change: { action: "clearApp" } },
@@ -402,6 +446,15 @@ it.effect(
         environmentId: TARGET.environmentId,
         input: { threadId: mainThread, proposalId: "c".repeat(64) },
       });
-      expect(rpcCalls).toBe(7);
+      yield* projects.pavraRespondTaskRequest.run(registry, {
+        environmentId: TARGET.environmentId,
+        input: {
+          threadId: mainThread,
+          taskId: "d".repeat(64),
+          requestId: "req-1",
+          decision: "approve",
+        },
+      });
+      expect(rpcCalls).toBe(9);
     }),
 );

@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { isPavraProactiveOutreachSupported } from "@t3tools/client-runtime/pavra/capabilities";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
@@ -212,7 +213,7 @@ function AssistantSettingsSection({
           </div>
         }
       />
-      {config?.pavraProactiveOutreach === true ? (
+      {isPavraProactiveOutreachSupported(config) ? (
         <SettingsRow
           title={pcopy.proactiveOutreachTitle}
           description={pcopy.proactiveSettingsSummary}

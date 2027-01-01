@@ -42,6 +42,8 @@ import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { dismissKeyboard } from "../../ui/uikit.ts";
 import {
+  resolveNitroGoalActionPermissions,
+  resolveNitroIdeaActionMode,
   resolveNitroSpaceProposalActionMode,
   selectInsightsSubscriptionAtoms,
 } from "./pavraInsightsSubscriptions.ts";
@@ -361,6 +363,9 @@ function PavraIdeasDetailContent(props: DetailRoutes["PavraIdeasDetail"]) {
   const copy = pavraProactiveCopy(useMessages());
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
   const journalRes = useAtomValue(projectEnvironment.pavraJournalAtom(props));
+  const canExecuteIdeas = useAtomValue(
+    projectEnvironment.pavraUpdateJournal.permissionAtom(props.environmentId),
+  );
   const [executingIds, setExecutingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [localErrors, setLocalErrors] = useState<Readonly<Record<string, string>>>({});
 
@@ -369,7 +374,7 @@ function PavraIdeasDetailContent(props: DetailRoutes["PavraIdeasDetail"]) {
   const feedItems = journal?.feed ?? [];
 
   const runExecuteIdea = async (item: PavraJournalItem) => {
-    if (!journal || executingIds.has(item.id)) return;
+    if (!canExecuteIdeas || !journal || executingIds.has(item.id)) return;
     setExecutingIds((prev) => new Set(prev).add(item.id));
     setLocalErrors((prev) => {
       const next = { ...prev };
@@ -457,8 +462,10 @@ function PavraIdeasDetailContent(props: DetailRoutes["PavraIdeasDetail"]) {
               const laneLabel = ideaLaneLabel(item.lane, copy);
               const scoreText =
                 item.scores !== undefined ? `${item.scores.composite.toFixed(1)}/10` : null;
-              const isBuilding = executingIds.has(item.id) || item.buildStatus === "in_progress";
-              const isReady = item.buildStatus === "ready" && item.resultRef !== undefined;
+              const actionMode = resolveNitroIdeaActionMode(item, {
+                busy: executingIds.has(item.id),
+                canExecute: canExecuteIdeas,
+              });
               const isFailed = item.buildStatus === "failed" || Boolean(localErrors[item.id]);
               return (
                 <View key={item.id} layout={{ padding: 14, gap: 8 }}>
@@ -497,30 +504,32 @@ function PavraIdeasDetailContent(props: DetailRoutes["PavraIdeasDetail"]) {
                       {localErrors[item.id] ?? item.buildError ?? copy.ideaBuildFailed}
                     </Text>
                   ) : null}
-                  <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                    {isBuilding ? (
-                      <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                        <ActivityIndicator layout={{ width: 16, height: 16 }} />
-                        <Text fontSize={13} color={theme.secondary}>
-                          {copy.ideaBuilding}
-                        </Text>
-                      </View>
-                    ) : isReady ? (
-                      <Button
-                        label={openResultLabel(item)}
-                        tone="primary"
-                        compact
-                        onPress={() => openIdeaResult(item)}
-                      />
-                    ) : (
-                      <Button
-                        label={isFailed ? copy.ideaRetry : executeButtonLabel(item)}
-                        tone={isFailed ? "secondary" : "primary"}
-                        compact
-                        onPress={() => void runExecuteIdea(item)}
-                      />
-                    )}
-                  </View>
+                  {actionMode !== "read_only" ? (
+                    <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                      {actionMode === "building" ? (
+                        <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                          <ActivityIndicator layout={{ width: 16, height: 16 }} />
+                          <Text fontSize={13} color={theme.secondary}>
+                            {copy.ideaBuilding}
+                          </Text>
+                        </View>
+                      ) : actionMode === "ready" ? (
+                        <Button
+                          label={openResultLabel(item)}
+                          tone="primary"
+                          compact
+                          onPress={() => openIdeaResult(item)}
+                        />
+                      ) : (
+                        <Button
+                          label={isFailed ? copy.ideaRetry : executeButtonLabel(item)}
+                          tone={isFailed ? "secondary" : "primary"}
+                          compact
+                          onPress={() => void runExecuteIdea(item)}
+                        />
+                      )}
+                    </View>
+                  ) : null}
                 </View>
               );
             })}
@@ -623,6 +632,16 @@ function PavraGoalDetailContent(props: DetailRoutes["PavraGoalDetail"]) {
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
   const workspaceRes = useAtomValue(projectEnvironment.pavraWorkspaceAtom(props));
   const bookkeepingRes = useAtomValue(projectEnvironment.pavraGoalBookkeepingAtom(props));
+  const canStudyGoal = useAtomValue(
+    projectEnvironment.pavraStudyGoalNow.permissionAtom(props.environmentId),
+  );
+  const canDecideSuggestion = useAtomValue(
+    projectEnvironment.pavraDecideGoalSuggestion.permissionAtom(props.environmentId),
+  );
+  const { showStudyNow, showSuggestionActions } = resolveNitroGoalActionPermissions({
+    canStudyGoal,
+    canDecideSuggestion,
+  });
   const [selectedGoalId, setSelectedGoalId] = useState<string | undefined>(props.goalId);
   const [studying, setStudying] = useState(false);
   const [studyFeedback, setStudyFeedback] = useState<string | null>(null);
@@ -645,7 +664,7 @@ function PavraGoalDetailContent(props: DetailRoutes["PavraGoalDetail"]) {
   const subgoals = goal ? goals.filter((g) => g.parentId === goal.id) : [];
 
   const handleStudyNow = async () => {
-    if (!goal || studying) return;
+    if (!showStudyNow || !goal || studying) return;
     setStudying(true);
     setStudyFeedback(null);
     const outcome = await runAtomCommand(
@@ -662,7 +681,7 @@ function PavraGoalDetailContent(props: DetailRoutes["PavraGoalDetail"]) {
   };
 
   const handleDecide = async (suggestion: PavraGoalSuggestion, decision: "accept" | "dismiss") => {
-    if (!goal || decidingId) return;
+    if (!showSuggestionActions || !goal || decidingId) return;
     setDecidingId(suggestion.suggestionId);
     const outcome = await runAtomCommand(
       appAtomRegistry,
@@ -773,13 +792,15 @@ function PavraGoalDetailContent(props: DetailRoutes["PavraGoalDetail"]) {
                     {studyFeedback}
                   </Text>
                 ) : null}
-                <Button
-                  label={studying ? copy.goalStudying : copy.goalStudyNow}
-                  tone="secondary"
-                  compact
-                  disabled={studying}
-                  onPress={() => void handleStudyNow()}
-                />
+                {showStudyNow ? (
+                  <Button
+                    label={studying ? copy.goalStudying : copy.goalStudyNow}
+                    tone="secondary"
+                    compact
+                    disabled={studying}
+                    onPress={() => void handleStudyNow()}
+                  />
+                ) : null}
               </View>
             </GroupedSection>
 
@@ -804,22 +825,24 @@ function PavraGoalDetailContent(props: DetailRoutes["PavraGoalDetail"]) {
                         {suggestion.reason}
                       </Text>
                       {suggestion.status === "pending" ? (
-                        <View layout={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                          <Button
-                            label={copy.goalSuggestionAccept}
-                            tone="primary"
-                            compact
-                            disabled={busy}
-                            onPress={() => void handleDecide(suggestion, "accept")}
-                          />
-                          <Button
-                            label={copy.goalSuggestionDismiss}
-                            tone="secondary"
-                            compact
-                            disabled={busy}
-                            onPress={() => void handleDecide(suggestion, "dismiss")}
-                          />
-                        </View>
+                        showSuggestionActions ? (
+                          <View layout={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                            <Button
+                              label={copy.goalSuggestionAccept}
+                              tone="primary"
+                              compact
+                              disabled={busy}
+                              onPress={() => void handleDecide(suggestion, "accept")}
+                            />
+                            <Button
+                              label={copy.goalSuggestionDismiss}
+                              tone="secondary"
+                              compact
+                              disabled={busy}
+                              onPress={() => void handleDecide(suggestion, "dismiss")}
+                            />
+                          </View>
+                        ) : null
                       ) : suggestion.status === "accepted" ? (
                         <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                           <Text fontSize={12} fontWeight="medium" color={theme.done}>
@@ -906,6 +929,12 @@ function PavraSpaceProposalsDetailContent(props: DetailRoutes["PavraSpaceProposa
   const copy = pavraProactiveCopy(useMessages());
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
   const proposalsRes = useAtomValue(projectEnvironment.pavraSpaceProposalsAtom(props));
+  const canBuild = useAtomValue(
+    projectEnvironment.pavraBuildSpaceProposal.permissionAtom(props.environmentId),
+  );
+  const canDismiss = useAtomValue(
+    projectEnvironment.pavraDismissSpaceProposal.permissionAtom(props.environmentId),
+  );
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   const [localErrors, setLocalErrors] = useState<Readonly<Record<string, string>>>({});
 
@@ -915,7 +944,7 @@ function PavraSpaceProposalsDetailContent(props: DetailRoutes["PavraSpaceProposa
       : [];
 
   const handleBuild = async (proposal: PavraSpaceProposal) => {
-    if (busyIds.has(proposal.proposalId)) return;
+    if (!canBuild || busyIds.has(proposal.proposalId)) return;
     setBusyIds((prev) => new Set(prev).add(proposal.proposalId));
     setLocalErrors((prev) => {
       const next = { ...prev };
@@ -945,7 +974,7 @@ function PavraSpaceProposalsDetailContent(props: DetailRoutes["PavraSpaceProposa
   };
 
   const handleDismiss = async (proposal: PavraSpaceProposal) => {
-    if (busyIds.has(proposal.proposalId)) return;
+    if (!canDismiss || busyIds.has(proposal.proposalId)) return;
     setBusyIds((prev) => new Set(prev).add(proposal.proposalId));
     const outcome = await runAtomCommand(
       appAtomRegistry,
@@ -1064,18 +1093,22 @@ function PavraSpaceProposalsDetailContent(props: DetailRoutes["PavraSpaceProposa
                       </Text>
                     ) : (
                       <>
-                        <Button
-                          label={isFailed ? copy.spaceProposalRetry : copy.spaceProposalBuild}
-                          tone={isFailed ? "secondary" : "primary"}
-                          compact
-                          onPress={() => void handleBuild(proposal)}
-                        />
-                        <Button
-                          label={copy.spaceProposalDismiss}
-                          tone="secondary"
-                          compact
-                          onPress={() => void handleDismiss(proposal)}
-                        />
+                        {canBuild ? (
+                          <Button
+                            label={isFailed ? copy.spaceProposalRetry : copy.spaceProposalBuild}
+                            tone={isFailed ? "secondary" : "primary"}
+                            compact
+                            onPress={() => void handleBuild(proposal)}
+                          />
+                        ) : null}
+                        {canDismiss ? (
+                          <Button
+                            label={copy.spaceProposalDismiss}
+                            tone="secondary"
+                            compact
+                            onPress={() => void handleDismiss(proposal)}
+                          />
+                        ) : null}
                       </>
                     )}
                   </View>

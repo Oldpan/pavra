@@ -374,6 +374,11 @@ export const make = Effect.gen(function* () {
           activeDreamJobs.delete(bindingId);
           runSyncWithMakeServices(Deferred.succeed(running.stop, undefined));
         }
+        if (Option.isSome(backgroundRunnerOpt)) {
+          runSyncWithMakeServices(
+            backgroundRunnerOpt.value.cancelBinding(bindingId).pipe(Effect.ignore),
+          );
+        }
       }),
     ),
     (unsubscribe) => Effect.sync(unsubscribe),
@@ -1195,7 +1200,7 @@ export const make = Effect.gen(function* () {
     const prompt = buildDreamingExtractionPrompt(snapshot);
 
     const body = Effect.gen(function* () {
-      const extracted = yield* writer.write(binding.projectId, prompt).pipe(
+      const extracted = yield* writer.write(binding.projectId, prompt, binding.threadId).pipe(
         Effect.map((entries) => ({ aborted: false as const, entries })),
         Effect.raceFirst(
           Deferred.await(stop).pipe(Effect.as({ aborted: true as const, entries: null })),
@@ -2517,13 +2522,15 @@ export const make = Effect.gen(function* () {
             ) {
               return yield* failed("This forget preview expired. Run a new preview first.");
             }
-            // Invalidate any in-flight Dreaming job on main-scope Forget, or an active
-            // `side_chat_idle` Dreaming job targeting this exact side chat (never disrupting
-            // unrelated main or sibling side-chat Dreaming jobs!).
+            // Invalidate any in-flight Dreaming job AND cancel any in-flight background LLM runs
+            // (Heartbeat, Proactive Outreach, Goal Bookkeeping, etc.) on Forget, matching setPaused.
             if (storedPlan.scope === "main") {
               yield* cancelActiveDreamJob(binding.id);
             } else {
               yield* cancelActiveDreamJob(binding.id, storedPlan.threadId);
+            }
+            if (Option.isSome(backgroundRunnerOpt)) {
+              yield* backgroundRunnerOpt.value.cancelBinding(binding.id).pipe(Effect.ignore);
             }
 
             const services = yield* Effect.context<never>();

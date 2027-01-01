@@ -4131,14 +4131,36 @@ export function memoryVersionStore(stateDir: string) {
           });
         }
 
-        const durableLines = keptClaims
+        const mainLookupForSynth = buildExclusionLookup(existingExclStore, binding.threadId);
+        const sideLifecycleForSynth = await readClaimLifecycleRaw(binding.id).catch(
+          () => new Map<string, ClaimLifecycleEntry>(),
+        );
+        const rankedDurable = keptClaims
           .filter(
             (c) =>
               isClaimEffective(c, nowMs) &&
+              !isClaimExcluded(c, mainLookupForSynth) &&
+              !sideClaimExcluded(c) &&
               (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
           )
-          .slice(0, 24)
-          .map((c) => `- ${c.text}`);
+          .map((c) => ({
+            claim: c,
+            score: computeEffectiveClaimSalience(c, sideLifecycleForSynth.get(c.claimId), nowMs),
+          }))
+          .sort(
+            (a, b) =>
+              b.score - a.score || Date.parse(b.claim.updatedAt) - Date.parse(a.claim.updatedAt),
+          );
+        const seenSynthKeys = new Set<string>();
+        const durableLines: string[] = [];
+        for (const { claim } of rankedDurable) {
+          const bullet = formatCanonicalMemoryBullet(claim.text);
+          const key = normalizeMemoryBulletKey(bullet);
+          if (!key || seenSynthKeys.has(key)) continue;
+          seenSynthKeys.add(key);
+          durableLines.push(bullet);
+          if (durableLines.length >= 24) break;
+        }
         try {
           await rebuildAlignmentSynthesis({
             stateDir,

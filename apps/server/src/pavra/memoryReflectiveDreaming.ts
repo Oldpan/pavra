@@ -33,6 +33,7 @@ import {
 import type { PavraBackgroundRunner } from "./PavraBackgroundRunner.ts";
 import {
   hasStemmedAssistantOnlyLeak,
+  isReflectiveSummaryGroundedInCorpus,
   isReflectiveTextGroundedInUser,
   partitionUserSentences,
   stemEnglishToken,
@@ -574,6 +575,23 @@ export function validateReflectiveDreamOutput(input: {
   const { snapshot, rawOutput, durableClaims, nowIso } = input;
   const exclusions = snapshot.exclusions;
   const signalByIndex = new Map(snapshot.signals.map((s) => [s.index, s] as const));
+  const safeSignals = snapshot.signals.filter((sig) => {
+    const hKey = canonicalEvidenceHandleKey(sig.evidenceHandle);
+    return (
+      !exclusions.sourceHandleHashes.has(fingerprintSourceHandle(hKey)) &&
+      !isSensitivePersonalClause(sig.userText) &&
+      !textMatchesExclusionLookup(sig.userText, exclusions)
+    );
+  });
+  const safeSignalByIndex = new Map(safeSignals.map((s) => [s.index, s] as const));
+  const allDeclarativeUser = safeSignals
+    .map((s) => extractDeclarativeSentences(s.userText))
+    .filter(Boolean)
+    .join("\n");
+  const allAssistantText = safeSignals
+    .map((s) => s.assistantText?.trim() ?? "")
+    .filter(Boolean)
+    .join("\n");
   const dateSlug = nowIso.slice(0, 10);
 
   // 1. Structured reflection entries for dreams/YYYY-MM-DD.md
@@ -599,6 +617,34 @@ export function validateReflectiveDreamOutput(input: {
       if (!clean) continue;
       const key = normalizeMemoryBulletKey(clean);
       if (!key || seen.has(key)) continue;
+
+      let reflCorpus = allDeclarativeUser;
+      let reflAssistant = allAssistantText;
+      if (explicitIndexes && explicitIndexes.length > 0) {
+        const targetSignals = explicitIndexes
+          .map((idx) => safeSignalByIndex.get(idx))
+          .filter((s): s is DreamingSnapshot["signals"][number] => s !== undefined);
+        if (targetSignals.length === 0) continue;
+        reflCorpus = targetSignals
+          .map((s) => extractDeclarativeSentences(s.userText))
+          .filter(Boolean)
+          .join("\n");
+        reflAssistant = targetSignals
+          .map((s) => s.assistantText?.trim() ?? "")
+          .filter(Boolean)
+          .join("\n");
+      }
+      if (
+        !isReflectiveSummaryGroundedInCorpus({
+          text: clean,
+          corpusText: reflCorpus,
+          ...(reflAssistant ? { assistantText: reflAssistant } : {}),
+          allowNegativeFraming: category === "friction",
+        })
+      ) {
+        continue;
+      }
+
       const handles = resolveReflectionHandles(snapshot, signalByIndex, clean, explicitIndexes);
       if (handles.some((h) => exclusions.sourceHandleHashes.has(fingerprintSourceHandle(h)))) {
         continue;
@@ -622,6 +668,16 @@ export function validateReflectiveDreamOutput(input: {
   // 2. LLM-synthesized ALIGNMENT_SYNTHESIS.md with strict claim provenance tag
   let synthesisContent: string | undefined;
   if (rawOutput.alignmentSynthesis && durableClaims.length > 0) {
+    const safeDurableClaimTexts = durableClaims
+      .filter(
+        (c) =>
+          !isSensitivePersonalClause(c.text) && !textMatchesExclusionLookup(c.text, exclusions),
+      )
+      .map((c) => c.text);
+    const synthCorpus = [
+      ...safeDurableClaimTexts,
+      ...(allDeclarativeUser ? [allDeclarativeUser] : []),
+    ].join("\n");
     const sections: string[] = [`# Alignment Synthesis (${dateSlug})`];
     let totalBullets = 0;
     const addSynthSection = (title: string, items: readonly string[] | undefined) => {
@@ -631,6 +687,16 @@ export function validateReflectiveDreamOutput(input: {
       for (const raw of items) {
         const clean = isSafeReflectiveLine(raw, exclusions, { checkAuthority: true });
         if (!clean) continue;
+        if (
+          !isReflectiveSummaryGroundedInCorpus({
+            text: clean,
+            corpusText: synthCorpus,
+            ...(allAssistantText ? { assistantText: allAssistantText } : {}),
+            allowNegativeFraming: title === "Boundaries",
+          })
+        ) {
+          continue;
+        }
         const key = normalizeMemoryBulletKey(clean);
         if (!key || seen.has(key)) continue;
         seen.add(key);
@@ -701,6 +767,19 @@ export function validateReflectiveDreamOutput(input: {
         continue;
       }
     }
+    if (cleanRole !== undefined) {
+      if (
+        leaksAssistantOnlyToken(cleanRole, declarativeUser, signal.assistantText) ||
+        !isReflectiveTextGroundedInUser({
+          text: cleanRole,
+          userText: signal.userText,
+          assistantText: signal.assistantText,
+          ...(rel.quote ? { verifiedUserQuote: rel.quote } : {}),
+        })
+      ) {
+        continue;
+      }
+    }
     if (leaksAssistantOnlyToken(cleanObs, declarativeUser, signal.assistantText)) continue;
     if (
       !isReflectiveTextGroundedInUser({
@@ -708,7 +787,6 @@ export function validateReflectiveDreamOutput(input: {
         userText: signal.userText,
         assistantText: signal.assistantText,
         ...(rel.quote ? { verifiedUserQuote: rel.quote } : {}),
-        minSharedFraction: 0.45,
       })
     ) {
       continue;
@@ -768,11 +846,16 @@ export function validateReflectiveDreamOutput(input: {
     }
     if (
       !isReflectiveTextGroundedInUser({
+        text: cleanTitle,
+        userText: signal.userText,
+        assistantText: signal.assistantText,
+        verifiedUserQuote: rawQuote,
+      }) ||
+      !isReflectiveTextGroundedInUser({
         text: cleanSummary,
         userText: signal.userText,
         assistantText: signal.assistantText,
         verifiedUserQuote: rawQuote,
-        minSharedFraction: 0.45,
       })
     ) {
       continue;
@@ -791,7 +874,10 @@ export function validateReflectiveDreamOutput(input: {
         break;
       }
       const cleanStep = isSafeReflectiveLine(rawStep, exclusions, { checkAuthority: true });
-      if (!cleanStep) continue;
+      if (!cleanStep) {
+        rejectedStep = true;
+        break;
+      }
       if (leaksAssistantOnlyToken(cleanStep, declarativeUser, signal.assistantText)) {
         rejectedStep = true;
         break;
@@ -802,7 +888,6 @@ export function validateReflectiveDreamOutput(input: {
           userText: signal.userText,
           assistantText: signal.assistantText,
           verifiedUserQuote: rawQuote,
-          minSharedFraction: 0.45,
         })
       ) {
         rejectedStep = true;

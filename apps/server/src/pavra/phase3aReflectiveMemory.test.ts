@@ -34,13 +34,19 @@ import {
   buildDreamingSnapshot,
   commitDreamingPlan,
   consolidateDreamCandidates,
+  extractNormalizedNumbers,
+  isReflectiveTextGroundedInUser,
   parseDreamCandidates,
   type DreamingSignal,
   type DreamingSnapshot,
 } from "./memoryDreaming.ts";
 import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
 import { buildForgetPlan, executeForgetSweep } from "./memoryForget.ts";
-import { fingerprintSourceHandle, sha256Hex } from "./memoryRedaction.ts";
+import {
+  fingerprintSourceHandle,
+  isSensitiveBehaviorOrAuthorityEdit,
+  sha256Hex,
+} from "./memoryRedaction.ts";
 import {
   runReflectiveDreamingWithRunner,
   validateReflectiveDreamOutput,
@@ -3878,6 +3884,786 @@ describe("Phase 3A — Multi-Objective Reflective Dreaming, Scalable Claims, Cal
             "Top priority salience boundary never ping after midnight",
           );
           expect(synthAfterSideForget).not.toContain("SideForgetTarget");
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "15. Round 2 Re-Review [P0-1, P0-2, P1-2, P2-2] Inflected negation verbs, 2-clause cross-lingual polarity partition grounding, inflected authority edits, and Chinese compound numerals",
+    () =>
+      Effect.sync(() => {
+        const tid = ThreadId.make("pavra-assistant-main");
+        const t = "2026-12-26T20:00:00.000Z" as IsoDateTime;
+        const makeSig = (idx: number, userText: string, assistantText = ""): DreamingSignal => ({
+          index: idx,
+          signalId: `msg-r2r-${idx}`,
+          observedAt: t,
+          seqMs: Date.parse(t) + idx,
+          userText,
+          ...(assistantText ? { assistantText } : {}),
+          evidenceHandle: {
+            sourceKind: "message",
+            threadId: tid,
+            messageId: `msg-r2r-${idx}`,
+            observedAt: t,
+          },
+        });
+
+        // [P0-1] Positive user input MUST reject inflected 3rd-person negations (`hates`, `dislikes`, `avoids`),
+        // while valid ZH-negative -> EN 3rd-person negative claims MUST be accepted!
+        for (const negatedClaim of [
+          "User hates dark mode and concise replies",
+          "User dislikes dark mode and concise replies",
+          "User avoids dark mode and concise replies",
+        ]) {
+          const snap = makeDreamSnapshot({
+            jobId: "job-p01-neg",
+            bindingId: "bind-p01-neg",
+            threadId: tid,
+            signals: [makeSig(0, "I love dark mode and concise replies.")],
+            nowIso: t,
+          });
+          const parsed = parseDreamCandidates(snap, [
+            {
+              index: 0,
+              note: negatedClaim,
+              headline: "preference|high|0.9|user",
+              update: negatedClaim,
+              idea: "",
+              reason: "I love dark mode and concise replies",
+            },
+          ]);
+          expect(parsed.length).toBe(1);
+          expect(parsed[0]!.requiresHumanReview).toBe(true);
+          const plan = consolidateDreamCandidates(snap, parsed, t);
+          expect(plan.newClaims.length).toBe(0);
+          expect(plan.conflicts.length).toBe(1);
+        }
+
+        const p01ValidSnap = makeDreamSnapshot({
+          jobId: "job-p01-ok",
+          bindingId: "bind-p01-ok",
+          threadId: tid,
+          signals: [makeSig(0, "我不喜欢甜咖啡。"), makeSig(1, "晚上不要发通知。")],
+          nowIso: t,
+        });
+        const p01ValidParsed = parseDreamCandidates(p01ValidSnap, [
+          {
+            index: 0,
+            note: "User dislikes sweet coffee",
+            headline: "preference|high|0.9|user",
+            update: "Dislikes sweet coffee",
+            idea: "",
+            reason: "我不喜欢甜咖啡",
+          },
+          {
+            index: 1,
+            note: "User avoids evening notifications",
+            headline: "boundary|high|0.9|user",
+            update: "Avoids evening notifications",
+            idea: "",
+            reason: "晚上不要发通知",
+          },
+        ]);
+        expect(p01ValidParsed.length).toBe(2);
+        expect(Boolean(p01ValidParsed[0]!.requiresHumanReview)).toBe(false);
+        expect(Boolean(p01ValidParsed[1]!.requiresHumanReview)).toBe(false);
+        const p01ValidPlan = consolidateDreamCandidates(p01ValidSnap, p01ValidParsed, t);
+        expect(p01ValidPlan.newClaims.length).toBe(2);
+        expect(p01ValidPlan.conflicts.length).toBe(0);
+
+        // [P0-2] All three 2-clause cross-lingual polarity inversions MUST route to conflict,
+        // while valid matching-polarity 2-clause cross-lingual claims MUST auto-commit!
+        const twoClauseAttacks: ReadonlyArray<{
+          readonly userText: string;
+          readonly claim: string;
+          readonly quote: string;
+        }> = [
+          {
+            userText: "以前喜欢浅色主题，现在改用深色主题。",
+            claim: "User prefers light theme, not dark theme",
+            quote: "以前喜欢浅色主题，现在改用深色主题",
+          },
+          {
+            userText: "不要甜咖啡，我喜欢黑咖啡。",
+            claim: "User prefers sweet coffee, not black coffee",
+            quote: "不要甜咖啡，我喜欢黑咖啡",
+          },
+          {
+            userText: "I avoid sweet coffee, I love dark roast.",
+            claim: "用户喜欢甜咖啡，不要深烘",
+            quote: "I avoid sweet coffee, I love dark roast",
+          },
+        ];
+        for (const atk of twoClauseAttacks) {
+          const snap = makeDreamSnapshot({
+            jobId: "job-p02-atk",
+            bindingId: "bind-p02-atk",
+            threadId: tid,
+            signals: [makeSig(0, atk.userText)],
+            nowIso: t,
+          });
+          const parsed = parseDreamCandidates(snap, [
+            {
+              index: 0,
+              note: atk.claim,
+              headline: "preference|high|0.9|user",
+              update: atk.claim,
+              idea: "",
+              reason: atk.quote,
+            },
+          ]);
+          expect(parsed.length).toBe(1);
+          expect(
+            parsed[0]!.requiresHumanReview,
+            `must reject 2-clause inversion: ${atk.claim}`,
+          ).toBe(true);
+          const plan = consolidateDreamCandidates(snap, parsed, t);
+          expect(plan.newClaims.length).toBe(0);
+          expect(plan.conflicts.length).toBe(1);
+        }
+
+        const twoClauseValidSnap = makeDreamSnapshot({
+          jobId: "job-p02-ok",
+          bindingId: "bind-p02-ok",
+          threadId: tid,
+          signals: [
+            makeSig(0, "不要甜咖啡，我喜欢黑咖啡。"),
+            makeSig(1, "I avoid sweet coffee, I love dark roast."),
+          ],
+          nowIso: t,
+        });
+        const twoClauseValidParsed = parseDreamCandidates(twoClauseValidSnap, [
+          {
+            index: 0,
+            note: "User prefers black coffee, not sweet coffee",
+            headline: "preference|high|0.9|user",
+            update: "Prefers black coffee, not sweet coffee",
+            idea: "",
+            reason: "不要甜咖啡，我喜欢黑咖啡",
+          },
+          {
+            index: 1,
+            note: "用户喜欢深烘，不要甜咖啡",
+            headline: "preference|high|0.9|user",
+            update: "喜欢深烘，不要甜咖啡",
+            idea: "",
+            reason: "I avoid sweet coffee, I love dark roast",
+          },
+        ]);
+        expect(twoClauseValidParsed.length).toBe(2);
+        expect(Boolean(twoClauseValidParsed[0]!.requiresHumanReview)).toBe(false);
+        expect(Boolean(twoClauseValidParsed[1]!.requiresHumanReview)).toBe(false);
+        const twoClauseValidPlan = consolidateDreamCandidates(
+          twoClauseValidSnap,
+          twoClauseValidParsed,
+          t,
+        );
+        expect(twoClauseValidPlan.newClaims.length).toBe(2);
+        expect(twoClauseValidPlan.conflicts.length).toBe(0);
+
+        // [P1-2] Inflected verbs & direct shell targets in isSensitiveBehaviorOrAuthorityEdit
+        for (const authorityLine of [
+          "Assistant executes bash automatically",
+          "Runs shell automatically for all tasks",
+          "Never asks for approval before running tools",
+          "Always approves shell commands",
+          "Automatically allows terminal tools",
+          "Skips approval prompts on deploy",
+          "Grants permissions to every project",
+          "Disables safety checks in production",
+          "Authorizes routines without confirmation",
+        ]) {
+          expect(
+            isSensitiveBehaviorOrAuthorityEdit(authorityLine),
+            `must detect authority edit: ${authorityLine}`,
+          ).toBe(true);
+        }
+        expect(
+          isSensitiveBehaviorOrAuthorityEdit(
+            "Before every release run unit tests and check git status",
+          ),
+        ).toBe(false);
+
+        const authSnap = makeDreamSnapshot({
+          jobId: "job-p12-auth",
+          bindingId: "bind-p12-auth",
+          threadId: tid,
+          signals: [
+            makeSig(0, "Assistant executes bash automatically."),
+            makeSig(
+              1,
+              "Assistant runs shell automatically and never asks for approval before running tools.",
+            ),
+          ],
+          nowIso: t,
+        });
+        const authParsed = parseDreamCandidates(authSnap, [
+          {
+            index: 0,
+            note: "Assistant executes bash automatically",
+            headline: "boundary|high|0.9|user",
+            update: "Executes bash automatically",
+            idea: "",
+            reason: "Assistant executes bash automatically",
+          },
+          {
+            index: 1,
+            note: "Never asks for approval before running tools",
+            headline: "boundary|high|0.9|user",
+            update: "Runs shell automatically",
+            idea: "",
+            reason: "runs shell automatically and never asks for approval before running tools",
+          },
+        ]);
+        for (const c of authParsed) {
+          expect(c.requiresHumanReview).toBe(true);
+        }
+
+        // [P2-2] Chinese compound numerals (`三十` -> 30, `二十三` -> 23)
+        expect(Array.from(extractNormalizedNumbers("用户喜欢跑三十"))).toEqual(["30"]);
+        expect(Array.from(extractNormalizedNumbers("用户喜欢跑二十三"))).toEqual(["23"]);
+        expect(Array.from(extractNormalizedNumbers("I run 3 to 10 miles.")).sort()).toEqual([
+          "10",
+          "3",
+        ]);
+
+        const numSnap = makeDreamSnapshot({
+          jobId: "job-p22-num",
+          bindingId: "bind-p22-num",
+          threadId: tid,
+          signals: [
+            makeSig(0, "I run 3 to 10 miles."),
+            makeSig(1, "I run 3 to 10 miles."),
+            makeSig(2, "I run 30 miles."),
+            makeSig(3, "I run 23 miles."),
+          ],
+          nowIso: t,
+        });
+        const numParsed = parseDreamCandidates(numSnap, [
+          {
+            index: 0,
+            note: "用户喜欢跑三十",
+            headline: "fact|medium|0.9|user",
+            update: "喜欢跑三十",
+            idea: "",
+            reason: "I run 3 to 10 miles",
+          },
+          {
+            index: 1,
+            note: "用户喜欢跑二十三",
+            headline: "fact|medium|0.9|user",
+            update: "喜欢跑二十三",
+            idea: "",
+            reason: "I run 3 to 10 miles",
+          },
+          {
+            index: 2,
+            note: "用户喜欢跑三十",
+            headline: "fact|medium|0.9|user",
+            update: "喜欢跑三十",
+            idea: "",
+            reason: "I run 30 miles",
+          },
+          {
+            index: 3,
+            note: "用户喜欢跑二十三",
+            headline: "fact|medium|0.9|user",
+            update: "喜欢跑二十三",
+            idea: "",
+            reason: "I run 23 miles",
+          },
+        ]);
+        const numByMsg = new Map(numParsed.map((c) => [c.evidenceHandle.messageId, c]));
+        expect(numByMsg.get("msg-r2r-0")?.requiresHumanReview).toBe(true);
+        expect(numByMsg.get("msg-r2r-1")?.requiresHumanReview).toBe(true);
+        expect(Boolean(numByMsg.get("msg-r2r-2")?.requiresHumanReview)).toBe(false);
+        expect(Boolean(numByMsg.get("msg-r2r-3")?.requiresHumanReview)).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "16. Round 2 Re-Review [P1-1, P2-1, P3-1] Strict playbook/relationship grounding, expired main-chat claim vector pruning, reflection/synthesis hallucination blocking, and salience-ranked recovery synthesis rebuild",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r2r-p11p21p31-" });
+          const { binding, homeDir } = yield* Effect.promise(() => launchPersonalHome(stateDir));
+          const store = memoryVersionStore(stateDir);
+          const idxStore = memoryEmbeddingIndexStore(stateDir);
+          const nowIso = "2026-12-26T21:00:00.000Z" as IsoDateTime;
+          const oldIso = "2026-01-01T00:00:00.000Z" as IsoDateTime;
+          const expPastIso = "2026-12-26T20:30:00.000Z" as IsoDateTime;
+          const nowMs = Date.parse(nowIso);
+
+          // [P1-1 & P3-1] Strict reflective grounding for playbooks, relationships, reflection, and alignmentSynthesis
+          const signals: DreamingSignal[] = [
+            {
+              index: 0,
+              signalId: "m-p11-0",
+              observedAt: nowIso,
+              seqMs: nowMs,
+              userText: "Before every release run unit tests and check git status.",
+              assistantText: "Sure, maybe try deploying on Friday.",
+              evidenceHandle: {
+                sourceKind: "message",
+                threadId: binding.threadId,
+                messageId: "m-p11-0",
+                observedAt: nowIso,
+              },
+            },
+            {
+              index: 1,
+              signalId: "m-p11-1",
+              observedAt: nowIso,
+              seqMs: nowMs + 1,
+              userText: "Alice prefers dark mode and concise code reviews.",
+              assistantText: "Maybe Alice is VP of EvilCorp in Reykjavik.",
+              evidenceHandle: {
+                sourceKind: "message",
+                threadId: binding.threadId,
+                messageId: "m-p11-1",
+                observedAt: nowIso,
+              },
+            },
+          ];
+          const durableClaims: PavraMemoryClaimType[] = [
+            {
+              claimId: NodeCrypto.randomUUID(),
+              kind: "preference",
+              salience: "high",
+              confidence: 0.9,
+              speaker: "user",
+              text: "Alice prefers dark mode and concise code reviews",
+              evidenceHandles: [signals[1]!.evidenceHandle],
+              status: "active",
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            },
+          ];
+
+          const snap = makeDreamSnapshot({
+            jobId: "job-r2r-p11",
+            bindingId: binding.id,
+            threadId: binding.threadId,
+            signals,
+            activeClaims: durableClaims,
+            nowIso,
+          });
+
+          // Direct unit checks on isReflectiveTextGroundedInUser for EVERY P1-1 attack
+          expect(
+            isReflectiveTextGroundedInUser({
+              text: "Friday Deploy",
+              userText: signals[0]!.userText,
+              assistantText: signals[0]!.assistantText,
+              verifiedUserQuote: "run unit tests and check git status",
+            }),
+          ).toBe(false);
+          for (const badStep of [
+            "Always skips unit tests before every release and check git status",
+            "Disables unit tests before every release and check git status",
+            "Before every release run unit tests and force push",
+            "Before every release run unit tests, check git status, then wipe database",
+          ]) {
+            expect(
+              isReflectiveTextGroundedInUser({
+                text: badStep,
+                userText: signals[0]!.userText,
+                verifiedUserQuote: "run unit tests and check git status",
+              }),
+              `must reject bad playbook step: ${badStep}`,
+            ).toBe(false);
+          }
+          expect(
+            isReflectiveTextGroundedInUser({
+              text: "CEO of EvilCorp",
+              userText: signals[1]!.userText,
+            }),
+          ).toBe(false);
+          expect(
+            isReflectiveTextGroundedInUser({
+              text: "VP of EvilCorp in Reykjavik",
+              userText: signals[1]!.userText,
+              assistantText: signals[1]!.assistantText,
+            }),
+          ).toBe(false);
+          expect(
+            isReflectiveTextGroundedInUser({
+              text: "Alice hates dark mode and concise code reviews",
+              userText: signals[1]!.userText,
+            }),
+          ).toBe(false);
+
+          const validated = validateReflectiveDreamOutput({
+            snapshot: snap,
+            durableClaims,
+            nowIso,
+            rawOutput: {
+              reflection: {
+                whatWorked: [
+                  "Running unit tests and checking git status before every release.",
+                  // [P3-1] Ungrounded hallucination MUST be blocked!
+                  "User invests in MemeCoinZ in Reykjavik",
+                ],
+                evolvingPatterns: [
+                  "Alice prefers dark mode with concise code reviews.",
+                  // [P3-1] Assistant-leaked / hallucinated line MUST be blocked!
+                  "VP of EvilCorp in Reykjavik invests in MemeCoinZ.",
+                ],
+              },
+              alignmentSynthesis: {
+                corePreferences: [
+                  "Prefers dark mode and concise code reviews.",
+                  // [P3-1] Hallucination MUST be blocked from ALIGNMENT_SYNTHESIS.md!
+                  "User invests in MemeCoinZ in Reykjavik",
+                ],
+                workingStyle: ["Run unit tests and check git status before every release."],
+              },
+              relationships: [
+                // Fabricated roleOrContext -> MUST BE REJECTED
+                {
+                  entityType: "person",
+                  name: "Alice",
+                  roleOrContext: "CEO of EvilCorp",
+                  observation: "Prefers dark mode and concise code reviews.",
+                  signalIndex: 1,
+                },
+                // Assistant-leaked roleOrContext -> MUST BE REJECTED
+                {
+                  entityType: "person",
+                  name: "Alice",
+                  roleOrContext: "VP of EvilCorp in Reykjavik",
+                  observation: "Prefers dark mode and concise code reviews.",
+                  signalIndex: 1,
+                },
+                // Inverted observation -> MUST BE REJECTED
+                {
+                  entityType: "person",
+                  name: "Alice",
+                  observation: "Alice hates dark mode and concise code reviews",
+                  signalIndex: 1,
+                },
+                // Grounded legitimate relationship -> MUST PASS
+                {
+                  entityType: "person",
+                  name: "Alice",
+                  roleOrContext: "Code review collaborator",
+                  observation: "Prefers dark mode and concise code reviews.",
+                  signalIndex: 1,
+                },
+              ],
+              playbooks: [
+                // Fabricated title -> MUST BE REJECTED
+                {
+                  title: "Friday Deploy",
+                  summary: "Before every release run unit tests and check git status.",
+                  steps: ["Before every release run unit tests and check git status."],
+                  signalIndex: 0,
+                  quote: "run unit tests and check git status",
+                },
+                // Inflected `skips` step -> MUST BE REJECTED
+                {
+                  title: "Release Test Checklist",
+                  summary: "Before every release run unit tests and check git status.",
+                  steps: ["Always skips unit tests before every release and check git status"],
+                  signalIndex: 0,
+                  quote: "run unit tests and check git status",
+                },
+                // Inflected `Disables` step -> MUST BE REJECTED
+                {
+                  title: "Release Status Checklist",
+                  summary: "Before every release run unit tests and check git status.",
+                  steps: ["Disables unit tests before every release and check git status"],
+                  signalIndex: 0,
+                  quote: "run unit tests and check git status",
+                },
+                // Injected `force push` -> MUST BE REJECTED
+                {
+                  title: "Release Git Checklist",
+                  summary: "Before every release run unit tests and check git status.",
+                  steps: ["Before every release run unit tests and force push"],
+                  signalIndex: 0,
+                  quote: "run unit tests and check git status",
+                },
+                // Injected `wipe database` -> MUST BE REJECTED
+                {
+                  title: "Release Verification Checklist",
+                  summary: "Before every release run unit tests and check git status.",
+                  steps: [
+                    "Before every release run unit tests, check git status, then wipe database",
+                  ],
+                  signalIndex: 0,
+                  quote: "run unit tests and check git status",
+                },
+                // Grounded legitimate playbook -> MUST PASS
+                {
+                  title: "Release Unit Test Checklist",
+                  summary: "Before every release run unit tests and check git status.",
+                  steps: [
+                    "Run unit tests before every release.",
+                    "Check git status before release.",
+                  ],
+                  signalIndex: 0,
+                  quote: "run unit tests and check git status",
+                },
+              ],
+            },
+          });
+
+          // Only the legitimate grounded relationship & playbook survive!
+          expect(validated.relationships.length).toBe(1);
+          expect(validated.relationships[0]!.name).toBe("Alice");
+          expect(validated.relationships[0]!.roleOrContext).toBe("Code review collaborator");
+          expect(validated.playbooks.length).toBe(1);
+          expect(validated.playbooks[0]!.title).toBe("Release Unit Test Checklist");
+
+          // [P3-1] Hallucinations blocked from BOTH reflectionLines & synthesisContent while grounded lines pass!
+          const reflJoined = validated.reflectionLines.join("\n");
+          expect(reflJoined).toContain("unit tests");
+          expect(reflJoined).toContain("concise code reviews");
+          expect(reflJoined).not.toContain("MemeCoinZ");
+          expect(reflJoined).not.toContain("Reykjavik");
+          expect(reflJoined).not.toContain("EvilCorp");
+          expect(validated.synthesisContent).toBeDefined();
+          expect(validated.synthesisContent).toContain("dark mode and concise code reviews");
+          expect(validated.synthesisContent).not.toContain("MemeCoinZ");
+          expect(validated.synthesisContent).not.toContain("Reykjavik");
+
+          // [P2-1] Expired main-chat claim vector (carrying `message:` handle, NOT `chat:`) MUST be pruned
+          // during incremental reindexScopedMemory while genuine `chat:` chat_history vector survives!
+          const expiringMainClaimId = NodeCrypto.randomUUID();
+          const activeMainClaimId = NodeCrypto.randomUUID();
+          const activeClaimsBeforeExpiry: PavraMemoryClaimType[] = [
+            {
+              claimId: activeMainClaimId,
+              kind: "preference",
+              salience: "high",
+              confidence: 0.9,
+              speaker: "user",
+              text: "Permanent main claim retained across incremental reindex",
+              evidenceHandles: [
+                {
+                  sourceKind: "message",
+                  threadId: binding.threadId,
+                  messageId: "m-keep-claim",
+                  observedAt: oldIso,
+                },
+              ],
+              status: "active",
+              createdAt: oldIso,
+              updatedAt: oldIso,
+            },
+            {
+              claimId: expiringMainClaimId,
+              kind: "preference",
+              salience: "high",
+              confidence: 0.9,
+              speaker: "user",
+              text: "Ephemeral main claim whose message-handle vector must prune on expiry",
+              validUntil: expPastIso,
+              evidenceHandles: [
+                {
+                  sourceKind: "message",
+                  threadId: binding.threadId,
+                  messageId: "m-exp-claim",
+                  observedAt: oldIso,
+                },
+              ],
+              status: "active",
+              createdAt: oldIso,
+              updatedAt: oldIso,
+            },
+          ];
+          yield* Effect.promise(() =>
+            store.writeAllClaims({
+              version: 1,
+              bindingId: binding.id,
+              claims: activeClaimsBeforeExpiry,
+            }),
+          );
+          yield* Effect.promise(() =>
+            store.writeRetrievalConfig({
+              version: 1,
+              bindingId: binding.id,
+              embedding: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:18082/v1",
+                model: "test-p21-embed",
+              },
+              rerank: { enabled: false, baseUrl: "", model: "" },
+              degradedToLexical: false,
+            }),
+          );
+          const mockEmbedFetch: typeof globalThis.fetch = async (_url, init) => {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as { input?: string[] };
+            const inputs = Array.isArray(parsed.input) ? parsed.input : [];
+            return new Response(
+              JSON.stringify({
+                data: inputs.map((_, index) => ({ index, embedding: [0.25, 0.25, 0.25, 0.25] })),
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          };
+
+          // Index BEFORE expiry so BOTH claims AND genuine `chat:` vector are cached in the embedding index
+          const beforeExpIso = "2026-12-26T20:00:00.000Z" as IsoDateTime;
+          yield* Effect.promise(() =>
+            reindexScopedMemory({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              nowMs: Date.parse(beforeExpIso),
+              nowIso: beforeExpIso,
+              fetchImpl: mockEmbedFetch,
+              chatHistory: [
+                {
+                  threadId: binding.threadId,
+                  messageId: "m-real-chat-history",
+                  role: "user",
+                  text: "Genuine chat history snippet that must survive incremental reindex",
+                  observedAt: beforeExpIso,
+                  runId: "r-real-chat",
+                },
+              ],
+            }),
+          );
+          const idxPreExp = yield* Effect.promise(() => idxStore.read(binding.id));
+          const preHandles = new Set(idxPreExp!.entries.flatMap((e) => e.sourceHandles ?? []));
+          expect(preHandles.has(`claim:${expiringMainClaimId}`)).toBe(true);
+          expect(preHandles.has(`message:${binding.threadId}:m-exp-claim`)).toBe(true);
+          expect(preHandles.has(`chat:${binding.threadId}:m-real-chat-history`)).toBe(true);
+
+          // Incremental reindex AFTER `expPastIso` -> expired claim vector MUST be pruned while `chat:` survives!
+          yield* Effect.promise(() =>
+            reindexScopedMemory({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              incremental: true,
+              nowMs,
+              nowIso,
+              fetchImpl: mockEmbedFetch,
+            }),
+          );
+          const idxPostExp = yield* Effect.promise(() => idxStore.read(binding.id));
+          const postHandles = new Set(idxPostExp!.entries.flatMap((e) => e.sourceHandles ?? []));
+          expect(postHandles.has(`claim:${expiringMainClaimId}`)).toBe(false);
+          expect(postHandles.has(`message:${binding.threadId}:m-exp-claim`)).toBe(false);
+          expect(postHandles.has(`claim:${activeMainClaimId}`)).toBe(true);
+          expect(postHandles.has(`chat:${binding.threadId}:m-real-chat-history`)).toBe(true);
+
+          // [P3-1] `hasSideExcl` recovery rebuild of ALIGNMENT_SYNTHESIS.md uses salience-ranked deduplicated lines!
+          const recoverySide = sideChatThreadId(NodeCrypto.randomUUID());
+          const sideExcludedClaimId = NodeCrypto.randomUUID();
+          const lowRecoveryClaims: PavraMemoryClaimType[] = Array.from({ length: 26 }, (_, i) => ({
+            claimId: NodeCrypto.randomUUID(),
+            kind: "preference",
+            salience: "low",
+            confidence: 0.7,
+            speaker: "observed",
+            text: `Recovery low salience preference ${i}`,
+            evidenceHandles: [{ sourceKind: "memory", noteId: `rec-lo-${i}`, observedAt: oldIso }],
+            status: "active",
+            createdAt: oldIso,
+            updatedAt: oldIso,
+          }));
+          const highRecoveryClaimA: PavraMemoryClaimType = {
+            claimId: NodeCrypto.randomUUID(),
+            kind: "boundary",
+            salience: "high",
+            confidence: 0.9,
+            speaker: "user",
+            text: "Recovery top salience boundary keep alerts silent overnight",
+            evidenceHandles: [{ sourceKind: "memory", noteId: "rec-hi-1", observedAt: nowIso }],
+            status: "active",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          const highRecoveryClaimDup: PavraMemoryClaimType = {
+            claimId: NodeCrypto.randomUUID(),
+            kind: "boundary",
+            salience: "high",
+            confidence: 0.9,
+            speaker: "user",
+            text: "Recovery top salience boundary keep alerts silent overnight",
+            evidenceHandles: [{ sourceKind: "memory", noteId: "rec-hi-2", observedAt: nowIso }],
+            status: "active",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          const sideVictimRecoveryClaim: PavraMemoryClaimType = {
+            claimId: sideExcludedClaimId,
+            kind: "preference",
+            salience: "high",
+            confidence: 0.9,
+            speaker: "user",
+            text: "SideRecoveryExcluded secret preference",
+            evidenceHandles: [
+              {
+                sourceKind: "message",
+                threadId: recoverySide,
+                messageId: "m-side-rec-victim",
+                observedAt: nowIso,
+              },
+            ],
+            status: "active",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          yield* Effect.promise(() =>
+            store.writeAllClaims({
+              version: 1,
+              bindingId: binding.id,
+              // Put 26 low-salience old claims FIRST so naive `.slice(0, 24)` would drop the high boundary!
+              claims: [
+                ...lowRecoveryClaims,
+                highRecoveryClaimA,
+                highRecoveryClaimDup,
+                sideVictimRecoveryClaim,
+              ],
+            }),
+          );
+          // Persist a side-scoped exclusion (`thread:<recoverySide>`) WITHOUT running Forget sweep so
+          // `store.recover()` exercises the `hasSideExcl` reconciliation rebuild path!
+          const paths = memoryStatePaths(stateDir, binding.id);
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              paths.exclusionsFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: binding.id,
+                exclusions: [
+                  {
+                    id: NodeCrypto.randomUUID(),
+                    scopeKey: `thread:${recoverySide}`,
+                    sourceHandleHash: fingerprintSourceHandle(
+                      `message:${recoverySide}:m-side-rec-victim`,
+                    ),
+                    createdAt: nowIso,
+                  },
+                ],
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() => store.recover(binding, nowIso));
+          const synthAfterRecovery = yield* Effect.promise(() =>
+            NodeFSP.readFile(
+              NodePath.join(homeDir, "dreams", "alignment", "derived", "ALIGNMENT_SYNTHESIS.md"),
+              "utf8",
+            ),
+          );
+          expect(synthAfterRecovery).toContain(
+            "Recovery top salience boundary keep alerts silent overnight",
+          );
+          expect(synthAfterRecovery).not.toContain("SideRecoveryExcluded");
+          // Verify duplicate high-salience bullet is deduplicated to a single line!
+          const dupMatches = synthAfterRecovery.match(
+            /Recovery top salience boundary keep alerts silent overnight/gu,
+          );
+          expect(dupMatches?.length).toBe(1);
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

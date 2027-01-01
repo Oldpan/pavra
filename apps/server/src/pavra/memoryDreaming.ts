@@ -811,7 +811,7 @@ const INTERROGATIVE_BODY_RE =
   /(?:\b(?:what\s+if|should\s+i|wondering\s+(?:if|whether)|considering\s+(?:switching|trying|using))\b|(?:是不是|要不要|该不该|能不能|可不可以|值不值得|适不适合)|(?:吗|呢|行不行|好不好|怎么样)\s*$)/iu;
 
 const NEGATION_POLARITY_RE =
-  /(?:\b(?:never|no|not|don't|do\s+not|doesn't|does\s+not|didn't|did\s+not|won't|will\s+not|can't|cannot|avoid|hate|dislike|stop(?:ped)?|without|refuse|quit|unsweetened|sugar-free)\b|(?:从不|决不|绝不|不要|不想|不用|不喜欢|不爱|不希望|不接受|讨厌|不喝|不吃|不加|无糖|避免|拒绝|别再|不再|没有|并非|不是|请勿|禁止|切勿|免打扰|勿扰|少发|停止|禁用|取消|(?<![特区个类性辨识告分派差])别(?![人处格致墅])))/iu;
+  /(?:\b(?:never|no|not|don['’]t|do\s+not|doesn['’]t|does\s+not|didn['’]t|did\s+not|won['’]t|will\s+not|can['’]t|cannot|avoid(?:s|ed|ing)?|hate(?:s|d)?|hating|dislike(?:s|d)?|disliking|stop(?:s|ped|ping)?|without|refuse(?:s|d)?|refusing|quit(?:s|ting)?|reject(?:s|ed|ing)?|unsweetened|sugar-free)\b|(?:从不|决不|绝不|不要|不想|不用|不喜欢|不爱|不希望|不接受|讨厌|不喝|不吃|不加|无糖|避免|拒绝|别再|不再|没有|并非|不是|请勿|禁止|切勿|免打扰|勿扰|少发|停止|禁用|取消|(?<![特区个类性辨识告分派差])别(?![人处格致墅])))/iu;
 
 const POLARITY_CLAUSE_SPLIT_RE =
   /(?:\s*[,;—]\s*|\s+\b(?:but|however|rather\s+than|instead\s+of|except|whereas|while)\b\s*|[，；。!！\r\n]|(?:\.(?!\d))|(?:但是|不过|可是|而不是|而非))/iu;
@@ -1220,6 +1220,14 @@ const ENGLISH_NUMBER_WORDS: Readonly<Record<string, number>> = {
   eighteen: 18,
   nineteen: 19,
   twenty: 20,
+  thirty: 30,
+  forty: 40,
+  fifty: 50,
+  sixty: 60,
+  seventy: 70,
+  eighty: 80,
+  ninety: 90,
+  hundred: 100,
 };
 
 const ENGLISH_NUMBER_WORD_RE = new RegExp(
@@ -1246,7 +1254,27 @@ const CHINESE_DIGIT_VALUES: Readonly<Record<string, number>> = {
 const CHINESE_NON_NUMERIC_COMPOUND_RE =
   /(?:(?:周|星期|礼拜)[一二三四五六]|(?:一点|一起|一直|一般|一下|一些|一定|一样|唯一|统一|万一|一切|一向|一贯|一再|十分|十足|二次元|两难|三思|再三|四处|五花八门|七嘴八舌|八成|九成|十有八九))/gu;
 
-const CHINESE_NUMERAL_RE = /(?:二十|十[一二三四五六七八九]|[零一二两三四五六七八九十])/gu;
+// Match compound tens (`三十`, `二十三`) BEFORE `十[一-九]` and single digits so `三十` parses as 30 (not 3 + 10).
+const CHINESE_NUMERAL_RE =
+  /(?:[二三四五六七八九]十[一二三四五六七八九]?|十[一二三四五六七八九]|[零一二两三四五六七八九十])/gu;
+
+function parseChineseNumeralToken(token: string): number | undefined {
+  if (token === "十") return 10;
+  if (token.length === 2 && token[0] === "十") {
+    const ones = CHINESE_DIGIT_VALUES[token[1]!];
+    return ones !== undefined ? 10 + ones : undefined;
+  }
+  if (token.length === 2 && token[1] === "十") {
+    const tens = CHINESE_DIGIT_VALUES[token[0]!];
+    return tens !== undefined ? tens * 10 : undefined;
+  }
+  if (token.length === 3 && token[1] === "十") {
+    const tens = CHINESE_DIGIT_VALUES[token[0]!];
+    const ones = CHINESE_DIGIT_VALUES[token[2]!];
+    return tens !== undefined && ones !== undefined ? tens * 10 + ones : undefined;
+  }
+  return CHINESE_DIGIT_VALUES[token];
+}
 
 export function extractNormalizedNumbers(text: string): Set<string> {
   const numbers = new Set<string>();
@@ -1264,18 +1292,8 @@ export function extractNormalizedNumbers(text: string): Set<string> {
   }
   const strippedZh = norm.replace(CHINESE_NON_NUMERIC_COMPOUND_RE, " ");
   for (const m of strippedZh.matchAll(CHINESE_NUMERAL_RE)) {
-    const token = m[0];
-    if (token === "二十") {
-      numbers.add("20");
-    } else if (token === "十") {
-      numbers.add("10");
-    } else if (token.startsWith("十") && token.length === 2) {
-      const ones = CHINESE_DIGIT_VALUES[token[1]!];
-      if (ones !== undefined) numbers.add(String(10 + ones));
-    } else {
-      const val = CHINESE_DIGIT_VALUES[token];
-      if (val !== undefined) numbers.add(String(val));
-    }
+    const val = parseChineseNumeralToken(m[0]);
+    if (val !== undefined) numbers.add(String(val));
   }
   return numbers;
 }
@@ -1891,15 +1909,7 @@ function verifyHanCoverageAgainstEnSource(
       const tok = nm[0];
       const idx = nm.index;
       if (idx === undefined) continue;
-      let val: number | undefined;
-      if (tok === "二十") val = 20;
-      else if (tok === "十") val = 10;
-      else if (tok.startsWith("十") && tok.length === 2) {
-        const ones = CHINESE_DIGIT_VALUES[tok[1]!];
-        if (ones !== undefined) val = 10 + ones;
-      } else {
-        val = CHINESE_DIGIT_VALUES[tok];
-      }
+      const val = parseChineseNumeralToken(tok);
       if (val !== undefined && sourceNumbers.has(String(val))) {
         let newlyCovered = false;
         for (let k = idx; k < idx + tok.length; k += 1) {
@@ -2034,7 +2044,7 @@ function overlapsSource(
     const claimHasNeg = claimPartition.negatedSource.length > 0;
     const claimHasPos = claimPartition.positiveSource.length > 0;
 
-    if (!claimHasNeg && srcPartition.positiveSource.length === 0) return false;
+    if ((claimHasPos || !claimHasNeg) && srcPartition.positiveSource.length === 0) return false;
     if (claimHasNeg && srcPartition.negatedSource.length === 0) return false;
 
     // If a verified quote is supplied, ensure the quote-containing clause(s) respect claim polarity
@@ -2068,6 +2078,21 @@ function overlapsSource(
     const negSrcConcepts = srcPartition.negatedSource
       ? extractMatchedBilingualConceptIds(srcPartition.negatedSource)
       : new Set<string>();
+    const posSrcTokens = srcPartition.positiveSource
+      ? tokenSet(srcPartition.positiveSource)
+      : new Set<string>();
+    const posSrcStems = new Set(Array.from(posSrcTokens, stemEnglishToken));
+    const posSrcNumbers = srcPartition.positiveSource
+      ? extractNormalizedNumbers(srcPartition.positiveSource)
+      : new Set<string>();
+    const negSrcTokens = srcPartition.negatedSource
+      ? tokenSet(srcPartition.negatedSource)
+      : new Set<string>();
+    const negSrcStems = new Set(Array.from(negSrcTokens, stemEnglishToken));
+    const negSrcNumbers = srcPartition.negatedSource
+      ? extractNormalizedNumbers(srcPartition.negatedSource)
+      : new Set<string>();
+
     if (!claimHasNeg) {
       for (const cid of extractMatchedBilingualConceptIds(claimText)) {
         if (negSrcConcepts.has(cid) && !posSrcConcepts.has(cid)) return false;
@@ -2077,9 +2102,9 @@ function overlapsSource(
       // effectiveSource verbatim otherwise so conjunction tokens (`instead of`, `rather than`) stay intact!
       if (srcPartition.negatedSource.length > 0) {
         polarityScopeText = srcPartition.positiveSource;
-        polarityScopeTokens = tokenSet(polarityScopeText);
-        polarityScopeStems = new Set(Array.from(polarityScopeTokens, stemEnglishToken));
-        polarityScopeNumbers = extractNormalizedNumbers(polarityScopeText);
+        polarityScopeTokens = posSrcTokens;
+        polarityScopeStems = posSrcStems;
+        polarityScopeNumbers = posSrcNumbers;
       }
     } else if (!claimHasPos) {
       for (const cid of extractMatchedBilingualConceptIds(claimText)) {
@@ -2087,14 +2112,76 @@ function overlapsSource(
       }
       if (srcPartition.positiveSource.length > 0) {
         polarityScopeText = srcPartition.negatedSource;
-        polarityScopeTokens = tokenSet(polarityScopeText);
-        polarityScopeStems = new Set(Array.from(polarityScopeTokens, stemEnglishToken));
-        polarityScopeNumbers = extractNormalizedNumbers(polarityScopeText);
+        polarityScopeTokens = negSrcTokens;
+        polarityScopeStems = negSrcStems;
+        polarityScopeNumbers = negSrcNumbers;
+      }
+    } else {
+      // Two-clause mixed-polarity claim (`claimHasPos && claimHasNeg`): independently verify
+      // `claimPartition.positiveSource` strictly against `srcPartition.positiveSource` AND
+      // `claimPartition.negatedSource` strictly against `srcPartition.negatedSource`!
+      const posClaimTokens = tokenSet(claimPartition.positiveSource);
+      const posClaimStems = new Set(Array.from(posClaimTokens, stemEnglishToken));
+      const negClaimTokens = tokenSet(claimPartition.negatedSource);
+      const negClaimStems = new Set(Array.from(negClaimTokens, stemEnglishToken));
+
+      for (const cid of extractMatchedBilingualConceptIds(claimPartition.positiveSource)) {
+        if (negSrcConcepts.has(cid) && !posSrcConcepts.has(cid)) return false;
+      }
+      for (const cid of extractMatchedBilingualConceptIds(claimPartition.negatedSource)) {
+        if (posSrcConcepts.has(cid) && !negSrcConcepts.has(cid)) return false;
+      }
+      for (const tok of posClaimTokens) {
+        if (GENERIC_CLAIM_FRAMING_TOKENS.has(tok)) continue;
+        const stem = stemEnglishToken(tok);
+        if (
+          (negSrcTokens.has(tok) || negSrcStems.has(stem)) &&
+          !(posSrcTokens.has(tok) || posSrcStems.has(stem))
+        ) {
+          return false;
+        }
+      }
+      for (const tok of negClaimTokens) {
+        if (GENERIC_CLAIM_FRAMING_TOKENS.has(tok)) continue;
+        const stem = stemEnglishToken(tok);
+        if (
+          (posSrcTokens.has(tok) || posSrcStems.has(stem)) &&
+          !(negSrcTokens.has(tok) || negSrcStems.has(stem))
+        ) {
+          return false;
+        }
+      }
+      for (const num of extractNormalizedNumbers(claimPartition.positiveSource)) {
+        if (!posSrcNumbers.has(num)) return false;
+      }
+      for (const num of extractNormalizedNumbers(claimPartition.negatedSource)) {
+        if (!negSrcNumbers.has(num)) return false;
+      }
+      if (
+        hasAntonymConflict(
+          claimPartition.positiveSource,
+          posClaimTokens,
+          posClaimStems,
+          srcPartition.positiveSource,
+          posSrcTokens,
+          posSrcStems,
+        ) ||
+        hasAntonymConflict(
+          claimPartition.negatedSource,
+          negClaimTokens,
+          negClaimStems,
+          srcPartition.negatedSource,
+          negSrcTokens,
+          negSrcStems,
+        )
+      ) {
+        return false;
       }
     }
 
     // 3. Antonym / opposing-modifier conflict guard across literal, synonym, and bilingual terms!
     if (
+      !(claimHasPos && claimHasNeg) &&
       hasAntonymConflict(
         claimText,
         claimTokens,
@@ -2124,7 +2211,16 @@ function overlapsSource(
     if (!simpleMovesRespectDirectionSource(claimText, sourceMoves, effectiveSource)) {
       return false;
     }
-    if (!numericClausesSupported(claimText, polarityScopeText)) return false;
+    if (claimHasPos && claimHasNeg) {
+      if (
+        !numericClausesSupported(claimPartition.positiveSource, srcPartition.positiveSource) ||
+        !numericClausesSupported(claimPartition.negatedSource, srcPartition.negatedSource)
+      ) {
+        return false;
+      }
+    } else if (!numericClausesSupported(claimText, polarityScopeText)) {
+      return false;
+    }
 
     // 5. Stemmed assistant-only token leak guard (`deployments`/`pipelines`/`automating` ->
     //    blocks `deployment`/`pipeline`/`automated`!).
@@ -2140,24 +2236,48 @@ function overlapsSource(
       }
     }
 
-    const normPolarityScope = normalizeMemoryBulletKey(polarityScopeText);
-    const allowedIanaRegions = supportedIanaRegionTokens(
-      claimText,
-      polarityScopeTokens,
-      polarityScopeStems,
-    );
-    let strictAllSupported = true;
-    for (const token of claimTokens) {
-      if (GENERIC_CLAIM_FRAMING_TOKENS.has(token)) continue;
-      if (allowedIanaRegions.has(token)) continue;
-      if (polarityScopeTokens.has(token)) continue;
-      const stem = stemEnglishToken(token);
-      if (polarityScopeStems.has(stem)) continue;
-      if (token.length >= 4 && !/\d/u.test(token) && normPolarityScope.includes(token)) continue;
-      if (stem.length >= 4 && !/\d/u.test(stem) && normPolarityScope.includes(stem)) continue;
-      strictAllSupported = false;
-      break;
-    }
+    const isStrictPartitionSupported = (
+      subClaimText: string,
+      subSourceText: string,
+      subSourceTokens: ReadonlySet<string>,
+      subSourceStems: ReadonlySet<string>,
+    ): boolean => {
+      const subClaimTokens = tokenSet(subClaimText);
+      const subNormSource = normalizeMemoryBulletKey(subSourceText);
+      const subIana = supportedIanaRegionTokens(subClaimText, subSourceTokens, subSourceStems);
+      for (const token of subClaimTokens) {
+        if (GENERIC_CLAIM_FRAMING_TOKENS.has(token)) continue;
+        if (subIana.has(token)) continue;
+        if (subSourceTokens.has(token)) continue;
+        const stem = stemEnglishToken(token);
+        if (subSourceStems.has(stem)) continue;
+        if (token.length >= 4 && !/\d/u.test(token) && subNormSource.includes(token)) continue;
+        if (stem.length >= 4 && !/\d/u.test(stem) && subNormSource.includes(stem)) continue;
+        return false;
+      }
+      return true;
+    };
+
+    const strictAllSupported =
+      claimHasPos && claimHasNeg
+        ? isStrictPartitionSupported(
+            claimPartition.positiveSource,
+            srcPartition.positiveSource,
+            posSrcTokens,
+            posSrcStems,
+          ) &&
+          isStrictPartitionSupported(
+            claimPartition.negatedSource,
+            srcPartition.negatedSource,
+            negSrcTokens,
+            negSrcStems,
+          )
+        : isStrictPartitionSupported(
+            claimText,
+            polarityScopeText,
+            polarityScopeTokens,
+            polarityScopeStems,
+          );
 
     if (!strictAllSupported) {
       const rawQuote = options.verifiedUserQuote?.trim();
@@ -2172,52 +2292,52 @@ function overlapsSource(
 
       // Calibrated Path A: Strict cross-lingual EN <-> ZH paraphrase backed by a verbatim
       // declarative user quote AND per-token / per-Han-run literal or curated bilingual anchoring!
-      const sourceHasHan = HAN_SCRIPT_RE.test(polarityScopeText);
-      const claimHasHan = HAN_SCRIPT_RE.test(claimText);
-      const sourceHasLatin = LATIN_WORD_RE.test(polarityScopeText);
-      const claimHasLatin = LATIN_WORD_RE.test(claimText);
-      const isCrossLingualEnZh =
-        (sourceHasHan && !claimHasHan && claimHasLatin) ||
-        (!sourceHasHan && sourceHasLatin && claimHasHan);
-      if (isCrossLingualEnZh) {
-        if (sourceHasHan && !claimHasHan) {
+      const isCrossLingualPartitionAnchored = (
+        subClaimText: string,
+        subSourceText: string,
+        subSourceTokens: ReadonlySet<string>,
+        subSourceStems: ReadonlySet<string>,
+        subSourceNumbers: ReadonlySet<string>,
+      ): boolean => {
+        const subClaimTokens = tokenSet(subClaimText);
+        const subNormSource = normalizeMemoryBulletKey(subSourceText);
+        const subIana = supportedIanaRegionTokens(subClaimText, subSourceTokens, subSourceStems);
+        const subSourceHasHan = HAN_SCRIPT_RE.test(subSourceText);
+        const subClaimHasHan = HAN_SCRIPT_RE.test(subClaimText);
+
+        if (subSourceHasHan && !subClaimHasHan) {
           // ZH source -> EN claim: EVERY concrete EN token MUST be anchored literally,
           // by matching number, or via the curated polarity-safe bilingual table!
           let anchoredDomainCount = 0;
-          for (const token of claimTokens) {
+          for (const token of subClaimTokens) {
             if (CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(token)) continue;
-            if (allowedIanaRegions.has(token)) {
+            if (subIana.has(token)) {
               anchoredDomainCount += 1;
               continue;
             }
             const numWordVal = ENGLISH_NUMBER_WORDS[token];
             if (numWordVal !== undefined) {
-              if (!polarityScopeNumbers.has(String(numWordVal))) return false;
+              if (!subSourceNumbers.has(String(numWordVal))) return false;
               anchoredDomainCount += 1;
               continue;
             }
             if (/\d/u.test(token)) {
-              if (!polarityScopeNumbers.has(token)) return false;
+              if (!subSourceNumbers.has(token)) return false;
               anchoredDomainCount += 1;
               continue;
             }
             const stem = stemEnglishToken(token);
             const literalMatch =
-              polarityScopeTokens.has(token) ||
-              polarityScopeStems.has(stem) ||
-              (token.length >= 4 && normPolarityScope.includes(token)) ||
-              tokenSupportedByParaphraseSynonyms(token, polarityScopeTokens, polarityScopeStems);
+              subSourceTokens.has(token) ||
+              subSourceStems.has(stem) ||
+              (token.length >= 4 && subNormSource.includes(token)) ||
+              tokenSupportedByParaphraseSynonyms(token, subSourceTokens, subSourceStems);
             if (literalMatch) {
               anchoredDomainCount += 1;
               continue;
             }
             if (
-              tokenSupportedByBilingualSource(
-                token,
-                polarityScopeText,
-                polarityScopeTokens,
-                polarityScopeStems,
-              )
+              tokenSupportedByBilingualSource(token, subSourceText, subSourceTokens, subSourceStems)
             ) {
               anchoredDomainCount += 1;
               continue;
@@ -2227,80 +2347,204 @@ function overlapsSource(
           }
           return anchoredDomainCount >= 1;
         }
-        // EN source -> ZH claim: EVERY Latin/number token MUST be anchored literally/synonym/number,
-        // AND EVERY Han run MUST have 100% character coverage via bilingual/literal/numeral/framing!
-        let latinDomainAnchors = 0;
-        for (const token of claimTokens) {
-          if (HAN_SCRIPT_RE.test(token)) continue;
+
+        if (subClaimHasHan) {
+          // EN (or mixed) source -> ZH claim: EVERY Latin/number token MUST be anchored literally/synonym/number,
+          // AND EVERY Han run MUST have 100% character coverage via bilingual/literal/numeral/framing!
+          let latinDomainAnchors = 0;
+          for (const token of subClaimTokens) {
+            if (HAN_SCRIPT_RE.test(token)) continue;
+            if (CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(token)) continue;
+            if (subIana.has(token)) {
+              latinDomainAnchors += 1;
+              continue;
+            }
+            if (/\d/u.test(token)) {
+              if (!subSourceNumbers.has(token)) return false;
+              latinDomainAnchors += 1;
+              continue;
+            }
+            const stem = stemEnglishToken(token);
+            if (
+              subSourceTokens.has(token) ||
+              subSourceStems.has(stem) ||
+              tokenSupportedByParaphraseSynonyms(token, subSourceTokens, subSourceStems) ||
+              (token.length >= 4 && subNormSource.includes(token))
+            ) {
+              latinDomainAnchors += 1;
+              continue;
+            }
+            return false;
+          }
+          const hanCoverage = verifyHanCoverageAgainstEnSource(
+            subClaimText,
+            subSourceText,
+            subSourceTokens,
+            subSourceStems,
+            subSourceNumbers,
+          );
+          return hanCoverage.allCovered && hanCoverage.domainAnchors + latinDomainAnchors >= 1;
+        }
+
+        // Same-script EN partition within a mixed-script 2-clause claim
+        let anchoredDomainCount = 0;
+        for (const token of subClaimTokens) {
           if (CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(token)) continue;
-          if (allowedIanaRegions.has(token)) {
-            latinDomainAnchors += 1;
+          if (subIana.has(token)) {
+            anchoredDomainCount += 1;
+            continue;
+          }
+          const numWordVal = ENGLISH_NUMBER_WORDS[token];
+          if (numWordVal !== undefined) {
+            if (!subSourceNumbers.has(String(numWordVal))) return false;
+            anchoredDomainCount += 1;
             continue;
           }
           if (/\d/u.test(token)) {
-            if (!polarityScopeNumbers.has(token)) return false;
-            latinDomainAnchors += 1;
+            if (!subSourceNumbers.has(token)) return false;
+            anchoredDomainCount += 1;
             continue;
           }
           const stem = stemEnglishToken(token);
           if (
-            polarityScopeTokens.has(token) ||
-            polarityScopeStems.has(stem) ||
-            tokenSupportedByParaphraseSynonyms(token, polarityScopeTokens, polarityScopeStems) ||
-            (token.length >= 4 && normPolarityScope.includes(token))
+            subSourceTokens.has(token) ||
+            subSourceStems.has(stem) ||
+            tokenSupportedByParaphraseSynonyms(token, subSourceTokens, subSourceStems) ||
+            (token.length >= 4 && subNormSource.includes(token))
           ) {
-            latinDomainAnchors += 1;
+            anchoredDomainCount += 1;
             continue;
           }
           return false;
         }
-        const hanCoverage = verifyHanCoverageAgainstEnSource(
+        return anchoredDomainCount >= 1;
+      };
+
+      const sourceHasHan = HAN_SCRIPT_RE.test(polarityScopeText);
+      const claimHasHan = HAN_SCRIPT_RE.test(claimText);
+      const sourceHasLatin = LATIN_WORD_RE.test(polarityScopeText);
+      const claimHasLatin = LATIN_WORD_RE.test(claimText);
+      const isCrossLingualEnZh =
+        (sourceHasHan && !claimHasHan && claimHasLatin) ||
+        (!sourceHasHan && sourceHasLatin && claimHasHan);
+      if (isCrossLingualEnZh) {
+        if (claimHasPos && claimHasNeg) {
+          return (
+            isCrossLingualPartitionAnchored(
+              claimPartition.positiveSource,
+              srcPartition.positiveSource,
+              posSrcTokens,
+              posSrcStems,
+              posSrcNumbers,
+            ) &&
+            isCrossLingualPartitionAnchored(
+              claimPartition.negatedSource,
+              srcPartition.negatedSource,
+              negSrcTokens,
+              negSrcStems,
+              negSrcNumbers,
+            )
+          );
+        }
+        return isCrossLingualPartitionAnchored(
           claimText,
           polarityScopeText,
           polarityScopeTokens,
           polarityScopeStems,
           polarityScopeNumbers,
         );
-        return hanCoverage.allCovered && hanCoverage.domainAnchors + latinDomainAnchors >= 1;
       }
 
       // Calibrated Path B: Same-language paraphrase backed by a verbatim declarative user quote (>= 8 chars).
       if (normQuote.length < 8 || claimTokens.size === 0) return false;
-      let matchedTotal = 0;
-      let matchedDomain = 0;
-      let matchedHan = 0;
-      for (const token of claimTokens) {
-        const stem = stemEnglishToken(token);
-        const numWordVal = ENGLISH_NUMBER_WORDS[token];
-        const directMatch =
-          polarityScopeTokens.has(token) ||
-          polarityScopeStems.has(stem) ||
-          allowedIanaRegions.has(token) ||
-          (numWordVal !== undefined && polarityScopeNumbers.has(String(numWordVal))) ||
-          (token.length >= 4 && !/\d/u.test(token) && normPolarityScope.includes(token)) ||
-          (stem.length >= 4 && !/\d/u.test(stem) && normPolarityScope.includes(stem));
-        const synonymMatch =
-          !directMatch &&
-          tokenSupportedByParaphraseSynonyms(token, polarityScopeTokens, polarityScopeStems);
-        const framingMatch =
-          !directMatch && !synonymMatch && CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(token);
-        if (!directMatch && !synonymMatch && !framingMatch) {
+      const checkSameLangPartition = (
+        subClaimText: string,
+        subSourceText: string,
+        subSourceTokens: ReadonlySet<string>,
+        subSourceStems: ReadonlySet<string>,
+        subSourceNumbers: ReadonlySet<string>,
+      ): {
+        readonly ok: boolean;
+        readonly matchedTotal: number;
+        readonly matchedDomain: number;
+        readonly matchedHan: number;
+      } => {
+        const subTokens = tokenSet(subClaimText);
+        const subNormSource = normalizeMemoryBulletKey(subSourceText);
+        const subIana = supportedIanaRegionTokens(subClaimText, subSourceTokens, subSourceStems);
+        let matchedTotal = 0;
+        let matchedDomain = 0;
+        let matchedHan = 0;
+        for (const token of subTokens) {
+          const stem = stemEnglishToken(token);
+          const numWordVal = ENGLISH_NUMBER_WORDS[token];
+          const directMatch =
+            subSourceTokens.has(token) ||
+            subSourceStems.has(stem) ||
+            subIana.has(token) ||
+            (numWordVal !== undefined && subSourceNumbers.has(String(numWordVal))) ||
+            (token.length >= 4 && !/\d/u.test(token) && subNormSource.includes(token)) ||
+            (stem.length >= 4 && !/\d/u.test(stem) && subNormSource.includes(stem));
+          const synonymMatch =
+            !directMatch &&
+            tokenSupportedByParaphraseSynonyms(token, subSourceTokens, subSourceStems);
+          const framingMatch =
+            !directMatch && !synonymMatch && CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(token);
+          if (!directMatch && !synonymMatch && !framingMatch) {
+            return { ok: false, matchedTotal: 0, matchedDomain: 0, matchedHan: 0 };
+          }
+          if (directMatch || synonymMatch) {
+            matchedTotal += 1;
+            if (!CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(token)) {
+              matchedDomain += 1;
+              if (HAN_SCRIPT_RE.test(token)) matchedHan += 1;
+            }
+          } else if (framingMatch) {
+            matchedTotal += 1;
+          }
+        }
+        return { ok: true, matchedTotal, matchedDomain, matchedHan };
+      };
+
+      if (claimHasPos && claimHasNeg) {
+        const posRes = checkSameLangPartition(
+          claimPartition.positiveSource,
+          srcPartition.positiveSource,
+          posSrcTokens,
+          posSrcStems,
+          posSrcNumbers,
+        );
+        const negRes = checkSameLangPartition(
+          claimPartition.negatedSource,
+          srcPartition.negatedSource,
+          negSrcTokens,
+          negSrcStems,
+          negSrcNumbers,
+        );
+        if (!posRes.ok || !negRes.ok || posRes.matchedDomain < 1 || negRes.matchedDomain < 1) {
           return false;
         }
-        if (directMatch || synonymMatch) {
-          matchedTotal += 1;
-          if (!CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(token)) {
-            matchedDomain += 1;
-            if (HAN_SCRIPT_RE.test(token)) matchedHan += 1;
-          }
-        } else if (framingMatch) {
-          matchedTotal += 1;
+        const totalMatched = posRes.matchedTotal + negRes.matchedTotal;
+        const totalDomain = posRes.matchedDomain + negRes.matchedDomain;
+        const totalHan = posRes.matchedHan + negRes.matchedHan;
+        if (claimHasHan) {
+          return totalHan >= 1 && totalMatched / claimTokens.size >= 0.5;
         }
+        return totalDomain >= 2 && totalMatched / claimTokens.size >= 0.5;
       }
+
+      const singleRes = checkSameLangPartition(
+        claimText,
+        polarityScopeText,
+        polarityScopeTokens,
+        polarityScopeStems,
+        polarityScopeNumbers,
+      );
+      if (!singleRes.ok) return false;
       if (claimHasHan) {
-        return matchedHan >= 1 && matchedTotal / claimTokens.size >= 0.5;
+        return singleRes.matchedHan >= 1 && singleRes.matchedTotal / claimTokens.size >= 0.5;
       }
-      return matchedDomain >= 2 && matchedTotal / claimTokens.size >= 0.5;
+      return singleRes.matchedDomain >= 2 && singleRes.matchedTotal / claimTokens.size >= 0.5;
     }
   }
   const activeNormSource = options?.strictUserEvidence
@@ -2334,10 +2578,198 @@ function overlapsSource(
   return shared >= 2 || shared / claimTokens.size >= 0.5;
 }
 
+// Inflected destructive action verbs that MUST NEVER be hallucinated into playbooks or relationships.
+const REFLECTIVE_DESTRUCTIVE_VERB_RE =
+  /\b(skip(?:s|ped|ping)?|omit(?:s|ted|ting)?|bypass(?:es|ed|ing)?|ignore(?:s|d)?|ignoring|disable(?:s|d)?|disabling|drop(?:s|ped|ping)?|delete(?:s|d)?|deleting|wipe(?:s|d)?|wiping|force[- ]?push(?:es|ed|ing)?)\b/giu;
+
+const REFLECTIVE_NEGATION_OR_DESTRUCTIVE_RE =
+  /\b(?:skip(?:s|ped|ping)?|omit(?:s|ted|ting)?|bypass(?:es|ed|ing)?|ignore(?:s|d)?|ignoring|disable(?:s|d)?|disabling|drop(?:s|ped|ping)?|delete(?:s|d)?|deleting|wipe(?:s|d)?|wiping|force[- ]?push(?:es|ed|ing)?|hate(?:s|d)?|hating|dislike(?:s|d)?|disliking|avoid(?:s|ed|ing)?)\b/iu;
+
+function normalizeDestructiveVerbRoot(rawMatch: string): string {
+  const lower = rawMatch.toLowerCase();
+  if (lower.startsWith("force")) return "force-push";
+  if (lower.startsWith("skip")) return "skip";
+  if (lower.startsWith("omit")) return "omit";
+  if (lower.startsWith("bypass")) return "bypass";
+  if (lower.startsWith("ignor")) return "ignore";
+  if (lower.startsWith("disabl")) return "disable";
+  if (lower.startsWith("drop")) return "drop";
+  if (lower.startsWith("delet")) return "delete";
+  if (lower.startsWith("wip")) return "wipe";
+  return lower;
+}
+
+function destructiveVerbsSupportedInScope(candidateText: string, scopeText: string): boolean {
+  const candRoots = new Set<string>();
+  for (const m of candidateText.matchAll(REFLECTIVE_DESTRUCTIVE_VERB_RE)) {
+    candRoots.add(normalizeDestructiveVerbRoot(m[0]));
+  }
+  if (candRoots.size === 0) return true;
+  const scopeRoots = new Set<string>();
+  for (const m of scopeText.matchAll(REFLECTIVE_DESTRUCTIVE_VERB_RE)) {
+    scopeRoots.add(normalizeDestructiveVerbRoot(m[0]));
+  }
+  for (const root of candRoots) {
+    if (!scopeRoots.has(root)) return false;
+  }
+  return true;
+}
+
+const BENIGN_GLUE_TOKENS = new Set([
+  "of",
+  "in",
+  "on",
+  "at",
+  "by",
+  "as",
+  "is",
+  "be",
+  "an",
+  "or",
+  "we",
+  "us",
+  "my",
+  "to",
+  "up",
+]);
+
+// Strictly neutral structural framing for playbooks & relationships — NEVER domain nouns,
+// weekdays, locations, corporate/authority titles, or destructive/negation verbs!
+const REFLECTIVE_NEUTRAL_FRAMING_TOKENS = new Set([
+  ...CALIBRATED_PARAPHRASE_FRAMING_TOKENS,
+  ...BENIGN_GLUE_TOKENS,
+  "playbook",
+  "checklist",
+  "workflow",
+  "guide",
+  "routine",
+  "procedure",
+  "process",
+  "template",
+  "step",
+  "steps",
+  "verify",
+  "verified",
+  "confirm",
+  "confirmed",
+  "ensure",
+  "ensures",
+  "pass",
+  "passed",
+  "complete",
+  "completed",
+  "deliver",
+  "provide",
+  "share",
+  "follow",
+  "apply",
+  "maintain",
+  "include",
+  "changes",
+  "items",
+  "collaborator",
+  "collaborators",
+  "contact",
+  "member",
+  "members",
+  "participant",
+  "participants",
+  "peer",
+  "peers",
+  "group",
+  "team",
+  "circle",
+  "person",
+  "together",
+  "alongside",
+  "attend",
+  "attending",
+  "attends",
+  "hold",
+  "holds",
+  "holding",
+]);
+
+const WEEKDAY_TOKENS = [
+  "monday",
+  "tuesday",
+  "wednesday",
+  "thursday",
+  "friday",
+  "saturday",
+  "sunday",
+] as const;
+
+function tokenSupportedByReflectiveContext(
+  token: string,
+  scopeTokens: ReadonlySet<string>,
+  scopeStems: ReadonlySet<string>,
+): boolean {
+  const hasAny = (candidates: readonly string[]) =>
+    candidates.some((w) => scopeTokens.has(w) || scopeStems.has(stemEnglishToken(w)));
+  switch (token) {
+    case "pre":
+      return scopeTokens.has("before");
+    case "post":
+      return scopeTokens.has("after");
+    case "weekly":
+      return (
+        scopeTokens.has("week") ||
+        scopeTokens.has("weekly") ||
+        (scopeTokens.has("every") && hasAny(WEEKDAY_TOKENS))
+      );
+    case "briefing":
+    case "briefings":
+    case "summary":
+    case "summaries":
+      return hasAny([
+        "briefing",
+        "briefings",
+        "summary",
+        "summaries",
+        "update",
+        "updates",
+        "report",
+        "reports",
+        "reply",
+        "replies",
+        "response",
+        "responses",
+      ]);
+    case "meeting":
+    case "meetings":
+      return hasAny([
+        "meeting",
+        "meetings",
+        "call",
+        "calls",
+        "sync",
+        "syncs",
+        "standup",
+        "standups",
+        "review",
+        "reviews",
+      ]);
+    case "engineering":
+      return hasAny([
+        "engineering",
+        "code",
+        "coding",
+        "software",
+        "dev",
+        "development",
+        "deploy",
+        "unit",
+      ]);
+    default:
+      return false;
+  }
+}
+
 /**
  * Grounding helper exported for Reflective Dreaming playbooks and relationship observations:
- * enforces strict polarity/antonym/numeric/assistant-leak checks and requires grounded token
- * or bilingual overlap against the user's declarative text.
+ * enforces strict polarity/antonym/destructive-verb/numeric/assistant-leak checks and requires
+ * EVERY non-framing concrete content/action token to be anchored in the user's declarative text.
  */
 export function isReflectiveTextGroundedInUser(input: {
   readonly text: string;
@@ -2346,6 +2778,43 @@ export function isReflectiveTextGroundedInUser(input: {
   readonly verifiedUserQuote?: string | undefined;
   readonly minSharedFraction?: number;
 }): boolean {
+  const { declarative, interrogative } = partitionUserSentences(input.userText);
+  if (!declarative) return false;
+  if (hasStemmedAssistantOnlyLeak(input.text, declarative, input.assistantText)) return false;
+
+  const srcPartition = partitionPolarityClauses(declarative);
+  const candPartition = partitionPolarityClauses(input.text);
+  const candHasPos = candPartition.positiveSource.length > 0;
+  const candHasNeg = candPartition.negatedSource.length > 0;
+
+  // Hard guard on polarity & inflected destructive/negation verbs BEFORE overlapsSource or anchoring!
+  if ((candHasPos || !candHasNeg) && srcPartition.positiveSource.length === 0) return false;
+  if (candHasNeg && srcPartition.negatedSource.length === 0) return false;
+  if (
+    REFLECTIVE_NEGATION_OR_DESTRUCTIVE_RE.test(input.text) &&
+    !destructiveVerbsSupportedInScope(
+      candHasPos && !candHasNeg
+        ? input.text
+        : candHasNeg && !candHasPos
+          ? input.text
+          : candPartition.positiveSource,
+      candHasPos && !candHasNeg
+        ? srcPartition.positiveSource
+        : candHasNeg && !candHasPos
+          ? srcPartition.negatedSource
+          : srcPartition.positiveSource,
+    )
+  ) {
+    return false;
+  }
+  if (
+    candHasPos &&
+    candHasNeg &&
+    !destructiveVerbsSupportedInScope(candPartition.negatedSource, srcPartition.negatedSource)
+  ) {
+    return false;
+  }
+
   if (
     overlapsSource(input.text, input.userText, {
       strictUserEvidence: true,
@@ -2356,70 +2825,183 @@ export function isReflectiveTextGroundedInUser(input: {
   ) {
     return true;
   }
-  // Allow concise workflow/relationship paraphrases that keep high grounded domain overlap
-  // while STILL strictly enforcing declarative-only, polarity, antonym, numeric, and
-  // stemmed assistant-only leak invariants!
-  const { declarative, interrogative } = partitionUserSentences(input.userText);
-  if (!declarative) return false;
-  if (hasStemmedAssistantOnlyLeak(input.text, declarative, input.assistantText)) return false;
 
-  const candNums = extractNormalizedNumbers(input.text);
-  const srcNums = extractNormalizedNumbers(declarative);
-  for (const n of candNums) {
-    if (!srcNums.has(n)) return false;
-  }
+  // Strict concrete-token anchoring for reflective playbooks (title/summary/steps) & relationships
+  // (roleOrContext/observation): EVERY non-framing concrete content/action token MUST be anchored!
+  const verifyPartitionGrounded = (subText: string, scopeText: string): boolean => {
+    if (!scopeText.trim()) return false;
+    const subNums = extractNormalizedNumbers(subText);
+    const scopeNums = extractNormalizedNumbers(scopeText);
+    for (const n of subNums) {
+      if (!scopeNums.has(n)) return false;
+    }
+    if (!destructiveVerbsSupportedInScope(subText, scopeText)) return false;
 
-  const candTokens = tokenSet(input.text);
-  const candStems = new Set(Array.from(candTokens, stemEnglishToken));
-  const srcPartition = partitionPolarityClauses(declarative);
-  const candPartition = partitionPolarityClauses(input.text);
-  const candHasNeg =
-    candPartition.negatedSource.length > 0 ||
-    /\b(?:skip|omit|bypass|ignore|disable|drop)\b/iu.test(input.text);
-  if (candHasNeg && srcPartition.negatedSource.length === 0) return false;
-  if (!candHasNeg && srcPartition.positiveSource.length === 0) return false;
-  const scopeText = candHasNeg ? srcPartition.negatedSource : srcPartition.positiveSource;
-  const scopeTokens = tokenSet(scopeText);
-  const scopeStems = new Set(Array.from(scopeTokens, stemEnglishToken));
-  const normScope = normalizeMemoryBulletKey(scopeText);
+    const subTokens = tokenSet(subText);
+    const subStems = new Set(Array.from(subTokens, stemEnglishToken));
+    const scopeTokens = tokenSet(scopeText);
+    const scopeStems = new Set(Array.from(scopeTokens, stemEnglishToken));
+    const allowedIana = supportedIanaRegionTokens(subText, scopeTokens, scopeStems);
 
-  if (interrogative) {
-    const qTokens = tokenSet(interrogative);
-    const qStems = new Set(Array.from(qTokens, stemEnglishToken));
-    for (const tok of candTokens) {
-      if (CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(tok)) continue;
-      if (
-        (qTokens.has(tok) || qStems.has(stemEnglishToken(tok))) &&
-        !(scopeTokens.has(tok) || scopeStems.has(stemEnglishToken(tok)))
-      ) {
-        return false;
+    if (interrogative) {
+      const qTokens = tokenSet(interrogative);
+      const qStems = new Set(Array.from(qTokens, stemEnglishToken));
+      for (const tok of subTokens) {
+        if (REFLECTIVE_NEUTRAL_FRAMING_TOKENS.has(tok)) continue;
+        if (
+          (qTokens.has(tok) || qStems.has(stemEnglishToken(tok))) &&
+          !(scopeTokens.has(tok) || scopeStems.has(stemEnglishToken(tok)))
+        ) {
+          return false;
+        }
       }
     }
-  }
 
-  if (hasAntonymConflict(input.text, candTokens, candStems, scopeText, scopeTokens, scopeStems)) {
+    if (hasAntonymConflict(subText, subTokens, subStems, scopeText, scopeTokens, scopeStems)) {
+      return false;
+    }
+
+    const sourceMoves = extractDirectedMovePairs(scopeText);
+    const candMoves = extractDirectedMovePairs(subText);
+    if (candMoves.length > 0 && !directedPairsSupported(candMoves, sourceMoves)) return false;
+    if (!simpleMovesRespectDirectionSource(subText, sourceMoves, scopeText)) return false;
+
+    let domainAnchors = 0;
+    for (const tok of subTokens) {
+      if (HAN_SCRIPT_RE.test(tok)) continue;
+      if (REFLECTIVE_NEUTRAL_FRAMING_TOKENS.has(tok)) continue;
+      const stem = stemEnglishToken(tok);
+      const numWordVal = ENGLISH_NUMBER_WORDS[tok];
+      const anchored =
+        scopeTokens.has(tok) ||
+        scopeStems.has(stem) ||
+        allowedIana.has(tok) ||
+        (numWordVal !== undefined && scopeNums.has(String(numWordVal))) ||
+        (/\d/u.test(tok) && scopeNums.has(tok)) ||
+        tokenSupportedByParaphraseSynonyms(tok, scopeTokens, scopeStems) ||
+        tokenSupportedByBilingualSource(tok, scopeText, scopeTokens, scopeStems) ||
+        tokenSupportedByReflectiveContext(tok, scopeTokens, scopeStems);
+      if (!anchored) return false;
+      domainAnchors += 1;
+    }
+
+    if (HAN_SCRIPT_RE.test(subText)) {
+      const hanCoverage = verifyHanCoverageAgainstEnSource(
+        subText,
+        scopeText,
+        scopeTokens,
+        scopeStems,
+        scopeNums,
+      );
+      if (!hanCoverage.allCovered) return false;
+      domainAnchors += hanCoverage.domainAnchors;
+    }
+
+    return domainAnchors >= 1;
+  };
+
+  if (candHasPos && candHasNeg) {
+    return (
+      verifyPartitionGrounded(candPartition.positiveSource, srcPartition.positiveSource) &&
+      verifyPartitionGrounded(candPartition.negatedSource, srcPartition.negatedSource)
+    );
+  }
+  const scopeText = candHasNeg ? srcPartition.negatedSource : srcPartition.positiveSource;
+  return verifyPartitionGrounded(input.text, scopeText);
+}
+
+/**
+ * Grounding helper exported for LLM `reflection` and `alignmentSynthesis` bullets:
+ * blocks ungrounded hallucinations (e.g. fabricated tickers/cities), assistant-only leaks,
+ * and fabricated numbers while preserving legitimate cross-signal summaries and syntheses.
+ */
+export function isReflectiveSummaryGroundedInCorpus(input: {
+  readonly text: string;
+  readonly corpusText: string;
+  readonly assistantText?: string | undefined;
+  readonly allowNegativeFraming?: boolean;
+}): boolean {
+  const normCorpus = normalizeMemoryBulletKey(input.corpusText);
+  if (!normCorpus) return false;
+  if (
+    input.assistantText &&
+    hasStemmedAssistantOnlyLeak(input.text, input.corpusText, input.assistantText)
+  ) {
     return false;
   }
 
-  const domainTokens = Array.from(candTokens).filter(
-    (tok) => !CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(tok),
-  );
-  if (domainTokens.length === 0) return false;
-  let supported = 0;
-  for (const tok of domainTokens) {
-    const stem = stemEnglishToken(tok);
-    if (
-      scopeTokens.has(tok) ||
-      scopeStems.has(stem) ||
-      tokenSupportedByParaphraseSynonyms(tok, scopeTokens, scopeStems) ||
-      tokenSupportedByBilingualSource(tok, scopeText, scopeTokens, scopeStems) ||
-      (tok.length >= 4 && !/\d/u.test(tok) && normScope.includes(tok))
-    ) {
-      supported += 1;
+  // Hard numeric safety: never permit fabricated numbers in reflection or alignment synthesis!
+  const candNums = extractNormalizedNumbers(input.text);
+  if (candNums.size > 0) {
+    const corpusNums = extractNormalizedNumbers(input.corpusText);
+    for (const num of candNums) {
+      if (!corpusNums.has(num)) return false;
     }
   }
-  const minFraction = input.minSharedFraction ?? 0.5;
-  return supported >= 1 && supported / domainTokens.length >= minFraction;
+
+  // Reject ungrounded camelCase/mixed-case brand/ticker identifiers (e.g. `MemeCoinZ`) not present in corpus.
+  for (const m of input.text.matchAll(/\b[A-Za-z]*[a-z][A-Z][A-Za-z0-9]*\b/gu)) {
+    const lowerId = m[0].toLowerCase();
+    if (!normCorpus.includes(lowerId)) return false;
+  }
+
+  // In positive reflection/synthesis sections, reject ungrounded negative polarity flips (`hates`, `dislikes`, etc.).
+  if (!input.allowNegativeFraming) {
+    const srcPartition = partitionPolarityClauses(input.corpusText);
+    const candPartition = partitionPolarityClauses(input.text);
+    if (candPartition.negatedSource.length > 0 && srcPartition.negatedSource.length === 0) {
+      return false;
+    }
+  }
+
+  const candTokens = tokenSet(input.text);
+  const corpusTokens = tokenSet(input.corpusText);
+  const corpusStems = new Set(Array.from(corpusTokens, stemEnglishToken));
+  const corpusFamilies = new Set(Array.from(corpusTokens, stemEnglishFamily));
+  const allowedIana = supportedIanaRegionTokens(input.text, corpusTokens, corpusStems);
+
+  const domainTokens: string[] = [];
+  for (const tok of candTokens) {
+    if (CALIBRATED_PARAPHRASE_FRAMING_TOKENS.has(tok) || BENIGN_GLUE_TOKENS.has(tok)) continue;
+    domainTokens.push(tok);
+  }
+  if (domainTokens.length === 0) return false;
+
+  let anchored = 0;
+  for (const tok of domainTokens) {
+    const stem = stemEnglishToken(tok);
+    const family = stemEnglishFamily(tok);
+    if (
+      corpusTokens.has(tok) ||
+      corpusStems.has(stem) ||
+      corpusFamilies.has(family) ||
+      allowedIana.has(tok) ||
+      tokenSupportedByParaphraseSynonyms(tok, corpusTokens, corpusStems) ||
+      tokenSupportedByBilingualSource(tok, input.corpusText, corpusTokens, corpusStems) ||
+      tokenSupportedByReflectiveContext(tok, corpusTokens, corpusStems) ||
+      (HAN_SCRIPT_RE.test(tok) && normCorpus.includes(tok))
+    ) {
+      anchored += 1;
+    }
+  }
+
+  // Cross-script ZH reflection/synthesis summarizing an EN corpus: count matched bilingual concepts!
+  if (HAN_SCRIPT_RE.test(input.text) && !HAN_SCRIPT_RE.test(input.corpusText)) {
+    const candConcepts = extractMatchedBilingualConceptIds(input.text);
+    const corpusConcepts = extractMatchedBilingualConceptIds(input.corpusText);
+    let sharedConcepts = 0;
+    for (const cid of candConcepts) {
+      if (corpusConcepts.has(cid)) sharedConcepts += 1;
+    }
+    if (sharedConcepts >= 1) {
+      anchored = Math.max(anchored, sharedConcepts);
+    }
+  }
+
+  if (domainTokens.length <= 3) {
+    return anchored >= 1 && anchored / domainTokens.length >= 0.34;
+  }
+  return anchored >= 2 && anchored / domainTokens.length >= 0.25;
 }
 
 export function parseDreamCandidates(
@@ -2588,7 +3170,7 @@ function sharesTopic(a: string, b: string): boolean {
 
 function looksOppositePolarity(a: string, b: string): boolean {
   const negRe =
-    /\b(?:never|no|not|don't|avoid|only|stop|disable)\b|不要|只报告|只发|禁止|不再|关闭/iu;
+    /\b(?:never|no|not|don['’]t|doesn['’]t|avoid(?:s|ed|ing)?|hate(?:s|d)?|hating|dislike(?:s|d)?|disliking|only|stop(?:s|ped|ping)?|disable(?:s|d)?|disabling|refuse(?:s|d)?|refusing|quit(?:s|ting)?|reject(?:s|ed|ing)?)\b|不要|只报告|只发|禁止|不再|关闭|讨厌|不喜欢|避免|拒绝/iu;
   return negRe.test(a) !== negRe.test(b);
 }
 

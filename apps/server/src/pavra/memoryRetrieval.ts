@@ -2689,9 +2689,10 @@ async function ensureIndexedEmbeddings(input: {
           );
           // Drop any cached vector referencing a retired, deleted, or archived side chat.
           if (sideOrigins.some((tid) => !activeSideSet.has(tid))) return false;
-          // Preserve ONLY `chat_history` or live `side_chat` vectors (prune replaced/deleted personal docs).
+          // Preserve ONLY genuine `chat_history` (`chat:` handle) or live `side_chat` vectors
+          // so expired/superseded `claim`, `daily_note`, and `saved_excerpt` vectors are pruned.
           const isChatHistoryVector = Boolean(
-            entry.sourceHandles?.some((h) => h.startsWith("chat:") || h.startsWith("message:")),
+            entry.sourceHandles?.some((h) => h.startsWith("chat:")),
           );
           const isLiveSideChatVector = sideOrigins.length > 0;
           if (!isChatHistoryVector && !isLiveSideChatVector) return false;

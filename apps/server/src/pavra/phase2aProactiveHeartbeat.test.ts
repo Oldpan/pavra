@@ -29,6 +29,7 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import { Scheduler } from "../scheduling/Scheduler.ts";
 import { assistantHome, workspacePaths } from "./assistantHome.ts";
 import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
+import { chatPinStore } from "./chatPinStore.ts";
 import {
   backgroundBudgetPaths,
   backgroundBudgetStore,
@@ -2219,6 +2220,373 @@ describe("Phase 2A — Bounded Background Runner, HEARTBEAT Executor, Routine Ha
             });
             expect(manualOverCap.outcome).toBe("budget_exhausted");
             expect(manualOverCap.delivered).toBe(false);
+          }).pipe(Effect.provide(proactiveLayer));
+        }),
+      ).pipe(Effect.provide(NodeTestLayer)),
+  );
+
+  it.effect(
+    "Round 2 P2-1 & P2-3: heartbeat fails closed on corrupt chat-pins/workspace without leaking deleted/archived findings, and failures_only routine with recent lastCompletedDigest emits 0 proactive completion candidates",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-p2a-r2-p2-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launched = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launched));
+          const coordinatorId = "a".repeat(64);
+          const fixedNowMs = Date.parse("2026-12-26T10:00:00.000Z");
+          yield* TestClock.setTime(fixedNowMs);
+          const fixedNowIso = isoFromMs(fixedNowMs);
+          const sideDeleted = sideChatThreadId("aaaaaaaa-1111-4111-8111-111111111111");
+          const sideArchived = sideChatThreadId("bbbbbbbb-2222-4222-8222-222222222222");
+          const sideActive = sideChatThreadId("cccccccc-3333-4333-8333-333333333333");
+
+          // Write active HEARTBEAT.md
+          yield* Effect.promise(async () => {
+            const cur = await readStandingIdentityFile({
+              stateDir,
+              binding: launched,
+              fileName: "HEARTBEAT.md",
+            });
+            await saveStandingIdentityFile({
+              stateDir,
+              binding: launched,
+              fileName: "HEARTBEAT.md",
+              baseRevision: cur.revision,
+              content: "interval: 30m\n- [ ] Check failed tasks and routines\n",
+            });
+          });
+
+          // Seed workspace with archived side chat + active side chat, and mark sideDeleted deleted.
+          const ws0 = yield* Effect.promise(() => assistantWorkspaceStore(stateDir).read(launched));
+          yield* Effect.promise(() =>
+            assistantWorkspaceStore(stateDir).write(launched, {
+              ...ws0,
+              revision: ws0.revision + 1,
+              chats: [
+                {
+                  threadId: sideArchived,
+                  title: "Archived Ops",
+                  spaceId: null,
+                  archived: true,
+                  updatedAt: fixedNowIso,
+                },
+                {
+                  threadId: sideActive,
+                  title: "Active Ops",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: fixedNowIso,
+                },
+              ],
+            }),
+          );
+          yield* Effect.promise(() => chatPinStore(stateDir).markDeleted(launched.id, sideDeleted));
+
+          // Seed failed tasks & routines belonging to the deleted and archived side chats.
+          const rDeletedId = "11111111-aaaa-4111-8111-111111111111";
+          const rArchivedId = "22222222-bbbb-4222-8222-222222222222";
+          const rFailOnlyMainId = "33333333-cccc-4333-8333-333333333333";
+          const rFailOnlySideId = "44444444-dddd-4444-8444-444444444444";
+          yield* Effect.promise(() =>
+            routinesStore(stateDir).write(launched, {
+              version: 1,
+              bindingId: launched.id,
+              revisions: {
+                [launched.threadId]: 1,
+                [sideDeleted]: 1,
+                [sideArchived]: 1,
+                [sideActive]: 1,
+              },
+              routines: [
+                {
+                  threadId: sideDeleted,
+                  id: rDeletedId,
+                  machineId: coordinatorId,
+                  machineName: "Spark",
+                  text: "Deleted side routine should never leak",
+                  schedule: {
+                    startAt: "2026-12-27T09:00:00.000Z",
+                    timeZone: "UTC",
+                    repeat: "daily",
+                  },
+                  nextAt: "2026-12-27T09:00:00.000Z",
+                  paused: false,
+                  runs: [{ at: fixedNowIso, taskId: null, outcome: "failed" }],
+                },
+                {
+                  threadId: sideArchived,
+                  id: rArchivedId,
+                  machineId: coordinatorId,
+                  machineName: "Spark",
+                  text: "Archived side routine should never leak",
+                  schedule: {
+                    startAt: "2026-12-27T09:00:00.000Z",
+                    timeZone: "UTC",
+                    repeat: "daily",
+                  },
+                  nextAt: "2026-12-27T09:00:00.000Z",
+                  paused: false,
+                  runs: [{ at: fixedNowIso, taskId: null, outcome: "failed" }],
+                },
+                {
+                  threadId: launched.threadId,
+                  id: rFailOnlyMainId,
+                  machineId: coordinatorId,
+                  machineName: "Spark",
+                  text: "Main failures_only backup verify",
+                  schedule: {
+                    startAt: "2026-12-27T09:00:00.000Z",
+                    timeZone: "UTC",
+                    repeat: "daily",
+                  },
+                  nextAt: "2026-12-27T09:00:00.000Z",
+                  paused: false,
+                  runs: [{ at: fixedNowIso, taskId: "5".repeat(64), outcome: "submitted" }],
+                },
+                {
+                  threadId: sideActive,
+                  id: rFailOnlySideId,
+                  machineId: coordinatorId,
+                  machineName: "Spark",
+                  text: "Side failures_only disk verify",
+                  schedule: {
+                    startAt: "2026-12-27T09:00:00.000Z",
+                    timeZone: "UTC",
+                    repeat: "daily",
+                  },
+                  nextAt: "2026-12-27T09:00:00.000Z",
+                  paused: false,
+                  runs: [{ at: fixedNowIso, taskId: "6".repeat(64), outcome: "submitted" }],
+                },
+              ],
+              proposals: [],
+              receipts: [],
+            }),
+          );
+          yield* Effect.promise(() =>
+            routineReportModeStore(stateDir).write(launched, {
+              version: 1,
+              bindingId: launched.id,
+              routines: [
+                { threadId: sideDeleted, id: rDeletedId, reportMode: "always" },
+                { threadId: sideArchived, id: rArchivedId, reportMode: "always" },
+                {
+                  threadId: launched.threadId,
+                  id: rFailOnlyMainId,
+                  reportMode: "failures_only",
+                  lastCompletedDigest: "a".repeat(64),
+                  lastCompletedAt: fixedNowIso,
+                  lastReportedTaskId: "5".repeat(64),
+                },
+                {
+                  threadId: sideActive,
+                  id: rFailOnlySideId,
+                  reportMode: "failures_only",
+                  lastCompletedDigest: "b".repeat(64),
+                  lastCompletedAt: fixedNowIso,
+                  lastReportedTaskId: "6".repeat(64),
+                },
+              ],
+              proposals: [],
+              taskBindings: [],
+            }),
+          );
+          yield* Effect.promise(() =>
+            taskLedger(stateDir, coordinatorId).write({
+              version: 1,
+              machineId: coordinatorId,
+              outbox: [
+                {
+                  id: "7".repeat(64),
+                  machineId: coordinatorId,
+                  assistant: sideDeleted,
+                  text: "Deleted side task should never leak",
+                  status: "failed",
+                  result: "Deleted task error",
+                  attempted: true,
+                  returned: true,
+                  updatedAt: fixedNowIso,
+                },
+                {
+                  id: "8".repeat(64),
+                  machineId: coordinatorId,
+                  assistant: sideArchived,
+                  text: "Archived side task should never leak",
+                  status: "failed",
+                  result: "Archived task error",
+                  attempted: true,
+                  returned: true,
+                  updatedAt: fixedNowIso,
+                },
+              ],
+              inbox: [],
+            }),
+          );
+
+          // 1. P2-1: Corrupt chat-pins AND corrupt workspace MUST fail closed with status="error"
+          //    and zero leaked findings / zero proactive outreach calls!
+          let proactiveCalls = 0;
+          const hbLayer = Layer.effect(
+            PavraHeartbeatService.PavraHeartbeatService,
+            PavraHeartbeatService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(ServerConfig.ServerConfig, {
+                  stateDir,
+                  secretsDir: stateDir,
+                } as unknown as ServerConfig.ServerConfig["Service"]),
+                Layer.succeed(PavraAssistant, {
+                  network: {
+                    role: "coordinator" as const,
+                    id: coordinatorId,
+                    name: "Spark",
+                    members: [],
+                  },
+                  resolve: () => Effect.succeed(launched),
+                  resolvePersonalConversation: (threadId: ThreadId) =>
+                    Effect.succeed({
+                      binding: launched,
+                      projectId: launched.projectId,
+                      archived: false,
+                      threadId,
+                    }),
+                } as unknown as PavraAssistant["Service"]),
+                Layer.succeed(PavraBackgroundRunner.PavraBackgroundRunner, {
+                  resolveModel: () => Effect.succeed(null),
+                  runStructuredJson: () =>
+                    Effect.succeed({ ok: false as const, reason: "model_unavailable" as const }),
+                  runToolLoop: () =>
+                    Effect.succeed({ ok: false as const, reason: "model_unavailable" as const }),
+                  getBudgetSnapshot: () => Effect.succeed({} as never),
+                  cancelBinding: () => Effect.void,
+                }),
+                Layer.succeed(PavraProactiveService.PavraProactiveService, {
+                  evaluateAndDeliver: () =>
+                    Effect.sync(() => {
+                      proactiveCalls += 1;
+                      return {
+                        outcome: "delivered" as const,
+                        reason: "Delivered",
+                        delivered: true,
+                        candidateCount: 1,
+                      };
+                    }),
+                  runDue: Effect.void,
+                  changes: Stream.empty,
+                }),
+              ),
+            ),
+          );
+
+          const pinFilePath = NodePath.join(stateDir, "pavra", "chat-pins", `${launched.id}.json`);
+          const wsFilePath = workspacePaths(stateDir, launched.id).file;
+          const savedPinRaw = yield* Effect.promise(() => NodeFSP.readFile(pinFilePath, "utf8"));
+          const savedWsRaw = yield* Effect.promise(() => NodeFSP.readFile(wsFilePath, "utf8"));
+
+          yield* Effect.gen(function* () {
+            const hb = yield* PavraHeartbeatService.PavraHeartbeatService;
+
+            // Corrupt chat-pins -> MUST return status="error", 0 findings, 0 proactive calls!
+            yield* Effect.promise(() => NodeFSP.writeFile(pinFilePath, "{corrupt chat-pins"));
+            const pinCorruptRes = yield* hb.runNow(launched.threadId);
+            expect(pinCorruptRes.status).toBe("error");
+            expect(pinCorruptRes.freshFindings).toEqual([]);
+            expect(pinCorruptRes.totalEvaluatedFindings).toBe(0);
+            expect(pinCorruptRes.usedModel).toBe(false);
+            expect(proactiveCalls).toBe(0);
+
+            // Restore chat-pins, corrupt workspace -> MUST return status="error", 0 findings, 0 proactive calls!
+            yield* Effect.promise(() => NodeFSP.writeFile(pinFilePath, savedPinRaw));
+            yield* Effect.promise(() => NodeFSP.writeFile(wsFilePath, "{corrupt workspace"));
+            const wsCorruptRes = yield* hb.runNow(launched.threadId);
+            expect(wsCorruptRes.status).toBe("error");
+            expect(wsCorruptRes.freshFindings).toEqual([]);
+            expect(wsCorruptRes.totalEvaluatedFindings).toBe(0);
+            expect(wsCorruptRes.usedModel).toBe(false);
+            expect(proactiveCalls).toBe(0);
+
+            // Restore workspace -> runs quietly with 0 leaked deleted/archived findings!
+            yield* Effect.promise(() => NodeFSP.writeFile(wsFilePath, savedWsRaw));
+            const cleanRes = yield* hb.runNow(launched.threadId);
+            expect(cleanRes.status).toBe("quiet");
+            expect(cleanRes.freshFindings).toEqual([]);
+            expect(cleanRes.totalEvaluatedFindings).toBe(0);
+            expect(proactiveCalls).toBe(0);
+          }).pipe(Effect.provide(hbLayer));
+
+          // 2. P2-3: failures_only routines (both Main Chat and active side chat) with recent
+          //    lastCompletedDigest MUST produce 0 proactive completion candidates!
+          const deliveredToMain: string[] = [];
+          const proactiveLayer = Layer.effect(
+            PavraProactiveService.PavraProactiveService,
+            PavraProactiveService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(ServerConfig.ServerConfig, {
+                  stateDir,
+                  secretsDir: stateDir,
+                } as unknown as ServerConfig.ServerConfig["Service"]),
+                Layer.succeed(PavraAssistant, {
+                  network: {
+                    role: "coordinator" as const,
+                    id: coordinatorId,
+                    name: "Spark",
+                    members: [],
+                  },
+                  resolve: () => Effect.succeed(launched),
+                  resolvePersonalConversation: (threadId: ThreadId) =>
+                    Effect.succeed({
+                      binding: launched,
+                      projectId: launched.projectId,
+                      archived: false,
+                      threadId,
+                    }),
+                } as unknown as PavraAssistant["Service"]),
+                Layer.succeed(ThreadManagementService, {
+                  getThreadShell: (id: ThreadId) =>
+                    Effect.succeed(
+                      id === launched.threadId
+                        ? (makeThreadShell({
+                            threadId: launched.threadId,
+                            projectId: launched.projectId,
+                            modelSelection: MODEL_SWITCHED,
+                            latestUserAuthoredMessageAt: isoFromMs(fixedNowMs - 30 * 60_000),
+                          }) as unknown as never)
+                        : null,
+                    ),
+                  hasReceipt: () => Effect.succeed(false),
+                  sendToThread: (input: { readonly text: string }) =>
+                    Effect.sync(() => {
+                      deliveredToMain.push(input.text);
+                      return { runId: "run-p2-3" };
+                    }),
+                } as unknown as ThreadManagementService["Service"]),
+                Layer.succeed(PavraBackgroundRunner.PavraBackgroundRunner, {
+                  resolveModel: () => Effect.succeed(null),
+                  runStructuredJson: () =>
+                    Effect.succeed({ ok: false as const, reason: "model_unavailable" as const }),
+                  runToolLoop: () =>
+                    Effect.succeed({ ok: false as const, reason: "model_unavailable" as const }),
+                  getBudgetSnapshot: () => Effect.succeed({} as never),
+                  cancelBinding: () => Effect.void,
+                }),
+              ),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const proactive = yield* PavraProactiveService.PavraProactiveService;
+            const res = yield* proactive.evaluateAndDeliver({ source: "scheduler" });
+            expect(res.outcome).toBe("no_signal");
+            expect(res.candidateCount).toBe(0);
+            expect(res.delivered).toBe(false);
+            expect(deliveredToMain).toEqual([]);
           }).pipe(Effect.provide(proactiveLayer));
         }),
       ).pipe(Effect.provide(NodeTestLayer)),

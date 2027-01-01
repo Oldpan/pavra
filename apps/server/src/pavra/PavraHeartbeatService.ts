@@ -15,8 +15,8 @@ import { ServerConfig } from "../config.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import { Scheduler } from "../scheduling/Scheduler.ts";
 import { isMissingFileError, type Binding } from "./assistantHome.ts";
-import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
-import { chatPinStore } from "./chatPinStore.ts";
+import { assistantWorkspaceStore, type StoredWorkspace } from "./assistantWorkspace.ts";
+import { chatPinStore, type StoredChatPins } from "./chatPinStore.ts";
 import {
   defaultHeartbeatState,
   filterFreshHeartbeatFindings,
@@ -305,15 +305,15 @@ export const make = Effect.gen(function* () {
 
   const gatherSignals = Effect.fnUntraced(function* (
     binding: Binding,
+    workspace: StoredWorkspace,
+    pinState: StoredChatPins,
     exclusionsStore: MemoryExclusionsStore,
     lookupFor: (originThreadId?: ThreadId) => ExclusionLookup,
   ): Effect.fn.Return<HeartbeatSignalBundle> {
     void exclusionsStore;
-    const [workspace, pinState, storedRoutines, reportModes, ledger] = yield* Effect.tryPromise({
+    const [storedRoutines, reportModes, ledger] = yield* Effect.tryPromise({
       try: () =>
         Promise.all([
-          wsStore.read(binding).catch(() => null),
-          pinStore.read(binding.id).catch(() => null),
           assistant.network?.role === "coordinator"
             ? rStore.read(binding).catch(() => null)
             : Promise.resolve(null),
@@ -326,17 +326,17 @@ export const make = Effect.gen(function* () {
                 .catch((cause) => (isMissingFileError(cause) ? null : null))
             : Promise.resolve(null),
         ]),
-      catch: () => [null, null, null, null, null] as const,
-    }).pipe(Effect.orElseSucceed(() => [null, null, null, null, null] as const));
+      catch: () => [null, null, null] as const,
+    }).pipe(Effect.orElseSucceed(() => [null, null, null] as const));
 
-    const deletedThreads = new Set<ThreadId>(pinState?.deletedThreadIds ?? []);
+    const deletedThreads = new Set<ThreadId>(pinState.deletedThreadIds);
     const archivedChats = new Set<ThreadId>(
-      (workspace?.chats ?? []).filter((c) => c.archived).map((c) => c.threadId),
+      workspace.chats.filter((c) => c.archived).map((c) => c.threadId),
     );
     const mainExclusions = lookupFor(binding.threadId);
 
     const isGoalExcludedIn = (
-      goal: NonNullable<typeof workspace>["goals"][number],
+      goal: StoredWorkspace["goals"][number],
       originThreadId?: ThreadId,
     ): boolean => {
       const handles = goalExclusionHandles(goal);
@@ -353,50 +353,48 @@ export const make = Effect.gen(function* () {
     };
 
     const goals: HeartbeatSignalBundle["goals"][number][] = [];
-    if (workspace) {
-      for (const goal of workspace.goals) {
-        if (goal.completed) continue;
-        if (isGoalExcludedIn(goal)) continue;
-        const safeTitle = sanitizeSignalText(goal.title, mainExclusions, 120);
-        if (!safeTitle) continue;
-        const reminderOrigin =
-          goal.followUp?.state === "due" &&
-          !deletedThreads.has(goal.followUp.threadId) &&
-          !archivedChats.has(goal.followUp.threadId) &&
-          !isGoalExcludedIn(goal, goal.followUp.threadId)
-            ? goal.followUp.threadId
-            : undefined;
-        const dueReminder = reminderOrigin !== undefined;
-        const watch = workspace.tracking?.watches.find(
-          (w) =>
-            w.goalId === goal.id &&
-            !w.paused &&
-            !deletedThreads.has(w.threadId) &&
-            !archivedChats.has(w.threadId) &&
-            !isGoalExcludedIn(goal, w.threadId),
-        );
-        const latestCheck = workspace.tracking?.checks.find(
-          (c) =>
-            c.goalId === goal.id &&
-            (!watch || c.threadId === watch.threadId) &&
-            !deletedThreads.has(c.threadId) &&
-            !archivedChats.has(c.threadId) &&
-            !isGoalExcludedIn(goal, c.threadId),
-        );
-        const watchOrigin = watch?.threadId ?? latestCheck?.threadId;
-        goals.push({
-          id: goal.id,
-          title: safeTitle,
-          dueReminder,
-          ...(reminderOrigin ? { reminderOriginThreadId: reminderOrigin } : {}),
-          ...(watchOrigin ? { watchOriginThreadId: watchOrigin } : {}),
-          ...(latestCheck ? { progress: latestCheck.progress } : {}),
-          stalledTasks: latestCheck?.stalled ?? 0,
-          failedTasks: latestCheck?.failed ?? 0,
-          waitingTasks: latestCheck?.waiting ?? 0,
-          hasAlert: Boolean(watch?.alertAt),
-        });
-      }
+    for (const goal of workspace.goals) {
+      if (goal.completed) continue;
+      if (isGoalExcludedIn(goal)) continue;
+      const safeTitle = sanitizeSignalText(goal.title, mainExclusions, 120);
+      if (!safeTitle) continue;
+      const reminderOrigin =
+        goal.followUp?.state === "due" &&
+        !deletedThreads.has(goal.followUp.threadId) &&
+        !archivedChats.has(goal.followUp.threadId) &&
+        !isGoalExcludedIn(goal, goal.followUp.threadId)
+          ? goal.followUp.threadId
+          : undefined;
+      const dueReminder = reminderOrigin !== undefined;
+      const watch = workspace.tracking?.watches.find(
+        (w) =>
+          w.goalId === goal.id &&
+          !w.paused &&
+          !deletedThreads.has(w.threadId) &&
+          !archivedChats.has(w.threadId) &&
+          !isGoalExcludedIn(goal, w.threadId),
+      );
+      const latestCheck = workspace.tracking?.checks.find(
+        (c) =>
+          c.goalId === goal.id &&
+          (!watch || c.threadId === watch.threadId) &&
+          !deletedThreads.has(c.threadId) &&
+          !archivedChats.has(c.threadId) &&
+          !isGoalExcludedIn(goal, c.threadId),
+      );
+      const watchOrigin = watch?.threadId ?? latestCheck?.threadId;
+      goals.push({
+        id: goal.id,
+        title: safeTitle,
+        dueReminder,
+        ...(reminderOrigin ? { reminderOriginThreadId: reminderOrigin } : {}),
+        ...(watchOrigin ? { watchOriginThreadId: watchOrigin } : {}),
+        ...(latestCheck ? { progress: latestCheck.progress } : {}),
+        stalledTasks: latestCheck?.stalled ?? 0,
+        failedTasks: latestCheck?.failed ?? 0,
+        waitingTasks: latestCheck?.waiting ?? 0,
+        hasAlert: Boolean(watch?.alertAt),
+      });
     }
 
     const tasks: HeartbeatSignalBundle["tasks"][number][] = [];
@@ -725,7 +723,25 @@ export const make = Effect.gen(function* () {
       }
     }
 
-    const signals = yield* gatherSignals(binding, exclusionsStore, lookupFor);
+    // Read workspace and chat-pins fail-closed so corrupt storage can never collapse
+    // deletedThreads / archivedChats to empty sets and leak deleted/archived side-chat signals.
+    const workspaceAndPins = yield* Effect.tryPromise({
+      try: () => Promise.all([wsStore.read(binding), pinStore.read(binding.id)]),
+      catch: () => null,
+    }).pipe(Effect.orElseSucceed(() => null));
+    if (!workspaceAndPins) {
+      return {
+        status: "error",
+        reason: "Could not read assistant workspace or chat pin state.",
+        freshFindings: [],
+        totalEvaluatedFindings: 0,
+        state: prevState,
+        usedModel: false,
+      };
+    }
+    const [workspace, pinState] = workspaceAndPins;
+
+    const signals = yield* gatherSignals(binding, workspace, pinState, exclusionsStore, lookupFor);
     const tools = buildReadOnlyTools(binding, signals, exclusions);
     const llmRun = yield* runner.runToolLoop({
       bindingId: binding.id,

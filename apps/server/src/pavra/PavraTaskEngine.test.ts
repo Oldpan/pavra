@@ -16458,3 +16458,407 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "Phase 2A Round 2 P2-2 & P2-4: Forget-excluded routine workerName never appears in Main Chat hub notices (waiting, completed, and send hub recovery), and pre-tick follow-up send on local & remote always routines delivers Turn 1 report before Turn 2 runs (while silent routines settle quietly)",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const projId = ProjectId.make("proj-phase2a-r2");
+        const macSecretHex = "aa".repeat(32);
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          projects: [projId],
+          coordinatorGrantsV2: true,
+          members: [{ name: "Mac", secretHex: macSecretHex }],
+        });
+        const macMember = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecretHex,
+          projects: [projId],
+          coordinatorDigest: sha256Hex(new TextEncoder().encode(macMember.token)),
+        });
+        const wsRoot = yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-p2a-r2-"))),
+          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          supervisorBinding: null,
+          projects: [
+            { id: projId, title: "Ops", workspaceRoot: wsRoot, deletedAt: null, archivedAt: null },
+          ],
+        });
+        let failMainTell = false;
+        let mainThreadId: ThreadId | null = null;
+        let onPeerDirectSend:
+          | ((req: { readonly id?: string; readonly text?: string }) => void)
+          | null = null;
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [
+            { id: projId, title: "Ops", workspaceRoot: wsRoot, deletedAt: null, archivedAt: null },
+          ],
+          onSendToThread: ({ threadId }) =>
+            failMainTell && mainThreadId !== null && threadId === mainThreadId
+              ? Effect.fail(
+                  new OrchestrationDispatchCommandError({
+                    message: "Main temporarily unavailable",
+                  }),
+                )
+              : Effect.void,
+          peerSender: (_peer, body) =>
+            Effect.gen(function* () {
+              const parsed = decodeJson(body) as {
+                readonly action?: string;
+                readonly id?: string;
+                readonly text?: string;
+              };
+              if (parsed.action === "directSend") {
+                onPeerDirectSend?.(parsed);
+              }
+              return yield* member.engine.receive(body);
+            }),
+        });
+        const personal = coordinator.personalBinding!;
+        mainThreadId = personal.threadId;
+        const sideChat = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}dddddddd-dddd-4ddd-8ddd-dddddddddddd`,
+        );
+        coordinator.registerSideChat(
+          sideChat,
+          ProjectId.make(`pavra-home-side-${personal.id}-dddddddd`),
+          { title: "Side Routine Ops" },
+        );
+
+        // Seed side-chat-scoped Forget exclusions for workerNames.
+        const coordStateDir = coordinator.serverConfig.stateDir;
+        const memStore = memoryVersionStore(coordStateDir);
+        yield* Effect.promise(() =>
+          memStore.writeExclusions({
+            version: 1,
+            bindingId: personal.id,
+            exclusions: [
+              {
+                id: "14141414-1414-4141-8141-141414141414",
+                scopeKey: `thread:${sideChat}`,
+                contentHash: sha256Hex(
+                  new TextEncoder().encode(
+                    "pavra-memory-content:" + normalizeMemoryMatchText("phoenix-worker"),
+                  ),
+                ),
+                normalizedV2: true,
+                createdAt: "2026-12-26T08:00:00.000Z",
+              },
+              {
+                id: "14141414-1414-4141-8141-141414141415",
+                scopeKey: `thread:${sideChat}`,
+                contentHash: sha256Hex(
+                  new TextEncoder().encode(
+                    "pavra-memory-content:" + normalizeMemoryMatchText("phoenix-recover-worker"),
+                  ),
+                ),
+                normalizedV2: true,
+                createdAt: "2026-12-26T08:00:00.000Z",
+              },
+            ],
+          }),
+        );
+
+        // 1. P2-2: Side-chat routine with Forget-excluded workerName -> waiting hub notice AND
+        //    completion hub notice MUST strip "phoenix-worker"!
+        const rWorkerForget = "15151515-1515-4151-8151-151515151515";
+        const wTask1 = decodeJson(
+          (yield* coordinator.engine.run(sideChat, {
+            action: "notify",
+            machineId: macMember.id,
+            projectId: projId,
+            workerName: "phoenix-worker",
+            requestId: "p2a-r2-wn-1",
+            text: "Daily cluster probe",
+            routine: true,
+            routineMeta: {
+              routineId: rWorkerForget,
+              routineName: "Daily cluster probe",
+              reportMode: "always",
+            },
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        const wt1Id = ThreadId.make("pavra-worker-" + wTask1.taskId);
+        const wt1 = member.threads.get(wt1Id)!;
+        wt1.runs[0] = { ...wt1.runs[0]!, status: "waiting" };
+        wt1.pendingRuntimeRequest = {
+          id: RuntimeRequestId.make("req-r2-wn-wait"),
+          kind: "command",
+          createdAt: DateTime.makeUnsafe("2026-12-26T08:00:00.000Z"),
+          userOnly: false,
+        };
+        member.setRunStatus(
+          wt1Id,
+          taskKey("direct-start", wTask1.taskId),
+          "waiting",
+          "Needs command approval",
+        );
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+
+        const mainWaitingHub = coordinator.sentMessages.filter(
+          (m) =>
+            m.threadId === personal.threadId &&
+            String(m.messageId).startsWith("pavra-message-hub-") &&
+            m.text.includes(wTask1.taskId) &&
+            m.text.includes("waiting_approval"),
+        );
+        expect(mainWaitingHub).toHaveLength(1);
+        expect(mainWaitingHub[0]!.text).not.toContain("phoenix-worker");
+
+        wt1.pendingRuntimeRequest = null;
+        member.setRunStatus(
+          wt1Id,
+          taskKey("direct-start", wTask1.taskId),
+          "completed",
+          "Cluster healthy",
+        );
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+
+        const mainCompletedHub = coordinator.sentMessages.filter(
+          (m) =>
+            m.threadId === personal.threadId &&
+            String(m.messageId).startsWith("pavra-message-hub-") &&
+            m.text.includes(wTask1.taskId) &&
+            m.text.includes("Cluster healthy"),
+        );
+        expect(mainCompletedHub).toHaveLength(1);
+        expect(mainCompletedHub[0]!.text).not.toContain("phoenix-worker");
+
+        // 1b. P2-2: recover_and_flush_hub during `pavra_task send` MUST also strip Forget-excluded
+        //     workerName when re-enqueueing a routine hub completion notice!
+        const wTask2 = decodeJson(
+          (yield* coordinator.engine.run(sideChat, {
+            action: "notify",
+            machineId: macMember.id,
+            projectId: projId,
+            workerName: "phoenix-recover-worker",
+            requestId: "p2a-r2-wn-recover-1",
+            text: "Daily recovery probe",
+            routine: true,
+            routineMeta: {
+              routineId: rWorkerForget,
+              routineName: "Daily recovery probe",
+              reportMode: "always",
+            },
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        failMainTell = true;
+        member.setRunStatus(
+          ThreadId.make("pavra-worker-" + wTask2.taskId),
+          taskKey("direct-start", wTask2.taskId),
+          "completed",
+          "Recovery probe green",
+        );
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+        // Side chat received Turn 1 and outbox holds pendingHubEventKey, while Main failed!
+        expect(
+          coordinator.sentMessages.some(
+            (m) =>
+              m.threadId === sideChat &&
+              m.messageId === MessageId.make("pavra-message-result-" + wTask2.taskId),
+          ),
+        ).toBe(true);
+        expect(
+          coordinator.sentMessages.some(
+            (m) =>
+              m.threadId === personal.threadId &&
+              String(m.messageId).startsWith("pavra-message-hub-") &&
+              m.text.includes(wTask2.taskId),
+          ),
+        ).toBe(false);
+        // Simulate restored older task-hub snapshot (file exists, pending & delivered empty) so
+        // `pavra_task send` takes the `recover_and_flush_hub` path!
+        const hubFilePath = NodePath.join(
+          coordStateDir,
+          "pavra",
+          "task-hub",
+          `${personal.id}.json`,
+        );
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            hubFilePath,
+            JSON.stringify({ version: 1, bindingId: personal.id, pending: [], delivered: [] }),
+            { mode: 0o600 },
+          ),
+        );
+        failMainTell = false;
+        yield* coordinator.engine.run(sideChat, {
+          action: "send",
+          taskId: wTask2.taskId,
+          requestId: "p2a-r2-wn-recover-2",
+          text: "Follow up after hub recovery",
+        });
+        const mainRecoveredHub = coordinator.sentMessages.filter(
+          (m) =>
+            m.threadId === personal.threadId &&
+            String(m.messageId).startsWith("pavra-message-hub-") &&
+            m.text.includes(wTask2.taskId) &&
+            m.text.includes("Recovery probe green"),
+        );
+        expect(mainRecoveredHub).toHaveLength(1);
+        expect(mainRecoveredHub[0]!.text).not.toContain("phoenix-recover-worker");
+
+        // 2a. P2-4 (Local coordinator): reportMode="always" routine finishes Turn 1 natively
+        //     BEFORE `tick`, followed immediately by `pavra_task send` -> Turn 1 report MUST be
+        //     delivered to chat BEFORE Turn 2 runs!
+        const rLocalAlways = "16161616-1616-4161-8161-161616161616";
+        const localRoutine = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: coordinatorNetwork.id,
+            projectId: projId,
+            workerName: "local-rt-always",
+            requestId: "p2a-r2-local-1",
+            text: "Local always routine check",
+            routine: true,
+            routineMeta: {
+              routineId: rLocalAlways,
+              routineName: "Local always routine check",
+              reportMode: "always",
+            },
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        // Finish Turn 1 natively on coordinator WITHOUT calling tick!
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + localRoutine.taskId),
+          taskKey("direct-start", localRoutine.taskId),
+          "completed",
+          "Local routine Turn 1 report MUST arrive first",
+        );
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "send",
+          taskId: localRoutine.taskId,
+          requestId: "p2a-r2-local-2",
+          text: "Local routine Turn 2 follow-up",
+        });
+        const localTurn1Idx = coordinator.sentMessages.findIndex(
+          (m) =>
+            m.threadId === personal.threadId &&
+            m.messageId === MessageId.make("pavra-message-result-" + localRoutine.taskId) &&
+            m.text.includes('[Scheduled routine "Local always routine check" (completed)]') &&
+            m.text.includes("Local routine Turn 1 report MUST arrive first"),
+        );
+        const localTurn2Idx = coordinator.sentMessages.findIndex((m) =>
+          m.text.includes("Local routine Turn 2 follow-up"),
+        );
+        expect(localTurn1Idx).toBeGreaterThanOrEqual(0);
+        expect(localTurn2Idx).toBeGreaterThan(localTurn1Idx);
+
+        // 2b. P2-4 (Remote member): reportMode="always" routine finishes Turn 1 natively on Mac
+        //     BEFORE `tick`, followed immediately by `pavra_task send` -> Turn 1 report MUST be
+        //     delivered to chat BEFORE `directSend` launches Turn 2 on Mac!
+        const rRemoteAlways = "17171717-1717-4171-8171-171717171717";
+        const remoteRoutine = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: macMember.id,
+            projectId: projId,
+            workerName: "remote-rt-always",
+            requestId: "p2a-r2-remote-1",
+            text: "Remote always routine check",
+            routine: true,
+            routineMeta: {
+              routineId: rRemoteAlways,
+              routineName: "Remote always routine check",
+              reportMode: "always",
+            },
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        // Finish Turn 1 natively on Mac WITHOUT calling member.engine.tick or coordinator.engine.tick!
+        member.setRunStatus(
+          ThreadId.make("pavra-worker-" + remoteRoutine.taskId),
+          taskKey("direct-start", remoteRoutine.taskId),
+          "completed",
+          "Remote routine Turn 1 report MUST arrive first",
+        );
+        let turn1DeliveredBeforeRemoteTurn2 = false;
+        let sawRemoteTurn2DirectSend = false;
+        onPeerDirectSend = (req) => {
+          if (req.id === remoteRoutine.taskId && req.text === "Remote routine Turn 2 follow-up") {
+            sawRemoteTurn2DirectSend = true;
+            turn1DeliveredBeforeRemoteTurn2 = coordinator.sentMessages.some(
+              (m) =>
+                m.threadId === personal.threadId &&
+                m.messageId === MessageId.make("pavra-message-result-" + remoteRoutine.taskId) &&
+                m.text.includes('[Scheduled routine "Remote always routine check" (completed)]') &&
+                m.text.includes("Remote routine Turn 1 report MUST arrive first"),
+            );
+          }
+        };
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "send",
+          taskId: remoteRoutine.taskId,
+          requestId: "p2a-r2-remote-2",
+          text: "Remote routine Turn 2 follow-up",
+        });
+        onPeerDirectSend = null;
+        expect(sawRemoteTurn2DirectSend).toBe(true);
+        expect(turn1DeliveredBeforeRemoteTurn2).toBe(true);
+        expect(
+          member.sentMessages.some((m) => m.text.includes("Remote routine Turn 2 follow-up")),
+        ).toBe(true);
+
+        // 2c. P2-4 (Silent routine): completes Turn 1 before tick followed by `pavra_task send` ->
+        //     settles Turn 1 quietly (0 chat deliveries) and still launches Turn 2 cleanly!
+        const rSilentFollow = "18181818-1818-4181-8181-181818181818";
+        const silentRoutine = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: coordinatorNetwork.id,
+            projectId: projId,
+            workerName: "local-rt-silent",
+            requestId: "p2a-r2-silent-1",
+            text: "Local silent routine check",
+            routine: true,
+            routineMeta: {
+              routineId: rSilentFollow,
+              routineName: "Local silent routine check",
+              reportMode: "silent",
+            },
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + silentRoutine.taskId),
+          taskKey("direct-start", silentRoutine.taskId),
+          "completed",
+          "Silent Turn 1 should stay quiet",
+        );
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "send",
+          taskId: silentRoutine.taskId,
+          requestId: "p2a-r2-silent-2",
+          text: "Silent routine Turn 2 follow-up",
+        });
+        expect(
+          coordinator.sentMessages.some(
+            (m) =>
+              m.threadId === personal.threadId &&
+              m.messageId === MessageId.make("pavra-message-result-" + silentRoutine.taskId),
+          ),
+        ).toBe(false);
+        expect(
+          coordinator.sentMessages.some((m) => m.text.includes("Silent routine Turn 2 follow-up")),
+        ).toBe(true);
+      }),
+    ),
+);

@@ -434,6 +434,7 @@ export const make = Effect.gen(function* () {
             );
           }
           if (
+            (effectiveReportMode === "notify_changes" || effectiveReportMode === "always") &&
             reportEntry?.lastCompletedDigest &&
             reportEntry.lastCompletedAt &&
             Number.isFinite(Date.parse(reportEntry.lastCompletedAt)) &&
@@ -446,7 +447,6 @@ export const make = Effect.gen(function* () {
               : undefined;
             const alreadyDeliveredToMain =
               routine.threadId === binding.threadId &&
-              (effectiveReportMode === "notify_changes" || effectiveReportMode === "always") &&
               reportEntry.lastReportedTaskId !== undefined &&
               (!reportedRow || reportedRow.returned === true);
             if (!alreadyDeliveredToMain) {

@@ -1865,6 +1865,7 @@ export const make = Effect.gen(function* () {
       let routineNoticeOverride:
         | { readonly title: string; readonly summary?: string | undefined }
         | undefined;
+      let noticeRow = row;
       if (row.routine === true) {
         const policy = yield* resolveRoutineReportPolicy(binding, row, routineReportModes);
         if (!policy || policy.reportMode === "silent") continue;
@@ -1887,6 +1888,7 @@ export const make = Effect.gen(function* () {
           policy.routineName,
           originLookup,
         );
+        noticeRow = safeRowForView;
         routineNoticeOverride = {
           title: safeRoutineName,
           ...(safeResult !== undefined ? { summary: safeResult } : {}),
@@ -1928,7 +1930,7 @@ export const make = Effect.gen(function* () {
       });
       if (isHubEventKnown(hubState, eventKey)) continue;
       const baseWaitingNotice = buildPendingHubNoticeForRow(
-        row,
+        noticeRow,
         event,
         originInfo.title,
         yield* nowIso,
@@ -2396,13 +2398,18 @@ export const make = Effect.gen(function* () {
 
       let pendingHubEventKey: string | undefined;
       if (isPavraSideChat(row.assistant)) {
-        const hubRes = yield* enqueueMainChatHubCompletion(bindingResult.success, row, ledger, {
-          allowRoutine: true,
-          titleOverride: safeRoutineName,
-          ...(safeResult !== undefined
-            ? { summaryOverride: `[Scheduled routine "${safeRoutineName}"] ${safeResult}` }
-            : {}),
-        });
+        const hubRes = yield* enqueueMainChatHubCompletion(
+          bindingResult.success,
+          safeRowForView,
+          ledger,
+          {
+            allowRoutine: true,
+            titleOverride: safeRoutineName,
+            ...(safeResult !== undefined
+              ? { summaryOverride: `[Scheduled routine "${safeRoutineName}"] ${safeResult}` }
+              : {}),
+          },
+        );
         if (!hubRes.ok) return;
         pendingHubEventKey = hubRes.pendingEventKey;
       }
@@ -4855,7 +4862,6 @@ export const make = Effect.gen(function* () {
                         task.direct === true &&
                         !terminal(task.status) &&
                         !task.returned &&
-                        task.routine !== true &&
                         task.silentReturnKey === undefined
                       );
                     }),
@@ -4887,7 +4893,6 @@ export const make = Effect.gen(function* () {
                       if (
                         terminal(task.status) ||
                         task.returned ||
-                        task.routine === true ||
                         task.silentReturnKey !== undefined ||
                         task.activeRequestKey === sendKey ||
                         (task.pendingSendKey !== undefined && task.pendingSendKey !== sendKey) ||
@@ -5074,7 +5079,6 @@ export const make = Effect.gen(function* () {
                         if (
                           !terminal(task.status) &&
                           !task.returned &&
-                          task.routine !== true &&
                           task.silentReturnKey === undefined &&
                           direct.activeRequestKey !== sendKey
                         ) {
@@ -5214,7 +5218,6 @@ export const make = Effect.gen(function* () {
                     const requireNonTerminal =
                       !terminal(task.status) &&
                       !task.returned &&
-                      task.routine !== true &&
                       task.silentReturnKey === undefined &&
                       task.activeRequestKey !== sendKey;
                     if (!machine.isLocal && requireNonTerminal && !remoteGuardedConfirmed) {
@@ -5259,6 +5262,7 @@ export const make = Effect.gen(function* () {
                       readonly summaryOverride?: string;
                     }
                   | undefined;
+                let hubRow = target.task;
                 if (target.task.routine === true) {
                   const policy = yield* resolveRoutineReportPolicy(target.binding, target.task);
                   const exclusionsStore = yield* Effect.tryPromise({
@@ -5270,12 +5274,14 @@ export const make = Effect.gen(function* () {
                       "Main chat briefing storage is temporarily unavailable. Try again shortly.",
                     );
                   }
-                  const { safeRoutineName, safeResult } = sanitizeRoutineOutputForOrigin(
-                    target.task,
-                    policy.routineId,
-                    policy.routineName,
-                    buildExclusionLookup(exclusionsStore, target.task.assistant),
-                  );
+                  const { safeRoutineName, safeResult, safeRowForView } =
+                    sanitizeRoutineOutputForOrigin(
+                      target.task,
+                      policy.routineId,
+                      policy.routineName,
+                      buildExclusionLookup(exclusionsStore, target.task.assistant),
+                    );
+                  hubRow = safeRowForView;
                   routineOptions = {
                     allowRoutine: true,
                     titleOverride: safeRoutineName,
@@ -5288,7 +5294,7 @@ export const make = Effect.gen(function* () {
                 }
                 const recovered = yield* enqueueMainChatHubCompletion(
                   target.binding,
-                  target.task,
+                  hubRow,
                   target.ledger,
                   routineOptions,
                 );

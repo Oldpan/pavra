@@ -342,6 +342,21 @@ interface RestoreConfirmState {
 
 const IDLE_SPACE_APP_ATOM = Atom.make(AsyncResult.initial<PavraSpaceAppSnapshot, never>());
 
+function resolveSpaceAppThreadRef(
+  session: AssistantSession,
+  editorThreadId: ThreadId | null | undefined,
+) {
+  const currentChat = session.workspace.chats.find(
+    (chat) => chat.threadId === session.threadRef.threadId,
+  );
+  const isEditorOrArchived =
+    (currentChat !== undefined && (currentChat.pageEditor === true || currentChat.archived)) ||
+    (editorThreadId != null && editorThreadId === session.threadRef.threadId);
+  return isEditorOrArchived
+    ? { environmentId: session.threadRef.environmentId, threadId: session.workspace.mainThreadId }
+    : session.threadRef;
+}
+
 function AuthorizedSpacePageBoundary({
   session,
   space,
@@ -367,9 +382,17 @@ function AuthorizedSpacePageBoundary({
     reportFailure: false,
   });
 
+  const [settled, setSettled] = useState<PendingSpacePageReturn | null>(null);
+  const subscriptionPage = progress._tag === "Success" ? progress.value : null;
+  const activePage = resolveActiveSpacePage(subscriptionPage, settled, space.id);
+
+  // Interactive space RPCs (subscribeApp / updateApp / getContext) reject Space Editor and
+  // archived threads on the server; fall back to Main Chat when viewing the docked Space page
+  // alongside its Space Editor chat.
+  const spaceAppThreadRef = resolveSpaceAppThreadRef(session, activePage?.editorThreadId);
   const interactiveEnabled = session.interactiveSpacesSupported === true;
   const appAtom = interactiveEnabled
-    ? projectEnvironment.pavraSpaceAppAtom(session.threadRef, space.id)
+    ? projectEnvironment.pavraSpaceAppAtom(spaceAppThreadRef, space.id)
     : IDLE_SPACE_APP_ATOM;
   const appProgress = useAtomValue(appAtom);
   const updateSpaceApp = useAtomCommand(projectEnvironment.pavraUpdateSpaceApp, {
@@ -379,7 +402,6 @@ function AuthorizedSpacePageBoundary({
     reportFailure: false,
   });
 
-  const [settled, setSettled] = useState<PendingSpacePageReturn | null>(null);
   const [settledApp, setSettledApp] = useState<{
     readonly fromRevision: string | null;
     readonly app: PavraSpaceAppSnapshot;
@@ -388,8 +410,6 @@ function AuthorizedSpacePageBoundary({
   const inFlightRef = useRef(false);
   const [actionFailed, setActionFailed] = useState(false);
 
-  const subscriptionPage = progress._tag === "Success" ? progress.value : null;
-  const activePage = resolveActiveSpacePage(subscriptionPage, settled, space.id);
   const streamApp =
     interactiveEnabled && appProgress._tag === "Success" && appProgress.value.spaceId === space.id
       ? appProgress.value
@@ -415,9 +435,9 @@ function AuthorizedSpacePageBoundary({
     }
     const previousRevision = streamApp?.revision ?? null;
     const outcome = await updateSpaceApp({
-      environmentId: session.threadRef.environmentId,
+      environmentId: spaceAppThreadRef.environmentId,
       input: {
-        threadId: session.threadRef.threadId,
+        threadId: spaceAppThreadRef.threadId,
         spaceId: space.id,
         ...(revision !== undefined ? { revision } : {}),
         change,
@@ -439,9 +459,9 @@ function AuthorizedSpacePageBoundary({
 
   const fetchLiveContext = async (): Promise<PavraSpaceHostContext> => {
     const outcome = await getSpaceContext({
-      environmentId: session.threadRef.environmentId,
+      environmentId: spaceAppThreadRef.environmentId,
       input: {
-        threadId: session.threadRef.threadId,
+        threadId: spaceAppThreadRef.threadId,
         spaceId: space.id,
       },
     });

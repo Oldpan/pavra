@@ -1,4 +1,5 @@
-// oxlint-disable effecttsgo/node-builtin-import -- Private 0o600 O_NOFOLLOW sibling sidecar storing Space Proposals created by pavra_space propose with deterministic requestId idempotency, stale-building recovery, and Forget/origin scrubbing.
+// oxlint-disable effecttsgo/node-builtin-import -- Private 0o600 O_NOFOLLOW sibling sidecar storing Space Proposals created by pavra_space propose with deterministic requestId idempotency, attempt-token fencing, stale-building recovery, and Forget/origin scrubbing.
+import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 import { IsoDateTime, NonNegativeInt, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
@@ -18,7 +19,7 @@ import {
 import {
   fingerprintSourceHandle,
   redactMemorySecrets,
-  textMatchesExclusionLookup,
+  textMatchesExclusionLookupChunked,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import { buildExclusionLookup, type MemoryExclusionsStore } from "./memoryVersioning.ts";
@@ -32,13 +33,33 @@ const uuid = Schema.String.check(Schema.isUUID());
 const MAX_BYTES = 256 * 1024;
 export const STALE_SPACE_PROPOSAL_BUILDING_MS = 3 * 60 * 1000;
 
+const StoredSpaceProposalRecordSchema = Schema.Struct({
+  ...PavraSpaceProposal.fields,
+  buildAttemptId: Schema.optionalKey(uuid),
+});
+type StoredSpaceProposalRecord = typeof StoredSpaceProposalRecordSchema.Type;
+
 const StoredSpaceProposalsSchema = Schema.Struct({
   version: Schema.Literal(1),
   bindingId: uuid,
   sequence: NonNegativeInt,
-  proposals: Schema.Array(PavraSpaceProposal).check(Schema.isMaxLength(PAVRA_SPACE_PROPOSALS_MAX)),
+  proposals: Schema.Array(StoredSpaceProposalRecordSchema).check(
+    Schema.isMaxLength(PAVRA_SPACE_PROPOSALS_MAX),
+  ),
 });
-export type StoredSpaceProposals = typeof StoredSpaceProposalsSchema.Type;
+type StoredSpaceProposalsFile = typeof StoredSpaceProposalsSchema.Type;
+
+export interface StoredSpaceProposals {
+  readonly version: 1;
+  readonly bindingId: string;
+  readonly sequence: number;
+  readonly proposals: readonly PavraSpaceProposal[];
+}
+
+function toPublicProposal(record: StoredSpaceProposalRecord): PavraSpaceProposal {
+  const { buildAttemptId: _dropAttempt, ...proposal } = record;
+  return proposal;
+}
 
 const codec = Schema.fromJsonString(StoredSpaceProposalsSchema);
 const decode = Schema.decodeUnknownSync(codec, {
@@ -56,7 +77,7 @@ export function spaceProposalsPaths(stateDir: string, bindingId: string) {
   return { pavraRoot, directory, file };
 }
 
-function defaultSpaceProposals(bindingId: string): StoredSpaceProposals {
+function defaultSpaceProposals(bindingId: string): StoredSpaceProposalsFile {
   return { version: 1, bindingId, sequence: 0, proposals: [] };
 }
 
@@ -69,7 +90,9 @@ function sameOptionalStringList(
   return left.length === right.length && left.every((val, idx) => val === right[idx]);
 }
 
-function capProposals(proposals: readonly PavraSpaceProposal[]): PavraSpaceProposal[] {
+function capProposals(
+  proposals: readonly StoredSpaceProposalRecord[],
+): StoredSpaceProposalRecord[] {
   if (proposals.length <= PAVRA_SPACE_PROPOSALS_MAX) return [...proposals];
   // Prefer retaining proposed/building entries over older dismissed/ready/failed entries.
   const active = proposals.filter((p) => p.status === "proposed" || p.status === "building");
@@ -78,11 +101,21 @@ function capProposals(proposals: readonly PavraSpaceProposal[]): PavraSpacePropo
 }
 
 export type BeginSpaceProposalBuildOutcome =
-  | { readonly status: "started"; readonly proposal: PavraSpaceProposal }
+  | {
+      readonly status: "started";
+      readonly proposal: PavraSpaceProposal;
+      readonly buildAttemptId: string;
+    }
   | { readonly status: "already_building"; readonly proposal: PavraSpaceProposal }
   | { readonly status: "already_ready"; readonly proposal: PavraSpaceProposal }
   | { readonly status: "dismissed"; readonly proposal: PavraSpaceProposal }
   | { readonly status: "not_found" };
+
+export type DismissSpaceProposalOutcome =
+  | { readonly status: "dismissed"; readonly proposal: PavraSpaceProposal }
+  | { readonly status: "not_found" }
+  | { readonly status: "building"; readonly proposal: PavraSpaceProposal }
+  | { readonly status: "ready"; readonly proposal: PavraSpaceProposal };
 
 export function spaceProposalsStore(stateDir: string) {
   async function ensureDirs(bindingId: string, create: boolean) {
@@ -92,7 +125,7 @@ export function spaceProposalsStore(stateDir: string) {
     return paths;
   }
 
-  async function readUnlocked(bindingId: string): Promise<StoredSpaceProposals> {
+  async function readUnlocked(bindingId: string): Promise<StoredSpaceProposalsFile> {
     const paths = spaceProposalsPaths(stateDir, bindingId);
     try {
       await ensureDirs(bindingId, false);
@@ -109,7 +142,7 @@ export function spaceProposalsStore(stateDir: string) {
     }
   }
 
-  async function writeUnlocked(bindingId: string, data: StoredSpaceProposals): Promise<void> {
+  async function writeUnlocked(bindingId: string, data: StoredSpaceProposalsFile): Promise<void> {
     if (data.bindingId !== bindingId) throw invalid();
     const raw = encode(data);
     if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw invalid();
@@ -119,7 +152,32 @@ export function spaceProposalsStore(stateDir: string) {
   }
 
   function read(bindingId: string): Promise<StoredSpaceProposals> {
-    return withBindingSpaceProposalsLock(stateDir, bindingId, () => readUnlocked(bindingId));
+    return withBindingSpaceProposalsLock(stateDir, bindingId, async () => {
+      const stored = await readUnlocked(bindingId);
+      return {
+        ...stored,
+        proposals: stored.proposals.map(toPublicProposal),
+      };
+    });
+  }
+
+  function getActiveBuildProposal(
+    bindingId: string,
+    proposalId: string,
+    buildAttemptId: string,
+  ): Promise<PavraSpaceProposal | null> {
+    return withBindingSpaceProposalsLock(stateDir, bindingId, async () => {
+      const stored = await readUnlocked(bindingId);
+      const existing = stored.proposals.find((p) => p.proposalId === proposalId);
+      if (
+        !existing ||
+        existing.status !== "building" ||
+        existing.buildAttemptId !== buildAttemptId
+      ) {
+        return null;
+      }
+      return toPublicProposal(existing);
+    });
   }
 
   function propose(
@@ -161,10 +219,10 @@ export function spaceProposalsStore(stateDir: string) {
             "That requestId was already used for a different Space proposal. Choose a new requestId.",
           );
         }
-        return { created: false, proposal: existingByReq };
+        return { created: false, proposal: toPublicProposal(existingByReq) };
       }
       const proposalId = taskKey("space-proposal", bindingId, input.originThreadId, requestId);
-      const proposal: PavraSpaceProposal = {
+      const proposal: StoredSpaceProposalRecord = {
         proposalId,
         requestId,
         originThreadId: input.originThreadId,
@@ -177,7 +235,7 @@ export function spaceProposalsStore(stateDir: string) {
         createdAt: input.nowIso,
         updatedAt: input.nowIso,
       };
-      const nextState: StoredSpaceProposals = {
+      const nextState: StoredSpaceProposalsFile = {
         ...current,
         sequence: current.sequence + 1,
         proposals: capProposals([
@@ -186,7 +244,7 @@ export function spaceProposalsStore(stateDir: string) {
         ]),
       };
       await writeUnlocked(bindingId, nextState);
-      return { created: true, proposal };
+      return { created: true, proposal: toPublicProposal(proposal) };
     });
   }
 
@@ -204,10 +262,10 @@ export function spaceProposalsStore(stateDir: string) {
       const existing = current.proposals.find((p) => p.proposalId === proposalId);
       if (!existing) return { status: "not_found" };
       if (existing.status === "ready" && existing.spaceId) {
-        return { status: "already_ready", proposal: existing };
+        return { status: "already_ready", proposal: toPublicProposal(existing) };
       }
       if (existing.status === "dismissed") {
-        return { status: "dismissed", proposal: existing };
+        return { status: "dismissed", proposal: toPublicProposal(existing) };
       }
       if (existing.status === "building") {
         const currentMs =
@@ -219,22 +277,24 @@ export function spaceProposalsStore(stateDir: string) {
         const isStale =
           Number.isFinite(currentMs) && Number.isFinite(updatedMs) && currentMs - updatedMs >= ttl;
         if (!isStale) {
-          return { status: "already_building", proposal: existing };
+          return { status: "already_building", proposal: toPublicProposal(existing) };
         }
       }
-      const { error: _dropError, ...rest } = existing;
-      const updated: PavraSpaceProposal = {
+      const { error: _dropError, buildAttemptId: _dropAttempt, ...rest } = existing;
+      const buildAttemptId = NodeCrypto.randomUUID();
+      const updated: StoredSpaceProposalRecord = {
         ...rest,
         status: "building",
+        buildAttemptId,
         updatedAt: input.nowIso,
       };
-      const nextState: StoredSpaceProposals = {
+      const nextState: StoredSpaceProposalsFile = {
         ...current,
         sequence: current.sequence + 1,
         proposals: [updated, ...current.proposals.filter((p) => p.proposalId !== proposalId)],
       };
       await writeUnlocked(bindingId, nextState);
-      return { status: "started", proposal: updated };
+      return { status: "started", proposal: toPublicProposal(updated), buildAttemptId };
     });
   }
 
@@ -242,6 +302,7 @@ export function spaceProposalsStore(stateDir: string) {
     bindingId: string,
     proposalId: string,
     input: {
+      readonly buildAttemptId: string;
       readonly spaceId: string;
       readonly editorThreadId?: ThreadId;
       readonly nowIso: IsoDateTime;
@@ -250,9 +311,15 @@ export function spaceProposalsStore(stateDir: string) {
     return withBindingSpaceProposalsLock(stateDir, bindingId, async () => {
       const current = await readUnlocked(bindingId);
       const existing = current.proposals.find((p) => p.proposalId === proposalId);
-      if (!existing) return null;
-      const { error: _dropError, ...rest } = existing;
-      const updated: PavraSpaceProposal = {
+      if (
+        !existing ||
+        existing.status !== "building" ||
+        existing.buildAttemptId !== input.buildAttemptId
+      ) {
+        return null;
+      }
+      const { error: _dropError, buildAttemptId: _dropAttempt, ...rest } = existing;
+      const updated: StoredSpaceProposalRecord = {
         ...rest,
         status: "ready",
         spaceId: input.spaceId,
@@ -264,34 +331,44 @@ export function spaceProposalsStore(stateDir: string) {
         sequence: current.sequence + 1,
         proposals: [updated, ...current.proposals.filter((p) => p.proposalId !== proposalId)],
       });
-      return updated;
+      return toPublicProposal(updated);
     });
   }
 
   function failBuild(
     bindingId: string,
     proposalId: string,
-    rawError: string,
-    nowIso: IsoDateTime,
+    input: {
+      readonly buildAttemptId: string;
+      readonly error: string;
+      readonly nowIso: IsoDateTime;
+    },
   ): Promise<PavraSpaceProposal | null> {
     return withBindingSpaceProposalsLock(stateDir, bindingId, async () => {
       const current = await readUnlocked(bindingId);
       const existing = current.proposals.find((p) => p.proposalId === proposalId);
-      if (!existing) return null;
+      if (
+        !existing ||
+        existing.status !== "building" ||
+        existing.buildAttemptId !== input.buildAttemptId
+      ) {
+        return null;
+      }
       const safeError =
-        redactMemorySecrets(rawError).text.trim().slice(0, 280) || "Could not build Space.";
-      const updated: PavraSpaceProposal = {
-        ...existing,
+        redactMemorySecrets(input.error).text.trim().slice(0, 280) || "Could not build Space.";
+      const { buildAttemptId: _dropAttempt, ...rest } = existing;
+      const updated: StoredSpaceProposalRecord = {
+        ...rest,
         status: "failed",
         error: safeError,
-        updatedAt: nowIso,
+        updatedAt: input.nowIso,
       };
       await writeUnlocked(bindingId, {
         ...current,
         sequence: current.sequence + 1,
         proposals: [updated, ...current.proposals.filter((p) => p.proposalId !== proposalId)],
       });
-      return updated;
+      return toPublicProposal(updated);
     });
   }
 
@@ -299,14 +376,23 @@ export function spaceProposalsStore(stateDir: string) {
     bindingId: string,
     proposalId: string,
     nowIso: IsoDateTime,
-  ): Promise<PavraSpaceProposal | null> {
+  ): Promise<DismissSpaceProposalOutcome> {
     return withBindingSpaceProposalsLock(stateDir, bindingId, async () => {
       const current = await readUnlocked(bindingId);
       const existing = current.proposals.find((p) => p.proposalId === proposalId);
-      if (!existing) return null;
-      if (existing.status === "dismissed") return existing;
-      const updated: PavraSpaceProposal = {
-        ...existing,
+      if (!existing) return { status: "not_found" };
+      if (existing.status === "building") {
+        return { status: "building", proposal: toPublicProposal(existing) };
+      }
+      if (existing.status === "ready") {
+        return { status: "ready", proposal: toPublicProposal(existing) };
+      }
+      if (existing.status === "dismissed") {
+        return { status: "dismissed", proposal: toPublicProposal(existing) };
+      }
+      const { buildAttemptId: _dropAttempt, ...rest } = existing;
+      const updated: StoredSpaceProposalRecord = {
+        ...rest,
         status: "dismissed",
         updatedAt: nowIso,
       };
@@ -315,7 +401,7 @@ export function spaceProposalsStore(stateDir: string) {
         sequence: current.sequence + 1,
         proposals: [updated, ...current.proposals.filter((p) => p.proposalId !== proposalId)],
       });
-      return updated;
+      return { status: "dismissed", proposal: toPublicProposal(updated) };
     });
   }
 
@@ -360,7 +446,7 @@ export function spaceProposalsStore(stateDir: string) {
     forgottenTerms?: string | readonly string[],
   ): Promise<number> {
     return withBindingSpaceProposalsLock(stateDir, bindingId, async () => {
-      let current: StoredSpaceProposals;
+      let current: StoredSpaceProposalsFile;
       try {
         current = await readUnlocked(bindingId);
       } catch (cause) {
@@ -397,10 +483,10 @@ export function spaceProposalsStore(stateDir: string) {
           return false;
         }
         if (
-          textMatchesExclusionLookup(proposal.title, lookup, matchOpts) ||
-          textMatchesExclusionLookup(proposal.description, lookup, matchOpts) ||
-          textMatchesExclusionLookup(proposal.planPrompt, lookup, matchOpts) ||
-          textMatchesExclusionLookup(proposal.error, lookup, matchOpts)
+          textMatchesExclusionLookupChunked(proposal.title, lookup, matchOpts) ||
+          textMatchesExclusionLookupChunked(proposal.description, lookup, matchOpts) ||
+          textMatchesExclusionLookupChunked(proposal.planPrompt, lookup, matchOpts) ||
+          textMatchesExclusionLookupChunked(proposal.error, lookup, matchOpts)
         ) {
           return false;
         }
@@ -419,6 +505,7 @@ export function spaceProposalsStore(stateDir: string) {
 
   return {
     read,
+    getActiveBuildProposal,
     propose,
     tryBeginBuild,
     completeBuild,

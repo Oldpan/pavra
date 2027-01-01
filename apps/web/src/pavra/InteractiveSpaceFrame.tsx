@@ -85,6 +85,8 @@ function SandboxedInteractiveSpaceIframe({
   onRequestEdit,
 }: InteractiveSpaceFrameProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const loadCountRef = useRef(0);
+  const bridgeInvalidatedRef = useRef(false);
   const [bridgeToken] = useState(createBridgeToken);
   const [srcDoc] = useState(() =>
     buildSandboxedSpaceDocument({
@@ -124,6 +126,7 @@ function SandboxedInteractiveSpaceIframe({
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pushes live host context changes into the sandboxed iframe
   useEffect(() => {
+    if (bridgeInvalidatedRef.current) return;
     const win = iframeRef.current?.contentWindow;
     if (!win) return;
     win.postMessage(
@@ -140,6 +143,7 @@ function SandboxedInteractiveSpaceIframe({
   useEffect(() => {
     if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
     const pushTheme = () => {
+      if (bridgeInvalidatedRef.current) return;
       const win = iframeRef.current?.contentWindow;
       if (!win) return;
       win.postMessage(
@@ -167,7 +171,7 @@ function SandboxedInteractiveSpaceIframe({
       result?: unknown,
       error?: string,
     ) => {
-      if (!requestId) return;
+      if (!requestId || bridgeInvalidatedRef.current) return;
       const win = iframeRef.current?.contentWindow;
       if (!win) return;
       win.postMessage(
@@ -183,6 +187,7 @@ function SandboxedInteractiveSpaceIframe({
     };
 
     const handleMessage = (event: MessageEvent) => {
+      if (bridgeInvalidatedRef.current) return;
       const frameWin = iframeRef.current?.contentWindow;
       if (!frameWin || event.source !== frameWin) return;
       const req = parseSpaceBridgeRequest(event.data, bridgeToken);
@@ -299,8 +304,10 @@ function SandboxedInteractiveSpaceIframe({
           req.payload && typeof req.payload === "object"
             ? (req.payload as { hint?: unknown; details?: unknown })
             : null;
-        const hint = typeof payload?.hint === "string" ? payload.hint.trim() : "";
-        const details = typeof payload?.details === "string" ? payload.details.trim() : undefined;
+        const hint = typeof payload?.hint === "string" ? payload.hint.trim().slice(0, 400) : "";
+        const rawDetails =
+          typeof payload?.details === "string" ? payload.details.trim().slice(0, 1200) : "";
+        const details = rawDetails || undefined;
         if (!hint) {
           reply(req.requestId, false, undefined, "Provide an edit hint.");
           return;
@@ -322,6 +329,15 @@ function SandboxedInteractiveSpaceIframe({
     return () => window.removeEventListener("message", handleMessage);
   }, [bridgeToken]);
 
+  const handleFrameLoad = () => {
+    loadCountRef.current += 1;
+    // A second load event for the same immutable srcDoc indicates self-navigation or reload;
+    // invalidate the per-mount host bridge until a legitimate srcDoc update remounts the frame.
+    if (loadCountRef.current > 1) {
+      bridgeInvalidatedRef.current = true;
+    }
+  };
+
   return (
     <iframe
       ref={iframeRef}
@@ -329,6 +345,7 @@ function SandboxedInteractiveSpaceIframe({
       sandbox="allow-scripts"
       srcDoc={srcDoc}
       referrerPolicy="no-referrer"
+      onLoad={handleFrameLoad}
       style={{ height }}
       className={cn("block w-full rounded-xl border border-border/70 bg-background", className)}
     />

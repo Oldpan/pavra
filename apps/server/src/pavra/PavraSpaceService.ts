@@ -58,9 +58,10 @@ import {
 } from "./journalStore.ts";
 import {
   fingerprintSourceHandle,
+  htmlMatchesSecretOrExclusion,
   redactMemorySecrets,
   sha256Hex,
-  textMatchesExclusionLookup,
+  textMatchesExclusionLookupChunked,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import {
@@ -278,9 +279,9 @@ function isProposalExcluded(
   const texts = [proposal.title, proposal.description, proposal.planPrompt, proposal.error];
   for (const raw of texts) {
     if (!raw) continue;
-    if (textMatchesExclusionLookup(raw, lookup)) return true;
+    if (textMatchesExclusionLookupChunked(raw, lookup)) return true;
     const redacted = redactMemorySecrets(raw).text;
-    if (redacted && textMatchesExclusionLookup(redacted, lookup)) return true;
+    if (redacted && textMatchesExclusionLookupChunked(redacted, lookup)) return true;
   }
   return false;
 }
@@ -363,14 +364,50 @@ const make = Effect.gen(function* () {
     return yield* assistant.resolvePersonalConversation(threadId);
   });
 
+  const requireActiveNonEditorConversation = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    actionLabel: string,
+  ) {
+    const caller = yield* requireCoordinatorPersonal(threadId);
+    const { binding } = caller;
+    const [workspace, pinState] = yield* tryFiles(() =>
+      Promise.all([wsStore.read(binding), pinStore.read(binding.id)]),
+    );
+    if (caller.archived) {
+      return yield* failed(`Restore this conversation before ${actionLabel}.`);
+    }
+    if (threadId !== binding.threadId && pinState.deletedThreadIds.includes(threadId)) {
+      return yield* failed(`Deleted conversations cannot ${actionLabel}.`);
+    }
+    if (
+      threadId !== binding.threadId &&
+      !isOriginThreadActive(binding, workspace, pinState, threadId)
+    ) {
+      return yield* failed(`Only active conversations can ${actionLabel}.`);
+    }
+    if (isSpaceEditorThreadForAnySpace(binding, workspace, threadId)) {
+      return yield* failed(
+        `Space editor conversations cannot directly ${actionLabel}. Open the Space from the main or side chat instead.`,
+      );
+    }
+    return { caller, binding, workspace, pinState };
+  });
+
   const buildHostContext = Effect.fnUntraced(function* (input: {
     readonly binding: Binding;
     readonly callerThreadId: ThreadId;
     readonly workspace: StoredWorkspace;
-    readonly space: Space;
-    readonly appRecord: StoredSpaceAppRecord;
+    readonly space?: Space;
+    readonly appRecord?: StoredSpaceAppRecord;
+    readonly spaceOverride?: {
+      readonly id: string;
+      readonly title: string;
+      readonly kind: PavraSpaceKind;
+      readonly version: number;
+      readonly linkedGoalIds: readonly string[];
+    };
   }): Effect.fn.Return<PavraSpaceHostContext, Failure> {
-    const { binding, callerThreadId, workspace, space, appRecord } = input;
+    const { binding, callerThreadId, workspace, space, appRecord, spaceOverride } = input;
     // Fail closed if exclusions, pin state, or memoryPaused are unreadable so forgotten
     // facts or archived/deleted side-chat goals/tasks can NEVER leak into Space host context.
     const [memoryPaused, exclusionsStore, pinState, goalMeta, pageData] = yield* tryFiles(() =>
@@ -379,18 +416,22 @@ const make = Effect.gen(function* () {
         memStore.readExclusions(binding.id),
         pinStore.read(binding.id),
         metaStore.read(binding.id, workspace.revision),
-        pageFile(stateDir, binding, space).read(),
+        space ? pageFile(stateDir, binding, space).read() : Promise.resolve(null),
       ]),
     );
 
-    const kind: PavraSpaceKind = appRecord.versions.length > 0 ? "interactive" : "markdown";
+    const spaceId = spaceOverride?.id ?? space?.id ?? "";
+    const rawSpaceTitle = spaceOverride?.title ?? space?.title ?? "Space";
+    const kind: PavraSpaceKind =
+      spaceOverride?.kind ?? ((appRecord?.versions.length ?? 0) > 0 ? "interactive" : "markdown");
     const version =
-      kind === "interactive"
-        ? (appRecord.versions[0]?.version ?? 0)
-        : (pageData.versions[0]?.version ?? 0);
-    const safeSpaceTitle = redactMemorySecrets(space.title).text.trim().slice(0, 120) || "Space";
+      spaceOverride?.version ??
+      (kind === "interactive"
+        ? (appRecord?.versions[0]?.version ?? 0)
+        : (pageData?.versions[0]?.version ?? 0));
+    const safeSpaceTitle = redactMemorySecrets(rawSpaceTitle).text.trim().slice(0, 120) || "Space";
     const spaceInfo = {
-      id: space.id,
+      id: spaceId,
       title: safeSpaceTitle,
       kind,
       version,
@@ -418,10 +459,10 @@ const make = Effect.gen(function* () {
     const metaByGoalId = new Map(
       (goalMeta?.entries ?? []).map((entry) => [entry.goalId, entry] as const),
     );
-    const linkedSet = new Set(appRecord.linkedGoalIds);
+    const linkedSet = new Set(spaceOverride?.linkedGoalIds ?? appRecord?.linkedGoalIds ?? []);
     const checksByGoal = new Map<string, "onTrack" | "atRisk" | "behind">();
     for (const check of workspace.tracking?.checks ?? []) {
-      if (inactiveSideChats.has(check.threadId)) continue;
+      if (!isOriginThreadActive(binding, workspace, pinState, check.threadId)) continue;
       if (!checksByGoal.has(check.goalId)) {
         checksByGoal.set(check.goalId, check.progress);
       }
@@ -435,10 +476,16 @@ const make = Effect.gen(function* () {
       if (metaStatus === "paused" || metaStatus === "archived" || metaStatus === "completed") {
         continue;
       }
-      if (goal.source?.kind === "message" && inactiveSideChats.has(goal.source.threadId)) {
+      if (
+        goal.source?.kind === "message" &&
+        !isOriginThreadActive(binding, workspace, pinState, goal.source.threadId)
+      ) {
         continue;
       }
-      if (goal.followUp && inactiveSideChats.has(goal.followUp.threadId)) {
+      if (
+        goal.followUp &&
+        !isOriginThreadActive(binding, workspace, pinState, goal.followUp.threadId)
+      ) {
         continue;
       }
 
@@ -460,18 +507,18 @@ const make = Effect.gen(function* () {
         continue;
       }
       if (
-        textMatchesExclusionLookup(goal.title, goalLookup) ||
-        textMatchesExclusionLookup(goal.detail, goalLookup)
+        textMatchesExclusionLookupChunked(goal.title, goalLookup) ||
+        textMatchesExclusionLookupChunked(goal.detail, goalLookup)
       ) {
         continue;
       }
       const redactedTitle = redactMemorySecrets(goal.title).text.trim().slice(0, 120);
-      if (!redactedTitle || textMatchesExclusionLookup(redactedTitle, goalLookup)) continue;
+      if (!redactedTitle || textMatchesExclusionLookupChunked(redactedTitle, goalLookup)) continue;
 
       const latestProgress = checksByGoal.get(goal.id);
       const reminderDue =
         goal.followUp?.state === "due" && !inactiveSideChats.has(goal.followUp.threadId);
-      const priority = linkedSet.has(goal.id) ? 0 : goal.spaceId === space.id ? 1 : 2;
+      const priority = linkedSet.has(goal.id) ? 0 : goal.spaceId === spaceId ? 1 : 2;
       candidateGoals.push({
         priority,
         goal: {
@@ -501,34 +548,48 @@ const make = Effect.gen(function* () {
         ]);
         const linkedTaskIds = new Set(
           (workspace.planning?.links ?? [])
-            .filter((link) => selectedGoalIds.has(link.goalId))
+            .filter(
+              (link) =>
+                selectedGoalIds.has(link.goalId) &&
+                isOriginThreadActive(binding, workspace, pinState, link.threadId),
+            )
             .map((link) => link.taskId),
         );
         const scoredTasks: Array<{ readonly priority: number; readonly task: PavraSpaceHostTask }> =
           [];
         for (const row of outbox) {
-          if (inactiveSideChats.has(row.assistant)) continue;
+          // Reject archived, deleted, AND unlisted/orphaned retired threads.
+          if (!isOriginThreadActive(binding, workspace, pinState, row.assistant)) continue;
+          const isLinkedToSelectedGoal = linkedTaskIds.has(row.id);
+          if (callerThreadId !== binding.threadId) {
+            // Side Chat caller: strictly scoped to that Side Chat's own tasks.
+            if (row.assistant !== callerThreadId) continue;
+          } else {
+            // Main Chat caller: only Main Chat tasks, or active side-chat tasks explicitly
+            // linked to an active goal already included in `goals`.
+            if (row.assistant !== binding.threadId && !isLinkedToSelectedGoal) continue;
+          }
           const originLookup = mergeExclusionLookups(baseLookup, lookupFor(row.assistant));
           if (originLookup.sourceHandleHashes.has(fingerprintSourceHandle(`task:${row.id}`))) {
             continue;
           }
           if (
-            textMatchesExclusionLookup(row.text, originLookup) ||
-            textMatchesExclusionLookup(row.workerName, originLookup)
+            textMatchesExclusionLookupChunked(row.text, originLookup) ||
+            textMatchesExclusionLookupChunked(row.workerName, originLookup)
           ) {
             continue;
           }
           const safeTitle = summarizeTaskTitle(redactMemorySecrets(row.text).text)
             .trim()
             .slice(0, 120);
-          if (!safeTitle || textMatchesExclusionLookup(safeTitle, originLookup)) continue;
+          if (!safeTitle || textMatchesExclusionLookupChunked(safeTitle, originLookup)) continue;
           const safeWorkerName =
-            row.workerName && !textMatchesExclusionLookup(row.workerName, originLookup)
+            row.workerName && !textMatchesExclusionLookupChunked(row.workerName, originLookup)
               ? redactMemorySecrets(row.workerName).text.trim().slice(0, 64)
               : undefined;
           const machine = (machineNames.get(row.machineId) ?? row.machineId).slice(0, 120);
           scoredTasks.push({
-            priority: linkedTaskIds.has(row.id) ? 0 : 1,
+            priority: isLinkedToSelectedGoal ? 0 : 1,
             task: {
               id: row.id,
               title: safeTitle,
@@ -554,8 +615,10 @@ const make = Effect.gen(function* () {
     spaceId: string,
     options?: { readonly scanEditor?: boolean },
   ): Effect.fn.Return<PavraSpaceAppSnapshot, Failure> {
-    const { binding } = yield* requireCoordinatorPersonal(threadId);
-    const workspace = yield* tryFiles(() => wsStore.read(binding));
+    const { binding, workspace } = yield* requireActiveNonEditorConversation(
+      threadId,
+      "access this Space",
+    );
     const space = workspace.spaces.find((row) => row.id === spaceId);
     if (!space) return yield* failed("Space not found.");
     const generation = space.generation ?? 0;
@@ -571,6 +634,17 @@ const make = Effect.gen(function* () {
 
     let appRecord = yield* tryFiles(() => appsStore.getSpace(binding.id, space.id, generation));
     if (options?.scanEditor && editor && !editor.archived) {
+      const exclusionsStore = yield* tryFiles(() => memStore.readExclusions(binding.id));
+      let editorLookup = mergeExclusionLookups(
+        buildExclusionLookup(exclusionsStore, binding.threadId),
+        buildExclusionLookup(exclusionsStore, editor.threadId),
+      );
+      if (threadId !== binding.threadId && threadId !== editor.threadId) {
+        editorLookup = mergeExclusionLookups(
+          editorLookup,
+          buildExclusionLookup(exclusionsStore, threadId),
+        );
+      }
       const pageRes = yield* threads
         .getTimelinePage(editor.threadId, {
           view: "messages",
@@ -579,13 +653,17 @@ const make = Effect.gen(function* () {
         })
         .pipe(Effect.orElseSucceed(() => null));
       if (pageRes) {
-        const exchanges = completedExchanges(editor.threadId, pageRes.items);
+        const exchanges = completedExchanges(editor.threadId, pageRes.items, {
+          allowSpaceProposalSeeds: true,
+        });
         const latestAppReply = exchanges.findLast(
           ({ answer }) => appProposal(answer) !== null,
         )?.answer;
         if (latestAppReply) {
           const proposed = yield* tryFiles(() =>
-            appsStore.proposeApp(binding.id, space.id, generation, latestAppReply),
+            appsStore.proposeApp(binding.id, space.id, generation, latestAppReply, {
+              exclusions: editorLookup,
+            }),
           ).pipe(Effect.orElseSucceed(() => ({ changed: false, record: appRecord })));
           appRecord = proposed.record;
         }
@@ -642,8 +720,10 @@ const make = Effect.gen(function* () {
     const input = yield* decodeGetContext(rawInput).pipe(
       Effect.mapError(() => failed("Invalid space context request.")),
     );
-    const { binding } = yield* requireCoordinatorPersonal(input.threadId);
-    const workspace = yield* tryFiles(() => wsStore.read(binding));
+    const { binding, workspace } = yield* requireActiveNonEditorConversation(
+      input.threadId,
+      "read Space context",
+    );
     const space = workspace.spaces.find((row) => row.id === input.spaceId);
     if (!space) return yield* failed("Space not found.");
     const appRecord = yield* tryFiles(() =>
@@ -664,12 +744,10 @@ const make = Effect.gen(function* () {
     const input = yield* decodeUpdateApp(rawInput).pipe(
       Effect.mapError(() => failed("Invalid interactive space update.")),
     );
-    const caller = yield* requireCoordinatorPersonal(input.threadId);
-    if (caller.archived) {
-      return yield* failed("Restore this conversation before editing this Space.");
-    }
-    const { binding } = caller;
-    const workspace = yield* tryFiles(() => wsStore.read(binding));
+    const { binding, workspace } = yield* requireActiveNonEditorConversation(
+      input.threadId,
+      "edit this Space",
+    );
     const space = workspace.spaces.find((row) => row.id === input.spaceId);
     if (!space) return yield* failed("Space not found.");
     const generation = space.generation ?? 0;
@@ -690,9 +768,48 @@ const make = Effect.gen(function* () {
         const sanitizedHtml = sanitizeInteractiveSpaceHtml(checked.html);
         const checkedAfter = validateInteractiveSpaceHtml(sanitizedHtml);
         if (!checkedAfter.ok) return yield* failed(checkedAfter.reason);
-        const summary = input.change.summary
-          ? redactMemorySecrets(input.change.summary).text.trim().slice(0, 280)
-          : undefined;
+        const exclusionsStore = yield* tryFiles(() => memStore.readExclusions(binding.id));
+        let lookup = buildExclusionLookup(exclusionsStore, binding.threadId);
+        if (input.threadId !== binding.threadId) {
+          lookup = mergeExclusionLookups(
+            lookup,
+            buildExclusionLookup(exclusionsStore, input.threadId),
+          );
+        }
+        const editor = editorChat(binding, workspace, space);
+        if (editor) {
+          lookup = mergeExclusionLookups(
+            lookup,
+            buildExclusionLookup(exclusionsStore, editor.threadId),
+          );
+        }
+        const rawCheck = htmlMatchesSecretOrExclusion(checked.html, lookup);
+        const cleanCheck = htmlMatchesSecretOrExclusion(checkedAfter.html, lookup);
+        const failedCheck = rawCheck.matched ? rawCheck : cleanCheck.matched ? cleanCheck : null;
+        if (failedCheck) {
+          return yield* failed(
+            failedCheck.reason === "secret"
+              ? "Interactive space HTML cannot contain secrets, tokens, or private keys."
+              : "Interactive space HTML matches a forgotten topic and cannot be published.",
+          );
+        }
+        let summary: string | undefined;
+        if (input.change.summary !== undefined) {
+          const trimmedSummary = input.change.summary.trim().slice(0, 280);
+          if (trimmedSummary) {
+            if (redactMemorySecrets(trimmedSummary).redactedCount > 0) {
+              return yield* failed(
+                "Interactive space summary cannot contain secrets, tokens, or private keys.",
+              );
+            }
+            if (textMatchesExclusionLookupChunked(trimmedSummary, lookup)) {
+              return yield* failed(
+                "Interactive space summary matches a forgotten topic and cannot be published.",
+              );
+            }
+            summary = trimmedSummary;
+          }
+        }
         yield* tryFiles(() =>
           appsStore.publishApp(binding.id, space.id, generation, {
             html: checkedAfter.html,
@@ -774,9 +891,8 @@ const make = Effect.gen(function* () {
         memStore.readExclusions(binding.id),
       ]),
     );
-    const isMain = threadId === binding.threadId;
     const visible = stored.proposals.filter((proposal) => {
-      if (!isMain && proposal.originThreadId !== threadId) return false;
+      if (proposal.originThreadId !== threadId) return false;
       if (!isOriginThreadActive(binding, workspace, pinState, proposal.originThreadId)) {
         return false;
       }
@@ -805,27 +921,29 @@ const make = Effect.gen(function* () {
     const input = yield* decodeDismissProposal(rawInput).pipe(
       Effect.mapError(() => failed("Invalid Space proposal dismiss request.")),
     );
-    const caller = yield* requireCoordinatorPersonal(input.threadId);
-    if (caller.archived) {
-      return yield* failed("Restore this conversation before dismissing a Space proposal.");
-    }
-    const { binding } = caller;
+    const { binding } = yield* requireActiveNonEditorConversation(
+      input.threadId,
+      "dismissing a Space proposal",
+    );
     const stored = yield* tryFiles(() => proposalsStore.read(binding.id));
     const existing = stored.proposals.find((p) => p.proposalId === input.proposalId);
     if (!existing) return yield* failed("Space proposal not found.");
-    if (existing.originThreadId !== input.threadId && input.threadId !== binding.threadId) {
+    if (existing.originThreadId !== input.threadId) {
       return yield* failed("You can only dismiss Space proposals created in this chat.");
     }
-    if (existing.status === "building") {
-      return yield* failed("Wait for the Space build to finish before dismissing it.");
-    }
     const nowIso = DateTime.formatIso(yield* DateTime.now) as IsoDateTime;
-    const dismissed = yield* tryFiles(() =>
+    const outcome = yield* tryFiles(() =>
       proposalsStore.dismiss(binding.id, input.proposalId, nowIso),
     );
-    if (!dismissed) return yield* failed("Space proposal not found.");
+    if (outcome.status === "not_found") return yield* failed("Space proposal not found.");
+    if (outcome.status === "building") {
+      return yield* failed("Wait for the Space build to finish before dismissing it.");
+    }
+    if (outcome.status === "ready") {
+      return yield* failed("This Space is already built and cannot be dismissed.");
+    }
     yield* notifyChanged;
-    return dismissed;
+    return outcome.proposal;
   });
 
   const buildProposal = Effect.fn("PavraSpaceService.buildProposal")(function* (
@@ -835,26 +953,20 @@ const make = Effect.gen(function* () {
     const input = yield* decodeBuildProposal(rawInput).pipe(
       Effect.mapError(() => failed("Invalid Space build request.")),
     );
-    const caller = yield* requireCoordinatorPersonal(input.threadId);
-    if (caller.archived) {
-      return yield* failed("Restore this conversation before building a Space.");
-    }
-    const { binding } = caller;
+    const { binding, workspace, pinState } = yield* requireActiveNonEditorConversation(
+      input.threadId,
+      "building a Space",
+    );
     const nowUtc = yield* DateTime.now;
     const nowIso = DateTime.formatIso(nowUtc) as IsoDateTime;
     const nowMs = options?.nowMs ?? DateTime.toEpochMillis(nowUtc);
 
-    const [stored, workspace, pinState, exclusionsStore] = yield* tryFiles(() =>
-      Promise.all([
-        proposalsStore.read(binding.id),
-        wsStore.read(binding),
-        pinStore.read(binding.id),
-        memStore.readExclusions(binding.id),
-      ]),
+    const [stored, exclusionsStore] = yield* tryFiles(() =>
+      Promise.all([proposalsStore.read(binding.id), memStore.readExclusions(binding.id)]),
     );
     const target = stored.proposals.find((p) => p.proposalId === input.proposalId);
     if (!target) return yield* failed("Space proposal not found.");
-    if (target.originThreadId !== input.threadId && input.threadId !== binding.threadId) {
+    if (target.originThreadId !== input.threadId) {
       return yield* failed("You can only build Space proposals created in this chat.");
     }
     if (!isOriginThreadActive(binding, workspace, pinState, target.originThreadId)) {
@@ -882,20 +994,20 @@ const make = Effect.gen(function* () {
     if (begin.status === "already_ready" || begin.status === "already_building") {
       return begin.proposal;
     }
+    const buildAttemptId = begin.buildAttemptId;
     yield* notifyChanged;
 
     const assertProposalStillAllowed = Effect.fnUntraced(function* () {
-      const [liveProposals, liveWs, livePins, liveExcl] = yield* tryFiles(() =>
+      const [liveProp, liveWs, livePins, liveExcl] = yield* tryFiles(() =>
         Promise.all([
-          proposalsStore.read(binding.id),
+          proposalsStore.getActiveBuildProposal(binding.id, input.proposalId, buildAttemptId),
           wsStore.read(binding),
           pinStore.read(binding.id),
           memStore.readExclusions(binding.id),
         ]),
       );
-      const liveProp = liveProposals.proposals.find((p) => p.proposalId === input.proposalId);
-      if (!liveProp || liveProp.status === "dismissed") {
-        return yield* failed("Space proposal was removed or dismissed during build.");
+      if (!liveProp) {
+        return yield* failed("Space proposal was removed, dismissed, or superseded during build.");
       }
       if (!isOriginThreadActive(binding, liveWs, livePins, liveProp.originThreadId)) {
         return yield* failed("Origin chat was archived or deleted during Space build.");
@@ -906,77 +1018,89 @@ const make = Effect.gen(function* () {
       return { liveProp, liveWs, livePins, liveExcl };
     });
 
+    let createdNewSpaceId: string | null = null;
+    let hadEditorBefore = false;
+    let createdEditorThreadId: ThreadId | null = null;
+
+    const rollbackCreatedSpace = Effect.uninterruptible(
+      Effect.gen(function* () {
+        if (createdNewSpaceId === null) return;
+        const targetSpaceId = createdNewSpaceId;
+        const liveWsBefore = yield* tryFiles(() => wsStore.read(binding)).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        const liveSpaceBefore = liveWsBefore?.spaces.find((s) => s.id === targetSpaceId);
+        const discoveredEditor =
+          createdEditorThreadId ??
+          (!hadEditorBefore && liveWsBefore && liveSpaceBefore
+            ? (editorChat(binding, liveWsBefore, liveSpaceBefore)?.threadId ?? null)
+            : null);
+
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const ws = yield* tryFiles(() => wsStore.read(binding)).pipe(
+            Effect.orElseSucceed(() => null),
+          );
+          if (!ws || !ws.spaces.some((s) => s.id === targetSpaceId)) break;
+          const res = yield* Effect.result(
+            assistant.updateWorkspace({
+              threadId: binding.threadId,
+              revision: ws.revision,
+              change: { action: "removeSpace", id: targetSpaceId },
+            }),
+          );
+          if (Result.isSuccess(res)) break;
+        }
+        yield* tryFiles(() => appsStore.removeSpace(binding.id, targetSpaceId)).pipe(Effect.ignore);
+        yield* tryFiles(() => stateStore.removeSpaceState(binding.id, targetSpaceId)).pipe(
+          Effect.ignore,
+        );
+        if (discoveredEditor) {
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            const ws = yield* tryFiles(() => wsStore.read(binding)).pipe(
+              Effect.orElseSucceed(() => null),
+            );
+            if (!ws || !ws.chats.some((c) => c.threadId === discoveredEditor)) break;
+            const res = yield* Effect.result(
+              assistant.updateWorkspace({
+                threadId: binding.threadId,
+                revision: ws.revision,
+                change: { action: "deleteChat", targetThreadId: discoveredEditor },
+              }),
+            );
+            if (Result.isSuccess(res)) break;
+          }
+        }
+      }),
+    );
+
     const buildBody = Effect.gen(function* (): Effect.fn.Return<PavraSpaceProposal, Failure> {
-      const { liveProp } = yield* assertProposalStillAllowed();
+      const { liveProp, liveWs } = yield* assertProposalStillAllowed();
       const spaceId = deterministicUuid(
         `space-proposal-space:${binding.id}:${liveProp.proposalId}`,
       );
 
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        const ws = yield* tryFiles(() => wsStore.read(binding));
-        if (ws.spaces.some((s) => s.id === spaceId)) break;
-        const res = yield* Effect.result(
-          assistant.updateWorkspace({
-            threadId: input.threadId,
-            revision: ws.revision,
-            change: {
-              action: "space",
-              id: spaceId,
-              title: liveProp.title,
-              projectId: null,
-            },
-          }),
-        );
-        if (Result.isSuccess(res)) break;
-        if (attempt === 1) return yield* res.failure;
-      }
-
-      const wsForPage = yield* tryFiles(() => wsStore.read(binding));
-      const space = wsForPage.spaces.find((s) => s.id === spaceId);
-      if (!space) return yield* failed("Could not locate the created Space.");
-
-      if (liveProp.linkedGoalIds && liveProp.linkedGoalIds.length > 0) {
-        const validLinked = liveProp.linkedGoalIds.filter((gid) =>
-          wsForPage.goals.some((g) => g.id === gid && !g.completed),
-        );
-        if (validLinked.length > 0) {
-          yield* tryFiles(() =>
-            appsStore.setLinkedGoals(binding.id, spaceId, space.generation ?? 0, validLinked),
-          );
-        }
-      }
-
-      if (Option.isNone(journalOpt)) {
-        return yield* failed("Space editor service is unavailable on this host.");
-      }
-      const currentPage = yield* tryFiles(() => pageFile(stateDir, binding, space).read());
-      const view = pageView(binding, wsForPage, space, currentPage);
-      const opened = yield* journalOpt.value.updatePage({
-        threadId: input.threadId,
-        spaceId,
-        revision: view.revision,
-        change: { action: "openEditor" },
-      });
-      const editorThreadId = opened.editorThreadId ?? undefined;
-      if (!editorThreadId) {
-        return yield* failed("Could not open the Space editor conversation.");
-      }
-
-      let publishedInitialApp = false;
+      // Run async background generation and re-verify live Forget/archive exclusions BEFORE
+      // creating the Space or opening the Space Editor so an aborted build leaves zero orphans!
+      let preparedInitialApp: { readonly html: string; readonly summary?: string } | null = null;
       if (liveProp.kind === "interactive" && Option.isSome(runnerOpt)) {
         const memoryPaused = yield* tryFiles(() => readMemoryPaused(stateDir, binding.id)).pipe(
           Effect.orElseSucceed(() => true),
         );
         if (!memoryPaused) {
-          const appRec = yield* tryFiles(() =>
-            appsStore.getSpace(binding.id, spaceId, space.generation ?? 0),
+          const validLinkedPreview = (liveProp.linkedGoalIds ?? []).filter((gid) =>
+            liveWs.goals.some((g) => g.id === gid && !g.completed),
           );
           const hostCtx = yield* buildHostContext({
             binding,
             callerThreadId: input.threadId,
-            workspace: wsForPage,
-            space,
-            appRecord: appRec,
+            workspace: liveWs,
+            spaceOverride: {
+              id: spaceId,
+              title: liveProp.title,
+              kind: "interactive",
+              version: 0,
+              linkedGoalIds: validLinkedPreview,
+            },
           });
           const buildPrompt = [
             "Generate a self-contained Interactive Live Space web app as JSON:",
@@ -1003,7 +1127,7 @@ const make = Effect.gen(function* () {
             manual: true,
           });
 
-          // Re-verify live Forget/origin exclusions AFTER the async model call!
+          // Re-verify live Forget/origin exclusions & attempt fencing AFTER the async model call!
           const { liveExcl } = yield* assertProposalStillAllowed();
           if (generated.ok) {
             const rawHtml = generated.value.html;
@@ -1012,30 +1136,110 @@ const make = Effect.gen(function* () {
               buildExclusionLookup(liveExcl, binding.threadId),
               buildExclusionLookup(liveExcl, liveProp.originThreadId),
             );
-            if (validated.ok && redactMemorySecrets(validated.html).redactedCount === 0) {
+            if (validated.ok) {
               const sanitized = sanitizeInteractiveSpaceHtml(validated.html);
               const rechecked = validateInteractiveSpaceHtml(sanitized);
-              const summary = generated.value.summary
-                ? redactMemorySecrets(generated.value.summary).text.trim().slice(0, 280)
-                : undefined;
-              const htmlExcluded =
-                !rechecked.ok ||
-                textMatchesExclusionLookup(rechecked.html, combinedLookup) ||
-                (summary ? textMatchesExclusionLookup(summary, combinedLookup) : false);
-              if (rechecked.ok && !htmlExcluded) {
-                const publishedAt = DateTime.formatIso(yield* DateTime.now) as IsoDateTime;
-                yield* tryFiles(() =>
-                  appsStore.publishApp(binding.id, spaceId, space.generation ?? 0, {
-                    html: rechecked.html,
-                    ...(summary ? { summary } : {}),
-                    updatedAt: publishedAt,
-                  }),
-                );
-                publishedInitialApp = true;
+              const rawHtmlCheck = htmlMatchesSecretOrExclusion(validated.html, combinedLookup);
+              const cleanHtmlCheck = rechecked.ok
+                ? htmlMatchesSecretOrExclusion(rechecked.html, combinedLookup)
+                : ({ matched: true, reason: "excluded" } as const);
+              const rawSummary = generated.value.summary?.trim().slice(0, 280);
+              const summaryHasSecret = rawSummary
+                ? redactMemorySecrets(rawSummary).redactedCount > 0
+                : false;
+              const summaryExcluded = rawSummary
+                ? textMatchesExclusionLookupChunked(rawSummary, combinedLookup)
+                : false;
+              if (
+                rechecked.ok &&
+                !rawHtmlCheck.matched &&
+                !cleanHtmlCheck.matched &&
+                !summaryHasSecret &&
+                !summaryExcluded
+              ) {
+                preparedInitialApp = {
+                  html: rechecked.html,
+                  ...(rawSummary ? { summary: rawSummary } : {}),
+                };
               }
             }
           }
         }
+      }
+
+      // Re-verify right before creating any workspace Space or Editor chat!
+      yield* assertProposalStillAllowed();
+      const wsBeforeCreate = yield* tryFiles(() => wsStore.read(binding));
+      const existedBefore = wsBeforeCreate.spaces.some((s) => s.id === spaceId);
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const ws = yield* tryFiles(() => wsStore.read(binding));
+        if (ws.spaces.some((s) => s.id === spaceId)) break;
+        const res = yield* Effect.result(
+          assistant.updateWorkspace({
+            threadId: input.threadId,
+            revision: ws.revision,
+            change: {
+              action: "space",
+              id: spaceId,
+              title: liveProp.title,
+              projectId: null,
+            },
+          }),
+        );
+        if (Result.isSuccess(res)) {
+          if (!existedBefore) createdNewSpaceId = spaceId;
+          break;
+        }
+        if (attempt === 1) return yield* res.failure;
+      }
+
+      const wsForPage = yield* tryFiles(() => wsStore.read(binding));
+      const space = wsForPage.spaces.find((s) => s.id === spaceId);
+      if (!space) return yield* failed("Could not locate the created Space.");
+
+      if (liveProp.linkedGoalIds && liveProp.linkedGoalIds.length > 0) {
+        const validLinked = liveProp.linkedGoalIds.filter((gid) =>
+          wsForPage.goals.some((g) => g.id === gid && !g.completed),
+        );
+        if (validLinked.length > 0) {
+          yield* tryFiles(() =>
+            appsStore.setLinkedGoals(binding.id, spaceId, space.generation ?? 0, validLinked),
+          );
+        }
+      }
+
+      if (Option.isNone(journalOpt)) {
+        return yield* failed("Space editor service is unavailable on this host.");
+      }
+      hadEditorBefore = editorChat(binding, wsForPage, space) !== undefined;
+      const currentPage = yield* tryFiles(() => pageFile(stateDir, binding, space).read());
+      const view = pageView(binding, wsForPage, space, currentPage);
+      const opened = yield* journalOpt.value.updatePage({
+        threadId: input.threadId,
+        spaceId,
+        revision: view.revision,
+        change: { action: "openEditor" },
+      });
+      const editorThreadId = opened.editorThreadId ?? undefined;
+      if (!editorThreadId) {
+        return yield* failed("Could not open the Space editor conversation.");
+      }
+      if (!hadEditorBefore) {
+        createdEditorThreadId = editorThreadId;
+      }
+
+      let publishedInitialApp = false;
+      if (preparedInitialApp !== null) {
+        yield* assertProposalStillAllowed();
+        const publishedAt = DateTime.formatIso(yield* DateTime.now) as IsoDateTime;
+        yield* tryFiles(() =>
+          appsStore.publishApp(binding.id, spaceId, space.generation ?? 0, {
+            html: preparedInitialApp.html,
+            ...(preparedInitialApp.summary ? { summary: preparedInitialApp.summary } : {}),
+            updatedAt: publishedAt,
+          }),
+        );
+        publishedInitialApp = true;
       }
 
       // If Markdown OR if interactive offline/fallback (no v1 published), seed the Space Editor
@@ -1090,17 +1294,22 @@ const make = Effect.gen(function* () {
         }
       }
 
-      // Final live check before marking ready so mid-flight Forget/archive ALWAYS aborts cleanly!
+      // Final live check before marking ready so mid-flight Forget/archive/supersede ALWAYS aborts cleanly!
       yield* assertProposalStillAllowed();
       const finishedAt = DateTime.formatIso(yield* DateTime.now) as IsoDateTime;
       const completed = yield* tryFiles(() =>
         proposalsStore.completeBuild(binding.id, input.proposalId, {
+          buildAttemptId,
           spaceId,
           editorThreadId,
           nowIso: finishedAt,
         }),
       );
-      if (!completed) return yield* failed("Space proposal was removed before completion.");
+      if (!completed) {
+        return yield* failed(
+          "Space proposal was removed, dismissed, or superseded before completion.",
+        );
+      }
       return completed;
     });
 
@@ -1116,10 +1325,15 @@ const make = Effect.gen(function* () {
         if (settled || Exit.isSuccess(exit)) return Effect.void;
         return Effect.uninterruptible(
           Effect.gen(function* () {
+            yield* rollbackCreatedSpace;
             const finishedAt = DateTime.formatIso(yield* DateTime.now) as IsoDateTime;
             const errMessage = extractExitErrorMessage(exit);
             yield* tryFiles(() =>
-              proposalsStore.failBuild(binding.id, input.proposalId, errMessage, finishedAt),
+              proposalsStore.failBuild(binding.id, input.proposalId, {
+                buildAttemptId,
+                error: errMessage,
+                nowIso: finishedAt,
+              }),
             ).pipe(Effect.ignore);
             yield* notifyChanged;
           }),
@@ -1160,8 +1374,6 @@ const make = Effect.gen(function* () {
       );
     }
 
-    const isMain = callerThreadId === binding.threadId;
-
     if (input.action === "list") {
       const [appsState, proposalsState] = yield* Effect.tryPromise({
         try: () => Promise.all([appsStore.read(binding.id), proposalsStore.read(binding.id)]),
@@ -1192,7 +1404,7 @@ const make = Effect.gen(function* () {
       const proposals = proposalsState.proposals
         .filter((p) => {
           if (p.status === "dismissed") return false;
-          if (!isMain && p.originThreadId !== callerThreadId) return false;
+          if (p.originThreadId !== callerThreadId) return false;
           if (!isOriginThreadActive(binding, workspace, pinState, p.originThreadId)) return false;
           if (isProposalExcluded(p, binding, exclusionsStore)) return false;
           return true;
@@ -1214,7 +1426,7 @@ const make = Effect.gen(function* () {
         catch: () => mcpError("Could not read Space proposals."),
       });
       const visible = proposalsState.proposals.filter((p) => {
-        if (!isMain && p.originThreadId !== callerThreadId) return false;
+        if (p.originThreadId !== callerThreadId) return false;
         if (!isOriginThreadActive(binding, workspace, pinState, p.originThreadId)) return false;
         if (isProposalExcluded(p, binding, exclusionsStore)) return false;
         return true;
@@ -1321,7 +1533,7 @@ const make = Effect.gen(function* () {
       safeDescription,
       safePlanPrompt,
     ]) {
-      if (textMatchesExclusionLookup(rawOrSafe, combinedLookup)) {
+      if (textMatchesExclusionLookupChunked(rawOrSafe, combinedLookup)) {
         return yield* mcpDenied(
           "This Space proposal references a forgotten topic and cannot be created.",
         );
@@ -1338,8 +1550,8 @@ const make = Effect.gen(function* () {
         const goal = workspace.goals.find((g) => g.id === gid && !g.completed);
         if (!goal) continue;
         if (
-          textMatchesExclusionLookup(goal.title, combinedLookup) ||
-          textMatchesExclusionLookup(goal.detail, combinedLookup)
+          textMatchesExclusionLookupChunked(goal.title, combinedLookup) ||
+          textMatchesExclusionLookupChunked(goal.detail, combinedLookup)
         ) {
           return yield* mcpDenied("A linked goal matches a forgotten item and cannot be attached.");
         }

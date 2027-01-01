@@ -3851,12 +3851,14 @@ export async function executeForgetSweep(input: {
           await ideaExecutionsStore(stateDir)
             .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
             .catch(() => {});
-          await spaceAppsStore(stateDir)
-            .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
-            .catch(() => {});
-          await spaceStateStore(stateDir)
-            .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
-            .catch(() => {});
+          if (storedPlan.scope === "main") {
+            await spaceAppsStore(stateDir)
+              .scrubForgotten(binding.id, updatedExclusionsStore, undefined, forgetScrubTerms)
+              .catch(() => {});
+            await spaceStateStore(stateDir)
+              .scrubForgotten(binding.id, updatedExclusionsStore, undefined, forgetScrubTerms)
+              .catch(() => {});
+          }
           await spaceProposalsStore(stateDir)
             .scrubForgotten(binding.id, updatedExclusionsStore, sideScopeThreadId, forgetScrubTerms)
             .catch(() => {});

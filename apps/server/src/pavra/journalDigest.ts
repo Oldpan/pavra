@@ -33,6 +33,7 @@ export interface Exchange {
 export function completedExchanges(
   threadId: ThreadId,
   rows: readonly OrchestrationV2ProjectedTurnItem[],
+  options?: { readonly allowSpaceProposalSeeds?: boolean },
 ) {
   const requests = new Map<string, SpaceReply>();
   const pairs = new Map<string, Exchange>();
@@ -53,17 +54,29 @@ export function completedExchanges(
       updatedAt: DateTime.formatIso(item.updatedAt),
     };
     if (item.type === "user_message") {
+      const isConfirmedSpaceProposalSeed =
+        options?.allowSpaceProposalSeeds === true &&
+        item.createdBy === "agent" &&
+        item.creationSource === "server" &&
+        item.messageId.startsWith("pavra-space-proposal-msg-") &&
+        !item.senderThreadId &&
+        !item.linkedSender &&
+        !item.scheduledTaskId &&
+        !item.workflowScript &&
+        !item.idleCompaction &&
+        item.status !== "cancelled";
       if (
-        item.createdBy !== "user" ||
-        item.senderThreadId ||
-        item.linkedSender ||
-        item.scheduledTaskId ||
-        item.workflowScript ||
-        item.idleCompaction ||
-        item.status === "cancelled" ||
-        item.creationSource === "server" ||
-        item.creationSource === "mcp" ||
-        item.creationSource === "provider"
+        !isConfirmedSpaceProposalSeed &&
+        (item.createdBy !== "user" ||
+          item.senderThreadId ||
+          item.linkedSender ||
+          item.scheduledTaskId ||
+          item.workflowScript ||
+          item.idleCompaction ||
+          item.status === "cancelled" ||
+          item.creationSource === "server" ||
+          item.creationSource === "mcp" ||
+          item.creationSource === "provider")
       ) {
         requests.delete(item.runId);
         continue;

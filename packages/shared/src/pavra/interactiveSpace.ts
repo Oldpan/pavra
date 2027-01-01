@@ -90,27 +90,309 @@ function renderThemeVarsCss(vars: Readonly<Record<string, string>>): string {
   return `:root {\n${entries.map(([k, v]) => `  ${k}: ${v};`).join("\n")}\n}`;
 }
 
+const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  tab: "\t",
+  newline: "\n",
+  nbsp: " ",
+  colon: ":",
+  semi: ";",
+  equals: "=",
+  sol: "/",
+  bsol: "\\",
+  num: "#",
+  percnt: "%",
+  dash: "-",
+  hyphen: "-",
+};
+
 /**
- * Strips `<base ...>`, `<meta http-equiv="refresh" ...>`, and `<meta http-equiv="content-security-policy" ...>`
- * tags (regardless of casing, attribute ordering, quoting, or whitespace) from untrusted guest HTML.
+ * Decodes numeric (`&#114;`, `&#x72;`, with optional trailing semicolon) and common named HTML
+ * character references so entity-obfuscated attribute names/values cannot evade inspection.
+ */
+export function decodeHtmlEntities(input: string): string {
+  if (!input.includes("&")) return input;
+  return input
+    .replace(
+      /&(?:#x([0-9a-fA-F]{1,6})|#([0-9]{1,7})|([a-zA-Z][a-zA-Z0-9]{1,31}));?/gu,
+      (full, hex: string | undefined, dec: string | undefined, named: string | undefined) => {
+        if (hex !== undefined || dec !== undefined) {
+          const codePoint =
+            hex !== undefined ? Number.parseInt(hex, 16) : Number.parseInt(dec!, 10);
+          if (
+            !Number.isFinite(codePoint) ||
+            codePoint <= 0 ||
+            codePoint > 0x10ffff ||
+            (codePoint >= 0xd800 && codePoint <= 0xdfff)
+          ) {
+            return "\ufffd";
+          }
+          try {
+            return String.fromCodePoint(codePoint);
+          } catch {
+            return "\ufffd";
+          }
+        }
+        if (named !== undefined) {
+          const mapped = NAMED_HTML_ENTITIES[named.toLowerCase()];
+          if (mapped !== undefined) return mapped;
+        }
+        return full;
+      },
+    )
+    .replaceAll("\u0000", "");
+}
+
+interface ParsedHtmlAttribute {
+  readonly name: string;
+  readonly value: string;
+  readonly hasValue: boolean;
+}
+
+interface ParsedHtmlTag {
+  readonly tagName: string;
+  readonly isClosing: boolean;
+  readonly attrs: readonly ParsedHtmlAttribute[];
+  readonly endPos: number;
+}
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+/**
+ * Quote-aware HTML tag & attribute parser. Correctly keeps `>` inside single- or double-quoted
+ * attribute values inside the tag, handles `/` attribute separators (e.g. `<meta/http-equiv=...>`),
+ * and decodes HTML entities in attribute names and values.
+ */
+function parseHtmlTagAt(html: string, start: number): ParsedHtmlTag | null {
+  const len = html.length;
+  if (start >= len || html.charCodeAt(start) !== 60 /* < */) return null;
+  let pos = start + 1;
+  let isClosing = false;
+  if (pos < len && html.charCodeAt(pos) === 47 /* / */) {
+    isClosing = true;
+    pos += 1;
+  }
+  if (pos >= len || !isAsciiLetter(html.charCodeAt(pos))) return null;
+
+  const nameStart = pos;
+  while (pos < len) {
+    const ch = html.charCodeAt(pos);
+    if (ch === 60 /* < */) return null;
+    if (isAsciiWhitespace(ch) || ch === 62 /* > */ || ch === 47 /* / */) break;
+    pos += 1;
+  }
+  const tagName = html.slice(nameStart, pos).toLowerCase();
+  const attrs: ParsedHtmlAttribute[] = [];
+
+  while (pos < len) {
+    while (pos < len) {
+      const ch = html.charCodeAt(pos);
+      if (!isAsciiWhitespace(ch) && ch !== 47 /* / */) break;
+      pos += 1;
+    }
+    if (pos >= len) break;
+    if (html.charCodeAt(pos) === 62 /* > */) {
+      pos += 1;
+      break;
+    }
+    const attrNameStart = pos;
+    while (pos < len) {
+      const ch = html.charCodeAt(pos);
+      if (isAsciiWhitespace(ch) || ch === 61 /* = */ || ch === 62 /* > */ || ch === 47 /* / */) {
+        break;
+      }
+      pos += 1;
+    }
+    const rawAttrName = html.slice(attrNameStart, pos);
+    const attrName = decodeHtmlEntities(rawAttrName).trim().toLowerCase();
+
+    while (pos < len && isAsciiWhitespace(html.charCodeAt(pos))) pos += 1;
+
+    if (pos < len && html.charCodeAt(pos) === 61 /* = */) {
+      pos += 1;
+      while (pos < len && isAsciiWhitespace(html.charCodeAt(pos))) pos += 1;
+      let rawVal = "";
+      if (
+        pos < len &&
+        (html.charCodeAt(pos) === 34 /* " */ || html.charCodeAt(pos) === 39) /* ' */
+      ) {
+        const quote = html.charCodeAt(pos);
+        pos += 1;
+        const valStart = pos;
+        while (pos < len && html.charCodeAt(pos) !== quote) pos += 1;
+        rawVal = html.slice(valStart, pos);
+        if (pos < len && html.charCodeAt(pos) === quote) pos += 1;
+      } else {
+        const valStart = pos;
+        while (pos < len) {
+          const ch = html.charCodeAt(pos);
+          if (isAsciiWhitespace(ch) || ch === 62 /* > */) break;
+          pos += 1;
+        }
+        rawVal = html.slice(valStart, pos);
+      }
+      if (attrName) {
+        attrs.push({ name: attrName, value: decodeHtmlEntities(rawVal), hasValue: true });
+      }
+    } else if (attrName) {
+      attrs.push({ name: attrName, value: "", hasValue: false });
+    }
+  }
+
+  return { tagName, isClosing, attrs, endPos: pos };
+}
+
+function findRawTextCloseEnd(html: string, from: number, tagName: "script" | "style"): number {
+  const len = html.length;
+  const target = `</${tagName}`;
+  let search = from;
+  while (search < len) {
+    const idx = html.toLowerCase().indexOf(target, search);
+    if (idx < 0) return len;
+    const after = idx + target.length;
+    if (after >= len) return len;
+    const ch = html.charCodeAt(after);
+    if (isAsciiWhitespace(ch) || ch === 62 /* > */ || ch === 47 /* / */) {
+      const gt = html.indexOf(">", after);
+      return gt >= 0 ? gt + 1 : len;
+    }
+    search = after;
+  }
+  return len;
+}
+
+const ALWAYS_STRIPPED_TAGS: ReadonlySet<string> = new Set([
+  "base",
+  "iframe",
+  "object",
+  "embed",
+  "applet",
+  "form",
+  "link",
+]);
+
+const SAFE_META_NAMES: ReadonlySet<string> = new Set([
+  "viewport",
+  "description",
+  "color-scheme",
+  "theme-color",
+]);
+
+function isAllowedMetaTag(tag: ParsedHtmlTag): boolean {
+  if (tag.isClosing || tag.attrs.length === 0) return false;
+  // Never allow any http-equiv attribute (even alongside safe or data-* attributes).
+  for (const attr of tag.attrs) {
+    if (attr.name === "http-equiv") return false;
+  }
+  // Allow `<meta charset="...">` only when charset is the sole attribute.
+  if (tag.attrs.length === 1 && tag.attrs[0]?.name === "charset") {
+    return true;
+  }
+  // Otherwise allow only tiny safe metadata names with ONLY `name` and `content` attributes.
+  let hasSafeName = false;
+  for (const attr of tag.attrs) {
+    if (attr.name !== "name" && attr.name !== "content") return false;
+    if (attr.name === "name") {
+      const normalized = attr.value.trim().toLowerCase();
+      if (!SAFE_META_NAMES.has(normalized)) return false;
+      hasSafeName = true;
+    }
+  }
+  return hasSafeName;
+}
+
+function sanitizeInteractiveSpaceHtmlPass(input: string): string {
+  const len = input.length;
+  let out = "";
+  let cursor = 0;
+
+  while (cursor < len) {
+    const lt = input.indexOf("<", cursor);
+    if (lt < 0) {
+      out += input.slice(cursor);
+      break;
+    }
+    if (lt > cursor) {
+      out += input.slice(cursor, lt);
+    }
+
+    // HTML comments `<!-- ... -->`
+    if (input.startsWith("<!--", lt)) {
+      const endComment = input.indexOf("-->", lt + 4);
+      const nextPos = endComment >= 0 ? endComment + 3 : len;
+      out += input.slice(lt, nextPos);
+      cursor = nextPos;
+      continue;
+    }
+
+    // Declarations / processing instructions (`<!DOCTYPE ...>`, `<?...?>`)
+    const nextCode = lt + 1 < len ? input.charCodeAt(lt + 1) : -1;
+    if (nextCode === 33 /* ! */ || nextCode === 63 /* ? */) {
+      const gt = input.indexOf(">", lt + 2);
+      const nextPos = gt >= 0 ? gt + 1 : len;
+      out += input.slice(lt, nextPos);
+      cursor = nextPos;
+      continue;
+    }
+
+    const parsed = parseHtmlTagAt(input, lt);
+    if (!parsed) {
+      out += "<";
+      cursor = lt + 1;
+      continue;
+    }
+
+    // Preserve raw-text `<script>` and `<style>` blocks without misinterpreting `<` inside JS/CSS.
+    if (!parsed.isClosing && (parsed.tagName === "script" || parsed.tagName === "style")) {
+      const rawEnd = findRawTextCloseEnd(input, parsed.endPos, parsed.tagName);
+      out += input.slice(lt, rawEnd);
+      cursor = rawEnd;
+      continue;
+    }
+
+    if (ALWAYS_STRIPPED_TAGS.has(parsed.tagName)) {
+      cursor = parsed.endPos;
+      continue;
+    }
+
+    if (parsed.tagName === "meta") {
+      if (isAllowedMetaTag(parsed)) {
+        out += input.slice(lt, parsed.endPos);
+      }
+      cursor = parsed.endPos;
+      continue;
+    }
+
+    out += input.slice(lt, parsed.endPos);
+    cursor = parsed.endPos;
+  }
+
+  return out;
+}
+
+/**
+ * Quote- and entity-aware HTML sanitizer that strips blocked tags (`base`, `iframe`, `object`,
+ * `embed`, `applet`, `form`, `link`, and non-allowlisted `meta`) to a fixed point.
  */
 export function sanitizeInteractiveSpaceHtml(rawHtml: string): string {
   if (!rawHtml) return "";
-  let cleaned = rawHtml.replaceAll("\u0000", "");
-  // Strip any <base ...> tags (including self-closing or multiline).
-  cleaned = cleaned.replace(/<\s*base\b[^>]*>/giu, "");
-  // Inspect every <meta ...> tag and strip refresh or content-security-policy directives.
-  cleaned = cleaned.replace(/<\s*meta\b[^>]*>/giu, (tag) => {
-    const httpEquivMatch = /\bhttp-equiv\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))/iu.exec(tag);
-    const equiv = (httpEquivMatch?.[1] ?? httpEquivMatch?.[2] ?? httpEquivMatch?.[3] ?? "")
-      .trim()
-      .toLowerCase();
-    if (equiv === "refresh" || equiv === "content-security-policy") {
-      return "";
-    }
-    return tag;
-  });
-  return cleaned;
+  let current = rawHtml.replaceAll("\u0000", "");
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = sanitizeInteractiveSpaceHtmlPass(current);
+    if (next === current) return next;
+    current = next;
+  }
+  return current;
 }
 
 function utf8ByteLength(text: string): number {
@@ -400,6 +682,12 @@ export function buildSandboxedSpaceDocument(input: BuildSandboxedSpaceDocumentIn
   } else {
     initObservers();
   }
+
+  try {
+    if (document.currentScript && typeof document.currentScript.remove === "function") {
+      document.currentScript.remove();
+    }
+  } catch (_) {}
 })();`;
 
   const themeCss = renderThemeVarsCss(safeVars);

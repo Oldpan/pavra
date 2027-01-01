@@ -17,7 +17,7 @@ import {
 } from "./assistantHome.ts";
 import {
   redactMemorySecrets,
-  textMatchesExclusionLookup,
+  textMatchesExclusionLookupChunked,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import { buildExclusionLookup, type MemoryExclusionsStore } from "./memoryVersioning.ts";
@@ -92,6 +92,14 @@ function validateSpaceStateObject(
     }
     if (typeof value === "string") {
       if (value.includes("\u0000")) throw invalid("Space state strings cannot contain NUL bytes.");
+      if (!options?.skipSecretAndExclusionCheck) {
+        if (redactMemorySecrets(value).redactedCount > 0) {
+          throw invalid("Space state cannot store secrets, tokens, or private keys.");
+        }
+        if (options?.exclusions && textMatchesExclusionLookupChunked(value, options.exclusions)) {
+          throw invalid("Space state matches a forgotten topic and cannot be saved.");
+        }
+      }
       return value;
     }
     if (Array.isArray(value)) {
@@ -126,6 +134,14 @@ function validateSpaceStateObject(
         if (key.includes("\u0000")) {
           throw invalid("Space state keys cannot contain NUL bytes.");
         }
+        if (!options?.skipSecretAndExclusionCheck) {
+          if (redactMemorySecrets(key).redactedCount > 0) {
+            throw invalid("Space state cannot store secrets, tokens, or private keys.");
+          }
+          if (options?.exclusions && textMatchesExclusionLookupChunked(key, options.exclusions)) {
+            throw invalid("Space state matches a forgotten topic and cannot be saved.");
+          }
+        }
         const rawChild = value[key];
         if (rawChild === undefined) {
           if (depth === 1 && options?.allowNullTopLevelValues) {
@@ -159,11 +175,50 @@ function validateSpaceStateObject(
     if (redactMemorySecrets(serialized).redactedCount > 0) {
       throw invalid("Space state cannot store secrets, tokens, or private keys.");
     }
-    if (options?.exclusions && textMatchesExclusionLookup(serialized, options.exclusions)) {
+    if (options?.exclusions && textMatchesExclusionLookupChunked(serialized, options.exclusions)) {
       throw invalid("Space state matches a forgotten topic and cannot be saved.");
     }
   }
   return sanitized;
+}
+
+function stateValueMatchesExclusion(
+  value: unknown,
+  lookup: ExclusionLookup,
+  matchOpts?: { readonly extraTerms?: readonly string[] },
+  seen = new WeakSet<object>(),
+): boolean {
+  if (typeof value === "string") {
+    return textMatchesExclusionLookupChunked(value, lookup, matchOpts);
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return false;
+    seen.add(value);
+    for (const item of value) {
+      if (stateValueMatchesExclusion(item, lookup, matchOpts, seen)) {
+        seen.delete(value);
+        return true;
+      }
+    }
+    seen.delete(value);
+    return false;
+  }
+  if (isPlainObject(value)) {
+    if (seen.has(value)) return false;
+    seen.add(value);
+    for (const key of Object.getOwnPropertyNames(value)) {
+      if (textMatchesExclusionLookupChunked(key, lookup, matchOpts)) {
+        seen.delete(value);
+        return true;
+      }
+      if (stateValueMatchesExclusion(value[key], lookup, matchOpts, seen)) {
+        seen.delete(value);
+        return true;
+      }
+    }
+    seen.delete(value);
+  }
+  return false;
 }
 
 function assertNoForbiddenKeysDeep(value: unknown, depth = 1, seen = new WeakSet<object>()): void {
@@ -381,8 +436,9 @@ export function spaceStateStore(stateDir: string) {
         for (const [key, value] of Object.entries(current.state)) {
           const serializedEntry = JSON.stringify({ [key]: value });
           if (
-            textMatchesExclusionLookup(key, lookup, matchOpts) ||
-            textMatchesExclusionLookup(serializedEntry, lookup, matchOpts)
+            textMatchesExclusionLookupChunked(key, lookup, matchOpts) ||
+            stateValueMatchesExclusion(value, lookup, matchOpts) ||
+            textMatchesExclusionLookupChunked(serializedEntry, lookup, matchOpts)
           ) {
             fileChanged = true;
             scrubbedKeys += 1;
@@ -394,7 +450,7 @@ export function spaceStateStore(stateDir: string) {
         const remainingJson = JSON.stringify(nextState);
         if (
           Object.keys(nextState).length > 0 &&
-          textMatchesExclusionLookup(remainingJson, lookup, matchOpts)
+          textMatchesExclusionLookupChunked(remainingJson, lookup, matchOpts)
         ) {
           scrubbedKeys += Object.keys(nextState).length;
           fileChanged = true;

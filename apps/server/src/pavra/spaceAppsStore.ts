@@ -9,6 +9,7 @@ import {
 } from "@t3tools/contracts/pavraSpace";
 import {
   extractPavraAppBlock,
+  sanitizeInteractiveSpaceHtml,
   validateInteractiveSpaceHtml,
 } from "@t3tools/shared/pavra/interactiveSpace";
 import * as Schema from "effect/Schema";
@@ -21,7 +22,10 @@ import {
 } from "./assistantHome.ts";
 import {
   fingerprintSourceHandle,
-  textMatchesExclusionLookup,
+  htmlMatchesExclusion,
+  htmlMatchesSecretOrExclusion,
+  redactMemorySecrets,
+  textMatchesExclusionLookupChunked,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import { buildExclusionLookup, type MemoryExclusionsStore } from "./memoryVersioning.ts";
@@ -198,7 +202,12 @@ export function spaceAppsStore(stateDir: string) {
     spaceId: string,
     generation: number,
     reply: SpaceReply,
-  ): Promise<{ readonly changed: boolean; readonly record: StoredSpaceAppRecord }> {
+    options?: { readonly exclusions?: ExclusionLookup | undefined },
+  ): Promise<{
+    readonly changed: boolean;
+    readonly rejected?: "invalid" | "secret" | "excluded";
+    readonly record: StoredSpaceAppRecord;
+  }> {
     return withBindingSpaceAppsLock(stateDir, bindingId, async () => {
       const state = await readUnlocked(bindingId);
       const record = resolveSpaceRecord(state, spaceId, generation);
@@ -210,8 +219,51 @@ export function spaceAppsStore(stateDir: string) {
       if (!nextProposal) {
         return { changed: false, record };
       }
+      const sanitizedHtml = sanitizeInteractiveSpaceHtml(nextProposal.html);
+      const rechecked = validateInteractiveSpaceHtml(sanitizedHtml);
+      const rawCheck = htmlMatchesSecretOrExclusion(nextProposal.html, options?.exclusions);
+      const cleanCheck = rechecked.ok
+        ? htmlMatchesSecretOrExclusion(rechecked.html, options?.exclusions)
+        : ({ matched: true, reason: "invalid" } as const);
+      const summaryHasSecret = nextProposal.summary
+        ? redactMemorySecrets(nextProposal.summary).redactedCount > 0
+        : false;
+      const summaryExcluded = nextProposal.summary
+        ? textMatchesExclusionLookupChunked(nextProposal.summary, options?.exclusions)
+        : false;
+      if (
+        !rechecked.ok ||
+        rawCheck.matched ||
+        cleanCheck.matched ||
+        summaryHasSecret ||
+        summaryExcluded
+      ) {
+        const rejectedReason =
+          rawCheck.matched && rawCheck.reason === "secret"
+            ? "secret"
+            : cleanCheck.matched && cleanCheck.reason === "secret"
+              ? "secret"
+              : summaryHasSecret
+                ? "secret"
+                : !rechecked.ok
+                  ? "invalid"
+                  : "excluded";
+        // Persist lastResponse so a blocked Space Editor reply never loops or resurfaces.
+        const nextRecord: StoredSpaceAppRecord = {
+          ...record,
+          lastResponse,
+          proposal: null,
+          sequence: record.sequence + (record.proposal !== null ? 1 : 0),
+        };
+        await writeUnlocked(bindingId, replaceSpaceRecord(state, nextRecord));
+        return { changed: record.proposal !== null, rejected: rejectedReason, record: nextRecord };
+      }
+      const safeProposal: PavraSpaceAppProposal = {
+        ...nextProposal,
+        html: rechecked.html,
+      };
       // Consume matching replies too so dismissing/publishing or a later edit never resurrects it.
-      if (record.versions[0]?.html === nextProposal.html) {
+      if (record.versions[0]?.html === safeProposal.html) {
         const nextRecord: StoredSpaceAppRecord = {
           ...record,
           lastResponse,
@@ -225,7 +277,7 @@ export function spaceAppsStore(stateDir: string) {
         ...record,
         sequence: record.sequence + 1,
         lastResponse,
-        proposal: nextProposal,
+        proposal: safeProposal,
       };
       await writeUnlocked(bindingId, replaceSpaceRecord(state, nextRecord));
       return { changed: true, record: nextRecord };
@@ -421,8 +473,8 @@ export function spaceAppsStore(stateDir: string) {
         let nextProposal = record.proposal;
         if (
           nextProposal !== null &&
-          (textMatchesExclusionLookup(nextProposal.html, lookup, matchOpts) ||
-            textMatchesExclusionLookup(nextProposal.summary, lookup, matchOpts))
+          (htmlMatchesExclusion(nextProposal.html, lookup, matchOpts) ||
+            textMatchesExclusionLookupChunked(nextProposal.summary, lookup, matchOpts))
         ) {
           nextProposal = null;
           changed = true;
@@ -430,8 +482,8 @@ export function spaceAppsStore(stateDir: string) {
         }
         const nextVersions = record.versions.filter((ver) => {
           const hit =
-            textMatchesExclusionLookup(ver.html, lookup, matchOpts) ||
-            textMatchesExclusionLookup(ver.summary, lookup, matchOpts);
+            htmlMatchesExclusion(ver.html, lookup, matchOpts) ||
+            textMatchesExclusionLookupChunked(ver.summary, lookup, matchOpts);
           if (hit) {
             changed = true;
             scrubbedCount += 1;

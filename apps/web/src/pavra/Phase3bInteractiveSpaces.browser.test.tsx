@@ -144,6 +144,7 @@ function makeSession(overrides?: Partial<AssistantSession>): AssistantSession {
 function makeRegistry(input: {
   readonly interactiveSpacesSupported?: boolean;
   readonly spacePage?: PavraSpacePage;
+  readonly spacePageThreadId?: ThreadId;
   readonly spaceApp?: PavraSpaceAppSnapshot;
   readonly proposals?: PavraSpaceProposalsSnapshot;
   readonly onUpdateSpaceApp?: (req: PavraSpaceAppUpdate) => PavraSpaceAppSnapshot;
@@ -306,7 +307,10 @@ function makeRegistry(input: {
       ...(input.spacePage
         ? [
             seed(
-              projectEnvironment.pavraSpacePageAtom(threadRef, SPACE_ID),
+              projectEnvironment.pavraSpacePageAtom(
+                scopeThreadRef(ENV_ID, input.spacePageThreadId ?? MAIN_THREAD),
+                SPACE_ID,
+              ),
               AsyncResult.success(input.spacePage),
               true,
             ),
@@ -668,5 +672,199 @@ describe("Phase 3B Web UI: Interactive Live Spaces, Sandboxed Iframe Bridge & Sp
     );
     expect(legacyScreen.container.textContent?.trim()).toBe("");
     await legacyScreen.unmount();
+  });
+
+  it("strips all meta/iframe bypass payloads in Chromium, removes bootstrap script from DOM, clamps host requestEdit inputs, invalidates bridge on second load, and routes Space Editor callers to Main Chat", async () => {
+    const editCalls: Array<{ readonly hint: string; readonly details?: string }> = [];
+    const patchCalls: Array<Record<string, unknown>> = [];
+
+    const hostileAndProbeHtml = `
+      <meta data-http-equiv="safe" http-equiv="refresh" content="0;url=https://evil.test/">
+      <meta name=">" http-equiv="refresh" content="0;url=https://evil.test/">
+      <meta http-equiv="&#114;efresh" content="0;url=https://evil.test/">
+      <meta http-equiv="&#x72;efresh" content="0;url=https://evil.test/">
+      <meta data-http-equiv="safe" http-equiv="Content-Security-Policy" content="default-src *">
+      <iframe srcdoc="<script>window.parent.postMessage('nested-iframe-pwn','*')</script>"></iframe>
+      <div id="probe">running</div>
+      <script id="guest-script">
+        (async () => {
+          const otherScripts = Array.from(document.querySelectorAll("script"))
+            .filter((s) => s.id !== "guest-script");
+          const headScripts = document.head ? document.head.querySelectorAll("script").length : 0;
+          const nestedIframes = document.querySelectorAll("iframe").length;
+          await window.pavraSpace.patchState({
+            otherScriptsCount: otherScripts.length,
+            headScripts,
+            nestedIframes,
+          });
+          await window.pavraSpace.requestEdit("H".repeat(650), "D".repeat(1800));
+        })();
+      </script>
+    `;
+
+    const screen = await render(
+      <InteractiveSpaceFrame
+        title="Hardened Frame"
+        html={hostileAndProbeHtml}
+        state={{}}
+        context={makeHostContext()}
+        onPatchState={async (patch) => {
+          patchCalls.push(patch);
+          return patch;
+        }}
+        onRequestEdit={(hint, details) => {
+          editCalls.push({ hint, ...(details ? { details } : {}) });
+        }}
+      />,
+    );
+
+    const iframe = screen.container.querySelector("iframe");
+    expect(iframe).not.toBeNull();
+    const srcDoc = iframe?.getAttribute("srcdoc") ?? "";
+    expect(srcDoc).not.toContain("evil.test");
+    expect(srcDoc).not.toContain("nested-iframe-pwn");
+    expect(srcDoc.toLowerCase()).not.toContain("<iframe");
+    expect(srcDoc).not.toContain("&#114;efresh");
+    expect(srcDoc).not.toContain("&#x72;efresh");
+    expect(srcDoc).not.toContain("default-src *");
+
+    await vi.waitFor(
+      () => {
+        expect(patchCalls.length).toBeGreaterThanOrEqual(1);
+        expect(editCalls.length).toBeGreaterThanOrEqual(1);
+      },
+      { timeout: 5_000 },
+    );
+
+    // Bootstrap script removed itself via document.currentScript.remove() & nested iframe stripped!
+    expect(patchCalls[0]).toEqual({ otherScriptsCount: 0, headScripts: 0, nestedIframes: 0 });
+    // Host-side clamping bounds hint <= 400 and details <= 1200!
+    expect(editCalls[0]?.hint.length).toBe(400);
+    expect(editCalls[0]?.details?.length).toBe(1200);
+
+    // Verify host-side clamping even when a guest posts raw un-clamped requestEdit directly!
+    const tokenMatch = /"bridgeToken":"([^"]+)"/u.exec(srcDoc);
+    expect(tokenMatch?.[1]).toBeTruthy();
+    const frameToken = tokenMatch![1]!;
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: iframe?.contentWindow ?? null,
+        data: {
+          protocol: "pavra-space-v1",
+          bridgeToken: frameToken,
+          direction: "toHost",
+          requestId: "raw-unclamped-1",
+          kind: "requestEdit",
+          payload: { hint: "X".repeat(700), details: "Y".repeat(2000) },
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(editCalls.length).toBeGreaterThanOrEqual(2);
+    });
+    expect(editCalls[1]?.hint).toBe("X".repeat(400));
+    expect(editCalls[1]?.details).toBe("Y".repeat(1200));
+
+    // Simulate a second iframe load (e.g. self-navigation / reload) -> invalidates host bridge!
+    iframe?.dispatchEvent(new Event("load"));
+    iframe?.dispatchEvent(new Event("load"));
+    const beforeInvalidated = editCalls.length;
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: iframe?.contentWindow ?? null,
+        data: {
+          protocol: "pavra-space-v1",
+          bridgeToken: frameToken,
+          direction: "toHost",
+          requestId: "after-nav-1",
+          kind: "requestEdit",
+          payload: { hint: "should-be-ignored" },
+        },
+      }),
+    );
+    expect(editCalls.length).toBe(beforeInvalidated);
+    await screen.unmount();
+
+    // P2-3: When AssistantSpacePageBoundary is rendered inside a Space Editor chat (e.g. docked
+    // desktop panel), pavraSpaceAppAtom / pavraUpdateSpaceApp MUST use MAIN_THREAD, NOT EDITOR_THREAD!
+    const editorUpdateCalls: PavraSpaceAppUpdate[] = [];
+    const editorPage: PavraSpacePage = {
+      spaceId: SPACE_ID,
+      revision: "page-rev-ed",
+      editorThreadId: EDITOR_THREAD,
+      editorArchived: false,
+      proposal: null,
+      versions: [{ version: 1, content: "# Notes", updatedAt: ISO, restoredFrom: null }],
+    };
+    const editorApp: PavraSpaceAppSnapshot = {
+      spaceId: SPACE_ID,
+      mode: "interactive",
+      revision: "app-rev-ed",
+      editorThreadId: EDITOR_THREAD,
+      editorArchived: false,
+      linkedGoalIds: [],
+      proposal: null,
+      versions: [
+        {
+          version: 1,
+          html: "<main>Editor Docked App</main>",
+          summary: "Docked app",
+          updatedAt: ISO,
+          restoredFrom: null,
+        },
+      ],
+      state: {},
+      context: makeHostContext(),
+    };
+    const editorRegistry = makeRegistry({
+      interactiveSpacesSupported: true,
+      spacePage: editorPage,
+      spacePageThreadId: EDITOR_THREAD,
+      spaceApp: editorApp,
+      onUpdateSpaceApp: (req) => {
+        editorUpdateCalls.push(req);
+        return { ...editorApp, mode: "markdown", versions: [] };
+      },
+    });
+    const editorWorkspace: PavraWorkspace = {
+      ...makeWorkspace(),
+      chats: [
+        {
+          threadId: EDITOR_THREAD,
+          title: "Habit Studio",
+          spaceId: SPACE_ID,
+          archived: false,
+          pageEditor: true,
+          updatedAt: ISO,
+        },
+      ],
+    };
+    const editorScreen = await render(
+      <RegistryContext.Provider value={editorRegistry}>
+        <ToastProvider>
+          <AssistantSpacePageBoundary
+            session={makeSession({
+              threadRef: scopeThreadRef(ENV_ID, EDITOR_THREAD),
+              workspace: editorWorkspace,
+              interactiveSpacesSupported: true,
+            })}
+            space={makeSpace()}
+            viewingPage
+            onOpenPage={() => {}}
+            onClosePage={() => {}}
+            overviewBeforeCard={null}
+            overviewAfterCard={null}
+          />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+    await expect.element(page.getByText("Interactive", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Switch to Markdown" }).click();
+    await page.getByRole("button", { name: "Switch to Markdown" }).last().click();
+    await vi.waitFor(() => {
+      expect(editorUpdateCalls.length).toBe(1);
+    });
+    expect(editorUpdateCalls[0]?.threadId).toBe(MAIN_THREAD);
+    await editorScreen.unmount();
   });
 });

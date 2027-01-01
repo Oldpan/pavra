@@ -9,6 +9,7 @@ import {
   IDLE_MEMORY_ATOM,
   IDLE_SPACE_PROPOSALS_ATOM,
   IDLE_WORKSPACE_ATOM,
+  resolveNitroSpaceProposalActionMode,
   selectInsightsSubscriptionAtoms,
 } from "./pavraInsightsSubscriptions.ts";
 
@@ -120,7 +121,7 @@ describe("selectInsightsSubscriptionAtoms", () => {
     expect(selected.spaceProposalsAtom).toBe(IDLE_SPACE_PROPOSALS_ATOM);
   });
 
-  it("subscribes ONLY to spaceProposals atom when interactiveSpacesSupported is true", () => {
+  it("subscribes ONLY to spaceProposals atom when interactiveSpacesSupported AND spaceProposalsAllowed are true", () => {
     const { calls, liveSpaceProposals, sources } = makeSources();
     const selected = selectInsightsSubscriptionAtoms(
       threadRef,
@@ -129,6 +130,7 @@ describe("selectInsightsSubscriptionAtoms", () => {
         bookkeepingSupported: false,
         memorySupported: false,
         interactiveSpacesSupported: true,
+        spaceProposalsAllowed: true,
       },
       sources,
     );
@@ -146,6 +148,37 @@ describe("selectInsightsSubscriptionAtoms", () => {
     expect(selected.spaceProposalsAtom).toBe(liveSpaceProposals);
   });
 
+  it("blocks pavraSpaceProposalsAtom subscription when spaceProposalsAllowed is false or omitted even if interactiveSpacesSupported is true", () => {
+    const denied = makeSources();
+    const selectedDenied = selectInsightsSubscriptionAtoms(
+      threadRef,
+      {
+        ideasSupported: false,
+        bookkeepingSupported: false,
+        memorySupported: false,
+        interactiveSpacesSupported: true,
+        spaceProposalsAllowed: false,
+      },
+      denied.sources,
+    );
+    expect(denied.calls.spaceProposals).toBe(0);
+    expect(selectedDenied.spaceProposalsAtom).toBe(IDLE_SPACE_PROPOSALS_ATOM);
+
+    const omitted = makeSources();
+    const selectedOmitted = selectInsightsSubscriptionAtoms(
+      threadRef,
+      {
+        ideasSupported: false,
+        bookkeepingSupported: false,
+        memorySupported: false,
+        interactiveSpacesSupported: true,
+      },
+      omitted.sources,
+    );
+    expect(omitted.calls.spaceProposals).toBe(0);
+    expect(selectedOmitted.spaceProposalsAtom).toBe(IDLE_SPACE_PROPOSALS_ATOM);
+  });
+
   it("subscribes to zero live RPC atoms when no capability is supported (v2.18.1 or member host)", () => {
     const { calls, sources } = makeSources();
     const selected = selectInsightsSubscriptionAtoms(
@@ -155,6 +188,7 @@ describe("selectInsightsSubscriptionAtoms", () => {
         bookkeepingSupported: false,
         memorySupported: false,
         interactiveSpacesSupported: false,
+        spaceProposalsAllowed: true,
       },
       sources,
     );
@@ -170,5 +204,33 @@ describe("selectInsightsSubscriptionAtoms", () => {
     expect(selected.bookkeepingAtom).toBe(IDLE_BOOKKEEPING_ATOM);
     expect(selected.memoryAtom).toBe(IDLE_MEMORY_ATOM);
     expect(selected.spaceProposalsAtom).toBe(IDLE_SPACE_PROPOSALS_ATOM);
+  });
+});
+
+describe("resolveNitroSpaceProposalActionMode", () => {
+  it("never falls back to Build/Dismiss actions when a proposal is ready without editorThreadId", () => {
+    expect(
+      resolveNitroSpaceProposalActionMode({
+        status: "ready",
+        spaceId: "11111111-1111-4111-8111-111111111111",
+        editorThreadId: ThreadId.make("pavra-side-22222222-2222-4222-8222-222222222222"),
+      }),
+    ).toBe("ready_open_editor");
+
+    expect(
+      resolveNitroSpaceProposalActionMode({
+        status: "ready",
+        spaceId: "11111111-1111-4111-8111-111111111111",
+      }),
+    ).toBe("ready_without_editor");
+
+    expect(resolveNitroSpaceProposalActionMode({ status: "ready" })).toBe("ready_without_editor");
+
+    expect(resolveNitroSpaceProposalActionMode({ status: "building" })).toBe("building");
+    expect(resolveNitroSpaceProposalActionMode({ status: "proposed" }, { busy: true })).toBe(
+      "building",
+    );
+    expect(resolveNitroSpaceProposalActionMode({ status: "proposed" })).toBe("actionable");
+    expect(resolveNitroSpaceProposalActionMode({ status: "failed" })).toBe("actionable");
   });
 });

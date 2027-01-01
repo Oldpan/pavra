@@ -9,10 +9,13 @@ import {
   IsoDateTime,
   MessageId,
   ProjectId,
+  RunId,
   ThreadId,
+  TurnItemId,
   type CommandId,
 } from "@t3tools/contracts/baseSchemas";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
 import type { PavraSpaceHostContext } from "@t3tools/contracts/pavraSpace";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
@@ -41,14 +44,21 @@ import {
   sideChatThreadId,
   type StoredWorkspace,
 } from "./assistantWorkspace.ts";
+import { chatPinStore } from "./chatPinStore.ts";
+import { completedExchanges } from "./journalDigest.ts";
 import { editorId, pageFile } from "./journalStore.ts";
+import * as JournalWriter from "./JournalWriter.ts";
 import { buildForgetPlan, executeForgetSweep } from "./memoryForget.ts";
+import { fingerprintMemoryContent } from "./memoryRedaction.ts";
 import { applyPauseTransition, memoryStatePaths, memoryVersionStore } from "./memoryVersioning.ts";
 import { readNetwork } from "./network.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraBackgroundRunner } from "./PavraBackgroundRunner.ts";
+import * as PavraJournalServiceModule from "./PavraJournalService.ts";
 import { PavraJournalService } from "./PavraJournalService.ts";
+import * as PavraMemoryServiceModule from "./PavraMemoryService.ts";
 import * as PavraSpaceService from "./PavraSpaceService.ts";
+import { PavraTaskEngine } from "./PavraTaskEngine.ts";
 import { spaceAppsPaths, spaceAppsStore } from "./spaceAppsStore.ts";
 import {
   spaceProposalsPaths,
@@ -481,20 +491,7 @@ describe("Phase 3B Interactive Live Spaces", () => {
         readonly text: string;
       }> = [];
       const receipts = new Set<string>();
-      const timelines = new Map<
-        ThreadId,
-        Array<{
-          readonly visibility: "local";
-          readonly item: {
-            readonly type: "user_message" | "assistant_message";
-            readonly threadId: ThreadId;
-            readonly messageId: MessageId;
-            readonly text: string;
-            readonly updatedAt: DateTime.Utc;
-            readonly streaming: boolean;
-          };
-        }>
-      >();
+      const timelines = new Map<ThreadId, Array<OrchestrationV2ProjectedTurnItem>>();
 
       const network =
         options.networkRole === "coordinator"
@@ -571,7 +568,7 @@ describe("Phase 3B Interactive Live Spaces", () => {
             ok: false as const,
             message: "Assistant planning disabled in space harness",
           }),
-        subscribeWorkspace: () => Stream.empty,
+        subscribeWorkspace: () => Stream.make({} as never),
         updateWorkspace: (input) =>
           Effect.gen(function* () {
             const ws = yield* Effect.promise(() => wsStore.read(options.binding));
@@ -587,6 +584,7 @@ describe("Phase 3B Interactive Live Spaces", () => {
                       title: change.title,
                       projectId: change.projectId,
                       updatedAt: ISO_1,
+                      generation: ws.revision + 1,
                     },
                   ];
               yield* Effect.promise(() =>
@@ -594,6 +592,22 @@ describe("Phase 3B Interactive Live Spaces", () => {
                   ...ws,
                   revision: ws.revision + 1,
                   spaces: nextSpaces,
+                }),
+              );
+              return;
+            }
+            if (change.action === "deleteChat") {
+              yield* Effect.promise(() =>
+                chatPinStore(options.stateDir).markDeleted(
+                  options.binding.id,
+                  change.targetThreadId,
+                ),
+              );
+              yield* Effect.promise(() =>
+                wsStore.write(options.binding, {
+                  ...ws,
+                  revision: ws.revision + 1,
+                  chats: ws.chats.filter((c) => c.threadId !== change.targetThreadId),
                 }),
               );
               return;
@@ -1037,8 +1051,15 @@ describe("Phase 3B Interactive Live Spaces", () => {
               nowIso: ISO_1,
             }),
           );
+          const began = yield* Effect.promise(() =>
+            spaceProposalsStore(stateDir).tryBeginBuild(binding.id, prop.proposal.proposalId, {
+              nowIso: ISO_1,
+            }),
+          );
+          expect(began.status).toBe("started");
           yield* Effect.promise(() =>
             spaceProposalsStore(stateDir).completeBuild(binding.id, prop.proposal.proposalId, {
+              buildAttemptId: began.status === "started" ? began.buildAttemptId : "",
               spaceId: SPACE_1,
               nowIso: ISO_1,
             }),
@@ -1236,8 +1257,15 @@ describe("Phase 3B Interactive Live Spaces", () => {
             expect(built.spaceId).toBeDefined();
             expect(built.editorThreadId).toBeDefined();
 
+            const createdSpace = (yield* Effect.promise(() => wsStore.read(binding))).spaces.find(
+              (s) => s.id === built.spaceId,
+            );
             const appRec = yield* Effect.promise(() =>
-              spaceAppsStore(stateDir).getSpace(binding.id, built.spaceId!, 0),
+              spaceAppsStore(stateDir).getSpace(
+                binding.id,
+                built.spaceId!,
+                createdSpace?.generation ?? 0,
+              ),
             );
             expect(appRec.versions.length).toBe(1);
             expect(appRec.versions[0]?.html).toContain("Hydration Tracker");
@@ -1390,10 +1418,12 @@ describe("Phase 3B Interactive Live Spaces", () => {
                 });
               }),
           });
+          const spacesBeforeMidFlight = (yield* Effect.promise(() => wsStore.read(binding))).spaces
+            .length;
           const midFlightExit = yield* Effect.gen(function* () {
             const svc = yield* PavraSpaceService.PavraSpaceService;
             return yield* svc.buildProposal({
-              threadId: binding.threadId,
+              threadId: activeSide,
               proposalId: midFlightProp.proposal.proposalId,
             });
           }).pipe(Effect.provide(midFlightHarness.layer), Effect.exit);
@@ -1402,6 +1432,12 @@ describe("Phase 3B Interactive Live Spaces", () => {
             spaceProposalsStore(stateDir).read(binding.id),
           )).proposals.find((p) => p.proposalId === midFlightProp.proposal.proposalId);
           expect(midFlightAfter?.status).toBe("failed");
+          // Rollback removes any Space created during the aborted build (zero orphans!).
+          const wsAfterMidFlight = yield* Effect.promise(() => wsStore.read(binding));
+          expect(wsAfterMidFlight.spaces.length).toBe(spacesBeforeMidFlight);
+          expect(wsAfterMidFlight.spaces.some((s) => s.title === "Mid-flight Archived Space")).toBe(
+            false,
+          );
 
           const memberHarness = buildServiceHarness({
             stateDir,
@@ -1533,5 +1569,1213 @@ describe("Phase 3B Interactive Live Spaces", () => {
           void MessageId;
         }),
     );
+
+    describe("7. Round 2 security, isolation, atomicity, seed extraction & export regression tests", () => {
+      it("P1-1 & P2-2: strips all meta/entity/quote/iframe/object/embed/applet/form/link bypasses and removes bootstrap script via document.currentScript.remove()", () => {
+        const payloads = [
+          `<meta data-http-equiv="safe" http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<meta name=">" http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<meta http-equiv="&#114;efresh" content="0;url=https://evil.test/">`,
+          `<meta http-equiv="&#x72;efresh" content="0;url=https://evil.test/">`,
+          `<meta data-http-equiv="safe" http-equiv="Content-Security-Policy" content="default-src *">`,
+          `<iframe srcdoc="<script>alert(1)</script>"></iframe>`,
+          `<meta/http-equiv="refresh"/content="0;url=https://evil.test/">`,
+          `<meta name="viewport" content="width=device-width" http-equiv="refresh">`,
+          `<me<base href="https://evil.test/">ta http-equiv="refresh" content="0;url=https://evil.test/">`,
+          `<object data="https://evil.test/x.swf"></object>`,
+          `<embed src="https://evil.test/x.swf">`,
+          `<applet code="Evil.class"></applet>`,
+          `<form action="https://evil.test/steal"><button>Go</button></form>`,
+          `<link rel="prefetch" href="https://evil.test/leak">`,
+          `<link rel="dns-prefetch" href="https://evil.test/">`,
+          `<link rel="stylesheet" href="https://evil.test/x.css">`,
+        ];
+        const html = `<!doctype html><html><head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <meta name="description" content="harmless">
+          ${payloads.join("\n")}
+        </head><body><main>Safe Body</main></body></html>`;
+
+        const sanitized = sanitizeInteractiveSpaceHtml(html);
+        expect(sanitized).toContain('<meta charset="utf-8">');
+        expect(sanitized).toContain('name="viewport"');
+        expect(sanitized).toContain('name="description"');
+        expect(sanitized).toContain("<main>Safe Body</main>");
+        expect(sanitized.toLowerCase()).not.toContain("evil.test");
+        expect(sanitized.toLowerCase()).not.toContain("http-equiv");
+        expect(sanitized.toLowerCase()).not.toContain("<iframe");
+        expect(sanitized.toLowerCase()).not.toContain("</iframe>");
+        expect(sanitized.toLowerCase()).not.toContain("<object");
+        expect(sanitized.toLowerCase()).not.toContain("<embed");
+        expect(sanitized.toLowerCase()).not.toContain("<applet");
+        expect(sanitized.toLowerCase()).not.toContain("<form");
+        expect(sanitized.toLowerCase()).not.toContain("</form>");
+        expect(sanitized.toLowerCase()).not.toContain("<link");
+        expect(sanitized.toLowerCase()).not.toContain("<base");
+        expect(sanitized.toLowerCase()).not.toContain("alert(1)");
+
+        const doc = buildSandboxedSpaceDocument({
+          html,
+          bridgeToken: "tok-123",
+          initialContext: makeSpaceContext(),
+          platform: "web",
+        });
+        expect(doc).toContain("document.currentScript.remove()");
+        expect(doc.toLowerCase()).not.toContain("evil.test");
+      });
+
+      it("P1-2: spaceStateStore rejects env/CLI secrets and hash-only Forget terms (nested & 55-word padded) on write and scrubs them on hash-only scrubForgotten", async () => {
+        const stateDir = await makeTempStateDir();
+        try {
+          const { binding } = await setupCoordinatorBinding(stateDir);
+          const st = spaceStateStore(stateDir);
+
+          // All 4 secret payloads + secret in object key MUST be rejected!
+          for (const badState of [
+            { env: "DB_PASS=supersecret123" },
+            { env: "PGPASS=supersecret123" },
+            { env: "AWS_KEY=mysecretkey12345" },
+            { cmd: "-u admin:supersecret123" },
+            { nested: { list: [{ cmd: "-u admin:supersecret123" }] } },
+            { "DB_PASS=supersecret123": "innocent" },
+          ]) {
+            await expect(st.setState(binding.id, SPACE_1, badState, ISO_1)).rejects.toThrow(
+              /secrets/u,
+            );
+          }
+
+          // Store forgotten topics BEFORE forgetting so we can verify hash-only scrubForgotten!
+          const padding55 = Array.from({ length: 55 }, (_, i) => `padword${i}`).join(" ");
+          await st.setState(
+            binding.id,
+            SPACE_1,
+            {
+              direct: "Project Apollo",
+              nestedItems: [{ title: "Project Apollo", done: false }],
+              singleWord: "confidential",
+              paddedLong: `${padding55} Project Apollo tailword`,
+              keepMe: "Safe weekly checklist",
+            },
+            ISO_1,
+          );
+
+          // Record HASH-ONLY exclusions (no plaintext extraTerms passed to scrubForgotten!).
+          const versionStore = memoryVersionStore(stateDir);
+          const exclStore = {
+            version: 1 as const,
+            bindingId: binding.id,
+            exclusions: [
+              {
+                id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                scopeKey: `binding:${binding.id}`,
+                contentHash: fingerprintMemoryContent("Project Apollo"),
+                normalizedV2: true as const,
+                createdAt: ISO_1,
+              },
+              {
+                id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                scopeKey: `binding:${binding.id}`,
+                contentHash: fingerprintMemoryContent("confidential"),
+                normalizedV2: true as const,
+                createdAt: ISO_1,
+              },
+            ],
+          };
+          await versionStore.writeExclusions(exclStore);
+          const lookup = {
+            contentHashes: new Set([
+              fingerprintMemoryContent("Project Apollo"),
+              fingerprintMemoryContent("confidential"),
+            ]),
+            sourceHandleHashes: new Set<string>(),
+          };
+
+          // Hash-only scrubForgotten (NO forgottenTerms arg!) MUST scrub all 4 keys & preserve keepMe!
+          const scrubbedCount = await st.scrubForgotten(binding.id, exclStore);
+          expect(scrubbedCount).toBe(4);
+          expect((await st.readState(binding.id, SPACE_1)).state).toEqual({
+            keepMe: "Safe weekly checklist",
+          });
+
+          // Hash-only validation on write MUST reject all 4 payloads!
+          for (const forgottenState of [
+            { note: "Project Apollo" },
+            { items: [{ title: "Project Apollo", done: false }] },
+            { note: "confidential" },
+            { note: `${padding55} Project Apollo tailword` },
+          ]) {
+            await expect(
+              st.setState(binding.id, SPACE_1, forgottenState, ISO_2, lookup),
+            ).rejects.toThrow(/forgotten/u);
+            await expect(
+              st.patchState(binding.id, SPACE_1, forgottenState, ISO_2, lookup),
+            ).rejects.toThrow(/forgotten/u);
+          }
+        } finally {
+          await NodeFSP.rm(stateDir, { recursive: true, force: true });
+        }
+      });
+
+      it.live(
+        "P1-3: enforces secret & chunked 60-rule <style> Forget checks on proposeApp (persisting lastResponse), publishApp, buildProposal runner HTML, and spaceAppsStore.scrubForgotten",
+        () =>
+          Effect.gen(function* () {
+            const stateDir = yield* Effect.promise(() => makeTempStateDir());
+            yield* Effect.addFinalizer(() =>
+              Effect.promise(() => NodeFSP.rm(stateDir, { recursive: true, force: true })),
+            );
+            const { binding, secretsDir } = yield* Effect.promise(() =>
+              setupCoordinatorBinding(stateDir),
+            );
+            const wsStore = assistantWorkspaceStore(stateDir);
+            const ws = yield* Effect.promise(() => wsStore.read(binding));
+            const space = {
+              id: SPACE_1,
+              title: "Style Guard Space",
+              projectId: null,
+              updatedAt: ISO_1,
+            };
+            const edThread = sideChatThreadId(editorId(binding, space));
+            yield* Effect.promise(() =>
+              wsStore.write(binding, {
+                ...ws,
+                revision: ws.revision + 1,
+                spaces: [space],
+                chats: [
+                  {
+                    threadId: edThread,
+                    title: space.title,
+                    spaceId: space.id,
+                    archived: false,
+                    updatedAt: ISO_1,
+                  },
+                ],
+              }),
+            );
+
+            // Seed hash-only Forget exclusion for "Project Apollo"
+            const versionStore = memoryVersionStore(stateDir);
+            const exclStore = {
+              version: 1 as const,
+              bindingId: binding.id,
+              exclusions: [
+                {
+                  id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                  scopeKey: `binding:${binding.id}`,
+                  contentHash: fingerprintMemoryContent("Project Apollo"),
+                  normalizedV2: true as const,
+                  createdAt: ISO_1,
+                },
+              ],
+            };
+            yield* Effect.promise(() => versionStore.writeExclusions(exclStore));
+            const lookup = {
+              contentHashes: new Set([fingerprintMemoryContent("Project Apollo")]),
+              sourceHandleHashes: new Set<string>(),
+            };
+
+            const sixtyCssRules = Array.from(
+              { length: 65 },
+              (_, i) => `.rule-${i} { color: #${String(i).padStart(6, "0")}; padding: ${i}px; }`,
+            ).join("\n");
+            const longStyleForgottenHtml = `<style>\n${sixtyCssRules}\n</style><h1>Project Apollo</h1>`;
+            const scriptSecretHtml = `<div>App</div><script>const cfg = "DB_PASS=supersecret123";</script>`;
+            const iframeOnlyHtml = `<iframe srcdoc="<script>alert(1)</script>"></iframe>`;
+
+            // 1. proposeApp rejects secret, 60-rule forgotten HTML, and hostile-only iframe AND persists lastResponse!
+            const apps = spaceAppsStore(stateDir);
+            const badReplies = [
+              { id: "msg-secret", html: scriptSecretHtml, expectedReason: "secret" as const },
+              {
+                id: "msg-forgotten",
+                html: longStyleForgottenHtml,
+                expectedReason: "excluded" as const,
+              },
+              { id: "msg-iframe-only", html: iframeOnlyHtml, expectedReason: "invalid" as const },
+            ];
+            for (const entry of badReplies) {
+              const reply = {
+                threadId: edThread,
+                messageId: entry.id,
+                text: `\`\`\`pavra-app\n${entry.html}\n\`\`\``,
+                updatedAt: ISO_1,
+              };
+              const first = yield* Effect.promise(() =>
+                apps.proposeApp(binding.id, SPACE_1, 0, reply, { exclusions: lookup }),
+              );
+              expect(first.rejected).toBe(entry.expectedReason);
+              expect(first.record.proposal).toBeNull();
+              expect(first.record.lastResponse).toBe(taskKey(edThread, entry.id));
+
+              // Second call with the same reply is immediately consumed (no loop / no re-rejection)!
+              const second = yield* Effect.promise(() =>
+                apps.proposeApp(binding.id, SPACE_1, 0, reply, { exclusions: lookup }),
+              );
+              expect(second.changed).toBe(false);
+              expect(second.rejected).toBeUndefined();
+              expect(second.record.proposal).toBeNull();
+            }
+
+            // 2. publishApp via PavraSpaceService rejects secret HTML AND 60-rule forgotten HTML!
+            const runnerWithForgottenHtml = PavraBackgroundRunner.of({
+              resolveModel: () => Effect.succeed(null),
+              runStructuredJson: (input) =>
+                Effect.succeed({
+                  ok: true as const,
+                  value: Option.getOrThrow(
+                    input.decodeOutput({
+                      html: longStyleForgottenHtml,
+                      summary: "Safe looking summary",
+                    }),
+                  ),
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("codex"),
+                    model: "gpt-test",
+                  },
+                  stepsUsed: 1,
+                  toolCallsMade: 0,
+                }),
+              runToolLoop: () =>
+                Effect.succeed({ ok: false as const, reason: "model_unavailable" as const }),
+              getBudgetSnapshot: () => Effect.succeed({} as never),
+              cancelBinding: () => Effect.void,
+            });
+            const harness = buildServiceHarness({
+              stateDir,
+              secretsDir,
+              binding,
+              networkRole: "coordinator",
+              runner: runnerWithForgottenHtml,
+            });
+
+            yield* Effect.gen(function* () {
+              const svc = yield* PavraSpaceService.PavraSpaceService;
+              const secretPubExit = yield* svc
+                .updateApp({
+                  threadId: binding.threadId,
+                  spaceId: SPACE_1,
+                  change: { action: "publishApp", html: scriptSecretHtml },
+                })
+                .pipe(Effect.exit);
+              expect(Exit.isFailure(secretPubExit)).toBe(true);
+
+              const forgottenPubExit = yield* svc
+                .updateApp({
+                  threadId: binding.threadId,
+                  spaceId: SPACE_1,
+                  change: { action: "publishApp", html: longStyleForgottenHtml },
+                })
+                .pipe(Effect.exit);
+              expect(Exit.isFailure(forgottenPubExit)).toBe(true);
+
+              // 3. buildProposal rejects runner HTML with 60 <style> rules + <h1>Project Apollo</h1>!
+              const proposed = yield* svc.runMcp(binding.threadId, {
+                action: "propose",
+                requestId: "req-style-runner",
+                title: "Clean Board",
+                description: "A clean tracker",
+                kind: "interactive",
+                planPrompt: "Build a clean tracker",
+              });
+              const proposalId = JSON.parse(proposed.message).proposalId as string;
+              const built = yield* svc.buildProposal({ threadId: binding.threadId, proposalId });
+              expect(built.status).toBe("ready");
+              const createdSpace = (yield* Effect.promise(() => wsStore.read(binding))).spaces.find(
+                (s) => s.id === built.spaceId,
+              );
+              const builtApp = yield* Effect.promise(() =>
+                apps.getSpace(binding.id, built.spaceId!, createdSpace?.generation ?? 0),
+              );
+              // Runner HTML was rejected so ZERO interactive app version was published!
+              expect(builtApp.versions).toEqual([]);
+            }).pipe(Effect.provide(harness.layer));
+
+            // 4. spaceAppsStore.scrubForgotten (hash-only) catches forgotten text after 60 CSS rules!
+            yield* Effect.promise(() =>
+              apps.publishApp(binding.id, SPACE_1, 0, {
+                html: longStyleForgottenHtml,
+                summary: "Unrelated summary",
+                updatedAt: ISO_1,
+              }),
+            );
+            const scrubbedApps = yield* Effect.promise(() =>
+              apps.scrubForgotten(binding.id, exclStore),
+            );
+            expect(scrubbedApps).toBe(1);
+            expect(
+              (yield* Effect.promise(() => apps.getSpace(binding.id, SPACE_1, 0))).versions,
+            ).toEqual([]);
+          }),
+      );
+
+      it.live(
+        "P1-4 & P2-3: enforces Side-Chat task isolation, orphan-thread filtering, strict proposal ownership, Side-Chat Forget isolation, and archived/deleted/editor blocking",
+        () =>
+          Effect.gen(function* () {
+            const stateDir = yield* Effect.promise(() => makeTempStateDir());
+            yield* Effect.addFinalizer(() =>
+              Effect.promise(() => NodeFSP.rm(stateDir, { recursive: true, force: true })),
+            );
+            const { binding, secretsDir, network } = yield* Effect.promise(() =>
+              setupCoordinatorBinding(stateDir),
+            );
+            const sideA = sideChatThreadId("77777777-7777-4777-8777-777777777777");
+            const sideB = sideChatThreadId("88888888-8888-4888-8888-888888888888");
+            const archivedSide = sideChatThreadId(SIDE_UUID_ARCHIVED);
+            const deletedSide = sideChatThreadId("99999999-9999-4999-8999-999999999999");
+            const orphanedRetiredSide = sideChatThreadId("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+            const space = { id: SPACE_1, title: "Shared Space", projectId: null, updatedAt: ISO_1 };
+            const editorThread = sideChatThreadId(editorId(binding, space));
+
+            const taskMain = taskKey("task-main");
+            const taskSideA = taskKey("task-side-a");
+            const taskSideBPrivate = taskKey("task-side-b-private");
+            const taskSideBGoalLinked = taskKey("task-side-b-linked");
+            const taskOrphaned = taskKey("task-orphaned-retired");
+
+            const wsStore = assistantWorkspaceStore(stateDir);
+            const ws = yield* Effect.promise(() => wsStore.read(binding));
+            yield* Effect.promise(() =>
+              wsStore.write(binding, {
+                ...ws,
+                revision: ws.revision + 1,
+                spaces: [space],
+                chats: [
+                  {
+                    threadId: sideA,
+                    title: "Side A",
+                    spaceId: null,
+                    archived: false,
+                    updatedAt: ISO_1,
+                  },
+                  {
+                    threadId: sideB,
+                    title: "Side B",
+                    spaceId: null,
+                    archived: false,
+                    updatedAt: ISO_1,
+                  },
+                  {
+                    threadId: archivedSide,
+                    title: "Archived Side",
+                    spaceId: null,
+                    archived: true,
+                    updatedAt: ISO_1,
+                  },
+                  {
+                    threadId: editorThread,
+                    title: space.title,
+                    spaceId: space.id,
+                    archived: false,
+                    updatedAt: ISO_1,
+                  },
+                ],
+                goals: [
+                  {
+                    id: GOAL_1,
+                    title: "Public Launch Goal",
+                    detail: "",
+                    spaceId: SPACE_1,
+                    completed: false,
+                    source: null,
+                    updatedAt: ISO_1,
+                  },
+                ],
+                planning: {
+                  pending: [],
+                  receipts: [],
+                  events: [],
+                  links: [
+                    {
+                      goalId: GOAL_1,
+                      taskId: taskSideBGoalLinked,
+                      title: "Goal-linked Side B task",
+                      threadId: sideB,
+                    },
+                  ],
+                },
+              }),
+            );
+            yield* Effect.promise(() =>
+              chatPinStore(stateDir).markDeleted(binding.id, deletedSide),
+            );
+
+            const ledger = taskLedger(secretsDir, network.id);
+            yield* Effect.promise(() =>
+              ledger.write({
+                version: 1,
+                machineId: network.id,
+                inbox: [],
+                outbox: [
+                  {
+                    id: taskMain,
+                    assistant: binding.threadId,
+                    machineId: MEMBER_HOST_ID,
+                    text: "Main chat deployment task",
+                    status: "completed",
+                    attempted: true,
+                    returned: true,
+                    updatedAt: ISO_1,
+                  },
+                  {
+                    id: taskSideA,
+                    assistant: sideA,
+                    machineId: MEMBER_HOST_ID,
+                    text: "Side A private research task",
+                    status: "working",
+                    attempted: true,
+                    returned: false,
+                    updatedAt: ISO_1,
+                  },
+                  {
+                    id: taskSideBPrivate,
+                    assistant: sideB,
+                    machineId: MEMBER_HOST_ID,
+                    text: "Side B secret unlinked task",
+                    status: "working",
+                    attempted: true,
+                    returned: false,
+                    updatedAt: ISO_1,
+                  },
+                  {
+                    id: taskSideBGoalLinked,
+                    assistant: sideB,
+                    machineId: MEMBER_HOST_ID,
+                    text: "Side B linked goal task",
+                    status: "working",
+                    attempted: true,
+                    returned: false,
+                    updatedAt: ISO_1,
+                  },
+                  {
+                    id: taskOrphaned,
+                    assistant: orphanedRetiredSide,
+                    machineId: MEMBER_HOST_ID,
+                    text: "Orphaned retired thread task",
+                    status: "working",
+                    attempted: true,
+                    returned: false,
+                    updatedAt: ISO_1,
+                  },
+                ],
+              }),
+            );
+
+            const harness = buildServiceHarness({
+              stateDir,
+              secretsDir,
+              binding,
+              coordinatorId: network.id,
+              networkRole: "coordinator",
+            });
+
+            yield* Effect.gen(function* () {
+              const svc = yield* PavraSpaceService.PavraSpaceService;
+
+              // Side A getContext sees ONLY Side A's task (never Main, Side B, or orphaned!).
+              const sideACtx = yield* svc.getContext({ threadId: sideA, spaceId: SPACE_1 });
+              expect(sideACtx.tasks.map((t) => t.id)).toEqual([taskSideA]);
+
+              // Main getContext sees Main task + goal-linked active Side B task (NEVER unlinked Side A/B or orphaned!).
+              const mainCtx = yield* svc.getContext({
+                threadId: binding.threadId,
+                spaceId: SPACE_1,
+              });
+              expect(new Set(mainCtx.tasks.map((t) => t.id))).toEqual(
+                new Set([taskMain, taskSideBGoalLinked]),
+              );
+              expect(mainCtx.tasks.some((t) => t.id === taskSideBPrivate)).toBe(false);
+              expect(mainCtx.tasks.some((t) => t.id === taskSideA)).toBe(false);
+              expect(mainCtx.tasks.some((t) => t.id === taskOrphaned)).toBe(false);
+
+              // Proposals isolation: Side A proposal invisible to Main Chat and Side B across subscribeProposals, list, status, build, dismiss!
+              const propA = yield* svc.runMcp(sideA, {
+                action: "propose",
+                requestId: "req-side-a-private",
+                title: "Side A Private Space",
+                description: "Private to Side A",
+                kind: "markdown",
+                planPrompt: "Private plan",
+              });
+              const propAId = JSON.parse(propA.message).proposalId as string;
+
+              const mainList = JSON.parse(
+                (yield* svc.runMcp(binding.threadId, { action: "list" })).message,
+              );
+              expect(
+                mainList.proposals.some((p: { proposalId: string }) => p.proposalId === propAId),
+              ).toBe(false);
+              const sideBList = JSON.parse((yield* svc.runMcp(sideB, { action: "list" })).message);
+              expect(
+                sideBList.proposals.some((p: { proposalId: string }) => p.proposalId === propAId),
+              ).toBe(false);
+              const sideAList = JSON.parse((yield* svc.runMcp(sideA, { action: "list" })).message);
+              expect(
+                sideAList.proposals.some((p: { proposalId: string }) => p.proposalId === propAId),
+              ).toBe(true);
+
+              const mainSnap = yield* Stream.runHead(svc.subscribeProposals(binding.threadId));
+              expect(Option.isSome(mainSnap)).toBe(true);
+              if (Option.isSome(mainSnap)) {
+                expect(mainSnap.value.proposals.some((p) => p.proposalId === propAId)).toBe(false);
+              }
+              const mainStatusExit = yield* svc
+                .runMcp(binding.threadId, { action: "status", proposalId: propAId })
+                .pipe(Effect.exit);
+              expect(Exit.isFailure(mainStatusExit)).toBe(true);
+              const mainBuildExit = yield* svc
+                .buildProposal({ threadId: binding.threadId, proposalId: propAId })
+                .pipe(Effect.exit);
+              expect(Exit.isFailure(mainBuildExit)).toBe(true);
+              const mainDismissExit = yield* svc
+                .dismissProposal({ threadId: binding.threadId, proposalId: propAId })
+                .pipe(Effect.exit);
+              expect(Exit.isFailure(mainDismissExit)).toBe(true);
+
+              // P2-3: Archived Side Chat, Deleted Side Chat, AND Space Editor thread MUST be blocked on getContext, subscribeApp, and updateApp!
+              for (const blockedThread of [archivedSide, deletedSide, editorThread]) {
+                const ctxExit = yield* svc
+                  .getContext({ threadId: blockedThread, spaceId: SPACE_1 })
+                  .pipe(Effect.exit);
+                expect(Exit.isFailure(ctxExit)).toBe(true);
+
+                const subExit = yield* Stream.runHead(
+                  svc.subscribeApp(blockedThread, SPACE_1),
+                ).pipe(Effect.exit);
+                expect(Exit.isFailure(subExit)).toBe(true);
+
+                const updExit = yield* svc
+                  .updateApp({
+                    threadId: blockedThread,
+                    spaceId: SPACE_1,
+                    change: { action: "setState", state: { k: "v" } },
+                  })
+                  .pipe(Effect.exit);
+                expect(Exit.isFailure(updExit)).toBe(true);
+              }
+            }).pipe(Effect.provide(harness.layer));
+
+            // P1-4 Side-Chat Forget isolation: Side A Forget MUST NOT wipe Main Chat's published Space app versions or Space state!
+            yield* Effect.promise(() =>
+              spaceAppsStore(stateDir).publishApp(binding.id, SPACE_1, 0, {
+                html: "<main>Shared Phoenix Dashboard</main>",
+                summary: "Phoenix tracker",
+                updatedAt: ISO_1,
+              }),
+            );
+            yield* Effect.promise(() =>
+              spaceStateStore(stateDir).setState(
+                binding.id,
+                SPACE_1,
+                { project: "Phoenix Dashboard" },
+                ISO_1,
+              ),
+            );
+            yield* Effect.promise(() =>
+              spaceProposalsStore(stateDir).propose(binding.id, {
+                requestId: "req-main-phoenix",
+                originThreadId: binding.threadId,
+                title: "Main Phoenix Space",
+                description: "Main chat proposal",
+                kind: "interactive",
+                planPrompt: "Phoenix dashboard for Main",
+                nowIso: ISO_1,
+              }),
+            );
+            yield* Effect.promise(() =>
+              spaceProposalsStore(stateDir).propose(binding.id, {
+                requestId: "req-side-a-phoenix",
+                originThreadId: sideA,
+                title: "Side A Phoenix Space",
+                description: "Side A proposal",
+                kind: "interactive",
+                planPrompt: "Phoenix dashboard for Side A",
+                nowIso: ISO_1,
+              }),
+            );
+
+            // Seed a Side A private note matching "Phoenix" so Side A Forget has a target
+            const sideAConvFile = yield* Effect.promise(async () => {
+              const mod = await import("./journalStore.ts");
+              return mod.conversationFile(stateDir, binding, sideA);
+            });
+            const curSideConv = yield* Effect.promise(() => sideAConvFile.read());
+            yield* Effect.promise(() =>
+              sideAConvFile.write({
+                ...curSideConv,
+                sequence: curSideConv.sequence + 1,
+                notes: [
+                  {
+                    id: taskKey("note-side-a-phoenix"),
+                    summary: "Phoenix Dashboard notes in Side A",
+                    updatedAt: ISO_1,
+                    source: { kind: "message", threadId: sideA, messageId: "m-side-a" },
+                  },
+                ],
+              }),
+            );
+
+            const sideForgetPlan = yield* Effect.promise(() =>
+              buildForgetPlan({
+                stateDir,
+                binding,
+                threadId: sideA,
+                query: "Phoenix",
+                nowIso: ISO_2,
+              }),
+            );
+            expect(sideForgetPlan.scope).toBe("side");
+            yield* Effect.promise(() =>
+              executeForgetSweep({
+                stateDir,
+                binding,
+                storedPlan: sideForgetPlan,
+                targetIds: sideForgetPlan.targets.map((t) => t.targetId),
+                nowIso: ISO_2,
+              }),
+            );
+
+            // Main Space app version, Main Space state, AND Main proposal MUST survive Side A Forget!
+            expect(
+              (yield* Effect.promise(() =>
+                spaceAppsStore(stateDir).getSpace(binding.id, SPACE_1, 0),
+              )).versions.length,
+            ).toBe(1);
+            expect(
+              (yield* Effect.promise(() =>
+                spaceStateStore(stateDir).readState(binding.id, SPACE_1),
+              )).state,
+            ).toEqual({ project: "Phoenix Dashboard" });
+            const remainingProposals = (yield* Effect.promise(() =>
+              spaceProposalsStore(stateDir).read(binding.id),
+            )).proposals;
+            expect(remainingProposals.some((p) => p.requestId === "req-main-phoenix")).toBe(true);
+            expect(remainingProposals.some((p) => p.requestId === "req-side-a-phoenix")).toBe(
+              false,
+            );
+          }),
+      );
+
+      it.live(
+        "P1-5 & P3-2: enforces atomic dismiss vs building/ready, buildAttemptId fencing against stale complete/fail, and zero-orphan rollback on mid-flight Forget before AND after Space creation",
+        () =>
+          Effect.gen(function* () {
+            const stateDir = yield* Effect.promise(() => makeTempStateDir());
+            yield* Effect.addFinalizer(() =>
+              Effect.promise(() => NodeFSP.rm(stateDir, { recursive: true, force: true })),
+            );
+            const { binding, secretsDir } = yield* Effect.promise(() =>
+              setupCoordinatorBinding(stateDir),
+            );
+            const props = spaceProposalsStore(stateDir);
+            const wsStore = assistantWorkspaceStore(stateDir);
+
+            // 1. Atomic dismiss rejection during building & ready + buildAttemptId fencing!
+            const p1 = yield* Effect.promise(() =>
+              props.propose(binding.id, {
+                requestId: "req-atomic-fence",
+                originThreadId: binding.threadId,
+                title: "Atomic Fence Space",
+                description: "Tests attempt token fencing",
+                kind: "markdown",
+                planPrompt: "Plan",
+                nowIso: ISO_1,
+              }),
+            );
+            const attempt1 = yield* Effect.promise(() =>
+              props.tryBeginBuild(binding.id, p1.proposal.proposalId, { nowIso: ISO_1 }),
+            );
+            expect(attempt1.status).toBe("started");
+            const token1 = attempt1.status === "started" ? attempt1.buildAttemptId : "";
+
+            // Dismissing while building MUST be rejected atomically!
+            const dismissWhileBuilding = yield* Effect.promise(() =>
+              props.dismiss(binding.id, p1.proposal.proposalId, ISO_2),
+            );
+            expect(dismissWhileBuilding.status).toBe("building");
+
+            // Stale TTL takeover issues attempt2 with a NEW buildAttemptId!
+            const attempt2 = yield* Effect.promise(() =>
+              props.tryBeginBuild(binding.id, p1.proposal.proposalId, {
+                nowIso: ISO_STALE,
+                nowMs: Date.parse(ISO_STALE),
+                staleBuildingMs: STALE_SPACE_PROPOSAL_BUILDING_MS,
+              }),
+            );
+            expect(attempt2.status).toBe("started");
+            const token2 = attempt2.status === "started" ? attempt2.buildAttemptId : "";
+            expect(token2).not.toBe(token1);
+
+            // Stale attempt1 calling failBuild OR completeBuild MUST be a strict no-op!
+            expect(
+              yield* Effect.promise(() =>
+                props.failBuild(binding.id, p1.proposal.proposalId, {
+                  buildAttemptId: token1,
+                  error: "stale failure",
+                  nowIso: ISO_STALE,
+                }),
+              ),
+            ).toBeNull();
+            expect(
+              yield* Effect.promise(() =>
+                props.completeBuild(binding.id, p1.proposal.proposalId, {
+                  buildAttemptId: token1,
+                  spaceId: SPACE_1,
+                  nowIso: ISO_STALE,
+                }),
+              ),
+            ).toBeNull();
+
+            // Active attempt2 completes cleanly!
+            const completed = yield* Effect.promise(() =>
+              props.completeBuild(binding.id, p1.proposal.proposalId, {
+                buildAttemptId: token2,
+                spaceId: SPACE_1,
+                nowIso: ISO_STALE,
+              }),
+            );
+            expect(completed?.status).toBe("ready");
+
+            // Dismissing a ready proposal MUST be rejected atomically!
+            const dismissWhenReady = yield* Effect.promise(() =>
+              props.dismiss(binding.id, p1.proposal.proposalId, ISO_STALE),
+            );
+            expect(dismissWhenReady.status).toBe("ready");
+
+            // Dismissed proposal can NEVER be resurrected to ready or failed!
+            const p2 = yield* Effect.promise(() =>
+              props.propose(binding.id, {
+                requestId: "req-never-resurrect",
+                originThreadId: binding.threadId,
+                title: "Dismissed Proposal",
+                description: "Never resurrects",
+                kind: "markdown",
+                planPrompt: "Plan",
+                nowIso: ISO_1,
+              }),
+            );
+            const dismissed = yield* Effect.promise(() =>
+              props.dismiss(binding.id, p2.proposal.proposalId, ISO_2),
+            );
+            expect(dismissed.status).toBe("dismissed");
+            expect(
+              yield* Effect.promise(() =>
+                props.completeBuild(binding.id, p2.proposal.proposalId, {
+                  buildAttemptId: token2,
+                  spaceId: SPACE_1,
+                  nowIso: ISO_3,
+                }),
+              ),
+            ).toBeNull();
+            expect(
+              yield* Effect.promise(() =>
+                props.failBuild(binding.id, p2.proposal.proposalId, {
+                  buildAttemptId: token2,
+                  error: "late error",
+                  nowIso: ISO_3,
+                }),
+              ),
+            ).toBeNull();
+            const p2Final = (yield* Effect.promise(() => props.read(binding.id))).proposals.find(
+              (p) => p.proposalId === p2.proposal.proposalId,
+            );
+            expect(p2Final?.status).toBe("dismissed");
+
+            // 2. Mid-flight Forget during PavraBackgroundRunner (BEFORE Space creation) -> ZERO Space & ZERO Editor created!
+            const pRunnerForget = yield* Effect.promise(() =>
+              props.propose(binding.id, {
+                requestId: "req-forget-in-runner",
+                originThreadId: binding.threadId,
+                title: "Project Nebula Secret Space",
+                description: "Forgotten during runner",
+                kind: "interactive",
+                planPrompt: "Build Project Nebula dashboard",
+                nowIso: ISO_1,
+              }),
+            );
+            const versionStore = memoryVersionStore(stateDir);
+            const forgetRunner = PavraBackgroundRunner.of({
+              resolveModel: () => Effect.succeed(null),
+              runStructuredJson: (input) =>
+                Effect.gen(function* () {
+                  // Trigger Forget exclusion mid-flight while runner is executing!
+                  yield* Effect.promise(() =>
+                    versionStore.writeExclusions({
+                      version: 1,
+                      bindingId: binding.id,
+                      exclusions: [
+                        {
+                          id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+                          scopeKey: `binding:${binding.id}`,
+                          contentHash: fingerprintMemoryContent("Project Nebula"),
+                          normalizedV2: true,
+                          createdAt: ISO_2,
+                        },
+                      ],
+                    }),
+                  );
+                  return {
+                    ok: true as const,
+                    value: Option.getOrThrow(
+                      input.decodeOutput({
+                        html: "<div>Project Nebula</div>",
+                        summary: "Nebula",
+                      }),
+                    ),
+                    modelSelection: {
+                      instanceId: ProviderInstanceId.make("codex"),
+                      model: "gpt-test",
+                    },
+                    stepsUsed: 1,
+                    toolCallsMade: 0,
+                  };
+                }),
+              runToolLoop: () =>
+                Effect.succeed({ ok: false as const, reason: "model_unavailable" as const }),
+              getBudgetSnapshot: () => Effect.succeed({} as never),
+              cancelBinding: () => Effect.void,
+            });
+            const runnerForgetHarness = buildServiceHarness({
+              stateDir,
+              secretsDir,
+              binding,
+              networkRole: "coordinator",
+              runner: forgetRunner,
+            });
+            const runnerForgetExit = yield* Effect.gen(function* () {
+              const svc = yield* PavraSpaceService.PavraSpaceService;
+              return yield* svc.buildProposal({
+                threadId: binding.threadId,
+                proposalId: pRunnerForget.proposal.proposalId,
+              });
+            }).pipe(Effect.provide(runnerForgetHarness.layer), Effect.exit);
+            expect(Exit.isFailure(runnerForgetExit)).toBe(true);
+            const wsAfterRunnerForget = yield* Effect.promise(() => wsStore.read(binding));
+            expect(wsAfterRunnerForget.spaces).toEqual([]);
+            expect(wsAfterRunnerForget.chats).toEqual([]);
+
+            // 3. Failure AFTER Space + Editor creation (during sendToThread) rolls back Space AND Editor cleanly!
+            const pPostCreateFail = yield* Effect.promise(() =>
+              props.propose(binding.id, {
+                requestId: "req-post-create-fail",
+                originThreadId: binding.threadId,
+                title: "Rollback Target Space",
+                description: "Send fails after Space & Editor creation",
+                kind: "markdown",
+                planPrompt: "Plan",
+                nowIso: ISO_1,
+              }),
+            );
+            const sendFailHarness = buildServiceHarness({
+              stateDir,
+              secretsDir,
+              binding,
+              networkRole: "coordinator",
+              sendShouldFail: true,
+            });
+            const sendFailExit = yield* Effect.gen(function* () {
+              const svc = yield* PavraSpaceService.PavraSpaceService;
+              return yield* svc.buildProposal({
+                threadId: binding.threadId,
+                proposalId: pPostCreateFail.proposal.proposalId,
+              });
+            }).pipe(Effect.provide(sendFailHarness.layer), Effect.exit);
+            expect(Exit.isFailure(sendFailExit)).toBe(true);
+            const wsAfterSendFail = yield* Effect.promise(() => wsStore.read(binding));
+            expect(wsAfterSendFail.spaces).toEqual([]);
+            expect(wsAfterSendFail.chats).toEqual([]);
+          }),
+      );
+
+      it.live(
+        "P1-6: accepts user-confirmed pavra-space-proposal-msg-* seeds for BOTH ```pavra-app (PavraSpaceService) and ```pavra-page (PavraJournalService) while excluding generic server notices",
+        () =>
+          Effect.gen(function* () {
+            const stateDir = yield* Effect.promise(() => makeTempStateDir());
+            yield* Effect.addFinalizer(() =>
+              Effect.promise(() => NodeFSP.rm(stateDir, { recursive: true, force: true })),
+            );
+            const { binding, secretsDir } = yield* Effect.promise(() =>
+              setupCoordinatorBinding(stateDir),
+            );
+            const wsStore = assistantWorkspaceStore(stateDir);
+            const space = {
+              id: SPACE_1,
+              title: "Seeded Studio",
+              projectId: null,
+              updatedAt: ISO_1,
+            };
+            const edThread = sideChatThreadId(editorId(binding, space));
+            const ws = yield* Effect.promise(() => wsStore.read(binding));
+            yield* Effect.promise(() =>
+              wsStore.write(binding, {
+                ...ws,
+                revision: ws.revision + 1,
+                spaces: [space],
+                chats: [
+                  {
+                    threadId: edThread,
+                    title: space.title,
+                    spaceId: space.id,
+                    archived: false,
+                    updatedAt: ISO_1,
+                  },
+                ],
+              }),
+            );
+
+            const runProposal = RunId.make("run-proposal-seed");
+            const runGenericServer = RunId.make("run-generic-server");
+            const proposalTimeline: OrchestrationV2ProjectedTurnItem[] = [
+              {
+                position: 0,
+                visibility: "local",
+                sourceThreadId: edThread,
+                sourceItemId: TurnItemId.make("ti-1"),
+                item: {
+                  id: TurnItemId.make("ti-1"),
+                  type: "user_message",
+                  threadId: edThread,
+                  runId: runProposal,
+                  messageId: MessageId.make(`pavra-space-proposal-msg-${"a".repeat(64)}`),
+                  text: "Build this Space",
+                  createdBy: "agent",
+                  creationSource: "server",
+                  status: "completed",
+                  updatedAt: DateTime.makeUnsafe(Date.parse(ISO_1)),
+                } as never,
+              },
+              {
+                position: 1,
+                visibility: "local",
+                sourceThreadId: edThread,
+                sourceItemId: TurnItemId.make("ti-2"),
+                item: {
+                  id: TurnItemId.make("ti-2"),
+                  type: "assistant_message",
+                  threadId: edThread,
+                  runId: runProposal,
+                  messageId: MessageId.make("msg-seeded-app-and-page"),
+                  text: [
+                    "Here are both proposals:",
+                    "```pavra-page",
+                    "# Seeded Checklist",
+                    "- [ ] Step 1",
+                    "```",
+                    "```pavra-app",
+                    "<!-- summary: Seeded interactive app -->",
+                    "<main>Seeded Live App</main>",
+                    "```",
+                  ].join("\n"),
+                  streaming: false,
+                  status: "completed",
+                  updatedAt: DateTime.makeUnsafe(Date.parse(ISO_2)),
+                } as never,
+              },
+              // Generic server notice (NOT pavra-space-proposal-msg-*) MUST stay excluded!
+              {
+                position: 2,
+                visibility: "local",
+                sourceThreadId: edThread,
+                sourceItemId: TurnItemId.make("ti-3"),
+                item: {
+                  id: TurnItemId.make("ti-3"),
+                  type: "user_message",
+                  threadId: edThread,
+                  runId: runGenericServer,
+                  messageId: MessageId.make("pavra-server-notice-1"),
+                  text: "Unprompted notice",
+                  createdBy: "agent",
+                  creationSource: "server",
+                  status: "completed",
+                  updatedAt: DateTime.makeUnsafe(Date.parse(ISO_2)),
+                } as never,
+              },
+              {
+                position: 3,
+                visibility: "local",
+                sourceThreadId: edThread,
+                sourceItemId: TurnItemId.make("ti-4"),
+                item: {
+                  id: TurnItemId.make("ti-4"),
+                  type: "assistant_message",
+                  threadId: edThread,
+                  runId: runGenericServer,
+                  messageId: MessageId.make("msg-generic-ignored"),
+                  text: "```pavra-app\n<main>SHOULD BE IGNORED</main>\n```",
+                  streaming: false,
+                  status: "completed",
+                  updatedAt: DateTime.makeUnsafe(Date.parse(ISO_3)),
+                } as never,
+              },
+            ];
+
+            // Default completedExchanges (used by digesting/memory) MUST exclude BOTH server messages!
+            expect(completedExchanges(edThread, proposalTimeline)).toEqual([]);
+            // Opt-in allowSpaceProposalSeeds accepts ONLY pavra-space-proposal-msg-*!
+            const allowedExchanges = completedExchanges(edThread, proposalTimeline, {
+              allowSpaceProposalSeeds: true,
+            });
+            expect(allowedExchanges.length).toBe(1);
+            expect(allowedExchanges[0]?.answer.messageId).toBe("msg-seeded-app-and-page");
+
+            // End-to-end PavraSpaceService.subscribeApp extracts ```pavra-app from seeded exchange!
+            const spaceHarness = buildServiceHarness({
+              stateDir,
+              secretsDir,
+              binding,
+              networkRole: "coordinator",
+            });
+            spaceHarness.timelines.set(edThread, proposalTimeline);
+            const appSnap = yield* Effect.gen(function* () {
+              const svc = yield* PavraSpaceService.PavraSpaceService;
+              return yield* Stream.runHead(svc.subscribeApp(binding.threadId, SPACE_1));
+            }).pipe(Effect.provide(spaceHarness.layer));
+            expect(Option.isSome(appSnap)).toBe(true);
+            if (Option.isSome(appSnap)) {
+              expect(appSnap.value.proposal?.messageId).toBe("msg-seeded-app-and-page");
+              expect(appSnap.value.proposal?.html).toContain("Seeded Live App");
+              expect(appSnap.value.proposal?.html).not.toContain("SHOULD BE IGNORED");
+            }
+
+            // End-to-end PavraJournalService.subscribePage extracts ```pavra-page from seeded exchange!
+            const fakeJournalAssistant = PavraAssistant.of({
+              ...spaceHarness.assistant,
+              commitPage: (_tid, page) =>
+                Effect.promise(async () => {
+                  await pageFile(stateDir, binding, space).write(page);
+                  return true;
+                }),
+            });
+            const journalLayer = Layer.effect(
+              PavraJournalService,
+              PavraJournalServiceModule.make,
+            ).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  NodeServices.layer,
+                  NodeCrypto.layer,
+                  Layer.succeed(ServerConfig, { stateDir, secretsDir } as never),
+                  Layer.succeed(PavraAssistant, fakeJournalAssistant),
+                  Layer.succeed(
+                    PavraTaskEngine,
+                    PavraTaskEngine.of({ subscribe: () => Stream.make([]) } as never),
+                  ),
+                  Layer.succeed(ThreadManagementService, {
+                    getTimelinePage: (tid: ThreadId) =>
+                      Effect.succeed({
+                        items: tid === edThread ? proposalTimeline : [],
+                        nextBeforePosition: null,
+                      }),
+                  } as never),
+                  Layer.succeed(JournalWriter.JournalWriter, {
+                    write: () => Effect.succeed([]),
+                  }),
+                ),
+              ),
+            );
+            const pageSnap = yield* Effect.gen(function* () {
+              const journal = yield* PavraJournalService;
+              return yield* Stream.runHead(journal.subscribePage(binding.threadId, SPACE_1));
+            }).pipe(Effect.provide(journalLayer));
+            expect(Option.isSome(pageSnap)).toBe(true);
+            if (Option.isSome(pageSnap)) {
+              expect(pageSnap.value.proposal?.messageId).toBe("msg-seeded-app-and-page");
+              expect(pageSnap.value.proposal?.content).toContain("# Seeded Checklist");
+            }
+          }),
+      );
+
+      it.live(
+        "P2-4: PavraMemoryService exportSpaceHtml wraps Interactive Space with buildSandboxedSpaceDocument (readOnly, offline window.pavraSpace, single valid document, hostile tags stripped)",
+        () =>
+          Effect.gen(function* () {
+            const stateDir = yield* Effect.promise(() => makeTempStateDir());
+            yield* Effect.addFinalizer(() =>
+              Effect.promise(() => NodeFSP.rm(stateDir, { recursive: true, force: true })),
+            );
+            const { binding, secretsDir } = yield* Effect.promise(() =>
+              setupCoordinatorBinding(stateDir),
+            );
+            const wsStore = assistantWorkspaceStore(stateDir);
+            const space = { id: SPACE_1, title: "Budget App", projectId: null, updatedAt: ISO_1 };
+            const ws = yield* Effect.promise(() => wsStore.read(binding));
+            yield* Effect.promise(() =>
+              wsStore.write(binding, {
+                ...ws,
+                revision: ws.revision + 1,
+                spaces: [space],
+              }),
+            );
+            yield* Effect.promise(() =>
+              spaceAppsStore(stateDir).publishApp(binding.id, SPACE_1, 0, {
+                html: `<!doctype html><html><head><meta data-http-equiv="safe" http-equiv="refresh" content="0;url=https://evil.test/"><style>body{padding:12px}</style></head><body><main id="app">Budget v1</main><script>window.pavraSpace.getContext();</script></body></html>`,
+                summary: "Budget tracker",
+                updatedAt: ISO_1,
+              }),
+            );
+
+            const memLayer = Layer.effect(
+              PavraMemoryServiceModule.PavraMemoryService,
+              PavraMemoryServiceModule.make,
+            ).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  NodeServices.layer,
+                  NodeCrypto.layer,
+                  Layer.succeed(ServerConfig, { stateDir, secretsDir } as never),
+                  Layer.succeed(PavraAssistant, {
+                    network: null,
+                    resolve: () => Effect.succeed(binding),
+                    resolvePersonalConversation: (tid: ThreadId) =>
+                      Effect.succeed({
+                        binding,
+                        projectId: binding.projectId,
+                        archived: false,
+                        threadId: tid,
+                      }),
+                  } as never),
+                  Layer.succeed(ThreadManagementService, {
+                    getTimelinePage: () =>
+                      Effect.succeed({ items: [], hasMore: false, hasEarlier: false }),
+                    getThreadShell: () => Effect.succeed(null),
+                  } as never),
+                  Layer.succeed(JournalWriter.JournalWriter, {
+                    write: () => Effect.succeed([]),
+                  }),
+                ),
+              ),
+            );
+
+            const exported = yield* Effect.gen(function* () {
+              const mem = yield* PavraMemoryServiceModule.PavraMemoryService;
+              return yield* mem.command({
+                action: "exportSpaceHtml",
+                threadId: binding.threadId,
+                spaceId: SPACE_1,
+              });
+            }).pipe(Effect.provide(memLayer));
+
+            expect(exported.kind).toBe("spaceHtml");
+            if (exported.kind === "spaceHtml") {
+              // Single valid HTML document — NEVER nested `<body><!doctype html>`!
+              expect(exported.html.match(/<!doctype html>/giu)?.length).toBe(1);
+              expect(exported.html.match(/<head>/giu)?.length).toBe(1);
+              expect(exported.html.match(/<body>/giu)?.length).toBe(1);
+              expect(exported.html).toContain(
+                `<head><meta http-equiv="Content-Security-Policy" content="${PAVRA_SPACE_STRICT_CSP}">`,
+              );
+              expect(exported.html).toContain('"readOnly":true');
+              expect(exported.html).toContain('"goals":[]');
+              expect(exported.html).toContain('"tasks":[]');
+              expect(exported.html).toContain("window.pavraSpace");
+              expect(exported.html).toContain("Budget v1");
+              expect(exported.html).toContain("body{padding:12px}");
+              expect(exported.html.toLowerCase()).not.toContain("evil.test");
+            }
+          }),
+      );
+    });
   });
 });

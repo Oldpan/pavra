@@ -68,6 +68,21 @@ import { usePersonalChatTheme } from "./PersonalChatTheme";
 
 const IDLE_SPACE_APP_ATOM = Atom.make(AsyncResult.initial<PavraSpaceAppSnapshot, never>());
 
+function resolveSpaceAppThreadRef(
+  session: AssistantSession,
+  editorThreadId: ThreadId | null | undefined,
+) {
+  const currentChat = session.workspace.chats.find(
+    (chat) => chat.threadId === session.threadRef.threadId,
+  );
+  const isEditorOrArchived =
+    (currentChat !== undefined && (currentChat.pageEditor === true || currentChat.archived)) ||
+    (editorThreadId != null && editorThreadId === session.threadRef.threadId);
+  return isEditorOrArchived
+    ? { environmentId: session.threadRef.environmentId, threadId: session.workspace.mainThreadId }
+    : session.threadRef;
+}
+
 async function exportSpaceHtmlDocument(input: {
   readonly runMemoryCommand: (arg: {
     readonly environmentId: AssistantSession["threadRef"]["environmentId"];
@@ -408,9 +423,15 @@ function SpacePageDrawerCard({
   const state = useAtomValue(pageAtom);
   const retry = useAtomRefresh(pageAtom);
   const mutation = useSpacePageMutation(session, space.id);
+  const page = resolveActiveSpacePage(
+    state._tag === "Success" ? state.value : null,
+    mutation.pendingReturn,
+    space.id,
+  );
+  const spaceAppThreadRef = resolveSpaceAppThreadRef(session, page?.editorThreadId);
   const interactiveEnabled = session.interactiveSpacesSupported === true;
   const appAtom = interactiveEnabled
-    ? projectEnvironment.pavraSpaceAppAtom(session.threadRef, space.id)
+    ? projectEnvironment.pavraSpaceAppAtom(spaceAppThreadRef, space.id)
     : IDLE_SPACE_APP_ATOM;
   const appState = useAtomValue(appAtom);
   const spaceApp =
@@ -422,11 +443,6 @@ function SpacePageDrawerCard({
   const pCopy = pavraProactiveCopy(messages);
   const [openError, setOpenError] = useState(false);
 
-  const page = resolveActiveSpacePage(
-    state._tag === "Success" ? state.value : null,
-    mutation.pendingReturn,
-    space.id,
-  );
   const current = page?.versions[0] ?? null;
   const previewRows = current ? pageRows(current.content).slice(0, 3) : [];
 
@@ -602,9 +618,15 @@ function SpacePageSheetInner({
   const state = useAtomValue(pageAtom);
   const retry = useAtomRefresh(pageAtom);
   const mutation = useSpacePageMutation(session, space.id);
+  const page = resolveActiveSpacePage(
+    state._tag === "Success" ? state.value : null,
+    mutation.pendingReturn,
+    space.id,
+  );
+  const spaceAppThreadRef = resolveSpaceAppThreadRef(session, page?.editorThreadId);
   const interactiveEnabled = session.interactiveSpacesSupported === true;
   const appAtom = interactiveEnabled
-    ? projectEnvironment.pavraSpaceAppAtom(session.threadRef, space.id)
+    ? projectEnvironment.pavraSpaceAppAtom(spaceAppThreadRef, space.id)
     : IDLE_SPACE_APP_ATOM;
   const appState = useAtomValue(appAtom);
   const updateSpaceApp = useAtomCommand(projectEnvironment.pavraUpdateSpaceApp, {
@@ -640,9 +662,9 @@ function SpacePageSheetInner({
     if (!isStateMutation) setAppBusy(true);
     const previousRevision = streamApp?.revision ?? null;
     const outcome = await updateSpaceApp({
-      environmentId: session.threadRef.environmentId,
+      environmentId: spaceAppThreadRef.environmentId,
       input: {
-        threadId: session.threadRef.threadId,
+        threadId: spaceAppThreadRef.threadId,
         spaceId: space.id,
         ...(revision !== undefined ? { revision } : {}),
         change,
@@ -659,8 +681,8 @@ function SpacePageSheetInner({
 
   const fetchLiveContext = async (): Promise<PavraSpaceHostContext> => {
     const outcome = await getSpaceContext({
-      environmentId: session.threadRef.environmentId,
-      input: { threadId: session.threadRef.threadId, spaceId: space.id },
+      environmentId: spaceAppThreadRef.environmentId,
+      input: { threadId: spaceAppThreadRef.threadId, spaceId: space.id },
     });
     if (outcome._tag === "Success") return outcome.value;
     if (spaceApp) return spaceApp.context;
@@ -694,11 +716,6 @@ function SpacePageSheetInner({
   const [restoreFailed, setRestoreFailed] = useState(false);
   const [failedAction, setFailedAction] = useState<FailedSpaceAction | null>(null);
 
-  const page = resolveActiveSpacePage(
-    state._tag === "Success" ? state.value : null,
-    mutation.pendingReturn,
-    space.id,
-  );
   const current = page?.versions[0] ?? null;
   const draftEval = draft && page ? evaluateSpacePageDraft(draft, page) : null;
   const inspectedVersion =

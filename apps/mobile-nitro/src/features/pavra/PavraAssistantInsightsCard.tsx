@@ -41,7 +41,10 @@ import { Pressable } from "../../ui/Pressable.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { dismissKeyboard } from "../../ui/uikit.ts";
-import { selectInsightsSubscriptionAtoms } from "./pavraInsightsSubscriptions.ts";
+import {
+  resolveNitroSpaceProposalActionMode,
+  selectInsightsSubscriptionAtoms,
+} from "./pavraInsightsSubscriptions.ts";
 
 function isSafeHttpsUrl(url: string): boolean {
   return /^https:\/\//iu.test(url.trim());
@@ -57,13 +60,18 @@ function InsightsGate({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   const memoryAllowed = useAtomValue(
     projectEnvironment.pavraMemoryCommand.permissionAtom(threadRef.environmentId),
   );
+  const spaceProposalsAllowed = useAtomValue(
+    projectEnvironment.pavraBuildSpaceProposal.permissionAtom(threadRef.environmentId),
+  );
   const focused = useIsFocused();
   const ideasSupported = isPavraExecutableIdeasSupported(config) && config?.pavraJournal === true;
   const bookkeepingSupported =
     isPavraGoalBookkeepingSupported(config) && config?.pavraWorkspace === true;
   const memorySupported = memoryAllowed && isPavraMemorySupported(config);
   const interactiveSpacesSupported =
-    isPavraInteractiveSpacesSupported(config) && config?.pavraJournal === true;
+    spaceProposalsAllowed &&
+    isPavraInteractiveSpacesSupported(config) &&
+    config?.pavraJournal === true;
   if (
     !focused ||
     (!ideasSupported && !bookkeepingSupported && !memorySupported && !interactiveSpacesSupported)
@@ -78,6 +86,7 @@ function InsightsGate({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
       bookkeepingSupported={bookkeepingSupported}
       memorySupported={memorySupported}
       interactiveSpacesSupported={interactiveSpacesSupported}
+      spaceProposalsAllowed={spaceProposalsAllowed}
     />
   );
 }
@@ -88,12 +97,14 @@ function InsightsBody({
   bookkeepingSupported,
   memorySupported,
   interactiveSpacesSupported,
+  spaceProposalsAllowed,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly ideasSupported: boolean;
   readonly bookkeepingSupported: boolean;
   readonly memorySupported: boolean;
   readonly interactiveSpacesSupported: boolean;
+  readonly spaceProposalsAllowed: boolean;
 }) {
   const theme = useTheme();
   const messages = useMessages();
@@ -103,7 +114,13 @@ function InsightsBody({
   const { journalAtom, workspaceAtom, bookkeepingAtom, memoryAtom, spaceProposalsAtom } =
     selectInsightsSubscriptionAtoms(
       threadRef,
-      { ideasSupported, bookkeepingSupported, memorySupported, interactiveSpacesSupported },
+      {
+        ideasSupported,
+        bookkeepingSupported,
+        memorySupported,
+        interactiveSpacesSupported,
+        spaceProposalsAllowed,
+      },
       projectEnvironment,
     );
   const journalRes = useAtomValue(journalAtom);
@@ -864,7 +881,13 @@ export function PavraSpaceProposalsDetailScreen() {
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
   const params = useRoute().params as DetailRoutes["PavraSpaceProposalsDetail"];
   const config = useAtomValue(serverEnvironment.configValueAtom(params.environmentId));
-  const supported = isPavraInteractiveSpacesSupported(config) && config?.pavraJournal === true;
+  const spaceProposalsAllowed = useAtomValue(
+    projectEnvironment.pavraBuildSpaceProposal.permissionAtom(params.environmentId),
+  );
+  const supported =
+    spaceProposalsAllowed &&
+    isPavraInteractiveSpacesSupported(config) &&
+    config?.pavraJournal === true;
   const focused = useIsFocused();
   useEffect(() => {
     if (!supported && focused) navigation.goBack();
@@ -962,8 +985,12 @@ function PavraSpaceProposalsDetailContent(props: DetailRoutes["PavraSpaceProposa
         ) : (
           <GroupedSection key="proposals" title={copy.spaceProposalsTitle}>
             {proposals.map((proposal) => {
-              const isBuilding = busyIds.has(proposal.proposalId) || proposal.status === "building";
-              const isReady = proposal.status === "ready" && proposal.spaceId !== undefined;
+              const actionMode = resolveNitroSpaceProposalActionMode(proposal, {
+                busy: busyIds.has(proposal.proposalId),
+              });
+              const isBuilding = actionMode === "building";
+              const isReady =
+                actionMode === "ready_open_editor" || actionMode === "ready_without_editor";
               const isFailed =
                 proposal.status === "failed" || Boolean(localErrors[proposal.proposalId]);
               const isInteractive = proposal.kind === "interactive";
@@ -1010,14 +1037,14 @@ function PavraSpaceProposalsDetailContent(props: DetailRoutes["PavraSpaceProposa
                     </Text>
                   ) : null}
                   <View layout={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                    {isBuilding ? (
+                    {actionMode === "building" ? (
                       <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                         <ActivityIndicator layout={{ width: 16, height: 16 }} />
                         <Text fontSize={13} color={theme.secondary}>
                           {copy.spaceProposalBuilding}
                         </Text>
                       </View>
-                    ) : isReady && proposal.editorThreadId ? (
+                    ) : actionMode === "ready_open_editor" ? (
                       <Button
                         label={copy.spaceProposalOpen}
                         tone="primary"
@@ -1031,6 +1058,10 @@ function PavraSpaceProposalsDetailContent(props: DetailRoutes["PavraSpaceProposa
                           });
                         }}
                       />
+                    ) : actionMode === "ready_without_editor" ? (
+                      <Text fontSize={12} fontWeight="medium" color={theme.done}>
+                        {copy.spaceProposalReady}
+                      </Text>
                     ) : (
                       <>
                         <Button

@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Deterministic SHA-256 content/handle fingerprints for exclusion tombstones.
 import * as NodeCrypto from "node:crypto";
 import type { PavraMemoryEvidenceHandle } from "@t3tools/contracts/pavraMemory";
+import { decodeHtmlEntities } from "@t3tools/shared/pavra/interactiveSpace";
 
 export interface RedactionResult {
   readonly text: string;
@@ -645,6 +646,367 @@ export function textMatchesExclusionLookup(
     }
   }
   return false;
+}
+
+const CHUNKED_EXCLUSION_WORD_WINDOW = 32;
+const CHUNKED_EXCLUSION_WORD_STRIDE = 24; // overlap = 8 == MAX_EXCLUSION_WORD_SPAN
+const CHUNKED_EXCLUSION_CJK_WINDOW = 112;
+const CHUNKED_EXCLUSION_CJK_STRIDE = 96; // overlap = 16 == MAX_EXCLUSION_CJK_SPAN
+const DELIMITER_SPLIT_RE = /[\s"'`<>()[\]{},;=|/\\:：，。；！？、]+/u;
+
+/**
+ * Chunked variant of `textMatchesExclusionLookup` that slides overlapping <= 32-word windows
+ * (and <= 112-char CJK windows) across arbitrary-length strings and delimiter-separated tokens
+ * so long texts (> 48 words / > 128 CJK chars) or attached punctuation/JSON/HTML delimiters
+ * never hide forgotten terms.
+ */
+export function textMatchesExclusionLookupChunked(
+  text: string | undefined,
+  exclusions: ExclusionLookup | undefined,
+  options?: { readonly extraTerms?: readonly string[] },
+): boolean {
+  if (!text) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (textMatchesExclusionLookup(trimmed, exclusions, options)) return true;
+  if (!exclusions || exclusions.contentHashes.size === 0) return false;
+
+  const redacted = redactMemorySecrets(trimmed).text.trim();
+  const candidates = redacted && redacted !== trimmed ? [trimmed, redacted] : [trimmed];
+
+  const checkWordWindows = (tokens: readonly string[], startOffset: number): boolean => {
+    for (let i = startOffset; i < tokens.length; i += CHUNKED_EXCLUSION_WORD_STRIDE) {
+      const chunk = tokens.slice(i, i + CHUNKED_EXCLUSION_WORD_WINDOW).join(" ");
+      if (chunk && textMatchesExclusionLookup(chunk, exclusions)) return true;
+      if (i + CHUNKED_EXCLUSION_WORD_WINDOW >= tokens.length) break;
+    }
+    return false;
+  };
+
+  for (const candidate of candidates) {
+    const wsTokens = candidate.split(/\s+/u).filter(Boolean);
+    if (
+      wsTokens.length > MAX_EXCLUSION_TOKEN_COUNT &&
+      checkWordWindows(wsTokens, CHUNKED_EXCLUSION_WORD_STRIDE)
+    ) {
+      return true;
+    }
+
+    const delimTokens = candidate.split(DELIMITER_SPLIT_RE).filter(Boolean);
+    const differsFromWs =
+      delimTokens.length !== wsTokens.length ||
+      delimTokens.some((tok, idx) => tok !== wsTokens[idx]);
+    if (differsFromWs && delimTokens.length > 0 && checkWordWindows(delimTokens, 0)) {
+      return true;
+    }
+
+    if (CJK_SCRIPT_RE.test(candidate)) {
+      const checkLongRuns = (re: RegExp): boolean => {
+        for (const match of candidate.matchAll(re)) {
+          const chars = Array.from(match[0]);
+          if (chars.length <= MAX_EXCLUSION_CJK_RUN_CHARS) continue;
+          for (
+            let pos = CHUNKED_EXCLUSION_CJK_STRIDE;
+            pos < chars.length;
+            pos += CHUNKED_EXCLUSION_CJK_STRIDE
+          ) {
+            const chunk = chars.slice(pos, pos + CHUNKED_EXCLUSION_CJK_WINDOW).join("");
+            if (chunk && textMatchesExclusionLookup(chunk, exclusions)) return true;
+            if (pos + CHUNKED_EXCLUSION_CJK_WINDOW >= chars.length) break;
+          }
+        }
+        return false;
+      };
+      if (checkLongRuns(CJK_PURE_RUN_RE) || checkLongRuns(CJK_MIXED_RUN_RE)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function stripHtmlTagsQuoteAware(html: string): string {
+  const len = html.length;
+  let out = "";
+  let pos = 0;
+  while (pos < len) {
+    const lt = html.indexOf("<", pos);
+    if (lt < 0) {
+      out += html.slice(pos);
+      break;
+    }
+    if (lt > pos) out += html.slice(pos, lt);
+    if (html.startsWith("<!--", lt)) {
+      const end = html.indexOf("-->", lt + 4);
+      out += " ";
+      pos = end >= 0 ? end + 3 : len;
+      continue;
+    }
+    let cursor = lt + 1;
+    let quote = 0;
+    while (cursor < len) {
+      const ch = html.charCodeAt(cursor);
+      if (quote !== 0) {
+        if (ch === quote) quote = 0;
+      } else if (ch === 34 /* " */ || ch === 39 /* ' */) {
+        quote = ch;
+      } else if (ch === 62 /* > */) {
+        cursor += 1;
+        break;
+      }
+      cursor += 1;
+    }
+    out += " ";
+    pos = cursor;
+  }
+  return out;
+}
+
+function extractHtmlTagAttributeValues(html: string, out: Set<string>): void {
+  const len = html.length;
+  let pos = 0;
+  while (pos < len) {
+    const lt = html.indexOf("<", pos);
+    if (lt < 0) break;
+    if (html.startsWith("<!--", lt)) {
+      const end = html.indexOf("-->", lt + 4);
+      pos = end >= 0 ? end + 3 : len;
+      continue;
+    }
+    let cursor = lt + 1;
+    if (cursor < len && html.charCodeAt(cursor) === 47 /* / */) {
+      const gt = html.indexOf(">", cursor + 1);
+      pos = gt >= 0 ? gt + 1 : len;
+      continue;
+    }
+    // Skip tag name
+    while (cursor < len) {
+      const ch = html.charCodeAt(cursor);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 12 || ch === 47 || ch === 62) {
+        break;
+      }
+      cursor += 1;
+    }
+    // Parse attributes
+    while (cursor < len) {
+      while (cursor < len) {
+        const ch = html.charCodeAt(cursor);
+        if (ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13 && ch !== 12 && ch !== 47) break;
+        cursor += 1;
+      }
+      if (cursor >= len) break;
+      if (html.charCodeAt(cursor) === 62 /* > */) {
+        cursor += 1;
+        break;
+      }
+      while (cursor < len) {
+        const ch = html.charCodeAt(cursor);
+        if (
+          ch === 32 ||
+          ch === 9 ||
+          ch === 10 ||
+          ch === 13 ||
+          ch === 12 ||
+          ch === 61 ||
+          ch === 62 ||
+          ch === 47
+        ) {
+          break;
+        }
+        cursor += 1;
+      }
+      while (
+        cursor < len &&
+        (html.charCodeAt(cursor) === 32 ||
+          html.charCodeAt(cursor) === 9 ||
+          html.charCodeAt(cursor) === 10 ||
+          html.charCodeAt(cursor) === 13 ||
+          html.charCodeAt(cursor) === 12)
+      ) {
+        cursor += 1;
+      }
+      if (cursor < len && html.charCodeAt(cursor) === 61 /* = */) {
+        cursor += 1;
+        while (
+          cursor < len &&
+          (html.charCodeAt(cursor) === 32 ||
+            html.charCodeAt(cursor) === 9 ||
+            html.charCodeAt(cursor) === 10 ||
+            html.charCodeAt(cursor) === 13 ||
+            html.charCodeAt(cursor) === 12)
+        ) {
+          cursor += 1;
+        }
+        let rawVal = "";
+        if (
+          cursor < len &&
+          (html.charCodeAt(cursor) === 34 /* " */ || html.charCodeAt(cursor) === 39) /* ' */
+        ) {
+          const quote = html.charCodeAt(cursor);
+          cursor += 1;
+          const start = cursor;
+          while (cursor < len && html.charCodeAt(cursor) !== quote) cursor += 1;
+          rawVal = html.slice(start, cursor);
+          if (cursor < len && html.charCodeAt(cursor) === quote) cursor += 1;
+        } else {
+          const start = cursor;
+          while (cursor < len) {
+            const ch = html.charCodeAt(cursor);
+            if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 12 || ch === 62) break;
+            cursor += 1;
+          }
+          rawVal = html.slice(start, cursor);
+        }
+        const decoded = decodeHtmlEntities(rawVal).trim();
+        if (decoded) out.add(decoded);
+      }
+    }
+    pos = cursor;
+  }
+}
+
+function extractCodeStringsAndComments(source: string, out: Set<string>): void {
+  const len = source.length;
+  let pos = 0;
+  while (pos < len) {
+    const ch = source.charCodeAt(pos);
+    // Line comment `// ...`
+    if (ch === 47 /* / */ && pos + 1 < len && source.charCodeAt(pos + 1) === 47 /* / */) {
+      const nl = source.indexOf("\n", pos + 2);
+      const end = nl >= 0 ? nl : len;
+      const body = source.slice(pos + 2, end).trim();
+      if (body) out.add(body);
+      pos = nl >= 0 ? nl + 1 : len;
+      continue;
+    }
+    // Block comment `/* ... */`
+    if (ch === 47 /* / */ && pos + 1 < len && source.charCodeAt(pos + 1) === 42 /* * */) {
+      const close = source.indexOf("*/", pos + 2);
+      const end = close >= 0 ? close : len;
+      const body = source.slice(pos + 2, end).trim();
+      if (body) out.add(body);
+      pos = close >= 0 ? close + 2 : len;
+      continue;
+    }
+    if (ch !== 34 /* " */ && ch !== 39 /* ' */ && ch !== 96 /* ` */) {
+      pos += 1;
+      continue;
+    }
+    const quote = ch;
+    pos += 1;
+    let buf = "";
+    while (pos < len) {
+      const cur = source.charCodeAt(pos);
+      if (cur === 92 /* \ */ && pos + 1 < len) {
+        const next = source[pos + 1]!;
+        if (next === "n") buf += "\n";
+        else if (next === "r") buf += "\r";
+        else if (next === "t") buf += "\t";
+        else buf += next;
+        pos += 2;
+        continue;
+      }
+      if (cur === quote) {
+        pos += 1;
+        break;
+      }
+      buf += source[pos]!;
+      pos += 1;
+    }
+    const decoded = decodeHtmlEntities(buf).trim();
+    if (decoded) out.add(decoded);
+  }
+}
+
+/**
+ * Extracts inspectable text segments from an HTML document: visible tag-stripped text (with
+ * `<script>`/`<style>` separated so long style sheets never pad away body text), HTML comment
+ * bodies, inline `<script>`/`<style>` bodies, HTML attribute values, and quoted JS/CSS string
+ * literals.
+ */
+export function extractHtmlInspectableSegments(html: string): readonly string[] {
+  if (!html) return [];
+  const segments = new Set<string>();
+  const add = (value: string | undefined) => {
+    const trimmed = value?.trim();
+    if (trimmed) segments.add(trimmed);
+  };
+
+  for (const match of html.matchAll(/<!--([\s\S]*?)-->/gu)) {
+    add(decodeHtmlEntities(match[1] ?? ""));
+  }
+  for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/giu)) {
+    const body = match[1] ?? "";
+    add(body);
+    extractCodeStringsAndComments(body, segments);
+  }
+  for (const match of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/giu)) {
+    const body = match[1] ?? "";
+    add(body);
+    extractCodeStringsAndComments(body, segments);
+  }
+
+  const withoutScriptStyle = html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/giu, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/giu, " ");
+  extractHtmlTagAttributeValues(withoutScriptStyle, segments);
+
+  const visibleText = decodeHtmlEntities(stripHtmlTagsQuoteAware(withoutScriptStyle))
+    .replace(/\s+/gu, " ")
+    .trim();
+  add(visibleText);
+
+  return Array.from(segments);
+}
+
+/**
+ * Checks whether an HTML document (or any extracted visible text, comment, script/style body,
+ * or quoted attribute/string segment) matches an active Forget exclusion lookup.
+ */
+export function htmlMatchesExclusion(
+  html: string | undefined,
+  exclusions: ExclusionLookup | undefined,
+  options?: { readonly extraTerms?: readonly string[] },
+): boolean {
+  if (!html) return false;
+  if (textMatchesExclusionLookupChunked(html, exclusions, options)) return true;
+  for (const segment of extractHtmlInspectableSegments(html)) {
+    if (textMatchesExclusionLookupChunked(segment, exclusions, options)) return true;
+  }
+  return false;
+}
+
+/**
+ * Validates untrusted Interactive Space HTML against BOTH secret redaction rules and active
+ * Forget exclusions across raw HTML, tag-stripped visible text, comments, script/style blocks,
+ * and quoted attribute/script/style string chunks.
+ */
+export function htmlMatchesSecretOrExclusion(
+  html: string | undefined,
+  exclusions: ExclusionLookup | undefined,
+  options?: { readonly extraTerms?: readonly string[] },
+):
+  | { readonly matched: false }
+  | { readonly matched: true; readonly reason: "secret" | "excluded" } {
+  if (!html) return { matched: false };
+  if (redactMemorySecrets(html).redactedCount > 0) {
+    return { matched: true, reason: "secret" };
+  }
+  const segments = extractHtmlInspectableSegments(html);
+  for (const segment of segments) {
+    if (redactMemorySecrets(segment).redactedCount > 0) {
+      return { matched: true, reason: "secret" };
+    }
+  }
+  if (textMatchesExclusionLookupChunked(html, exclusions, options)) {
+    return { matched: true, reason: "excluded" };
+  }
+  for (const segment of segments) {
+    if (textMatchesExclusionLookupChunked(segment, exclusions, options)) {
+      return { matched: true, reason: "excluded" };
+    }
+  }
+  return { matched: false };
 }
 
 /**

@@ -17,6 +17,12 @@ const MIN_WEBVIEW_HEIGHT = 260;
 const MAX_WEBVIEW_HEIGHT = 680;
 
 function createBridgeToken(): string {
+  const cryptoObj = globalThis.crypto;
+  if (cryptoObj && typeof cryptoObj.getRandomValues === "function") {
+    const bytes = new Uint8Array(18);
+    cryptoObj.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
   const partA = Math.random().toString(36).slice(2, 12);
   const partB = Math.random().toString(36).slice(2, 12);
   return `${Date.now().toString(36)}_${partA}${partB}`;
@@ -226,8 +232,10 @@ function SandboxedInteractiveSpaceWebView({
         req.payload && typeof req.payload === "object"
           ? (req.payload as { hint?: unknown; details?: unknown })
           : null;
-      const hint = typeof payload?.hint === "string" ? payload.hint.trim() : "";
-      const details = typeof payload?.details === "string" ? payload.details.trim() : undefined;
+      const hint = typeof payload?.hint === "string" ? payload.hint.trim().slice(0, 400) : "";
+      const rawDetails =
+        typeof payload?.details === "string" ? payload.details.trim().slice(0, 1200) : "";
+      const details = rawDetails || undefined;
       if (!hint) {
         reply(req.requestId, false, undefined, "Provide an edit hint.");
         return;
@@ -256,6 +264,7 @@ function SandboxedInteractiveSpaceWebView({
         source={{ html: wrappedHtml, baseUrl: "about:blank" }}
         originWhitelist={["about:blank"]}
         onShouldStartLoadWithRequest={(req) => req.url === "about:blank"}
+        setSupportMultipleWindows={false}
         javaScriptEnabled
         domStorageEnabled={false}
         thirdPartyCookiesEnabled={false}

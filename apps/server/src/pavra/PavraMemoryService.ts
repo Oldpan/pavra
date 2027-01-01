@@ -126,10 +126,7 @@ import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraChatService } from "./PavraChatService.ts";
 import { PavraSpaceService } from "./PavraSpaceService.ts";
 import { spaceAppsStore } from "./spaceAppsStore.ts";
-import {
-  PAVRA_SPACE_STRICT_CSP,
-  sanitizeInteractiveSpaceHtml,
-} from "@t3tools/shared/pavra/interactiveSpace";
+import { buildSandboxedSpaceDocument } from "@t3tools/shared/pavra/interactiveSpace";
 import { PavraGoalBookkeepingService } from "./PavraGoalBookkeepingService.ts";
 import { PavraJournalService } from "./PavraJournalService.ts";
 
@@ -2881,8 +2878,25 @@ export const make = Effect.gen(function* () {
             ).pipe(Effect.orElseSucceed(() => null));
             const latestApp = appRecord?.versions[0];
             if (latestApp) {
-              const sanitized = sanitizeInteractiveSpaceHtml(latestApp.html);
-              const wrapped = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${PAVRA_SPACE_STRICT_CSP}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body>${sanitized}</body></html>`;
+              const safeTitle =
+                redactMemorySecrets(space.title).text.trim().slice(0, 120) || "Space";
+              const wrapped = buildSandboxedSpaceDocument({
+                html: latestApp.html,
+                bridgeToken: "offline-export",
+                initialContext: {
+                  space: {
+                    id: space.id,
+                    title: safeTitle,
+                    kind: "interactive",
+                    version: latestApp.version,
+                  },
+                  goals: [],
+                  tasks: [],
+                },
+                initialState: {},
+                platform: "web",
+                readOnly: true,
+              });
               return {
                 kind: "spaceHtml" as const,
                 spaceId: space.id,

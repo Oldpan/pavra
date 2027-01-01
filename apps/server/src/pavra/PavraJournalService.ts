@@ -1278,7 +1278,10 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const recent = Effect.fnUntraced(function* (threadId: ThreadId) {
+  const recent = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    options?: { readonly allowSpaceProposalSeeds?: boolean },
+  ) {
     const window = yield* threads
       .getTimelinePage(threadId, {
         view: "messages",
@@ -1286,7 +1289,7 @@ export const make = Effect.gen(function* () {
         beforePosition: Number.POSITIVE_INFINITY,
       })
       .pipe(Effect.mapError(invalid));
-    return completedExchanges(threadId, window.items);
+    return completedExchanges(threadId, window.items, options);
   });
 
   const pageState = Effect.fnUntraced(function* (threadId: ThreadId, spaceId: string) {
@@ -1318,7 +1321,7 @@ export const make = Effect.gen(function* () {
     const data = yield* pageState(threadId, spaceId);
     const { binding, workspace, space, editor, page } = data;
     if (!editor || editor.archived) return pageView(binding, workspace, space, page);
-    const exchanges = yield* recent(editor.threadId);
+    const exchanges = yield* recent(editor.threadId, { allowSpaceProposalSeeds: true });
     const response = exchanges.findLast(({ answer }) => pageProposal(answer) !== null)?.answer;
     const next = response ? proposePage(page, response) : page;
     if (next !== page) {
@@ -1331,14 +1334,31 @@ export const make = Effect.gen(function* () {
     }
     const appResponse = exchanges.findLast(({ answer }) => appProposal(answer) !== null)?.answer;
     if (appResponse) {
-      yield* files(() =>
-        spaceAppsStore(stateDir).proposeApp(
-          binding.id,
-          space.id,
-          space.generation ?? 0,
-          appResponse,
-        ),
-      ).pipe(Effect.ignore);
+      // Fail closed if exclusions cannot be read so forgotten topics never enter space-apps.
+      const exclusionsRes = yield* files(() => versionStore.readExclusions(binding.id)).pipe(
+        Effect.result,
+      );
+      if (Result.isSuccess(exclusionsRes)) {
+        let lookup = mergeExclusionLookups(
+          buildExclusionLookup(exclusionsRes.success, binding.threadId),
+          buildExclusionLookup(exclusionsRes.success, editor.threadId),
+        );
+        if (threadId !== binding.threadId && threadId !== editor.threadId) {
+          lookup = mergeExclusionLookups(
+            lookup,
+            buildExclusionLookup(exclusionsRes.success, threadId),
+          );
+        }
+        yield* files(() =>
+          spaceAppsStore(stateDir).proposeApp(
+            binding.id,
+            space.id,
+            space.generation ?? 0,
+            appResponse,
+            { exclusions: lookup },
+          ),
+        ).pipe(Effect.ignore);
+      }
     }
     return pageView(binding, workspace, space, next);
   });

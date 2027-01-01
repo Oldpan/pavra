@@ -1,7 +1,10 @@
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { PavraJournal } from "@t3tools/contracts/pavraJournal";
 import type { PavraMemorySnapshot } from "@t3tools/contracts/pavraMemory";
-import type { PavraSpaceProposalsSnapshot } from "@t3tools/contracts/pavraSpace";
+import type {
+  PavraSpaceProposal,
+  PavraSpaceProposalsSnapshot,
+} from "@t3tools/contracts/pavraSpace";
 import type {
   PavraGoalBookkeepingSnapshot,
   PavraWorkspace,
@@ -24,6 +27,29 @@ export const IDLE_SPACE_PROPOSALS_ATOM: Atom.Atom<
   AsyncResult.AsyncResult<PavraSpaceProposalsSnapshot, never>
 > = Atom.make(AsyncResult.initial());
 
+export type NitroSpaceProposalActionMode =
+  | "building"
+  | "ready_open_editor"
+  | "ready_without_editor"
+  | "actionable";
+
+/**
+ * Computes the action UI mode for a Space proposal card in Mobile-Nitro so a ready proposal
+ * NEVER falls back to Build/Dismiss buttons when `editorThreadId` is absent.
+ */
+export function resolveNitroSpaceProposalActionMode(
+  proposal: Pick<PavraSpaceProposal, "status" | "spaceId" | "editorThreadId">,
+  options?: { readonly busy?: boolean },
+): NitroSpaceProposalActionMode {
+  if (options?.busy === true || proposal.status === "building") {
+    return "building";
+  }
+  if (proposal.status === "ready") {
+    return proposal.editorThreadId ? "ready_open_editor" : "ready_without_editor";
+  }
+  return "actionable";
+}
+
 interface InsightsAtomSources<
   TJournal = Atom.Atom<AsyncResult.AsyncResult<PavraJournal, unknown>>,
   TWorkspace = Atom.Atom<AsyncResult.AsyncResult<PavraWorkspace, unknown>>,
@@ -39,8 +65,9 @@ interface InsightsAtomSources<
 }
 
 /**
- * Selects only the live RPC subscription atoms advertised by the connected server, returning
- * idle fallback atoms for unsupported capabilities so partial or legacy hosts never error.
+ * Selects only the live RPC subscription atoms advertised by the connected server and permitted
+ * by client authorization scopes, returning idle fallback atoms otherwise so partial, legacy, or
+ * restricted sessions never error.
  */
 export function selectInsightsSubscriptionAtoms<
   TJournal,
@@ -55,6 +82,7 @@ export function selectInsightsSubscriptionAtoms<
     readonly bookkeepingSupported: boolean;
     readonly memorySupported?: boolean;
     readonly interactiveSpacesSupported?: boolean;
+    readonly spaceProposalsAllowed?: boolean;
   },
   sources: InsightsAtomSources<TJournal, TWorkspace, TBookkeeping, TMemory, TSpaceProposals>,
 ): {
@@ -77,7 +105,9 @@ export function selectInsightsSubscriptionAtoms<
         ? sources.pavraMemoryAtom(threadRef)
         : IDLE_MEMORY_ATOM,
     spaceProposalsAtom:
-      support.interactiveSpacesSupported === true && sources.pavraSpaceProposalsAtom
+      support.interactiveSpacesSupported === true &&
+      support.spaceProposalsAllowed === true &&
+      sources.pavraSpaceProposalsAtom
         ? sources.pavraSpaceProposalsAtom(threadRef)
         : IDLE_SPACE_PROPOSALS_ATOM,
   };

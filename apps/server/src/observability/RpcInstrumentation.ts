@@ -240,6 +240,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.pavraWorkOverview]: "orchestration",
   [WS_METHODS.pavraMachineNotes]: "orchestration",
   [WS_METHODS.pavraCancelTask]: "orchestration",
+  [WS_METHODS.pavraRespondTaskRequest]: "orchestration",
   [WS_METHODS.pavraFamilyAdmin]: "orchestration",
   [WS_METHODS.pavraFamilyChatCommand]: "orchestration",
   [WS_METHODS.pavraFamilyChatSubscribe]: "orchestration",

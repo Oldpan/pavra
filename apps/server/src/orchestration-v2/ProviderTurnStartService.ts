@@ -683,8 +683,8 @@ export const layer: Layer.Layer<
 
     const assistantContextTracker = new AssistantContextDeliveryTracker();
     const assistantSessionKey = (
-      target: Pick<OrchestrationV2ProviderThread, "id" | "nativeThreadRef">,
-    ) => `${target.id}:${target.nativeThreadRef?.nativeId ?? ""}`;
+      target: Pick<OrchestrationV2ProviderThread, "id" | "providerInstanceId" | "nativeThreadRef">,
+    ) => `${target.providerInstanceId}:${target.id}:${target.nativeThreadRef?.nativeId ?? ""}`;
     const countCompletedCompactions = (threadId: ThreadId) =>
       projectionStore
         .getThreadRecords(threadId, ["turnItems"], {
@@ -3247,11 +3247,22 @@ export const layer: Layer.Layer<
         const rollbackEpoch = projection.runs.filter(
           (candidate) => candidate.status === "rolled_back",
         ).length;
-        const forceFull =
+        const previousExecutedRun = projection.runs.findLast(
+          (candidate) => candidate.ordinal < run.ordinal && candidate.startedAt !== null,
+        );
+        const providerSwitched =
+          previousExecutedRun !== undefined &&
+          (previousExecutedRun.providerInstanceId !== run.providerInstanceId ||
+            previousExecutedRun.providerThreadId !== loadedProviderThread.id);
+        const replacementSession =
           resumeFellBack ||
-          run.freshContext === true ||
+          providerSwitched ||
           effectiveHandoffs.length > 0 ||
           retryHandoff.handoffs.length > 0;
+        if (replacementSession) {
+          assistantContextTracker.invalidate(projection.thread.id);
+        }
+        const forceFull = replacementSession || run.freshContext === true;
         const previousFingerprint = assistantContextTracker.previousFor({
           threadId: projection.thread.id,
           sessionKey,
@@ -3261,7 +3272,7 @@ export const layer: Layer.Layer<
           forceFull,
         });
         const personal = yield* assistantTurnContextDelivery(assistantTurn, {
-          replacement: resumeFellBack,
+          replacement: replacementSession,
           previous: previousFingerprint,
         }).pipe(Effect.result);
         if (personal._tag === "Failure") {

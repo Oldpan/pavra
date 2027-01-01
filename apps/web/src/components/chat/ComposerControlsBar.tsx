@@ -77,6 +77,7 @@ export function ComposerControlsBar(props: {
   activeThreadModelSelection: ChatComposerProps["activeThreadModelSelection"];
   selectedModelForPickerWithCustomFallback: string;
   lockedProvider: ChatComposerProps["lockedProvider"];
+  personalProviderSwitch?: boolean;
   lockedContinuationGroupKey: string | null;
   providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
   keybindings: ChatComposerProps["keybindings"];
@@ -122,6 +123,7 @@ export function ComposerControlsBar(props: {
     activeThreadModelSelection,
     selectedModelForPickerWithCustomFallback,
     lockedProvider,
+    personalProviderSwitch,
     lockedContinuationGroupKey,
     providerInstanceEntries,
     keybindings,
@@ -249,6 +251,8 @@ export function ComposerControlsBar(props: {
       {...(onAddProvider ? { onAddProvider } : {})}
     />
   );
+  const hidePersonalModelPicker =
+    isPavraPersonalThread(routeThreadRef.threadId) && personalProviderSwitch !== true;
   return showProviderUnavailable ? (
     <ComposerControl
       type="button"
@@ -266,7 +270,7 @@ export function ComposerControlsBar(props: {
     </ComposerControl>
   ) : (
     <>
-      {!isPavraPersonalThread(routeThreadRef.threadId) ? composerModelPicker : null}
+      {!hidePersonalModelPicker ? composerModelPicker : null}
 
       <>
         {restingBlockDefs.map((def, index) => {

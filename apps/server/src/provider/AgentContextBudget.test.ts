@@ -671,6 +671,8 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
             resume: false,
             cwd: null,
             mcpServers: { "t3-code": { type: "http", url: "http://127.0.0.1/mcp" } },
+            browserToolsAvailable: true,
+            deviceToolsAvailable: true,
             pavraAgent: true,
           }).systemPrompt;
           const claudePersonalAppend =
@@ -710,6 +712,8 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
               extraRoots: [],
             },
             mcpServers: { "t3-code": { type: "http", url: "http://127.0.0.1/mcp" } },
+            browserToolsAvailable: true,
+            deviceToolsAvailable: true,
             pavraWorker: true,
           }).systemPrompt;
           const claudeWorkerAppend =
@@ -750,24 +754,40 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
           expect(utf8Bytes(claudePersonalAppend)).toBeLessThanOrEqual(1_200);
           expect(utf8Bytes(codexPersonalAppend)).toBeLessThanOrEqual(1_000);
           expect(utf8Bytes(acpPersonalPrompt)).toBeLessThanOrEqual(1_000);
-          expect(utf8Bytes(claudeWorkerAppend)).toBeLessThanOrEqual(1_500);
-          expect(utf8Bytes(codexWorkerAppend)).toBeLessThanOrEqual(1_000);
-          expect(utf8Bytes(acpWorkerPrompt)).toBeLessThanOrEqual(1_000);
+          expect(utf8Bytes(claudeWorkerAppend)).toBeLessThanOrEqual(4_000);
+          expect(utf8Bytes(codexWorkerAppend)).toBeLessThanOrEqual(3_500);
+          expect(utf8Bytes(acpWorkerPrompt)).toBeLessThanOrEqual(3_500);
           expect(claudeWorkerAppend).toContain("<workspace_folders>");
-          expect(cursorWorkerPrompt).toBe("run tests");
-          expect(openCodeWorkerPrompt).toBeUndefined();
-          for (const promptText of [
-            claudePersonalAppend,
-            codexPersonalAppend,
-            acpPersonalPrompt,
-            claudeWorkerAppend,
-            codexWorkerAppend,
-            acpWorkerPrompt,
-          ]) {
+          // Pavra workers receive browser/device instructions when enabled, without any T3 orchestration.
+          expect(claudeWorkerAppend).toContain("preview_status");
+          expect(claudeWorkerAppend).toContain("device_open");
+          expect(codexWorkerAppend).toContain("preview_status");
+          expect(codexWorkerAppend).toContain("device_open");
+          expect(acpWorkerPrompt).toContain("preview_status");
+          expect(acpWorkerPrompt).toContain("device_open");
+          expect(cursorWorkerPrompt).toContain("preview_status");
+          expect(cursorWorkerPrompt).toContain("device_open");
+          expect(openCodeWorkerPrompt).toContain("preview_status");
+          expect(openCodeWorkerPrompt).toContain("device_open");
+          // Personal Assistant remains strictly free of browser/device/orchestration instructions.
+          for (const promptText of [claudePersonalAppend, codexPersonalAppend, acpPersonalPrompt]) {
             expect(promptText).not.toContain("orchestrator_capabilities");
             expect(promptText).not.toContain("delegate_task");
             expect(promptText).not.toContain("preview_status");
             expect(promptText).not.toContain("device_open");
+            expect(promptText).not.toContain("link_pull_request");
+            expect(promptText).not.toContain("t3_background_wait");
+          }
+          // Pavra workers remain strictly free of T3 orchestration, delegation, PR-linking, and background-wait instructions.
+          for (const promptText of [
+            claudeWorkerAppend,
+            codexWorkerAppend,
+            acpWorkerPrompt,
+            cursorWorkerPrompt,
+            openCodeWorkerPrompt ?? "",
+          ]) {
+            expect(promptText).not.toContain("orchestrator_capabilities");
+            expect(promptText).not.toContain("delegate_task");
             expect(promptText).not.toContain("link_pull_request");
             expect(promptText).not.toContain("t3_background_wait");
           }

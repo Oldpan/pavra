@@ -6,6 +6,8 @@ import {
   isPavraTaskSettled,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
   type PavraTaskDetails,
+  type PavraTaskPendingRequest,
+  type PavraTaskRespondAnswers,
   type PavraTaskStatus,
   type PavraTaskSummary,
 } from "@t3tools/contracts/pavraAssistant";
@@ -63,6 +65,77 @@ export function isPavraTaskProgressSupported(input: {
   }
   return (
     config.pavraMachine?.taskProgress === true && isPavraMemberSupervisor(input.threadId, config)
+  );
+}
+
+export function isPavraTaskApprovalsSupported(
+  serverConfig:
+    | Pick<ServerConfig, "pavraTaskApprovals" | "pavraHost" | "pavraNode">
+    | null
+    | undefined,
+): boolean {
+  if (!serverConfig) return false;
+  return (
+    serverConfig.pavraTaskApprovals === true ||
+    serverConfig.pavraHost?.taskApprovals === true ||
+    serverConfig.pavraNode?.taskApprovals === true
+  );
+}
+
+export type PavraPendingInputDraft = Readonly<Record<string, readonly string[]>>;
+
+export function togglePendingQuestionOption(
+  draft: PavraPendingInputDraft,
+  questionId: string,
+  label: string,
+  multiSelect: boolean,
+): PavraPendingInputDraft {
+  const current = draft[questionId] ?? [];
+  if (multiSelect) {
+    const next = current.includes(label)
+      ? current.filter((item) => item !== label)
+      : [...current, label];
+    return { ...draft, [questionId]: next };
+  }
+  return { ...draft, [questionId]: [label] };
+}
+
+export function setPendingQuestionText(
+  draft: PavraPendingInputDraft,
+  questionId: string,
+  text: string,
+): PavraPendingInputDraft {
+  return { ...draft, [questionId]: [text] };
+}
+
+export function buildPendingRequestAnswers(
+  request: PavraTaskPendingRequest,
+  draft: PavraPendingInputDraft,
+  fallbackText: string,
+): PavraTaskRespondAnswers | null {
+  const questions = request.questions;
+  if (!questions || questions.length === 0) {
+    const trimmed = fallbackText.trim();
+    return trimmed.length > 0 ? { response: trimmed } : null;
+  }
+  const answers: Record<string, string | readonly string[]> = {};
+  for (const question of questions) {
+    const values = (draft[question.id] ?? [])
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0);
+    if (values.length === 0) return null;
+    answers[question.id] = question.multiSelect === true ? values : values[0]!;
+  }
+  return answers;
+}
+
+export function selectPrimaryPavraTask(
+  tasks: readonly PavraTaskSummary[],
+): PavraTaskSummary | undefined {
+  return (
+    tasks.find((task) => task.status === "waiting" && task.pendingRequest !== undefined) ??
+    tasks.find((task) => !isPavraTaskSettled(task.status)) ??
+    tasks[0]
   );
 }
 
@@ -474,6 +547,8 @@ export function resolveTaskSnapshot(
       at: entry.at,
     };
   });
+  const pendingRequest =
+    status === "waiting" ? (task?.pendingRequest ?? details?.pendingRequest) : undefined;
   return {
     taskId,
     machineName,
@@ -483,5 +558,6 @@ export function resolveTaskSnapshot(
     unreachable: task?.unreachable === true,
     history,
     waitingForMachine: status === "waiting",
+    ...(pendingRequest !== undefined ? { pendingRequest } : {}),
   };
 }

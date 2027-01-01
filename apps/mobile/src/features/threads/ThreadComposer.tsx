@@ -339,10 +339,11 @@ const ThreadComposerContent = memo(function ThreadComposerContent(
   const [isFocused, setIsFocused] = useState(false);
   const settingsRoutePresentedRef = useRef(false);
   const personal = isPavraPersonalThread(props.selectedThread.id);
+  const personalLocked = personal && props.serverConfig?.pavraPersonalProviderSwitch !== true;
   const settingsSheetPresentation = useThreadSettingsSheetPresentation({
     editorRef: inputRef,
     onPresent: () => {
-      if (personal || settingsRoutePresentedRef.current) return;
+      if (personalLocked || settingsRoutePresentedRef.current) return;
       settingsRoutePresentedRef.current = true;
       // The draft composer edits the new-task flow, which owns its own settings route.
       navigation.dispatch(
@@ -411,7 +412,7 @@ const ThreadComposerContent = memo(function ThreadComposerContent(
   const currentModelSelection = props.selectedThread.modelSelection;
   const workspaceConfig = serverConfigForCwd(props.serverConfig, props.projectCwd);
   const modelUnavailable =
-    !personal &&
+    !personalLocked &&
     props.connectionState === "connected" &&
     isModelSelectionUnavailable(
       workspaceConfig,
@@ -491,7 +492,7 @@ const ThreadComposerContent = memo(function ThreadComposerContent(
 
   const mentionableEnvironments = useMentionableEnvironments();
   // Mentions name any model for the agent, so they aren't limited to models this thread can switch to.
-  const mentionModelOptions = personal
+  const mentionModelOptions = personalLocked
     ? []
     : buildModelOptions(
         props.serverConfig,
@@ -541,6 +542,7 @@ const ThreadComposerContent = memo(function ThreadComposerContent(
       : NO_MACHINES,
     linkedEnvironments: useLinkedEnvironments(props.environmentId),
     currentThreadId: props.selectedThread.id,
+    hideModelPicker: personalLocked,
     projectCwd: props.projectCwd,
     pullRequestProjectId: props.serverConfig ? (project?.id ?? null) : null,
     pullRequestRepository: project?.repositoryIdentity?.displayName ?? null,
@@ -1285,7 +1287,7 @@ const ThreadComposerContent = memo(function ThreadComposerContent(
               entering={compactEditor.toolbarControlsEntering}
             >
               {compactControl}
-              {!personal ? modelControl : null}
+              {!personalLocked ? modelControl : null}
             </Animated.View>
             {showDictationButton ? (
               <ComposerDictationButton

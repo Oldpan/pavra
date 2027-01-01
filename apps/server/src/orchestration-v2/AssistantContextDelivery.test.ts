@@ -637,4 +637,87 @@ describe("AssistantContextDelivery integration", () => {
       }).pipe(Effect.provide(layer), Effect.scoped);
     },
   );
+
+  it.effect(
+    "invalidates assistantContextTracker and re-delivers full fresh standing context on cross-provider switch",
+    () => {
+      const codexInstanceId = ProviderInstanceId.make("codex");
+      const codexDriver = ProviderDriverKind.make("codex");
+      const codexModel: ModelSelection = { instanceId: codexInstanceId, model: "gpt-5" };
+      const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+      const claudeDriver = ProviderDriverKind.make("claudeAgent");
+      const claudeModel: ModelSelection = { instanceId: claudeInstanceId, model: "claude-opus-4" };
+      const controller: FakeAdapterController = {
+        turns: [],
+        rollbacks: [],
+        nextBehavior: "normal",
+      };
+      const layer = makeDeliveryTestLayer(
+        [
+          {
+            adapter: makeFakeAdapter(codexInstanceId, codexDriver, controller),
+            modelSelection: codexModel,
+          },
+          {
+            adapter: makeFakeAdapter(claudeInstanceId, claudeDriver, controller),
+            modelSelection: claudeModel,
+          },
+        ],
+        codexModel,
+      );
+
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const { binding, workspaceRoot } = yield* setupPersonalAssistantThread(codexModel);
+        const memoryPath = path.join(workspaceRoot, "MEMORY.md");
+        const existingMemory = yield* fs.readFileString(memoryPath);
+        yield* fs.writeFileString(
+          memoryPath,
+          `${existingMemory}\n- Cross-provider anchor: prefers dark mode\n`,
+        );
+
+        // Turn 1 on Codex receives full standing context.
+        yield* dispatchAndDrain(binding.threadId, codexModel, "switch-1", "Hello Codex");
+        assert.equal(controller.turns.length, 1);
+        assert.equal(controller.turns[0]!.driver, codexDriver);
+        assert.include(controller.turns[0]!.text, "You are Pavra's personal assistant.");
+        assert.include(controller.turns[0]!.text, "Cross-provider anchor: prefers dark mode");
+
+        // Turn 2 on Codex steady-state delivers 0 B overhead.
+        yield* dispatchAndDrain(binding.threadId, codexModel, "switch-2", "Second turn on Codex");
+        assert.equal(controller.turns.length, 2);
+        assert.equal(controller.turns[1]!.text, "Second turn on Codex");
+
+        // Switch thread provider to Claude on the exact same Personal Assistant thread.
+        yield* orchestrator.dispatch({
+          type: "thread.model-selection.set",
+          commandId: CommandId.make("cmd-switch-to-claude"),
+          threadId: binding.threadId,
+          modelSelection: claudeModel,
+        });
+        // Turn 3 on Claude MUST receive full standing context (zero amnesia after provider switch).
+        yield* dispatchAndDrain(binding.threadId, claudeModel, "switch-3", "Continue on Claude");
+        assert.equal(controller.turns.length, 3);
+        const claudeTurn = controller.turns[2]!;
+        assert.equal(claudeTurn.driver, claudeDriver);
+        assert.include(claudeTurn.text, "You are Pavra's personal assistant.");
+        assert.include(claudeTurn.text, "Cross-provider anchor: prefers dark mode");
+        assert.isTrue(claudeTurn.text.endsWith("Continue on Claude"));
+
+        // Verify thread identity and workspace root stayed intact across the switch.
+        const projection = yield* orchestrator.getThreadProjection(binding.threadId);
+        assert.equal(projection.thread.id, binding.threadId);
+        assert.equal(projection.thread.projectId, binding.projectId);
+        assert.deepEqual(projection.thread.modelSelection, claudeModel);
+        assert.isTrue(path.isAbsolute(memoryPath));
+
+        // Turn 4 on Claude steady-state returns to 0 B overhead.
+        yield* dispatchAndDrain(binding.threadId, claudeModel, "switch-4", "Steady Claude turn");
+        assert.equal(controller.turns.length, 4);
+        assert.equal(controller.turns[3]!.text, "Steady Claude turn");
+      }).pipe(Effect.provide(layer), Effect.scoped);
+    },
+  );
 });

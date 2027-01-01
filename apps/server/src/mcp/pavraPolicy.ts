@@ -38,10 +38,9 @@ export const PAVRA_AGENT_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Explicit allowlist of MCP tools exposed to Pavra-dispatched worker threads. Blocks ALL T3
- * orchestration, cross-project, cross-thread, environment, schedule, MCP-server-update, preview,
- * device, PR/issue, and `pavra_*` tools so a worker cannot bypass Pavra's project allowlist or
- * inspect other threads/projects.
+ * MCP tools exposed to Pavra worker threads: session-scoped browser (`preview_*`) and device
+ * (`device_*`) tools stay available, while orchestration, cross-thread/project, and `pavra_*`
+ * tools remain blocked.
  */
 export const PAVRA_WORKER_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   "send_to_user",
@@ -50,6 +49,22 @@ export const PAVRA_WORKER_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   "html_render",
   "t3_attachment_prepare_upload",
   "t3_attachment_discard",
+  "preview_status",
+  "preview_open",
+  "preview_dialog",
+  "preview_navigate",
+  "preview_resize",
+  "preview_set_appearance",
+  "preview_snapshot",
+  "preview_act",
+  "preview_evaluate",
+  "preview_wait_for",
+  "preview_recording_start",
+  "preview_recording_stop",
+  "device_list",
+  "device_open",
+  "device_screenshot",
+  "device_close",
   "tool_search",
   "tool_call",
 ]);

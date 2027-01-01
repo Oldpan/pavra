@@ -25,6 +25,7 @@ import {
   type PavraMachineNotesRequest,
   type PavraMachineNotesSnapshot,
   type PavraTaskDetails,
+  type PavraTaskRespondInput,
   type PavraTaskSummary,
   type PavraWorkOverview,
 } from "@t3tools/contracts/pavraAssistant";
@@ -55,7 +56,12 @@ import { environmentSession } from "~/state/session";
 import { render } from "../../test/render";
 import { AssistantEntry } from "./AssistantEntry";
 import { AssistantMachinesView } from "./AssistantMachines";
-import { PavraTaskBody, PavraTaskDialog, PavraTaskMetadata } from "./PavraTaskProgress";
+import {
+  PavraTaskBody,
+  PavraTaskDialog,
+  PavraTaskMetadata,
+  PavraTaskProgress,
+} from "./PavraTaskProgress";
 
 const VIEWPORT = { width: 412, height: 915 } as const;
 
@@ -78,7 +84,12 @@ const ISO = "2026-12-15T10:00:00.000Z";
 
 type TestServerConfig = Pick<
   ServerConfig,
-  "pavraAssistant" | "pavraHost" | "pavraNode" | "pavraMachine" | "pavraMemberId"
+  | "pavraAssistant"
+  | "pavraHost"
+  | "pavraNode"
+  | "pavraMachine"
+  | "pavraMemberId"
+  | "pavraTaskApprovals"
 >;
 
 const HOST_CONFIG: TestServerConfig = {
@@ -1105,6 +1116,257 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
 
       await openButtons.click();
       expect(onOpenThread).toHaveBeenCalledWith(SIDE_THREAD, HOST_ENV);
+    },
+  );
+
+  it.each([
+    {
+      locale: "en" as const,
+      approveOnceLabel: "Approve once",
+      allowForTaskLabel: "Allow for this task",
+      denyLabel: "Deny",
+      sendAnswerLabel: "Send answer",
+    },
+    {
+      locale: "zh" as const,
+      approveOnceLabel: "允许一次",
+      allowForTaskLabel: "本次任务允许",
+      denyLabel: "拒绝",
+      sendAnswerLabel: "发送回答",
+    },
+  ])(
+    "renders inline approval and user-input cards in PavraTaskProgress and relays decisions via pavraRespondTaskRequest ($locale)",
+    async ({ locale, approveOnceLabel, allowForTaskLabel, denyLabel, sendAnswerLabel }) => {
+      await page.viewport(VIEWPORT.width, VIEWPORT.height);
+      const sourceRef = scopeThreadRef(HOST_ENV, MAIN_THREAD);
+      const respondCalls: PavraTaskRespondInput[] = [];
+      const target = new PrimaryConnectionTarget({
+        environmentId: HOST_ENV,
+        label: "Spark",
+        httpBaseUrl: "https://example.test",
+        wsBaseUrl: "wss://example.test",
+      });
+      const rpcSession = {
+        client: {
+          [WS_METHODS.pavraRespondTaskRequest]: (input: PavraTaskRespondInput) =>
+            Effect.sync(() => {
+              respondCalls.push(input);
+            }),
+        },
+      };
+      const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (_envId, effect) =>
+        SubscriptionRef.make(Option.some(rpcSession)).pipe(
+          Effect.flatMap((sessionRef) =>
+            Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, {
+              target,
+              session: sessionRef,
+            } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"]),
+          ),
+        );
+      const envRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
+        run,
+      } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+      const sessionState = {
+        authenticated: true,
+        auth: { policy: "desktop-managed-local" },
+        sessionMethod: "bearer-session-token",
+        permissions: [
+          AuthAccessReadScope,
+          AuthAccessWriteScope,
+          AuthOrchestrationReadScope,
+          AuthOrchestrationOperateScope,
+          AuthFilesystemReadScope,
+          AuthFilesystemWriteScope,
+        ] as readonly AuthEnvironmentScope[],
+      } as unknown as AuthSessionState;
+      const httpClient = HttpClient.make((request) =>
+        Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(sessionState))),
+      );
+      const runtimeContext = Context.make(
+        EnvironmentRegistry.EnvironmentRegistry,
+        envRegistry,
+      ).pipe(Context.add(HttpClient.HttpClient, httpClient));
+      const preparedConnection = {
+        environmentId: HOST_ENV,
+        target,
+        httpBaseUrl: "https://example.test",
+        wsBaseUrl: "wss://example.test",
+        authMode: "none" as const,
+      };
+      const approvalHostConfig: TestServerConfig = {
+        ...HOST_CONFIG,
+        pavraTaskApprovals: true,
+        pavraHost: {
+          ...HOST_CONFIG.pavraHost!,
+          taskApprovals: true,
+        },
+      };
+
+      const approvalTask: PavraTaskSummary = {
+        ...makeTaskSummary(),
+        id: "d".repeat(64),
+        status: "waiting",
+        originChatId: SIDE_THREAD,
+        originChatTitle: "Mac side chat",
+        pendingAttention: "approval",
+        pendingRequest: {
+          requestId: "req-inline-approve",
+          attention: "approval",
+          kind: "command",
+          title: "Run unit tests",
+          summary: "Execute test suite on Mac",
+          command: "pnpm test",
+        },
+      };
+      const inputTask: PavraTaskSummary = {
+        ...makeTaskSummary(),
+        id: "e".repeat(64),
+        status: "waiting",
+        pendingAttention: "input",
+        pendingRequest: {
+          requestId: "req-inline-input",
+          attention: "input",
+          kind: "user-input",
+          title: "Choose build flavor",
+          summary: "Select the target flavor to continue",
+          questions: [
+            {
+              id: "flavor",
+              question: "Which build flavor?",
+              options: [{ label: "debug" }, { label: "release" }],
+            },
+          ],
+        },
+      };
+
+      const makeSeeded = (tasks: readonly PavraTaskSummary[], hostConfig: TestServerConfig) => {
+        const presentations = new Map<EnvironmentId, EnvironmentPresentation>([
+          [HOST_ENV, makePresentation(HOST_ENV, "Spark", hostConfig)],
+        ]);
+        const atoms: Array<Atom.Atom<unknown>> = [];
+        const seed = <A,>(atom: Atom.Atom<A>, value: A, skipInitialRun = false) => {
+          atoms.push(atom);
+          return skipInitialRun
+            ? Atom.initialValue(atom, value, { skipInitialRun: true })
+            : Atom.initialValue(atom, value);
+        };
+        const registry = AtomRegistry.make({
+          initialValues: [
+            seed(connectionAtomRuntime, AsyncResult.success(runtimeContext as never), true),
+            seed(
+              environmentCatalog.catalogAtom,
+              AsyncResult.success({ isReady: true, entries: new Map() }),
+              true,
+            ),
+            seed(
+              environmentSession.preparedConnectionAtom(HOST_ENV),
+              AsyncResult.success(Option.some(preparedConnection as never)),
+              true,
+            ),
+            seed(
+              environmentSession.transportSessionAtom(HOST_ENV),
+              AsyncResult.success(Option.some(rpcSession as never)),
+              true,
+            ),
+            seed(
+              environmentSession.sessionStateAtom(HOST_ENV),
+              AsyncResult.success(sessionState),
+              true,
+            ),
+            seed(environmentPresentations.presentationsAtom, presentations),
+            seed(projectEnvironment.pavraTaskDetails.permissionAtom(HOST_ENV), true),
+            seed(projectEnvironment.pavraCancelTask.permissionAtom(HOST_ENV), true),
+            seed(projectEnvironment.pavraRespondTaskRequest.permissionAtom(HOST_ENV), true),
+            seed(projectEnvironment.pavraFetchDelivery.permissionAtom(HOST_ENV), false),
+            seed(projectEnvironment.pavraAuthorizeDelivery.permissionAtom(HOST_ENV), false),
+            seed(projectEnvironment.pavraTasksAtom(sourceRef), AsyncResult.success(tasks), true),
+          ],
+        });
+        for (const atom of atoms) registry.mount(atom);
+        return registry;
+      };
+
+      // 1. Approval card in Main Chat for a Side Chat's remote Mac task (only Spark Coordinator paired).
+      const approvalRegistry = makeSeeded([approvalTask], approvalHostConfig);
+      try {
+        await using screen = await render(
+          <RegistryContext value={approvalRegistry}>
+            <PavraTaskProgress
+              tasksSupported={true}
+              threadRef={sourceRef}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              onOpenThread={() => {}}
+            />
+          </RegistryContext>,
+          { locale },
+        );
+        await expect.element(screen.getByText("pnpm test")).toBeVisible();
+        await expect.element(screen.getByRole("button", { name: approveOnceLabel })).toBeVisible();
+        await expect.element(screen.getByRole("button", { name: denyLabel })).toBeVisible();
+        await screen.getByRole("button", { name: allowForTaskLabel }).click();
+        expect(respondCalls).toEqual([
+          {
+            threadId: MAIN_THREAD,
+            taskId: approvalTask.id,
+            requestId: "req-inline-approve",
+            decision: "approve_for_task",
+            assistantThreadId: MAIN_THREAD,
+          },
+        ]);
+      } finally {
+        approvalRegistry.dispose();
+      }
+
+      // 2. User-input card with selectable options.
+      respondCalls.length = 0;
+      const inputRegistry = makeSeeded([inputTask], approvalHostConfig);
+      try {
+        await using screen = await render(
+          <RegistryContext value={inputRegistry}>
+            <PavraTaskProgress
+              tasksSupported={true}
+              threadRef={sourceRef}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              onOpenThread={() => {}}
+            />
+          </RegistryContext>,
+          { locale },
+        );
+        await expect.element(screen.getByText("Which build flavor?")).toBeVisible();
+        await screen.getByRole("button", { name: "release" }).click();
+        await screen.getByRole("button", { name: sendAnswerLabel }).click();
+        expect(respondCalls).toEqual([
+          {
+            threadId: MAIN_THREAD,
+            taskId: inputTask.id,
+            requestId: "req-inline-input",
+            answers: { flavor: "release" },
+            assistantThreadId: MAIN_THREAD,
+          },
+        ]);
+      } finally {
+        inputRegistry.dispose();
+      }
+
+      // 3. Older server without pavraTaskApprovals hides inline approval buttons gracefully.
+      const legacyRegistry = makeSeeded([approvalTask], HOST_CONFIG);
+      try {
+        await using screen = await render(
+          <RegistryContext value={legacyRegistry}>
+            <PavraTaskProgress
+              tasksSupported={true}
+              threadRef={sourceRef}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              onOpenThread={() => {}}
+            />
+          </RegistryContext>,
+          { locale },
+        );
+        await expect.element(screen.getByText("Compile family budget")).toBeVisible();
+        expect(screen.getByRole("button", { name: approveOnceLabel }).elements()).toHaveLength(0);
+      } finally {
+        legacyRegistry.dispose();
+      }
     },
   );
 });

@@ -26,10 +26,15 @@ import { BearerConnectionTarget, PrimaryConnectionTarget } from "../connection/m
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 import { EnvironmentRpcUnavailableError } from "../rpc/client.ts";
 import {
+  buildPendingRequestAnswers,
   createTaskWorkerLinksAtom,
   isPavraMemberSupervisor,
+  isPavraTaskApprovalsSupported,
   isPavraTaskProgressSupported,
   resolveTaskSnapshot,
+  selectPrimaryPavraTask,
+  setPendingQuestionText,
+  togglePendingQuestionOption,
 } from "./taskProgress.ts";
 
 const HOST_KEY = new Uint8Array(32).fill(1);
@@ -1894,5 +1899,118 @@ describe("2-tier direct named worker links", () => {
     } finally {
       registry.dispose();
     }
+  });
+});
+
+describe("Pavra task approval helpers", () => {
+  it("detects pavraTaskApprovals capability flags with graceful fallback for older servers", () => {
+    expect(isPavraTaskApprovalsSupported(null)).toBe(false);
+    expect(isPavraTaskApprovalsSupported(undefined)).toBe(false);
+    expect(isPavraTaskApprovalsSupported({})).toBe(false);
+    expect(isPavraTaskApprovalsSupported({ pavraTaskApprovals: true })).toBe(true);
+    expect(
+      isPavraTaskApprovalsSupported({
+        pavraHost: {
+          role: "coordinator",
+          id: HOST_ID,
+          name: "Spark",
+          taskProgress: true,
+          taskApprovals: true,
+        },
+      }),
+    ).toBe(true);
+  });
+
+  it("prioritizes waiting tasks with a pendingRequest in selectPrimaryPavraTask and projects pendingRequest", () => {
+    const working: PavraTaskSummary = {
+      id: "a".repeat(64),
+      machineId: MEMBER_ID,
+      machineName: "Mac",
+      title: "Working task",
+      status: "working",
+      updatedAt: "2026-12-17T10:00:00.000Z",
+      unreachable: false,
+    };
+    const pendingRequest = {
+      requestId: "req-1",
+      attention: "approval" as const,
+      kind: "command" as const,
+      title: "Run tests",
+      summary: "Run test command",
+      command: "pnpm test",
+    };
+    const waiting: PavraTaskSummary = {
+      id: "b".repeat(64),
+      machineId: MEMBER_ID,
+      machineName: "Mac",
+      title: "Waiting task",
+      status: "waiting",
+      updatedAt: "2026-12-17T10:01:00.000Z",
+      unreachable: false,
+      pendingAttention: "approval",
+      pendingRequest,
+    };
+    expect(selectPrimaryPavraTask([working, waiting])?.id).toBe(waiting.id);
+    expect(resolveTaskSnapshot(waiting, null).pendingRequest).toEqual(pendingRequest);
+    expect(
+      resolveTaskSnapshot({ ...waiting, status: "working" }, null).pendingRequest,
+    ).toBeUndefined();
+  });
+
+  it("builds single-select, multi-select, and free-text answers cleanly", () => {
+    const multiReq = {
+      requestId: "req-q",
+      attention: "input" as const,
+      kind: "user-input" as const,
+      title: "Choose options",
+      summary: "Pick environment and flags",
+      questions: [
+        {
+          id: "q1",
+          question: "Pick env",
+          options: [{ label: "staging" }, { label: "prod" }],
+        },
+        {
+          id: "q2",
+          question: "Pick flags",
+          multiSelect: true,
+          options: [{ label: "lint" }, { label: "test" }],
+        },
+      ],
+    };
+    let draft = togglePendingQuestionOption({}, "q1", "staging", false);
+    expect(buildPendingRequestAnswers(multiReq, draft, "")).toBeNull();
+    draft = togglePendingQuestionOption(draft, "q2", "lint", true);
+    draft = togglePendingQuestionOption(draft, "q2", "test", true);
+    expect(buildPendingRequestAnswers(multiReq, draft, "")).toEqual({
+      q1: "staging",
+      q2: ["lint", "test"],
+    });
+    draft = togglePendingQuestionOption(draft, "q2", "lint", true);
+    expect(buildPendingRequestAnswers(multiReq, draft, "")).toEqual({
+      q1: "staging",
+      q2: ["test"],
+    });
+
+    const freeReq = {
+      requestId: "req-free",
+      attention: "input" as const,
+      kind: "user-input" as const,
+      title: "Provide branch name",
+      summary: "Enter branch name",
+      questions: [{ id: "branch", question: "Branch?" }],
+    };
+    const textDraft = setPendingQuestionText({}, "branch", "  feat/a  ");
+    expect(buildPendingRequestAnswers(freeReq, textDraft, "")).toEqual({ branch: "feat/a" });
+
+    const fallbackReq = {
+      requestId: "req-plain",
+      attention: "input" as const,
+      kind: "user-input" as const,
+      title: "Confirm?",
+      summary: "Provide confirmation",
+    };
+    expect(buildPendingRequestAnswers(fallbackReq, {}, "   ")).toBeNull();
+    expect(buildPendingRequestAnswers(fallbackReq, {}, "yes")).toEqual({ response: "yes" });
   });
 });

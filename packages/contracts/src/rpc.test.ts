@@ -161,4 +161,29 @@ describe("WebSocket RPC contracts", () => {
     expect(Exit.isSuccess(decodeSubscribe({}, strict))).toBe(true);
     expect(Exit.isFailure(decodeSubscribe(null, strict))).toBe(true);
   });
+
+  it("registers pavra.respondTaskRequest with AuthOrchestrationOperateScope", () => {
+    const respondRpc = WsRpcGroup.requests.get(WS_METHODS.pavraRespondTaskRequest);
+    if (respondRpc === undefined) {
+      throw new Error("pavra.respondTaskRequest is not registered");
+    }
+    expect(CLIENT_GUARDED_RPC_SCOPES[WS_METHODS.pavraRespondTaskRequest]).toBe(
+      AuthOrchestrationOperateScope,
+    );
+    expect(clientRpcRequiredScopes(WS_METHODS.pavraRespondTaskRequest, undefined)).toContain(
+      AuthOrchestrationOperateScope,
+    );
+    const decodePayload = Schema.decodeUnknownExit(respondRpc.payloadSchema);
+    expect(
+      Exit.isSuccess(
+        decodePayload({
+          threadId: "pavra-assistant-main",
+          taskId: "a".repeat(64),
+          requestId: "req-1",
+          decision: "approve",
+        }),
+      ),
+    ).toBe(true);
+    expect(Exit.isFailure(decodePayload({ threadId: "pavra-assistant-main" }))).toBe(true);
+  });
 });

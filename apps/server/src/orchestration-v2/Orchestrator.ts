@@ -2126,36 +2126,93 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         };
 
   const PAVRA_ASSISTANT_SETUP_MESSAGE = "Complete setup in Settings → Personal assistant.";
+  const PAVRA_ASSISTANT_MODEL_UNAVAILABLE_MESSAGE =
+    "The selected provider or model is not available for the personal assistant.";
+
+  const resolvePersonalAssistantSelection = Effect.fn(
+    "Orchestrator.resolvePersonalAssistantSelection",
+  )(function* (
+    projectId: ProjectId,
+    selection: ModelSelection | null,
+    existingSettings?: ServerSettingsValue,
+  ) {
+    if (selection === null) return null;
+    const settings = existingSettings ?? (yield* serverSettings.getSettings.pipe(Effect.orDie));
+    // Only the published catalog retains verified Antigravity accounts across restarts.
+    const providers = yield* providerRegistry.getProviders;
+    return (
+      resolveAssistantModel(
+        { settings, providers, ...(managedPolicy ? { managedPolicy } : {}) },
+        selection,
+        projectId,
+      )?.selection ?? null
+    );
+  });
 
   const resolvePersonalAssistantModel = Effect.fn("Orchestrator.resolvePersonalAssistantModel")(
     function* (projectId: ProjectId, existingSettings?: ServerSettingsValue) {
       const settings = existingSettings ?? (yield* serverSettings.getSettings.pipe(Effect.orDie));
       if (settings.pavraAssistantModel === null) return null;
-      // Only the published catalog retains verified Antigravity accounts across restarts.
-      const providers = yield* providerRegistry.getProviders;
-      return (
-        resolveAssistantModel(
-          { settings, providers, ...(managedPolicy ? { managedPolicy } : {}) },
-          settings.pavraAssistantModel,
-          projectId,
-        )?.selection ?? null
+      return yield* resolvePersonalAssistantSelection(
+        projectId,
+        settings.pavraAssistantModel,
+        settings,
       );
     },
   );
 
-  const requirePersonalAssistantModel = Effect.fn("Orchestrator.requirePersonalAssistantModel")(
-    function* (command: Pick<OrchestrationV2Command, "commandId" | "type">, projectId: ProjectId) {
-      const selection = yield* resolvePersonalAssistantModel(projectId);
-      if (selection === null) {
-        return yield* new OrchestratorDispatchError({
-          commandId: command.commandId,
-          commandType: command.type,
-          cause: PAVRA_ASSISTANT_SETUP_MESSAGE,
-        });
-      }
-      return selection;
-    },
-  );
+  const resolvePersonalAssistantEffectiveModel = Effect.fn(
+    "Orchestrator.resolvePersonalAssistantEffectiveModel",
+  )(function* (
+    projectId: ProjectId,
+    threadSelection: ModelSelection,
+    existingSettings?: ServerSettingsValue,
+  ) {
+    const settings = existingSettings ?? (yield* serverSettings.getSettings.pipe(Effect.orDie));
+    const threadValid = yield* resolvePersonalAssistantSelection(
+      projectId,
+      threadSelection,
+      settings,
+    );
+    if (threadValid !== null) return threadValid;
+    return yield* resolvePersonalAssistantModel(projectId, settings);
+  });
+
+  const requirePersonalAssistantExplicitSelection = Effect.fn(
+    "Orchestrator.requirePersonalAssistantExplicitSelection",
+  )(function* (
+    command: Pick<OrchestrationV2Command, "commandId" | "type">,
+    projectId: ProjectId,
+    requested: ModelSelection,
+  ) {
+    const validated = yield* resolvePersonalAssistantSelection(projectId, requested);
+    if (validated === null) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: PAVRA_ASSISTANT_MODEL_UNAVAILABLE_MESSAGE,
+      });
+    }
+    return validated;
+  });
+
+  const requirePersonalAssistantEffectiveModel = Effect.fn(
+    "Orchestrator.requirePersonalAssistantEffectiveModel",
+  )(function* (
+    command: Pick<OrchestrationV2Command, "commandId" | "type">,
+    projectId: ProjectId,
+    threadSelection: ModelSelection,
+  ) {
+    const selection = yield* resolvePersonalAssistantEffectiveModel(projectId, threadSelection);
+    if (selection === null) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: PAVRA_ASSISTANT_SETUP_MESSAGE,
+      });
+    }
+    return selection;
+  });
 
   /** The driver when this provider runs `/goal` natively, else undefined. */
   const goalDriverFor = Effect.fn("Orchestrator.goalDriverFor")(function* (
@@ -3281,9 +3338,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const personalSettings = isPersonalAssistant
         ? yield* serverSettings.getSettings.pipe(Effect.orDie)
         : undefined;
+      const queuedCandidate = queuedRunModelSelection(projection, storedQueuedRun);
       const modelSelection = isPersonalAssistant
-        ? yield* resolvePersonalAssistantModel(projection.thread.projectId, personalSettings)
-        : queuedRunModelSelection(projection, storedQueuedRun);
+        ? queuedMessage?.followsThreadSelection === true
+          ? yield* resolvePersonalAssistantEffectiveModel(
+              projection.thread.projectId,
+              queuedCandidate,
+              personalSettings,
+            )
+          : yield* resolvePersonalAssistantSelection(
+              projection.thread.projectId,
+              queuedCandidate,
+              personalSettings,
+            )
+        : queuedCandidate;
       if (modelSelection === null) {
         yield* holdQueuedRuns(projection);
         return;
@@ -6123,11 +6191,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     let providerSwitchPlan = null;
     if (command.type === "thread.model-selection.set" || command.type === "provider.switch") {
       if (isPavraPersonalThread(command.threadId)) {
-        return yield* new OrchestratorDispatchError({
-          commandId: command.commandId,
-          commandType: command.type,
-          cause: "Change the personal assistant in Settings → Personal assistant.",
-        });
+        yield* requirePersonalAssistantExplicitSelection(
+          command,
+          thread.projectId,
+          command.modelSelection,
+        );
       }
       yield* providerAdapters.get(command.modelSelection.instanceId).pipe(
         Effect.mapError(
@@ -9045,20 +9113,53 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const isPersonalAssistant = isPavraPersonalThread(command.threadId);
     let personalAssistantHold = false;
-    // Older clients and background deliveries can carry a stale thread selection.
+    // Validate explicit user selections strictly; preserve the thread's valid selection on
+    // background deliveries and older clients omitting modelSelection, falling back to Settings.
     if (isPersonalAssistant) {
-      if (command.steerFollowUpOfRunId === undefined) {
-        const selection = yield* requirePersonalAssistantModel(
-          command,
-          projection.thread.projectId,
-        );
-        command = { ...incoming, modelSelection: selection };
-      } else {
-        const selection = yield* resolvePersonalAssistantModel(projection.thread.projectId);
-        if (selection !== null) {
+      if (incoming.modelSelection !== undefined) {
+        if (command.steerFollowUpOfRunId === undefined) {
+          const selection = yield* requirePersonalAssistantExplicitSelection(
+            command,
+            projection.thread.projectId,
+            incoming.modelSelection,
+          );
           command = { ...incoming, modelSelection: selection };
         } else {
+          const selection = yield* resolvePersonalAssistantSelection(
+            projection.thread.projectId,
+            incoming.modelSelection,
+          );
+          if (selection !== null) {
+            command = { ...incoming, modelSelection: selection };
+          } else {
+            personalAssistantHold = true;
+          }
+        }
+      } else if (command.steerFollowUpOfRunId === undefined) {
+        const threadValid = yield* resolvePersonalAssistantSelection(
+          projection.thread.projectId,
+          projection.thread.modelSelection,
+        );
+        if (threadValid === null) {
+          const fallback = yield* resolvePersonalAssistantModel(projection.thread.projectId);
+          if (fallback === null) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: PAVRA_ASSISTANT_SETUP_MESSAGE,
+            });
+          }
+          command = { ...incoming, modelSelection: fallback };
+        }
+      } else {
+        const selection = yield* resolvePersonalAssistantEffectiveModel(
+          projection.thread.projectId,
+          projection.thread.modelSelection,
+        );
+        if (selection === null) {
           personalAssistantHold = true;
+        } else if (!modelSelectionsEqual(selection, projection.thread.modelSelection)) {
+          command = { ...incoming, modelSelection: selection };
         }
       }
     }
@@ -14785,8 +14886,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
     const target = projection.runs.find((run) => run.id === command.targetRunId);
+    const queuedCandidate = queuedRunModelSelection(projection, queuedRun);
     const personalAssistantSelection = isPavraPersonalThread(command.threadId)
-      ? yield* requirePersonalAssistantModel(command, projection.thread.projectId)
+      ? queuedMessage.followsThreadSelection === true
+        ? yield* requirePersonalAssistantEffectiveModel(
+            command,
+            projection.thread.projectId,
+            queuedCandidate,
+          )
+        : yield* requirePersonalAssistantExplicitSelection(
+            command,
+            projection.thread.projectId,
+            queuedCandidate,
+          )
       : undefined;
     if (
       personalAssistantSelection !== undefined &&
@@ -14801,8 +14913,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     // A scheduled delivery steers on the thread's current pick, so /goal must suit that provider.
-    const modelSelection =
-      personalAssistantSelection ?? queuedRunModelSelection(projection, queuedRun);
+    const modelSelection = personalAssistantSelection ?? queuedCandidate;
     const parsedGoalCommand = parseGoalCommand(queuedMessage);
     const goalCommand =
       parsedGoalCommand === null ||
@@ -15335,11 +15446,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: "A guest's message cannot be edited. Cancel it instead.",
       });
     }
-    // Assistant messages follow Settings when they start, including provider-specific goal controls.
     const isPersonalAssistant = isPavraPersonalThread(command.threadId);
-    const replacement = isPersonalAssistant ? undefined : command.modelSelection;
+    const replacement =
+      isPersonalAssistant && command.modelSelection !== undefined
+        ? yield* requirePersonalAssistantExplicitSelection(
+            command,
+            projection.thread.projectId,
+            command.modelSelection,
+          )
+        : command.modelSelection;
     const modelSelection = isPersonalAssistant
-      ? yield* resolvePersonalAssistantModel(projection.thread.projectId)
+      ? (replacement ??
+        (yield* resolvePersonalAssistantEffectiveModel(
+          projection.thread.projectId,
+          queuedRunModelSelection(projection, queuedRun),
+        )))
       : replacement;
     yield* ensureGoalCommandSupported(
       command,
@@ -19950,9 +20071,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         }
         const nextRun = selectedRun ?? queuedRunsInDeliveryOrder(projection)[0];
+        const nextRunMessage =
+          nextRun === undefined
+            ? undefined
+            : projection.messages.find((message) => message.id === nextRun.userMessageId);
         const personalAssistantSelection =
-          isPavraPersonalThread(command.threadId) && queued.length > 0
-            ? yield* requirePersonalAssistantModel(command, projection.thread.projectId)
+          isPavraPersonalThread(command.threadId) && queued.length > 0 && nextRun !== undefined
+            ? nextRunMessage?.followsThreadSelection === true
+              ? yield* requirePersonalAssistantEffectiveModel(
+                  command,
+                  projection.thread.projectId,
+                  queuedRunModelSelection(projection, nextRun),
+                )
+              : yield* requirePersonalAssistantExplicitSelection(
+                  command,
+                  projection.thread.projectId,
+                  queuedRunModelSelection(projection, nextRun),
+                )
             : undefined;
         const nextInstanceId =
           personalAssistantSelection?.instanceId ??

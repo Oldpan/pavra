@@ -6,7 +6,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
-import { PavraTaskId, PavraWorkerName } from "./pavraAssistant.ts";
+import { PavraTaskId, PavraWorkerAutonomy, PavraWorkerName } from "./pavraAssistant.ts";
 import { PavraGoalSchedule } from "./pavraWorkspace.ts";
 
 // Routines deliver explicit, user-confirmed task text to one bound supervisor on a schedule.
@@ -40,6 +40,8 @@ export const PavraRoutineSpec = Schema.Struct({
   // Optional 2-tier target fields (omitted on legacy r11 routines for wire compatibility).
   projectId: Schema.optionalKey(ProjectId),
   workerName: Schema.optionalKey(PavraWorkerName),
+  // Optional scoped worker autonomy grant (defaults to "approval-required", clamped by policy).
+  autonomy: Schema.optionalKey(PavraWorkerAutonomy),
   // Optional goal link for Muse recurring goal-backed automations (2.16.0-safe).
   goalId: Schema.optionalKey(routineId),
 });

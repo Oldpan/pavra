@@ -117,7 +117,7 @@ export interface T3AcpInstructionState {
   readonly toolExposure?: McpToolExposureMode | undefined;
   /** Pavra Personal Assistant / supervisor threads omit T3 coding-agent orchestration instructions. */
   readonly pavraAgent?: boolean | undefined;
-  /** Pavra-dispatched worker threads omit T3 orchestration/browser/device instructions denied by their allowlist. */
+  /** Pavra-dispatched worker threads omit T3 orchestration instructions while keeping allowed browser/device guidance. */
   readonly pavraWorker?: boolean | undefined;
 }
 
@@ -129,9 +129,17 @@ export function t3AcpInstructions(state: T3AcpInstructionState): string {
       : T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
     ...(state.hasT3Mcp
       ? suppressT3Orchestration
-        ? state.toolExposure === "deferred-proxy"
-          ? [T3_CODE_ACP_PAVRA_DEFERRED_PROXY_INSTRUCTIONS]
-          : []
+        ? [
+            ...(state.pavraWorker === true && state.hasBrowserTools
+              ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()]
+              : []),
+            ...(state.pavraWorker === true && state.hasDeviceTools
+              ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS]
+              : []),
+            ...(state.toolExposure === "deferred-proxy"
+              ? [T3_CODE_ACP_PAVRA_DEFERRED_PROXY_INSTRUCTIONS]
+              : []),
+          ]
         : [
             ...(state.hasBrowserTools ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
             ...(state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
@@ -250,8 +258,21 @@ export function t3OrchestrationPrompt(input: {
   readonly pavraAgent?: boolean;
   readonly pavraWorker?: boolean;
 }): string {
-  if (!input.hasT3Mcp || input.pavraAgent === true || input.pavraWorker === true) {
+  if (!input.hasT3Mcp || input.pavraAgent === true) {
     return input.prompt;
+  }
+  if (input.pavraWorker === true) {
+    const workerInstructions = [
+      input.hasBrowserTools && !input.browserInstructionsDelivered
+        ? T3_CODE_BROWSER_TOOL_INSTRUCTIONS
+        : undefined,
+      input.hasDeviceTools && !input.deviceInstructionsDelivered
+        ? T3_CODE_DEVICE_TOOL_INSTRUCTIONS
+        : undefined,
+    ].flatMap((part) => (part === undefined ? [] : [part.trim()]));
+    return workerInstructions.length === 0
+      ? input.prompt
+      : prependT3OrchestrationInstructions(input.prompt, workerInstructions.join("\n\n"));
   }
   const instructions = [
     ...(input.orchestrationDelivered
@@ -277,6 +298,15 @@ export function t3OrchestrationSystemPrompt(
   hasBrowserTools: boolean,
   options?: { readonly pavraAgent?: boolean; readonly pavraWorker?: boolean },
 ): string | undefined {
-  if (!hasT3Mcp || options?.pavraAgent === true || options?.pavraWorker === true) return undefined;
+  if (!hasT3Mcp || options?.pavraAgent === true) return undefined;
+  if (options?.pavraWorker === true) {
+    const workerInstructions = [
+      hasBrowserTools ? T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim() : "",
+      hasDeviceTools ? T3_CODE_DEVICE_TOOL_INSTRUCTIONS : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    return workerInstructions.length > 0 ? workerInstructions : undefined;
+  }
   return orchestrationInstructions(hasDeviceTools, hasBrowserTools);
 }

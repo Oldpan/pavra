@@ -1,10 +1,16 @@
 import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import {
+  buildPendingRequestAnswers,
   canCancelPavraTask,
   canConfirmPavraTaskCancellation,
   createTaskWorkerLinksAtom,
+  isPavraTaskApprovalsSupported,
   isPavraTaskProgressSupported,
   pavraTaskStatusTone,
+  selectPrimaryPavraTask,
+  setPendingQuestionText,
+  togglePendingQuestionOption,
+  type PavraPendingInputDraft,
   type PavraTaskTone,
   type PavraTaskWorkerLink,
 } from "@t3tools/client-runtime/pavra/taskProgress";
@@ -13,13 +19,15 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   isPavraAgentThread,
   isPavraTaskSettled,
+  type PavraTaskPendingRequest,
+  type PavraTaskRespondDecision,
   type PavraTaskSummary,
 } from "@t3tools/contracts/pavraAssistant";
 import { createMessageTimeFormatter } from "@t3tools/shared/messageTimestamp";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
-import { ScrollView, ScrollViewContent, Text, View } from "nitro-ui-renderer";
+import { ScrollView, ScrollViewContent, Text, TextInput, View } from "nitro-ui-renderer";
 
 import { useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import { useIsFocused } from "../../lib/screenState.ts";
@@ -187,12 +195,287 @@ function ProgressError({ retry }: { readonly retry: () => void }) {
   );
 }
 
+function useSupportsApprovals(threadRef: ScopedThreadRef) {
+  const config = useAtomValue(serverEnvironment.configValueAtom(threadRef.environmentId));
+  const canRespond = useAtomValue(
+    projectEnvironment.pavraRespondTaskRequest.permissionAtom(threadRef.environmentId),
+  );
+  return canRespond && isPavraTaskApprovalsSupported(config);
+}
+
+function PavraTaskPendingRequestCard({
+  threadRef,
+  taskId,
+  request,
+  inline = false,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly taskId: string;
+  readonly request: PavraTaskPendingRequest;
+  readonly inline?: boolean;
+}) {
+  const theme = useTheme();
+  const copy = pavraTaskCopy(useMessages());
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [draft, setDraft] = useState<PavraPendingInputDraft>({});
+  const [fallbackText, setFallbackText] = useState("");
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const sendDecision = async (decision: PavraTaskRespondDecision) => {
+    if (submitting) return;
+    setSubmitting(true);
+    setErrorMessage(null);
+    const outcome = await runAtomCommand(
+      appAtomRegistry,
+      projectEnvironment.pavraRespondTaskRequest,
+      {
+        environmentId: threadRef.environmentId,
+        input: {
+          threadId: threadRef.threadId,
+          taskId,
+          requestId: request.requestId,
+          decision,
+          assistantThreadId: threadRef.threadId,
+        },
+      },
+      { reportFailure: false },
+    );
+    if (!mounted.current) return;
+    setSubmitting(false);
+    if (outcome._tag === "Failure") {
+      setErrorMessage(copy.approvalFailed);
+    }
+  };
+
+  const answers =
+    request.attention === "input" ? buildPendingRequestAnswers(request, draft, fallbackText) : null;
+
+  const sendAnswers = async () => {
+    if (submitting || !answers) return;
+    setSubmitting(true);
+    setErrorMessage(null);
+    const outcome = await runAtomCommand(
+      appAtomRegistry,
+      projectEnvironment.pavraRespondTaskRequest,
+      {
+        environmentId: threadRef.environmentId,
+        input: {
+          threadId: threadRef.threadId,
+          taskId,
+          requestId: request.requestId,
+          answers,
+          assistantThreadId: threadRef.threadId,
+        },
+      },
+      { reportFailure: false },
+    );
+    if (!mounted.current) return;
+    setSubmitting(false);
+    if (outcome._tag === "Failure") {
+      setErrorMessage(copy.inputFailed);
+    }
+  };
+
+  const isInput = request.attention === "input";
+  const allowForTask = !isInput && request.kind !== "mcp-elicitation";
+
+  return (
+    <View
+      layout={{
+        gap: 8,
+        padding: 10,
+        borderWidth: 1,
+        ...(inline ? { marginLeft: 10, marginRight: 10, marginBottom: 10 } : {}),
+      }}
+      style={{
+        background: theme.warningBackground,
+        borderColor: theme.borderSubtle,
+        cornerRadius: 12,
+      }}
+    >
+      <View layout={{ gap: 2 }}>
+        <Text fontSize={11} fontWeight="bold" color={theme.warningForeground}>
+          {isInput ? copy.inputNeeded : copy.approvalNeeded}
+        </Text>
+        <Text fontSize={13} fontWeight="semibold" color={theme.foreground} numberOfLines={0}>
+          {request.title}
+        </Text>
+        {request.summary ? (
+          <Text fontSize={12} lineHeight={17} color={theme.secondary} numberOfLines={0}>
+            {request.summary}
+          </Text>
+        ) : null}
+      </View>
+      {request.command ? (
+        <View layout={{ padding: 8 }} style={{ background: theme.card, cornerRadius: 8 }}>
+          <Text fontSize={11} color={theme.foreground} numberOfLines={0}>
+            {request.command}
+          </Text>
+        </View>
+      ) : null}
+      {request.filePaths && request.filePaths.length > 0 ? (
+        <View layout={{ gap: 2 }}>
+          <Text fontSize={11} fontWeight="medium" color={theme.muted}>
+            {copy.filesLabel}
+          </Text>
+          {request.filePaths.map((filePath) => (
+            <Text key={filePath} fontSize={11} color={theme.foreground} numberOfLines={1}>
+              {filePath}
+            </Text>
+          ))}
+        </View>
+      ) : null}
+      {isInput ? (
+        <View layout={{ gap: 8 }}>
+          {request.questions && request.questions.length > 0 ? (
+            request.questions.map((question) => {
+              const selectedValues = draft[question.id] ?? [];
+              const multi = question.multiSelect === true;
+              return (
+                <View key={question.id} layout={{ gap: 6 }}>
+                  <Text
+                    fontSize={12}
+                    fontWeight="medium"
+                    color={theme.foreground}
+                    numberOfLines={0}
+                  >
+                    {question.question}
+                  </Text>
+                  {question.options && question.options.length > 0 ? (
+                    <View layout={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                      {question.options.map((option) => {
+                        const isSelected = selectedValues.includes(option.label);
+                        return (
+                          <Button
+                            key={option.label}
+                            label={option.label}
+                            tone={isSelected ? "primary" : "secondary"}
+                            compact
+                            disabled={submitting}
+                            onPress={() =>
+                              setDraft((current) =>
+                                togglePendingQuestionOption(
+                                  current,
+                                  question.id,
+                                  option.label,
+                                  multi,
+                                ),
+                              )
+                            }
+                          />
+                        );
+                      })}
+                    </View>
+                  ) : null}
+                  {!question.options || question.options.length === 0 || !multi ? (
+                    <TextInput
+                      placeholder={copy.answerPlaceholder}
+                      defaultValue=""
+                      onTextChanged={(change) =>
+                        setDraft((current) =>
+                          setPendingQuestionText(current, question.id, change.text),
+                        )
+                      }
+                      onBeforeTextChange={(edit) => (submitting ? edit.text : edit.proposedText)}
+                      layout={{ height: 40, paddingLeft: 10, paddingRight: 10, borderWidth: 1 }}
+                      style={{
+                        background: theme.inputBackground,
+                        borderColor: theme.inputBorder,
+                        cornerRadius: 10,
+                      }}
+                    />
+                  ) : null}
+                </View>
+              );
+            })
+          ) : (
+            <TextInput
+              placeholder={copy.answerPlaceholder}
+              defaultValue=""
+              onTextChanged={(change) => setFallbackText(change.text)}
+              onBeforeTextChange={(edit) => (submitting ? edit.text : edit.proposedText)}
+              layout={{ height: 40, paddingLeft: 10, paddingRight: 10, borderWidth: 1 }}
+              style={{
+                background: theme.inputBackground,
+                borderColor: theme.inputBorder,
+                cornerRadius: 10,
+              }}
+            />
+          )}
+          {errorMessage ? (
+            <Text fontSize={12} color={theme.danger} numberOfLines={0}>
+              {errorMessage}
+            </Text>
+          ) : null}
+          <View layout={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <Button
+              label={submitting ? copy.sendingDecision : copy.submitAnswer}
+              tone="primary"
+              compact
+              disabled={submitting || !answers}
+              onPress={() => void sendAnswers()}
+            />
+            <Button
+              label={copy.deny}
+              tone="danger"
+              compact
+              disabled={submitting}
+              onPress={() => void sendDecision("deny")}
+            />
+          </View>
+        </View>
+      ) : (
+        <>
+          {errorMessage ? (
+            <Text fontSize={12} color={theme.danger} numberOfLines={0}>
+              {errorMessage}
+            </Text>
+          ) : null}
+          <View layout={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <Button
+              label={submitting ? copy.sendingDecision : copy.approveOnce}
+              tone="primary"
+              compact
+              disabled={submitting}
+              onPress={() => void sendDecision("approve")}
+            />
+            {allowForTask ? (
+              <Button
+                label={copy.allowForTask}
+                tone="secondary"
+                compact
+                disabled={submitting}
+                onPress={() => void sendDecision("approve_for_task")}
+              />
+            ) : null}
+            <Button
+              label={copy.deny}
+              tone="danger"
+              compact
+              disabled={submitting}
+              onPress={() => void sendDecision("deny")}
+            />
+          </View>
+        </>
+      )}
+    </View>
+  );
+}
+
 function TaskList({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   const theme = useTheme();
   const m = useMessages();
   const copy = pavraTaskCopy(m);
   const formatTime = usePavraTimeFormatter();
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
+  const approvalsEnabled = useSupportsApprovals(threadRef);
   const tasksAtom = projectEnvironment.pavraTasksAtom(threadRef);
   const progress = useAtomValue(tasksAtom);
   const retry = useAtomRefresh(tasksAtom);
@@ -305,7 +588,8 @@ function TaskList({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   }
 
   const showHeader = tasks.length > 1 || (allFinished && expanded);
-  const rows = (expanded ? tasks : tasks.slice(0, 1)).map((task, index) => (
+  const primaryTask = selectPrimaryPavraTask(tasks)!;
+  const rows = (expanded ? tasks : [primaryTask]).map((task, index) => (
     <View key={task.id}>
       {index > 0 ? (
         <View layout={{ height: 1 }} style={{ background: theme.borderSubtle }} />
@@ -333,6 +617,15 @@ function TaskList({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
           </Text>
         ) : null}
       </Pressable>
+      {approvalsEnabled && task.status === "waiting" && task.pendingRequest ? (
+        <PavraTaskPendingRequestCard
+          key={`${task.id}:${task.pendingRequest.requestId}`}
+          threadRef={threadRef}
+          taskId={task.id}
+          request={task.pendingRequest}
+          inline
+        />
+      ) : null}
     </View>
   ));
   return (
@@ -422,6 +715,7 @@ function PavraTaskDetailContent(props: DetailRoutes["PavraTaskDetail"]) {
   const canCancel = useAtomValue(
     projectEnvironment.pavraCancelTask.permissionAtom(props.environmentId),
   );
+  const approvalsEnabled = useSupportsApprovals(props);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const openingWorker = useRef(false);
@@ -440,6 +734,8 @@ function PavraTaskDetailContent(props: DetailRoutes["PavraTaskDetail"]) {
 
   const originChatId = task.originChatId ?? details?.originChatId;
   const originChatTitle = task.originChatTitle ?? details?.originChatTitle;
+  const pendingRequest =
+    task.status === "waiting" ? (task.pendingRequest ?? details?.pendingRequest) : undefined;
   const cancellable = !originChatId && canCancel && canCancelPavraTask(task.status);
   const requestCancel = async () => {
     if (busy || !cancellable) return;
@@ -506,6 +802,14 @@ function PavraTaskDetailContent(props: DetailRoutes["PavraTaskDetail"]) {
         background={theme.sheet}
       >
         <TaskMetadata key="meta" task={task} />
+        {approvalsEnabled && pendingRequest ? (
+          <PavraTaskPendingRequestCard
+            key={`pending:${pendingRequest.requestId}`}
+            threadRef={props}
+            taskId={task.id}
+            request={pendingRequest}
+          />
+        ) : null}
         {originChatId ? (
           <View key="origin-chat" layout={{ gap: 10 }}>
             <Text fontSize={13} lineHeight={18} color={theme.secondary} numberOfLines={0}>

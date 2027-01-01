@@ -95,6 +95,7 @@ export function useComposerMenuItems({
   showSkillsInSlashMenu,
   workspaceSkillsScanning,
   questionAttachmentTarget,
+  personalProviderSwitch,
   modelMentions,
 }: {
   readonly composerTrigger: ComposerTrigger | null;
@@ -118,13 +119,17 @@ export function useComposerMenuItems({
   readonly showSkillsInSlashMenu: boolean;
   readonly workspaceSkillsScanning: boolean;
   readonly questionAttachmentTarget: DraftId | null;
+  readonly personalProviderSwitch?: boolean;
   readonly modelMentions: {
     readonly instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
     readonly modelOptionsByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>>;
   };
 }) {
   const gt = useGT();
-  const personal = activeThreadId !== null && isPavraPersonalThread(activeThreadId);
+  const personalLocked =
+    activeThreadId !== null &&
+    isPavraPersonalThread(activeThreadId) &&
+    personalProviderSwitch !== true;
   const messages = useMessages();
   // Thread mentions rank by recency as of when the composer mounted.
   const [now] = useState(() => Date.now());
@@ -256,7 +261,7 @@ export function useComposerMenuItems({
               messages,
             )
           : []),
-        ...(personal
+        ...(personalLocked
           ? []
           : matchComposerModelItems({
               instanceEntries: modelMentions.instanceEntries,
@@ -287,7 +292,7 @@ export function useComposerMenuItems({
     }
     if (composerTrigger.kind === "slash-command") {
       const builtInSlashCommandItems = [
-        ...(personal
+        ...(personalLocked
           ? []
           : ([
               {
@@ -389,7 +394,7 @@ export function useComposerMenuItems({
       // T3's `/clear` replaces the provider's, which would clear a session T3 still treats as live.
       const visibleProviderSlashCommandItems = providerSlashCommandItems.filter(
         (item) =>
-          (!personal || item.command.name.toLowerCase() !== "model") &&
+          (!personalLocked || item.command.name.toLowerCase() !== "model") &&
           (item.command.name !== "compact" || compactSlashCommandAvailable) &&
           item.command.name !== "fork" &&
           (item.command.name !== "clear" || !freshSessionAvailable),

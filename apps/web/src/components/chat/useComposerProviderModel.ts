@@ -36,6 +36,7 @@ export function useComposerProviderModel(
     readonly projectModelSelection: ModelSelection | null | undefined;
     readonly promptInjectionState: ReturnType<typeof getComposerPromptInjectionState>;
     readonly threadStarted: boolean;
+    readonly personalProviderSwitch?: boolean;
   },
 ) {
   const {
@@ -50,9 +51,11 @@ export function useComposerProviderModel(
     lockedProvider,
     lockedInstanceId,
     threadStarted,
+    personalProviderSwitch,
   } = input;
   const draftModelState = useComposerDraftModelState(threadRef);
   const personal = typeof threadRef !== "string" && isPavraPersonalThread(threadRef.threadId);
+  const personalLocked = personal && personalProviderSwitch !== true;
   const providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry> = providerInstanceEntriesFor(
     providerStatuses,
     settings,
@@ -60,7 +63,7 @@ export function useComposerProviderModel(
   );
   const selection = resolveComposerProviderSelection({
     entries: providerInstanceEntries,
-    candidateInstanceIds: personal
+    candidateInstanceIds: personalLocked
       ? [threadModelSelection?.instanceId]
       : [
           draftModelSelectionApplies(draftModelState, threadStarted)
@@ -68,17 +71,17 @@ export function useComposerProviderModel(
             : null,
           ...candidateInstanceIds,
         ],
-    lockedProvider: personal ? null : lockedProvider,
-    lockedInstanceId: personal ? threadModelSelection?.instanceId : lockedInstanceId,
+    lockedProvider: personalLocked ? null : lockedProvider,
+    lockedInstanceId: personalLocked ? threadModelSelection?.instanceId : lockedInstanceId,
   });
   const selectedInstanceId =
     selection.selectedProviderEntry?.instanceId ?? NO_PROVIDER_MODEL_SELECTION.instanceId;
   const selectedProvider: ProviderDriverKind =
     selection.selectedProviderEntry?.driverKind ?? selection.requestedDriverKind;
   const modelState = deriveEffectiveComposerModelState({
-    draft: personal ? null : draftModelState,
+    draft: personalLocked ? null : draftModelState,
     // The saved assistant selection is explicit even before the first turn.
-    threadStarted: personal || threadStarted,
+    threadStarted: personalLocked || threadStarted,
     providers: providerStatuses,
     selectedProvider,
     selectedInstanceId,

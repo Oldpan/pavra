@@ -1,4 +1,5 @@
 import type { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraWorkerAutonomy } from "@t3tools/contracts/pavraAssistant";
 import {
   PAVRA_ROUTINE_LIMITS,
   type PavraRoutineChange,
@@ -19,6 +20,7 @@ import {
   type DiskRoutineProposal,
   type PendingDispatch,
   type StoredRoutine,
+  type StoredRoutineAutonomy,
   type StoredRoutineGoalLinks,
   type StoredRoutines,
   validRoutineSchedule,
@@ -104,6 +106,10 @@ function routineProposalId(bindingId: string, threadId: ThreadId, requestId: str
 }
 
 function routineSpecFingerprint(spec: PavraRoutineSpec) {
+  const nonDefaultAutonomy =
+    spec.autonomy !== undefined && spec.autonomy !== "approval-required"
+      ? spec.autonomy
+      : undefined;
   return taskKey(
     "routine-spec",
     spec.machineId,
@@ -111,8 +117,16 @@ function routineSpecFingerprint(spec: PavraRoutineSpec) {
     spec.schedule.startAt,
     spec.schedule.timeZone,
     spec.schedule.repeat,
-    ...(spec.projectId !== undefined || spec.workerName !== undefined || spec.goalId !== undefined
-      ? [spec.projectId ?? "", spec.workerName ?? "", ...(spec.goalId ? [spec.goalId] : [])]
+    ...(spec.projectId !== undefined ||
+    spec.workerName !== undefined ||
+    spec.goalId !== undefined ||
+    nonDefaultAutonomy !== undefined
+      ? [
+          spec.projectId ?? "",
+          spec.workerName ?? "",
+          ...(spec.goalId ? [spec.goalId] : []),
+          ...(nonDefaultAutonomy ? [`autonomy:${nonDefaultAutonomy}`] : []),
+        ]
       : []),
   );
 }
@@ -178,11 +192,30 @@ export function goalIdForProposal(
   return goalLinks?.proposals.find((p) => p.threadId === threadId && p.id === proposalId)?.goalId;
 }
 
+export function autonomyForRoutine(
+  autonomyStore: StoredRoutineAutonomy | undefined,
+  threadId: ThreadId,
+  routineId: string,
+): PavraWorkerAutonomy | undefined {
+  return autonomyStore?.routines.find((r) => r.threadId === threadId && r.id === routineId)
+    ?.autonomy;
+}
+
+export function autonomyForProposal(
+  autonomyStore: StoredRoutineAutonomy | undefined,
+  threadId: ThreadId,
+  proposalId: string,
+): PavraWorkerAutonomy | undefined {
+  return autonomyStore?.proposals.find((p) => p.threadId === threadId && p.id === proposalId)
+    ?.autonomy;
+}
+
 export function projectSnapshot(
   stored: StoredRoutines,
   threadId: ThreadId,
   machines: ReadonlyMap<string, BoundMachine>,
   goalLinks?: StoredRoutineGoalLinks,
+  autonomy?: StoredRoutineAutonomy,
 ): PavraRoutinesSnapshot {
   return {
     threadId,
@@ -192,6 +225,7 @@ export function projectSnapshot(
       .slice(0, PAVRA_ROUTINE_LIMITS.items)
       .map((row) => {
         const goalId = goalIdForRoutine(goalLinks, threadId, row.id);
+        const routineAutonomy = autonomyForRoutine(autonomy, threadId, row.id);
         return {
           id: row.id,
           machineName: machines.get(row.machineId)?.name ?? row.machineName,
@@ -200,6 +234,9 @@ export function projectSnapshot(
           schedule: row.schedule,
           ...(row.projectId !== undefined ? { projectId: row.projectId } : {}),
           ...(row.workerName !== undefined ? { workerName: row.workerName } : {}),
+          ...(routineAutonomy !== undefined && routineAutonomy !== "approval-required"
+            ? { autonomy: routineAutonomy }
+            : {}),
           ...(goalId !== undefined ? { goalId } : {}),
           nextAt: row.nextAt,
           paused: row.paused,
@@ -211,8 +248,12 @@ export function projectSnapshot(
       .slice(0, PAVRA_ROUTINE_LIMITS.proposals)
       .map((entry) => {
         const goalId = goalIdForProposal(goalLinks, threadId, entry.proposal.id);
+        const proposalAutonomy = autonomyForProposal(autonomy, threadId, entry.proposal.id);
         return {
           ...entry.proposal,
+          ...(proposalAutonomy !== undefined && proposalAutonomy !== "approval-required"
+            ? { autonomy: proposalAutonomy }
+            : {}),
           ...(goalId !== undefined ? { goalId } : {}),
           machineName: machines.get(entry.proposal.machineId)?.name ?? entry.proposal.machineName,
         };
@@ -310,6 +351,9 @@ export function proposeRoutine(
   };
   const proposal: PavraRoutineProposal = {
     ...diskProposal,
+    ...(input.autonomy !== undefined && input.autonomy !== "approval-required"
+      ? { autonomy: input.autonomy }
+      : {}),
     ...(input.goalId !== undefined ? { goalId: input.goalId } : {}),
   };
   return {
@@ -332,6 +376,7 @@ export function applyRoutineChange(
   machines: ReadonlyMap<string, BoundMachine>,
   nowIso: IsoDateTime,
   goalLinks?: StoredRoutineGoalLinks,
+  autonomy?: StoredRoutineAutonomy,
 ): RoutineChangeOutcome {
   if (change.action === "save") {
     if (archived) {
@@ -356,6 +401,10 @@ export function applyRoutineChange(
     const existingGoalId = existing
       ? goalIdForRoutine(goalLinks, threadId, existing.id)
       : undefined;
+    const existingAutonomy = existing
+      ? (autonomyForRoutine(autonomy, threadId, existing.id) ?? "approval-required")
+      : "approval-required";
+    const effectiveAutonomy = change.autonomy ?? existingAutonomy;
     // Omitted `goalId` (legacy 2.16.0 client) preserves existing link; `null` explicitly unlinks.
     const effectiveGoalId =
       change.goalId === undefined ? existingGoalId : (change.goalId ?? undefined);
@@ -369,6 +418,7 @@ export function applyRoutineChange(
       existing.projectId === change.projectId &&
       existing.workerName === change.workerName &&
       existingGoalId === effectiveGoalId &&
+      existingAutonomy === effectiveAutonomy &&
       sameSchedule(existing.schedule, change.schedule) &&
       existing.nextAt === change.schedule.startAt
     ) {

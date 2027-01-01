@@ -1545,6 +1545,10 @@
   "1b701d046029f013": "Nie można otworzyć pliku w przeglądarce",
   "1b71a62f4551088c": ["Poświadczenie połączenia ", ["connectionId"], " jest niedostępne."],
   "1b724aa461039271": "Odrzuć",
+  "e72fde0355deef79": "Send answer",
+  "7b317c1e412d0766": "Type your answer…",
+  "f0df8df7dca61848": "Could not send your decision.",
+  "fd519610d7264524": "Could not send your answer.",
   "1b8673101ad26dfd": "Nie udało się wczytać przeglądarki tekstu. Zamknij plik i spróbuj ponownie.",
   "1b8bff3c6b607a41": [["completed"], "/", ["total"], " ukończonych"],
   "1b8cfc667adcf52e": "Przywróć domyślne otwieranie wątków od ostatniej wiadomości",
@@ -5000,6 +5004,8 @@
   "54a06bcd616fdf15": "Groups",
   "54a91ff60df73f67": "Uruchamia się na",
   "54aa046892677e0e": "Spróbuj ponownie",
+  "bce0c83baa62d691": "Approve once",
+  "e01c3c4d8b831cb8": "Allow for this task",
   "54aec45464f14415": [["count", "plural", { "few": [0, " komputery pozostają jednokierunkowe."], "many": [0, " komputerów pozostaje jednokierunkowych."], "one": [0, " komputer pozostaje jednokierunkowy."], "other": [0, " komputerów pozostaje jednokierunkowych."] }]],
   "54be3592ceac7c09": [
     [

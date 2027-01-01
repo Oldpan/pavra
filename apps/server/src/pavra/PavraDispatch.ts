@@ -1,6 +1,9 @@
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
-import type { PavraWorkerHandoffMode } from "@t3tools/contracts/pavraAssistant";
+import type {
+  PavraWorkerAutonomy,
+  PavraWorkerHandoffMode,
+} from "@t3tools/contracts/pavraAssistant";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 
@@ -30,6 +33,7 @@ export interface PavraTaskInput {
   readonly content?: string | undefined;
   readonly expectedRevision?: string | undefined;
   readonly handoffMode?: PavraWorkerHandoffMode | undefined;
+  readonly autonomy?: PavraWorkerAutonomy | undefined;
   /** Optional filter for `status` in main chat: `"all"` (default in main chat: main + active side chats) or `"this_chat"`. */
   readonly scope?: "all" | "this_chat" | undefined;
   /** Internal only, supplied by coordinator scheduling services. Never pass from model input. */

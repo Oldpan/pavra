@@ -8,7 +8,11 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts/baseSchemas";
-import { PavraTaskId, PavraWorkerName } from "@t3tools/contracts/pavraAssistant";
+import {
+  PavraTaskId,
+  PavraWorkerAutonomy,
+  PavraWorkerName,
+} from "@t3tools/contracts/pavraAssistant";
 import {
   PAVRA_ROUTINE_LIMITS,
   PavraRoutine,
@@ -39,13 +43,28 @@ const dispatchRequestId = TrimmedNonEmptyString.check(Schema.isMaxLength(150));
 const uuid = Schema.String.check(Schema.isUUID());
 
 // Keep disk schemas 100% identical to 2.16.0 (strict onExcessProperty: "error").
-// Wire-only fields like `goalId` live in a private 0o600 sidecar so rolling back to 2.16.0 never fails.
-const { goalId: _wireOnlyRoutineGoalId, ...diskRoutineSpecFields } = PavraRoutineSpec.fields;
-const { goalId: _wireOnlyRoutineField, ...diskRoutineFields } = PavraRoutine.fields;
-const { goalId: _wireOnlyProposalField, ...diskProposalFields } = PavraRoutineProposal.fields;
+// Wire-only fields like `goalId` and `autonomy` live in private 0o600 sidecars so rolling back never fails.
+const {
+  goalId: _wireOnlyRoutineGoalId,
+  autonomy: _wireOnlyRoutineAutonomy,
+  ...diskRoutineSpecFields
+} = PavraRoutineSpec.fields;
+const {
+  goalId: _wireOnlyRoutineField,
+  autonomy: _wireOnlyRoutineAutonomyField,
+  ...diskRoutineFields
+} = PavraRoutine.fields;
+const {
+  goalId: _wireOnlyProposalField,
+  autonomy: _wireOnlyProposalAutonomyField,
+  ...diskProposalFields
+} = PavraRoutineProposal.fields;
 void _wireOnlyRoutineGoalId;
+void _wireOnlyRoutineAutonomy;
 void _wireOnlyRoutineField;
+void _wireOnlyRoutineAutonomyField;
 void _wireOnlyProposalField;
+void _wireOnlyProposalAutonomyField;
 
 export const DiskRoutineProposal = Schema.Struct(diskProposalFields);
 export type DiskRoutineProposal = typeof DiskRoutineProposal.Type;
@@ -196,8 +215,73 @@ export function routinesPaths(stateDir: string, bindingId: string) {
   const file = NodePath.join(directory, `${bindingId}.json`);
   const goalLinksFile = NodePath.join(directory, `${bindingId}.goal-links.json`);
   const goalLinksPendingFile = NodePath.join(directory, `${bindingId}.goal-links.pending.json`);
+  const autonomyFile = NodePath.join(directory, `${bindingId}.autonomy.json`);
   const manualRunsFile = NodePath.join(directory, `${bindingId}.manual-runs.json`);
-  return { root, directory, file, goalLinksFile, goalLinksPendingFile, manualRunsFile };
+  return {
+    root,
+    directory,
+    file,
+    goalLinksFile,
+    goalLinksPendingFile,
+    autonomyFile,
+    manualRunsFile,
+  };
+}
+
+const RoutineAutonomyEntrySchema = Schema.Struct({
+  threadId: ThreadId,
+  id: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
+  autonomy: PavraWorkerAutonomy,
+});
+
+const StoredRoutineAutonomySchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  routines: Schema.Array(RoutineAutonomyEntrySchema).check(Schema.isMaxLength(MAX_STORED_ROUTINES)),
+  proposals: Schema.Array(RoutineAutonomyEntrySchema).check(
+    Schema.isMaxLength(MAX_STORED_PROPOSALS),
+  ),
+});
+export type StoredRoutineAutonomy = typeof StoredRoutineAutonomySchema.Type;
+
+const routineAutonomyJson = Schema.fromJsonString(StoredRoutineAutonomySchema);
+const decodeRoutineAutonomy = Schema.decodeUnknownSync(routineAutonomyJson);
+const encodeRoutineAutonomy = Schema.encodeSync(routineAutonomyJson);
+
+function defaultRoutineAutonomy(bindingId: string): StoredRoutineAutonomy {
+  return { version: 1, bindingId, routines: [], proposals: [] };
+}
+
+export function routineAutonomyStore(stateDir: string) {
+  async function read(binding: Pick<Binding, "id">): Promise<StoredRoutineAutonomy> {
+    const paths = routinesPaths(stateDir, binding.id);
+    try {
+      await ensureLocalDirectory(paths.root);
+      await ensureLocalDirectory(paths.directory);
+      const raw = await readPrivateFile(paths.autonomyFile, {
+        maxBytes: 128 * 1024,
+        privateMode: true,
+      });
+      const parsed = decodeRoutineAutonomy(raw);
+      if (parsed.bindingId !== binding.id) throw invalidFile();
+      return parsed;
+    } catch (cause) {
+      if (isMissingFileError(cause)) return defaultRoutineAutonomy(binding.id);
+      throw invalidFile();
+    }
+  }
+
+  async function write(binding: Pick<Binding, "id">, data: StoredRoutineAutonomy): Promise<void> {
+    if (data.bindingId !== binding.id) throw invalidFile();
+    const raw = encodeRoutineAutonomy(data);
+    if (utf8Encoder.encode(raw).length > 128 * 1024) throw invalidFile();
+    const paths = routinesPaths(stateDir, binding.id);
+    await ensureLocalDirectory(paths.root, true);
+    await ensureLocalDirectory(paths.directory, true);
+    await replacePrivateFile(paths.autonomyFile, raw, { syncDir: true });
+  }
+
+  return { read, write };
 }
 
 const RoutineGoalLinkSchema = Schema.Struct({

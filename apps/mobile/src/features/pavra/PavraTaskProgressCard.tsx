@@ -5,17 +5,29 @@ import {
   resolveTaskMachineId,
 } from "@t3tools/client-runtime/pavra/deliveryRoute";
 import {
+  buildPendingRequestAnswers,
   canCancelPavraTask,
   canConfirmPavraTaskCancellation,
   createTaskWorkerLinksAtom,
+  isPavraTaskApprovalsSupported,
   isPavraTaskProgressSupported,
   pavraTaskStatusTone,
   resolveTaskSnapshot,
+  selectPrimaryPavraTask,
+  setPendingQuestionText,
+  togglePendingQuestionOption,
+  type PavraPendingInputDraft,
   type PavraTaskTone,
   type PavraTaskWorkerLink,
 } from "@t3tools/client-runtime/pavra/taskProgress";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import { isPavraTaskSettled, type PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
+import {
+  isPavraTaskSettled,
+  type PavraTaskPendingRequest,
+  type PavraTaskRespondDecision,
+  type PavraTaskSummary,
+} from "@t3tools/contracts/pavraAssistant";
 import type { ServerConfig } from "@t3tools/contracts/server";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
@@ -24,7 +36,7 @@ import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { Keyboard, Pressable, ScrollView, View } from "react-native";
+import { Keyboard, Pressable, ScrollView, TextInput, View } from "react-native";
 import Animated, {
   cancelAnimation,
   Easing,
@@ -193,11 +205,291 @@ export function PavraTaskStatusBadge(props: {
   );
 }
 
+function usePavraTaskApprovalsEnabled(
+  environmentId: EnvironmentId,
+  serverConfig?: Pick<ServerConfig, "pavraTaskApprovals" | "pavraHost" | "pavraNode"> | null,
+): boolean {
+  const canRespond = useAtomValue(
+    projectEnvironment.pavraRespondTaskRequest.permissionAtom(environmentId),
+  );
+  const presentations = useAtomValue(environmentPresentations.presentationsAtom);
+  if (!canRespond) return false;
+  return isPavraTaskApprovalsSupported(
+    serverConfig ?? presentations.get(environmentId)?.serverConfig,
+  );
+}
+
+function PavraTaskPendingRequestCard({
+  threadRef,
+  taskId,
+  request,
+  inline = false,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly taskId: string;
+  readonly request: PavraTaskPendingRequest;
+  readonly inline?: boolean;
+}) {
+  const m = useMessages();
+  const copy = pavraTaskCopy(m);
+  const respond = useAtomCommand(projectEnvironment.pavraRespondTaskRequest, {
+    reportFailure: false,
+  });
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [draft, setDraft] = useState<PavraPendingInputDraft>({});
+  const [fallbackText, setFallbackText] = useState("");
+
+  const sendDecision = async (decision: PavraTaskRespondDecision) => {
+    if (submitting) return;
+    setSubmitting(true);
+    setErrorMessage(null);
+    const outcome = await respond({
+      environmentId: threadRef.environmentId,
+      input: {
+        threadId: threadRef.threadId,
+        taskId,
+        requestId: request.requestId,
+        decision,
+        assistantThreadId: threadRef.threadId,
+      },
+    });
+    setSubmitting(false);
+    if (outcome._tag === "Failure") {
+      setErrorMessage(copy.approvalFailed);
+    }
+  };
+
+  const answers =
+    request.attention === "input" ? buildPendingRequestAnswers(request, draft, fallbackText) : null;
+
+  const sendAnswers = async () => {
+    if (submitting || !answers) return;
+    setSubmitting(true);
+    setErrorMessage(null);
+    const outcome = await respond({
+      environmentId: threadRef.environmentId,
+      input: {
+        threadId: threadRef.threadId,
+        taskId,
+        requestId: request.requestId,
+        answers,
+        assistantThreadId: threadRef.threadId,
+      },
+    });
+    setSubmitting(false);
+    if (outcome._tag === "Failure") {
+      setErrorMessage(copy.inputFailed);
+    }
+  };
+
+  const isInput = request.attention === "input";
+  const allowForTask = !isInput && request.kind !== "mcp-elicitation";
+
+  return (
+    <View
+      className={cn(
+        "gap-2 rounded-xl border border-warning-foreground/30 bg-warning/20 px-3 py-2.5",
+        inline && "mx-3 mb-2.5",
+      )}
+    >
+      <View className="flex-row items-start gap-2">
+        <SymbolView
+          name="exclamationmark.triangle"
+          size={15}
+          tintColorClassName="accent-warning-foreground"
+        />
+        <View className="min-w-0 flex-1 gap-0.5">
+          <Text className="font-t3-bold text-2xs text-warning-foreground">
+            {isInput ? copy.inputNeeded : copy.approvalNeeded}
+          </Text>
+          <Text className="font-t3-medium text-sm leading-snug text-foreground">
+            {request.title}
+          </Text>
+          {request.summary ? (
+            <Text className="text-xs leading-relaxed text-foreground-secondary">
+              {request.summary}
+            </Text>
+          ) : null}
+        </View>
+      </View>
+      {request.command ? (
+        <View className="gap-1">
+          <Text className="font-t3-medium text-2xs text-foreground-muted">{copy.commandLabel}</Text>
+          <View className="rounded-lg bg-card px-2.5 py-1.5">
+            <Text selectable className="font-t3-mono text-xs text-foreground">
+              {request.command}
+            </Text>
+          </View>
+        </View>
+      ) : null}
+      {request.filePaths && request.filePaths.length > 0 ? (
+        <View className="gap-0.5">
+          <Text className="font-t3-medium text-2xs text-foreground-muted">{copy.filesLabel}</Text>
+          {request.filePaths.map((filePath) => (
+            <Text
+              key={filePath}
+              numberOfLines={1}
+              className="font-t3-mono text-2xs text-foreground"
+            >
+              {filePath}
+            </Text>
+          ))}
+        </View>
+      ) : null}
+      {isInput ? (
+        <View className="gap-2">
+          {request.questions && request.questions.length > 0 ? (
+            request.questions.map((question) => {
+              const selectedValues = draft[question.id] ?? [];
+              const multi = question.multiSelect === true;
+              const optionLabels = new Set((question.options ?? []).map((opt) => opt.label));
+              const customValue =
+                !multi && selectedValues.length === 1 && !optionLabels.has(selectedValues[0]!)
+                  ? selectedValues[0]!
+                  : "";
+              return (
+                <View key={question.id} className="gap-1.5">
+                  {question.header ? (
+                    <Text className="font-t3-medium text-2xs text-foreground-muted">
+                      {question.header}
+                    </Text>
+                  ) : null}
+                  <Text className="font-t3-medium text-xs text-foreground">
+                    {question.question}
+                  </Text>
+                  {question.options && question.options.length > 0 ? (
+                    <View className="flex-row flex-wrap gap-1.5">
+                      {question.options.map((option) => {
+                        const isSelected = selectedValues.includes(option.label);
+                        return (
+                          <Pressable
+                            key={option.label}
+                            accessibilityRole="button"
+                            accessibilityState={{ selected: isSelected, disabled: submitting }}
+                            disabled={submitting}
+                            onPress={() =>
+                              setDraft((current) =>
+                                togglePendingQuestionOption(
+                                  current,
+                                  question.id,
+                                  option.label,
+                                  multi,
+                                ),
+                              )
+                            }
+                            className={cn(
+                              "min-h-9 items-center justify-center rounded-full border px-3 py-1.5 active:opacity-75",
+                              isSelected
+                                ? "border-primary bg-primary"
+                                : "border-border-subtle bg-card",
+                            )}
+                          >
+                            <Text
+                              className={cn(
+                                "font-t3-medium text-xs",
+                                isSelected ? "text-primary-foreground" : "text-foreground",
+                              )}
+                            >
+                              {option.label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  ) : null}
+                  {!question.options || question.options.length === 0 || !multi ? (
+                    <TextInput
+                      editable={!submitting}
+                      placeholder={copy.answerPlaceholder}
+                      value={
+                        question.options && question.options.length > 0
+                          ? customValue
+                          : (selectedValues[0] ?? "")
+                      }
+                      onChangeText={(text) =>
+                        setDraft((current) => setPendingQuestionText(current, question.id, text))
+                      }
+                      className="min-h-10 rounded-xl border border-border-subtle bg-card px-3 py-2 text-sm text-foreground"
+                    />
+                  ) : null}
+                </View>
+              );
+            })
+          ) : (
+            <TextInput
+              editable={!submitting}
+              placeholder={copy.answerPlaceholder}
+              value={fallbackText}
+              onChangeText={setFallbackText}
+              className="min-h-10 rounded-xl border border-border-subtle bg-card px-3 py-2 text-sm text-foreground"
+            />
+          )}
+          {errorMessage ? (
+            <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
+              {errorMessage}
+            </Text>
+          ) : null}
+          <View className="flex-row flex-wrap gap-2">
+            <Button
+              size="compact"
+              tone="primary"
+              label={submitting ? copy.sendingDecision : copy.submitAnswer}
+              disabled={submitting || !answers}
+              onPress={() => void sendAnswers()}
+            />
+            <Button
+              size="compact"
+              tone="danger"
+              label={copy.deny}
+              disabled={submitting}
+              onPress={() => void sendDecision("deny")}
+            />
+          </View>
+        </View>
+      ) : (
+        <>
+          {errorMessage ? (
+            <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
+              {errorMessage}
+            </Text>
+          ) : null}
+          <View className="flex-row flex-wrap gap-2">
+            <Button
+              size="compact"
+              tone="primary"
+              label={submitting ? copy.sendingDecision : copy.approveOnce}
+              disabled={submitting}
+              onPress={() => void sendDecision("approve")}
+            />
+            {allowForTask ? (
+              <Button
+                size="compact"
+                tone="secondary"
+                label={copy.allowForTask}
+                disabled={submitting}
+                onPress={() => void sendDecision("approve_for_task")}
+              />
+            ) : null}
+            <Button
+              size="compact"
+              tone="danger"
+              label={copy.deny}
+              disabled={submitting}
+              onPress={() => void sendDecision("deny")}
+            />
+          </View>
+        </>
+      )}
+    </View>
+  );
+}
+
 export function PavraTaskProgressCard(
   props: ScopedThreadRef & {
     readonly serverConfig: Pick<
       ServerConfig,
-      "pavraMachine" | "pavraNode" | "pavraHost" | "pavraAssistant"
+      "pavraMachine" | "pavraNode" | "pavraHost" | "pavraAssistant" | "pavraTaskApprovals"
     > | null;
   },
 ) {
@@ -212,6 +504,7 @@ export function PavraTaskProgressCard(
   return (
     <TaskPermissionGate
       threadRef={{ environmentId: props.environmentId, threadId: props.threadId }}
+      serverConfig={props.serverConfig}
       review={review}
     />
   );
@@ -239,10 +532,14 @@ function TaskPanel({
 
 interface TaskListProps {
   readonly threadRef: ScopedThreadRef;
+  readonly serverConfig: Pick<
+    ServerConfig,
+    "pavraMachine" | "pavraNode" | "pavraHost" | "pavraAssistant" | "pavraTaskApprovals"
+  > | null;
   readonly review: ReactNode;
 }
 
-function TaskPermissionGate({ threadRef, review }: TaskListProps) {
+function TaskPermissionGate({ threadRef, serverConfig, review }: TaskListProps) {
   const focused = useIsFocused();
   const canRead = useAtomValue(
     projectEnvironment.pavraTaskDetails.permissionAtom(threadRef.environmentId),
@@ -252,13 +549,14 @@ function TaskPermissionGate({ threadRef, review }: TaskListProps) {
   return (
     <TaskList
       review={review}
+      serverConfig={serverConfig}
       key={JSON.stringify([threadRef.environmentId, threadRef.threadId])}
       threadRef={threadRef}
     />
   );
 }
 
-function TaskList({ threadRef, review }: TaskListProps) {
+function TaskList({ threadRef, serverConfig, review }: TaskListProps) {
   const m = useMessages();
   const copy = pavraTaskCopy(m);
   const wcopy = pavraWorkCopy(m);
@@ -272,6 +570,7 @@ function TaskList({ threadRef, review }: TaskListProps) {
   const canAuthorizeDelivery = useAtomValue(
     projectEnvironment.pavraAuthorizeDelivery.permissionAtom(threadRef.environmentId),
   );
+  const approvalsEnabled = usePavraTaskApprovalsEnabled(threadRef.environmentId, serverConfig);
   const canReadDeliveries = canFetchDelivery && canAuthorizeDelivery;
   const tasksAtom = projectEnvironment.pavraTasksAtom(threadRef);
   const progress = useAtomValue(tasksAtom);
@@ -440,7 +739,9 @@ function TaskList({ threadRef, review }: TaskListProps) {
 
   const compactToggle = !!review && !expanded && tasks.length > 1;
   const showHeader = !compactToggle && (tasks.length > 1 || (allFinished && expanded));
-  const rows = (expanded ? tasks : tasks.slice(0, 1)).map((task, index) => {
+  const primaryTask = selectPrimaryPavraTask(tasks)!;
+  const visibleTasks = expanded ? tasks : [primaryTask];
+  const rows = visibleTasks.map((task, index) => {
     const machineName = task.machineName ?? copy.unknownMachine;
     const status =
       task.status === "waiting" && task.pendingAttention === "approval"
@@ -458,93 +759,100 @@ function TaskList({ threadRef, review }: TaskListProps) {
       ? task.deliveryCount!
       : 0;
     return (
-      <Pressable
-        key={task.id}
-        accessibilityRole="button"
-        accessibilityLabel={[
-          copy.view,
-          task.workerName ? `@${task.workerName}` : null,
-          machineName,
-          status,
-          deliveryCount > 0 ? `${wcopy.fileCount} ${deliveryCount}` : null,
-          time,
-          task.title,
-          task.unreachable ? copy.unreachable : null,
-        ]
-          .filter(Boolean)
-          .join(", ")}
-        onPress={() => openTask(task.id)}
-        className={cn(
-          "gap-1 px-3 py-2 active:opacity-75",
-          index > 0 && "border-t border-border-subtle",
-        )}
-      >
-        <View className="flex-row items-center gap-1.5">
-          <Text
-            numberOfLines={expanded ? 2 : 1}
-            className="min-w-0 flex-1 font-t3-medium text-sm leading-snug text-foreground"
-          >
-            {task.title}
-          </Text>
-          {!compactToggle && (
+      <View key={task.id} className={cn(index > 0 && "border-t border-border-subtle")}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={[
+            copy.view,
+            task.workerName ? `@${task.workerName}` : null,
+            machineName,
+            status,
+            deliveryCount > 0 ? `${wcopy.fileCount} ${deliveryCount}` : null,
+            time,
+            task.title,
+            task.unreachable ? copy.unreachable : null,
+          ]
+            .filter(Boolean)
+            .join(", ")}
+          onPress={() => openTask(task.id)}
+          className="gap-1 px-3 py-2 active:opacity-75"
+        >
+          <View className="flex-row items-center gap-1.5">
+            <Text
+              numberOfLines={expanded ? 2 : 1}
+              className="min-w-0 flex-1 font-t3-medium text-sm leading-snug text-foreground"
+            >
+              {task.title}
+            </Text>
+            {!compactToggle && (
+              <Text
+                numberOfLines={1}
+                className="max-w-[40%] font-t3-medium text-xs text-primary-text"
+              >
+                {copy.view}
+              </Text>
+            )}
+            <SymbolView name="chevron.right" size={11} tintColorClassName="accent-primary-text" />
+          </View>
+          <View className="flex-row flex-wrap items-center gap-1.5">
+            {task.originChatId ? (
+              <View className="max-w-[40%] rounded bg-primary/15 px-1.5 py-0.5">
+                <Text numberOfLines={1} className="font-t3-medium text-2xs text-primary-text">
+                  {task.originChatTitle ?? copy.fromSideChat}
+                </Text>
+              </View>
+            ) : null}
+            {task.workerName ? (
+              <View className="rounded bg-subtle px-1.5 py-0.5">
+                <Text numberOfLines={1} className="font-t3-medium text-2xs text-foreground">
+                  @{task.workerName}
+                </Text>
+              </View>
+            ) : null}
+            <SymbolView name="server.rack" size={12} tintColorClassName="accent-icon-muted" />
             <Text
               numberOfLines={1}
-              className="max-w-[40%] font-t3-medium text-xs text-primary-text"
+              className="max-w-[46%] shrink font-t3-medium text-xs text-foreground-secondary"
             >
-              {copy.view}
+              {machineName}
             </Text>
-          )}
-          <SymbolView name="chevron.right" size={11} tintColorClassName="accent-primary-text" />
-        </View>
-        <View className="flex-row flex-wrap items-center gap-1.5">
-          {task.originChatId ? (
-            <View className="max-w-[40%] rounded bg-primary/15 px-1.5 py-0.5">
-              <Text numberOfLines={1} className="font-t3-medium text-2xs text-primary-text">
-                {task.originChatTitle ?? copy.fromSideChat}
-              </Text>
-            </View>
+            {task.workerKind === "sandbox" ? (
+              <Text className="text-2xs text-foreground-muted">{copy.sandbox}</Text>
+            ) : null}
+            {task.handoffMode === "batch" || task.handoffMode === "silent" ? (
+              <View className="rounded bg-subtle px-1.5 py-0.5">
+                <Text className="text-2xs text-foreground-muted">
+                  {task.handoffMode === "batch"
+                    ? pavraProactiveCopy(m).handoffBadgeBatch
+                    : pavraProactiveCopy(m).handoffBadgeSilent}
+                </Text>
+              </View>
+            ) : null}
+            <PavraTaskStatusBadge status={task.status} label={status} />
+            {deliveryCount > 0 ? (
+              <View className="shrink-0 flex-row items-center gap-0.5">
+                <SymbolView name="doc" size={11} tintColorClassName="accent-icon-muted" />
+                <Text className="text-2xs text-foreground-muted tabular-nums">{deliveryCount}</Text>
+              </View>
+            ) : null}
+            {time && (!review || expanded) ? (
+              <Text className="text-2xs text-foreground-muted tabular-nums">{time}</Text>
+            ) : null}
+          </View>
+          {task.unreachable ? (
+            <Text className="text-xs text-warning-foreground">{copy.unreachable}</Text>
           ) : null}
-          {task.workerName ? (
-            <View className="rounded bg-subtle px-1.5 py-0.5">
-              <Text numberOfLines={1} className="font-t3-medium text-2xs text-foreground">
-                @{task.workerName}
-              </Text>
-            </View>
-          ) : null}
-          <SymbolView name="server.rack" size={12} tintColorClassName="accent-icon-muted" />
-          <Text
-            numberOfLines={1}
-            className="max-w-[46%] shrink font-t3-medium text-xs text-foreground-secondary"
-          >
-            {machineName}
-          </Text>
-          {task.workerKind === "sandbox" ? (
-            <Text className="text-2xs text-foreground-muted">{copy.sandbox}</Text>
-          ) : null}
-          {task.handoffMode === "batch" || task.handoffMode === "silent" ? (
-            <View className="rounded bg-subtle px-1.5 py-0.5">
-              <Text className="text-2xs text-foreground-muted">
-                {task.handoffMode === "batch"
-                  ? pavraProactiveCopy(m).handoffBadgeBatch
-                  : pavraProactiveCopy(m).handoffBadgeSilent}
-              </Text>
-            </View>
-          ) : null}
-          <PavraTaskStatusBadge status={task.status} label={status} />
-          {deliveryCount > 0 ? (
-            <View className="shrink-0 flex-row items-center gap-0.5">
-              <SymbolView name="doc" size={11} tintColorClassName="accent-icon-muted" />
-              <Text className="text-2xs text-foreground-muted tabular-nums">{deliveryCount}</Text>
-            </View>
-          ) : null}
-          {time && (!review || expanded) ? (
-            <Text className="text-2xs text-foreground-muted tabular-nums">{time}</Text>
-          ) : null}
-        </View>
-        {task.unreachable ? (
-          <Text className="text-xs text-warning-foreground">{copy.unreachable}</Text>
+        </Pressable>
+        {approvalsEnabled && task.status === "waiting" && task.pendingRequest ? (
+          <PavraTaskPendingRequestCard
+            key={`${task.id}:${task.pendingRequest.requestId}`}
+            threadRef={threadRef}
+            taskId={task.id}
+            request={task.pendingRequest}
+            inline
+          />
         ) : null}
-      </Pressable>
+      </View>
     );
   });
 
@@ -651,6 +959,7 @@ export function PavraTaskSheet({
   const canAuthorizeDelivery = useAtomValue(
     projectEnvironment.pavraAuthorizeDelivery.permissionAtom(threadRef.environmentId),
   );
+  const approvalsEnabled = usePavraTaskApprovalsEnabled(threadRef.environmentId);
   const matchingSession = matchesAssistantThread(assistant?.session ?? null, threadRef)
     ? assistant!.session
     : null;
@@ -850,10 +1159,18 @@ export function PavraTaskSheet({
             {copy.unreachable}
           </Text>
         ) : null}
-        {snapshot.waitingForMachine ? (
+        {snapshot.waitingForMachine && !snapshot.pendingRequest ? (
           <Text textRole="footnote" className="text-foreground-secondary">
             {activityCopy.taskHint}
           </Text>
+        ) : null}
+        {approvalsEnabled && snapshot.waitingForMachine && snapshot.pendingRequest ? (
+          <PavraTaskPendingRequestCard
+            key={`${snapshot.taskId}:${snapshot.pendingRequest.requestId}`}
+            threadRef={threadRef}
+            taskId={snapshot.taskId}
+            request={snapshot.pendingRequest}
+          />
         ) : null}
         {originChatId ? (
           <ListSection title={copy.fromSideChat}>

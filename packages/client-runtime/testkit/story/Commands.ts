@@ -535,6 +535,7 @@ export const Commands = {
         commands.pavraWorkOverview,
         commands.pavraTaskDetails,
         commands.pavraCancelTask,
+        commands.pavraRespondTaskRequest,
         commands.pavraFamilyAdmin,
         commands.pavraFamilyChatCommand,
         commands.pavraFamilyChatSubscribe,

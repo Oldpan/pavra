@@ -1267,111 +1267,155 @@ const layerSharedApplicationDataPlaneTest = layerApplicationDataPlane.pipe(
 );
 
 it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
-  it.effect("Pavra assistant accepts only its configured model, even with a stale device", () =>
-    Effect.gen(function* () {
-      const threads = yield* ThreadManagementService.ThreadManagementService;
-      const settings = yield* ServerSettings.ServerSettingsService;
-      const threadId = ThreadId.make("pavra-assistant-model-test");
-      const projectId = ProjectId.make("pavra-home-model-test");
-      yield* seedProject({
-        projectId,
-        title: "Pavra",
-        workspaceRoot: "/tmp/pavra-home-model-test",
-        defaultModelSelection: null,
-        createdAt: "2026-01-01T00:00:00.000Z",
-      });
-      const placeholder = { ...modelSelection, model: "placeholder" };
-      yield* threads
-        .dispatch({
-          type: "thread.create",
-          createdBy: "user",
-          creationSource: "server",
-          commandId: CommandId.make("personal-create"),
-          threadId,
+  it.effect(
+    "Pavra assistant supports seamless model/provider switching, rejects unavailable explicit choices, and falls back to settings.pavraAssistantModel",
+    () =>
+      Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const threadId = ThreadId.make("pavra-assistant-model-test");
+        const projectId = ProjectId.make("pavra-home-model-test");
+        yield* seedProject({
           projectId,
-          title: "Personal assistant",
-          modelSelection: placeholder,
-          runtimeMode: "approval-required",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-        })
-        .pipe(Effect.provideService(Orchestrator.AllowPavraThreadCreate, true));
-      const send = (key: string) =>
-        threads.dispatch({
-          type: "message.dispatch",
-          createdBy: "user",
-          creationSource: "web",
-          commandId: CommandId.make(key),
-          threadId,
-          modelSelection: { instanceId: alternateInstanceId, model: "stale" },
-          messageId: MessageId.make(key),
-          text: "Hello",
-          attachments: [],
-          dispatchMode: { type: "start_immediately" },
+          title: "Pavra",
+          workspaceRoot: "/tmp/pavra-home-model-test",
+          defaultModelSelection: null,
+          createdAt: "2026-01-01T00:00:00.000Z",
         });
-      assert.instanceOf(
-        yield* Effect.flip(send("personal-unset")),
-        Orchestrator.OrchestratorDispatchError,
-      );
-      yield* settings.updateSettings({ pavraAssistantModel: placeholder });
-      assert.instanceOf(
-        yield* Effect.flip(send("personal-gone")),
-        Orchestrator.OrchestratorDispatchError,
-      );
-      yield* settings.updateSettings({ pavraAssistantModel: modelSelection });
-      assert.isTrue(
-        yield* Effect.isFailure(
-          threads.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make("personal-override"),
+        const placeholder = { ...modelSelection, model: "placeholder" };
+        yield* threads
+          .dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "server",
+            commandId: CommandId.make("personal-create"),
             threadId,
+            projectId,
+            title: "Personal assistant",
             modelSelection: placeholder,
-          }),
-        ),
-      );
-      yield* send("personal-configured");
-      const projection = yield* threads.getThreadProjection(threadId);
-      assert.deepEqual(
-        projection.runs.map((run) => run.modelSelection),
-        [modelSelection],
-      );
-      const run = projection.runs[0]!;
-      const eventSink = yield* EventSink.EventSinkV2;
-      yield* eventSink.write({
-        events: [
-          {
-            id: EventId.make("pavra-personal-first-completed"),
-            type: "run.updated",
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          })
+          .pipe(Effect.provideService(Orchestrator.AllowPavraThreadCreate, true));
+        const send = (key: string, explicitSelection?: ModelSelection) =>
+          threads.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(key),
             threadId,
-            runId: run.id,
-            occurredAt: run.requestedAt,
-            payload: { ...run, status: "completed", completedAt: run.requestedAt },
-          },
-        ],
-      });
-      const gemini = { instanceId: antigravityInstanceId, model: "gemini-test" };
-      yield* settings.updateSettings({ pavraAssistantModel: gemini });
-      assert.isTrue(yield* Effect.isFailure(send("personal-disabled-provider")));
-      yield* settings.updateProviderInstance({
-        operation: "upsert",
-        instanceId: antigravityInstanceId,
-        instance: { driver: antigravityDriver, enabled: true },
-      });
-      yield* send("personal-after-switch");
-      const switched = yield* threads.getThreadProjection(threadId);
-      assert.deepEqual(
-        switched.runs.map((item) => item.modelSelection),
-        [modelSelection, gemini],
-      );
-      assert.equal(switched.thread.projectId, projectId);
-      yield* settings.updateProviderInstance({
-        operation: "remove",
-        instanceId: antigravityInstanceId,
-      });
-      yield* settings.updateSettings({ pavraAssistantModel: null });
-      assert.isTrue((yield* send("personal-configured")).replayed);
-    }),
+            ...(explicitSelection ? { modelSelection: explicitSelection } : {}),
+            messageId: MessageId.make(key),
+            text: "Hello",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+        // No configured default and unavailable thread model -> omitted selection fails.
+        assert.instanceOf(
+          yield* Effect.flip(send("personal-unset")),
+          Orchestrator.OrchestratorDispatchError,
+        );
+        // Unavailable explicit selection is rejected without silently downgrading.
+        yield* settings.updateSettings({ pavraAssistantModel: modelSelection });
+        assert.instanceOf(
+          yield* Effect.flip(
+            send("personal-bad-explicit", { instanceId: alternateInstanceId, model: "stale" }),
+          ),
+          Orchestrator.OrchestratorDispatchError,
+        );
+        assert.isTrue(
+          yield* Effect.isFailure(
+            threads.dispatch({
+              type: "thread.model-selection.set",
+              commandId: CommandId.make("personal-override-invalid"),
+              threadId,
+              modelSelection: placeholder,
+            }),
+          ),
+        );
+        // Omitted modelSelection falls back to settings.pavraAssistantModel when thread model is unavailable.
+        yield* send("personal-configured");
+        const projection = yield* threads.getThreadProjection(threadId);
+        assert.deepEqual(
+          projection.runs.map((run) => run.modelSelection),
+          [modelSelection],
+        );
+        const run = projection.runs[0]!;
+        const eventSink = yield* EventSink.EventSinkV2;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("pavra-personal-first-completed"),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: run.requestedAt,
+              payload: { ...run, status: "completed", completedAt: run.requestedAt },
+            },
+          ],
+        });
+        const gemini = { instanceId: antigravityInstanceId, model: "gemini-test" };
+        // Switching to a disabled provider is rejected cleanly.
+        assert.isTrue(
+          yield* Effect.isFailure(
+            threads.dispatch({
+              type: "thread.model-selection.set",
+              commandId: CommandId.make("personal-set-disabled"),
+              threadId,
+              modelSelection: gemini,
+            }),
+          ),
+        );
+        assert.isTrue(yield* Effect.isFailure(send("personal-disabled-provider", gemini)));
+        // Enable Antigravity and switch the personal thread via thread.model-selection.set (even while global default stays on codex).
+        yield* settings.updateProviderInstance({
+          operation: "upsert",
+          instanceId: antigravityInstanceId,
+          instance: { driver: antigravityDriver, enabled: true },
+        });
+        yield* threads.dispatch({
+          type: "thread.model-selection.set",
+          commandId: CommandId.make("personal-set-gemini"),
+          threadId,
+          modelSelection: gemini,
+        });
+        // Subsequent turn without explicit modelSelection (e.g., background tell / older client) preserves the thread's valid gemini selection!
+        yield* send("personal-after-switch");
+        const switched = yield* threads.getThreadProjection(threadId);
+        assert.deepEqual(
+          switched.runs.map((item) => item.modelSelection),
+          [modelSelection, gemini],
+        );
+        assert.equal(switched.thread.projectId, projectId);
+        // Complete second turn and remove Antigravity -> omitted turn falls back cleanly to settings.pavraAssistantModel (codex).
+        const run2 = switched.runs[1]!;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("pavra-personal-second-completed"),
+              type: "run.updated",
+              threadId,
+              runId: run2.id,
+              occurredAt: run2.requestedAt,
+              payload: { ...run2, status: "completed", completedAt: run2.requestedAt },
+            },
+          ],
+        });
+        yield* settings.updateProviderInstance({
+          operation: "remove",
+          instanceId: antigravityInstanceId,
+        });
+        yield* send("personal-fallback-after-remove");
+        const afterFallback = yield* threads.getThreadProjection(threadId);
+        assert.deepEqual(
+          afterFallback.runs.map((item) => item.modelSelection),
+          [modelSelection, gemini, modelSelection],
+        );
+        yield* settings.updateSettings({ pavraAssistantModel: null });
+        assert.isTrue((yield* send("personal-configured")).replayed);
+      }),
   );
 
   const seedFailingRollbackThread = (name: string) =>
@@ -5693,6 +5737,7 @@ describe("Pavra assistant network", () => {
             directDeliveries: true,
             directWorkers: true,
             machineNotes: true,
+            taskApprovals: true,
           });
           return { member, memberNetwork, threads, networkFile, fs, config };
         }).pipe(Effect.provide(memberCtx));
@@ -5764,6 +5809,7 @@ describe("Pavra assistant network", () => {
             deliveries: true,
             directWorkers: true,
             machineNotes: true,
+            taskApprovals: true,
           });
           const personal = yield* coordinator.request({ action: "open" });
           assert.equal(personal.content, "");
@@ -8056,12 +8102,14 @@ it.layer(layerTest)("Pavra assistant queue", (it) => {
       const send = (
         text: string,
         dispatchMode: Extract<OrchestrationV2Command, { type: "message.dispatch" }>["dispatchMode"],
+        explicitSelection?: ModelSelection,
       ) =>
         orchestrator.dispatch({
           type: "message.dispatch",
           commandId: commandId(text),
           messageId: MessageId.make(`${id}:${text}`),
           threadId,
+          ...(explicitSelection ? { modelSelection: explicitSelection } : {}),
           text,
           attachments: [],
           createdBy: "user",
@@ -8118,84 +8166,114 @@ it.layer(layerTest)("Pavra assistant queue", (it) => {
       };
     });
 
-  it.effect("uses the new account for edits and handoff without changing the active turn", () =>
-    Effect.gen(function* () {
-      const { threadId, projectId, commandId, choose, dispatch, queued, finish } =
-        yield* startQueue("pavra-assistant-account-switch");
-      yield* choose(gemini);
-      const edit = (text: string) =>
-        dispatch({
-          type: "queued-run.edit",
-          commandId: commandId(text),
-          threadId,
-          runId: queued.id,
-          modelSelection,
-          text,
-        });
-      // Codex accepts this control, Antigravity would interpret it as a new goal.
-      assert.isTrue(yield* Effect.isFailure(edit("/goal pause")));
-      yield* edit("updated question");
-      const after = yield* finish("starting");
-      assert.equal(after.thread.projectId, projectId);
-      assert.deepEqual(after.thread.modelSelection, gemini);
-      assert.deepEqual(
-        after.runs.map((run) => run.modelSelection),
-        [modelSelection, gemini],
-      );
-      assert.equal(
-        after.messages.find((message) => message.id === queued.userMessageId)?.text,
-        "updated question",
-      );
-      assert.isTrue(
-        after.contextTransfers.some(
-          (transfer) =>
-            transfer.type === "provider_handoff" &&
-            transfer.targetRunId === queued.id &&
-            transfer.sourceProviderInstanceId === modelSelection.instanceId &&
-            transfer.targetProviderInstanceId === gemini.instanceId,
-        ),
-      );
-      const attempt = after.attempts.find((entry) => entry.id === after.runs[1]?.activeAttemptId);
-      assert.equal(attempt?.providerInstanceId, gemini.instanceId);
-    }),
+  it.effect(
+    "uses the switched thread provider for edits and handoff without changing the active turn",
+    () =>
+      Effect.gen(function* () {
+        const { threadId, projectId, commandId, dispatch, queued, finish } = yield* startQueue(
+          "pavra-assistant-account-switch",
+        );
+        // Edit the queued follow-up to switch provider to Antigravity while turn 1 stays on Codex.
+        const edit = (text: string) =>
+          dispatch({
+            type: "queued-run.edit",
+            commandId: commandId(text),
+            threadId,
+            runId: queued.id,
+            modelSelection: gemini,
+            text,
+          });
+        // Codex accepts this control, Antigravity would interpret it as a new goal.
+        assert.isTrue(yield* Effect.isFailure(edit("/goal pause")));
+        yield* edit("updated question");
+        const after = yield* finish("starting");
+        assert.equal(after.thread.projectId, projectId);
+        assert.deepEqual(after.thread.modelSelection, gemini);
+        assert.deepEqual(
+          after.runs.map((run) => run.modelSelection),
+          [modelSelection, gemini],
+        );
+        assert.equal(
+          after.messages.find((message) => message.id === queued.userMessageId)?.text,
+          "updated question",
+        );
+        assert.isTrue(
+          after.contextTransfers.some(
+            (transfer) =>
+              transfer.type === "provider_handoff" &&
+              transfer.targetRunId === queued.id &&
+              transfer.sourceProviderInstanceId === modelSelection.instanceId &&
+              transfer.targetProviderInstanceId === gemini.instanceId,
+          ),
+        );
+        const attempt = after.attempts.find((entry) => entry.id === after.runs[1]?.activeAttemptId);
+        assert.equal(attempt?.providerInstanceId, gemini.instanceId);
+      }),
   );
 
-  it.effect("keeps parked steers and restarts out of an old turn when the assistant changes", () =>
-    Effect.gen(function* () {
-      const { threadId, active, queued, choose, commandId, dispatch, send, read } =
-        yield* startQueue("pavra-assistant-steer");
-      const targetRunId = active.id;
-      const steer = { type: "steer_active", targetRunId } as const;
-      yield* send("compatible", steer);
-      const parked = (yield* read).runs[2]!;
-      assert.equal(parked.steerWhenReadyRunId, targetRunId);
-      const promote = (name: string, queuedRunId: RunId) =>
-        dispatch({
-          type: "queued-message.promote-to-steer",
-          commandId: commandId(name),
-          threadId,
-          queuedRunId,
-          targetRunId,
+  it.effect(
+    "keeps parked steers and restarts out of an old turn when the queued selection changes",
+    () =>
+      Effect.gen(function* () {
+        const { threadId, active, queued, choose, commandId, dispatch, send, read } =
+          yield* startQueue("pavra-assistant-steer");
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const targetRunId = active.id;
+        const steer = { type: "steer_active", targetRunId } as const;
+        yield* send("compatible", steer);
+        const parked = (yield* read).runs[2]!;
+        assert.equal(parked.steerWhenReadyRunId, targetRunId);
+        const promote = (name: string, queuedRunId: RunId) =>
+          dispatch({
+            type: "queued-message.promote-to-steer",
+            commandId: commandId(name),
+            threadId,
+            queuedRunId,
+            targetRunId,
+          });
+        // A follow-up with a different reasoning effort or provider must not steer into the active turn.
+        yield* send("new effort", steer, {
+          ...modelSelection,
+          options: [{ id: "reasoningEffort", value: "high" }],
         });
-      yield* choose({ ...modelSelection, options: [{ id: "reasoningEffort", value: "high" }] });
-      assert.isTrue(yield* Effect.isFailure(promote("delayed", parked.id)));
-      yield* send("new effort", steer);
-      yield* choose(gemini);
-      assert.isTrue(yield* Effect.isFailure(promote("manual", queued.id)));
-      yield* send("restart", { type: "restart_active", targetRunId });
-      yield* choose(null);
-      assert.isTrue(yield* Effect.isFailure(promote("unset", queued.id)));
-      assert.isTrue(yield* Effect.isFailure(send("blocked", steer)));
-      const { runs } = yield* read;
-      assert.deepEqual(
-        runs.map((run) => run.status),
-        ["starting", "queued", "queued", "queued", "queued"],
-      );
-      assert.deepEqual(
-        runs.slice(3).map((run) => run.steerWhenReadyRunId),
-        [undefined, undefined],
-      );
-    }),
+        yield* send("gemini steer", steer, gemini);
+        yield* dispatch({
+          type: "queued-run.edit",
+          commandId: commandId("edit-queued-gemini"),
+          threadId,
+          runId: queued.id,
+          modelSelection: gemini,
+          text: "edited to gemini",
+        });
+        assert.isTrue(yield* Effect.isFailure(promote("manual", queued.id)));
+        yield* send("restart", { type: "restart_active", targetRunId }, gemini);
+        // Disable active thread's provider and clear default -> omitted-selection steer/promote fail cleanly.
+        yield* settings.updateProviderInstance({
+          operation: "upsert",
+          instanceId: modelSelection.instanceId,
+          instance: { driver, enabled: false },
+        });
+        yield* choose(null);
+        try {
+          assert.isTrue(yield* Effect.isFailure(promote("unset", parked.id)));
+          assert.isTrue(yield* Effect.isFailure(send("blocked", steer)));
+        } finally {
+          yield* settings.updateProviderInstance({
+            operation: "upsert",
+            instanceId: modelSelection.instanceId,
+            instance: { driver, enabled: true },
+          });
+        }
+        const { runs } = yield* read;
+        assert.deepEqual(
+          runs.map((run) => run.status),
+          ["starting", "queued", "queued", "queued", "queued", "queued"],
+        );
+        assert.deepEqual(
+          runs.slice(3).map((run) => run.steerWhenReadyRunId),
+          [undefined, undefined, undefined],
+        );
+      }),
   );
 
   it.effect.each(["queue.resume", "queued-run.start"] as const)(
@@ -8204,39 +8282,57 @@ it.layer(layerTest)("Pavra assistant queue", (it) => {
       Effect.gen(function* () {
         const { threadId, commandId, choose, send, dispatch, read, queued, finish } =
           yield* startQueue(`pavra-assistant-${type}`);
+        const settings = yield* ServerSettings.ServerSettingsService;
         yield* send("third", { type: "queue_after_active" });
-        if (type === "queue.resume") {
-          yield* choose({ ...modelSelection, model: "expired" });
-        } else {
-          // The catalog snapshot may briefly outlive a removed adapter.
-          const settings = yield* ServerSettings.ServerSettingsService;
-          yield* settings.updateProviderInstance({
-            operation: "upsert",
-            instanceId: removedInstanceId,
-            instance: { driver, enabled: true },
-          });
-          yield* choose({ ...modelSelection, instanceId: removedInstanceId });
-        }
-        const held = yield* finish("held");
-        for (const run of held.runs.slice(1)) {
-          assert.equal(run.status, "queued");
-          assert.isTrue(run.queueHeld);
-        }
-        const resume = (name: string) =>
-          dispatch({
-            type,
-            commandId: commandId(name),
-            threadId,
-            runId: queued.id,
-          });
-        yield* choose(null);
-        assert.isTrue(yield* Effect.isFailure(resume("denied")));
-        assert.isTrue((yield* read).runs[1]?.queueHeld);
-        yield* choose(gemini);
-        yield* resume("resume");
-        const resumed = (yield* read).runs.find((run) => run.id === queued.id);
-        assert.equal(resumed?.status, "starting");
-        assert.deepEqual(resumed?.modelSelection, gemini);
+        // Disable the thread's original provider so thread selection is unavailable and falls back to default.
+        yield* settings.updateProviderInstance({
+          operation: "upsert",
+          instanceId: modelSelection.instanceId,
+          instance: { driver, enabled: false },
+        });
+        return yield* Effect.gen(function* () {
+          if (type === "queue.resume") {
+            yield* choose({ ...modelSelection, model: "expired" });
+          } else {
+            // The catalog snapshot may briefly outlive a removed adapter.
+            yield* settings.updateProviderInstance({
+              operation: "upsert",
+              instanceId: removedInstanceId,
+              instance: { driver, enabled: true },
+            });
+            yield* choose({ ...modelSelection, instanceId: removedInstanceId });
+          }
+          const held = yield* finish("held");
+          for (const run of held.runs.slice(1)) {
+            assert.equal(run.status, "queued");
+            assert.isTrue(run.queueHeld);
+          }
+          const resume = (name: string) =>
+            dispatch({
+              type,
+              commandId: commandId(name),
+              threadId,
+              runId: queued.id,
+            });
+          yield* choose(null);
+          assert.isTrue(yield* Effect.isFailure(resume("denied")));
+          assert.isTrue((yield* read).runs[1]?.queueHeld);
+          yield* choose(gemini);
+          yield* resume("resume");
+          const resumed = (yield* read).runs.find((run) => run.id === queued.id);
+          assert.equal(resumed?.status, "starting");
+          assert.deepEqual(resumed?.modelSelection, gemini);
+        }).pipe(
+          Effect.ensuring(
+            settings
+              .updateProviderInstance({
+                operation: "upsert",
+                instanceId: modelSelection.instanceId,
+                instance: { driver, enabled: true },
+              })
+              .pipe(Effect.ignore),
+          ),
+        );
       }),
   );
 

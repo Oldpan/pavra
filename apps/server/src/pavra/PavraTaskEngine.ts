@@ -6,8 +6,11 @@ import {
   type PavraMachineNotesSnapshot,
   type PavraTaskDelivery,
   type PavraTaskDetails,
+  type PavraTaskPendingRequest,
+  PavraTaskRespondInput,
   type PavraTaskStatus,
   type PavraTaskSummary,
+  type PavraWorkerAutonomy,
   type PavraWorkerKind,
   type PavraWorkerName,
   type PavraWorkOverview,
@@ -65,6 +68,7 @@ import {
   PAVRA_TASK_DELIVERY_CHUNK_BYTES,
   type DeliverySource,
   type DirectDispatchRequest,
+  type DirectRespondRequest,
   type DirectSendRequest,
   type DirectWorkerRecord,
   type DirectWorkerReply,
@@ -149,6 +153,7 @@ import {
   projectSupervisorDetails,
   projectSupervisorSummaries,
   resolveSupervisorIdleStatus,
+  samePendingRequest,
   sameTaskSummaries,
   selectOwnedTasks,
   summarizeTaskTitle,
@@ -229,6 +234,9 @@ export class PavraTaskEngine extends Context.Service<
       { readonly file: PavraTaskDelivery; readonly data: Uint8Array },
       OrchestratorMcpFailure
     >;
+    readonly respondTaskRequest: (
+      input: PavraTaskRespondInput,
+    ) => Effect.Effect<void, OrchestratorMcpFailure>;
     readonly familyWorkerBridge: PavraFamilyWorkerBridgeService;
   }
 >()("t3/pavra/PavraTaskEngine") {}
@@ -238,6 +246,7 @@ interface TaskSnapshot {
   readonly revision: number;
   readonly ledger: Ledger;
   readonly unreachable: ReadonlySet<string>;
+  readonly pendingRequests: ReadonlyMap<string, PavraTaskPendingRequest>;
 }
 
 const failed = (message: string) =>
@@ -400,6 +409,7 @@ const REMOTE_MACHINE_NOTES_PREAMBLE =
 
 const directReplyOf = (
   record: DirectWorkerRecord,
+  pendingRequest?: PavraTaskPendingRequest,
 ): Extract<DirectWorkerReply, { readonly ok: true }> => ({
   ok: true,
   id: record.id,
@@ -410,9 +420,13 @@ const directReplyOf = (
   status: record.status,
   runGeneration: record.runGeneration ?? record.followUps?.length ?? 0,
   activeRequestKey: record.activeRequestKey,
+  ...(record.autonomy !== undefined && record.autonomy !== "approval-required"
+    ? { autonomy: record.autonomy }
+    : {}),
   ...(record.pendingAttention !== undefined && record.status === "waiting"
     ? { pendingAttention: record.pendingAttention }
     : {}),
+  ...(pendingRequest !== undefined && record.status === "waiting" ? { pendingRequest } : {}),
   ...(record.result ? { result: record.result } : {}),
   ...(record.status === "completed" && record.deliveries?.length
     ? { deliveries: record.deliveries }
@@ -579,6 +593,7 @@ export const make = Effect.gen(function* () {
       overview: Effect.fn("Pavra.unboundOverview")(() => offline),
       machineNotes: Effect.fn("Pavra.unboundMachineNotes")(() => offline),
       readDelivery: Effect.fn("Pavra.unboundReadDelivery")(() => offline),
+      respondTaskRequest: Effect.fn("Pavra.unboundRespondTaskRequest")(() => offline),
       familyWorkerBridge: unboundFamilyBridge,
     });
   }
@@ -682,6 +697,7 @@ export const make = Effect.gen(function* () {
     readonly roomWorkerPrompts: boolean;
     readonly directCancelFenced: boolean;
     readonly directSendGuarded: boolean;
+    readonly directRespond: boolean;
   }
   const FULL_PEER_CAPABILITIES: PeerCapabilities = {
     directWorkers: true,
@@ -690,6 +706,7 @@ export const make = Effect.gen(function* () {
     roomWorkerPrompts: false,
     directCancelFenced: false,
     directSendGuarded: false,
+    directRespond: false,
   };
   const LEGACY_PEER_CAPABILITIES: PeerCapabilities = {
     directWorkers: false,
@@ -698,6 +715,7 @@ export const make = Effect.gen(function* () {
     roomWorkerPrompts: false,
     directCancelFenced: false,
     directSendGuarded: false,
+    directRespond: false,
   };
   const PEER_CAPABILITY_CACHE_TTL_MS = 60_000;
   const peerCapabilities = new Map<
@@ -772,6 +790,18 @@ export const make = Effect.gen(function* () {
     }
   };
 
+  const pendingRequestsByTaskId = new Map<string, PavraTaskPendingRequest>();
+  const setTaskPendingRequest = (
+    taskId: string,
+    next: PavraTaskPendingRequest | undefined,
+  ): boolean => {
+    const prev = pendingRequestsByTaskId.get(taskId);
+    if (samePendingRequest(prev, next)) return false;
+    if (next === undefined) pendingRequestsByTaskId.delete(taskId);
+    else pendingRequestsByTaskId.set(taskId, next);
+    return true;
+  };
+
   const publish = Effect.fnUntraced(function* (ledger: Ledger, retired?: ReadonlySet<ThreadId>) {
     revision += 1;
     notifySettledRoomTurnWatchers(ledger);
@@ -780,6 +810,7 @@ export const make = Effect.gen(function* () {
       ledger,
       retired,
       unreachable: new Set(unreachableTasks),
+      pendingRequests: new Map(pendingRequestsByTaskId),
     });
   });
 
@@ -2105,6 +2136,7 @@ export const make = Effect.gen(function* () {
     ledger: Ledger,
     unreachable: ReadonlySet<string>,
     sideChatTitles?: ReadonlyMap<ThreadId, string>,
+    pendingRequests: ReadonlyMap<string, PavraTaskPendingRequest> = pendingRequestsByTaskId,
   ) =>
     role === "personal"
       ? projectPersonalSummaries(
@@ -2119,6 +2151,7 @@ export const make = Effect.gen(function* () {
               }
             : undefined,
           sideChatTitles,
+          pendingRequests,
         )
       : projectSupervisorSummaries(ledger.inbox, caller, localMachine);
 
@@ -2172,6 +2205,7 @@ export const make = Effect.gen(function* () {
       sameOptionalStringList(existing.acceptance, req.acceptance) &&
       existing.requestedProviderInstanceId === req.providerInstanceId &&
       existing.requestedModel === req.model &&
+      (existing.autonomy ?? "approval-required") === (req.autonomy ?? "approval-required") &&
       (existing.routine === true) === (req.routine === true)
     );
   };
@@ -2262,6 +2296,9 @@ export const make = Effect.gen(function* () {
                 ? { requestedProviderInstanceId: req.providerInstanceId }
                 : {}),
               ...(req.model !== undefined ? { requestedModel: req.model } : {}),
+              ...(req.autonomy !== undefined && req.autonomy !== "approval-required"
+                ? { autonomy: req.autonomy }
+                : {}),
               origin: req.routine === true ? ("routine" as const) : ("user" as const),
               ...(req.routine === true ? { routine: true as const } : {}),
               status: "received",
@@ -2830,6 +2867,7 @@ export const make = Effect.gen(function* () {
               archivedAfterSettle: false,
               followUps,
             });
+            setTaskPendingRequest(current.id, undefined);
             yield* clearPendingDispatch(current.id, staged.requestKey);
             return saved;
           }),
@@ -2896,10 +2934,77 @@ export const make = Effect.gen(function* () {
         const ledger = yield* load;
         const record = (ledger.directWorkers ?? []).find((row) => row.id === id);
         if (!record) return yield* badRequest("Unknown worker task.");
-        return directReplyOf(record);
+        return directReplyOf(record, pendingRequestsByTaskId.get(record.id));
       }),
     );
   });
+
+  const localDirectRespond = Effect.fn("Pavra.localDirectRespond")(function* (
+    req: Omit<DirectRespondRequest, "action">,
+  ) {
+    yield* reconcilePendingDispatches(req.id);
+    const current = yield* locked(
+      Effect.gen(function* () {
+        const ledger = yield* load;
+        const record = (ledger.directWorkers ?? []).find((row) => row.id === req.id);
+        if (!record) return yield* badRequest("Unknown worker task.");
+        if (terminal(record.status)) {
+          return yield* badRequest("This worker task has already settled.");
+        }
+        return record;
+      }),
+    );
+    const responded = yield* native.respondDirectWorker(current, {
+      requestId: req.requestId,
+      ...(req.decision !== undefined ? { decision: req.decision } : {}),
+      ...(req.answers !== undefined ? { answers: req.answers } : {}),
+    });
+    const progress = yield* native
+      .inspectDirectWorker({
+        ...current,
+        ...(responded.upgradedAutonomy !== undefined
+          ? { autonomy: responded.upgradedAutonomy }
+          : {}),
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    const updatedRecord = yield* locked(
+      Effect.gen(function* () {
+        const ledger = yield* load;
+        const live = (ledger.directWorkers ?? []).find((row) => row.id === req.id);
+        if (!live) return current;
+        const nextStatus: PavraTaskStatus =
+          progress === null
+            ? "working"
+            : progress.done
+              ? progress.state === "completed"
+                ? "completed"
+                : progress.state === "cancelled" || progress.state === "interrupted"
+                  ? "cancelled"
+                  : "failed"
+              : progress.state === "waiting"
+                ? "waiting"
+                : "working";
+        const nextPending =
+          !progress?.done && nextStatus === "waiting" ? progress?.pendingRequest : undefined;
+        setTaskPendingRequest(req.id, nextPending);
+        const { pendingAttention: _oldAttention, ...rest } = live;
+        return yield* putDirectWorker({
+          ...rest,
+          ...(responded.upgradedAutonomy !== undefined &&
+          responded.upgradedAutonomy !== "approval-required"
+            ? { autonomy: responded.upgradedAutonomy }
+            : {}),
+          status: nextStatus,
+          ...(!progress?.done &&
+          nextStatus === "waiting" &&
+          progress?.pendingAttention !== undefined
+            ? { pendingAttention: progress.pendingAttention }
+            : {}),
+        });
+      }),
+    );
+    return directReplyOf(updatedRecord, pendingRequestsByTaskId.get(updatedRecord.id));
+  }, Effect.mapError(asFailure));
 
   const localDirectCancel = Effect.fn("Pavra.localDirectCancel")(function* (
     id: string,
@@ -2953,8 +3058,10 @@ export const make = Effect.gen(function* () {
           }
         }
         if (terminal(record.status)) {
+          setTaskPendingRequest(record.id, undefined);
           return { kind: "done" as const, record };
         }
+        setTaskPendingRequest(record.id, undefined);
         const next =
           record.status === "cancelling"
             ? record
@@ -3230,6 +3337,7 @@ export const make = Effect.gen(function* () {
           roomWorkerPrompts: true,
           directCancelFenced: true,
           directSendGuarded: true,
+          directRespond: true,
         });
       }
       case "listProjects": {
@@ -3292,6 +3400,12 @@ export const make = Effect.gen(function* () {
           Result.isSuccess(outcome) ? outcome.success : peerErrorOf(outcome.failure),
         );
       }
+      case "directRespond": {
+        const outcome = yield* Effect.result(localDirectRespond(request));
+        return serializeDirectWorkerReply(
+          Result.isSuccess(outcome) ? outcome.success : peerErrorOf(outcome.failure),
+        );
+      }
       case "notify":
       case "status":
       case "cancel": {
@@ -3322,6 +3436,7 @@ export const make = Effect.gen(function* () {
             workerName,
             text: request.text!,
             ...(request.projectId !== undefined ? { projectId: request.projectId } : {}),
+            ...(request.autonomy !== undefined ? { autonomy: request.autonomy } : {}),
             ...(request.routine === true ? { routine: true as const } : {}),
           }),
         );
@@ -3346,6 +3461,10 @@ export const make = Effect.gen(function* () {
           ...(direct.pendingAttention !== undefined && direct.status === "waiting"
             ? { pendingAttention: direct.pendingAttention }
             : {}),
+          ...(direct.pendingRequest !== undefined && direct.status === "waiting"
+            ? { pendingRequest: direct.pendingRequest }
+            : {}),
+          ...(direct.autonomy !== undefined ? { autonomy: direct.autonomy } : {}),
           ...(direct.result ? { result: direct.result } : {}),
           ...(direct.deliveries ? { deliveries: direct.deliveries } : {}),
         });
@@ -3426,6 +3545,7 @@ export const make = Effect.gen(function* () {
         roomWorkerPrompts: capsOutcome.success.roomWorkerPrompts === true,
         directCancelFenced: capsOutcome.success.directCancelFenced === true,
         directSendGuarded: capsOutcome.success.directSendGuarded === true,
+        directRespond: capsOutcome.success.directRespond === true,
       };
       yield* recordPeerCapabilities(remote.id, capabilities, true);
       return { reachable: true, capabilities };
@@ -3994,6 +4114,9 @@ export const make = Effect.gen(function* () {
             ? { providerInstanceId: requestedProviderInstanceId }
             : {}),
           ...(requestedModel !== undefined ? { model: requestedModel } : {}),
+          ...(input.autonomy !== undefined && input.autonomy !== "approval-required"
+            ? { autonomy: input.autonomy }
+            : {}),
           ...(requestedRoutine ? { routine: true as const } : {}),
         };
 
@@ -4040,6 +4163,10 @@ export const make = Effect.gen(function* () {
             const ledger = yield* load;
             const existing = ledger.outbox.find((t) => t.id === preCheck.id);
             if (existing) return existing;
+            setTaskPendingRequest(
+              preCheck.id,
+              reply.status === "waiting" ? reply.pendingRequest : undefined,
+            );
             return yield* putOutbox({
               id: preCheck.id,
               assistant: caller,
@@ -4061,6 +4188,11 @@ export const make = Effect.gen(function* () {
               ...(reply.pendingAttention !== undefined
                 ? { pendingAttention: reply.pendingAttention }
                 : {}),
+              ...(input.autonomy !== undefined && input.autonomy !== "approval-required"
+                ? { autonomy: input.autonomy }
+                : reply.autonomy !== undefined && reply.autonomy !== "approval-required"
+                  ? { autonomy: reply.autonomy }
+                  : {}),
               ...(verbatimUserExcerpt !== undefined ? { verbatimUserExcerpt } : {}),
               ...(constraints !== undefined ? { constraints } : {}),
               ...(acceptance !== undefined ? { acceptance } : {}),
@@ -4729,6 +4861,10 @@ export const make = Effect.gen(function* () {
                   if (clearPending) {
                     yield* clearPendingSendTimestamp(current.id);
                   }
+                  setTaskPendingRequest(
+                    current.id,
+                    reply.status === "waiting" ? reply.pendingRequest : undefined,
+                  );
                   return yield* putOutbox({
                     ...rest,
                     ...(!clearPending && current.pendingSendKey !== undefined
@@ -4932,6 +5068,7 @@ export const make = Effect.gen(function* () {
           if (terminal(task.status)) return asMessage(view(task, machineNames, originChat));
           if (task.machineId === network.id && task.direct === true) {
             const direct = (ledger.directWorkers ?? []).find((row) => row.id === task.id);
+            setTaskPendingRequest(task.id, undefined);
             if (direct && !terminal(direct.status)) {
               yield* putDirectWorker({ ...direct, status: "cancelling" });
             }
@@ -4951,6 +5088,7 @@ export const make = Effect.gen(function* () {
           }
           const nextStatus = task.attempted ? "cancelling" : "cancelled";
           if (task.status === nextStatus) return asMessage(view(task, machineNames));
+          setTaskPendingRequest(task.id, undefined);
           if (terminal(nextStatus)) {
             unreachableTasks.delete(task.id);
             syncEpoch.delete(task.id);
@@ -5090,6 +5228,7 @@ export const make = Effect.gen(function* () {
                 event.ledger,
                 event.unreachable,
                 sideChatTitles,
+                event.pendingRequests,
               );
               lastRevision = event.revision;
               if (sameTaskSummaries(lastSummaries, next)) return null;
@@ -5127,7 +5266,13 @@ export const make = Effect.gen(function* () {
         ) {
           return yield* denied("This personal assistant conversation is no longer active.");
         }
-        return projectPersonalDetails(owned, machineNames, network.id);
+        return projectPersonalDetails(
+          owned,
+          machineNames,
+          network.id,
+          undefined,
+          pendingRequestsByTaskId.get(owned.id),
+        );
       }
       if (caller === binding.threadId) {
         const { sideChats } = yield* resolveHubSideChats(binding, ledger);
@@ -5153,10 +5298,16 @@ export const make = Effect.gen(function* () {
           ) {
             return yield* badRequest("Unknown personal task.");
           }
-          return projectPersonalDetails(sideTask, machineNames, network.id, {
-            id: sideTask.assistant,
-            title: sideChats.get(sideTask.assistant)!.title,
-          });
+          return projectPersonalDetails(
+            sideTask,
+            machineNames,
+            network.id,
+            {
+              id: sideTask.assistant,
+              title: sideChats.get(sideTask.assistant)!.title,
+            },
+            pendingRequestsByTaskId.get(sideTask.id),
+          );
         }
       }
       return yield* badRequest("Unknown personal task.");
@@ -5485,10 +5636,15 @@ export const make = Effect.gen(function* () {
           ) {
             return;
           }
+          const nextPending = nextStatus === "waiting" ? progress.pendingRequest : undefined;
+          const pendingChanged = setTaskPendingRequest(id, nextPending);
           if (
             current.status === nextStatus &&
             current.pendingAttention === progress.pendingAttention
           ) {
+            if (pendingChanged) {
+              yield* publish(ledger);
+            }
             return;
           }
           const { pendingAttention: _old, ...rest } = current;
@@ -5503,6 +5659,8 @@ export const make = Effect.gen(function* () {
       );
       return;
     }
+
+    setTaskPendingRequest(id, undefined);
 
     const nextStatus =
       progress.state === "completed"
@@ -5708,6 +5866,13 @@ export const make = Effect.gen(function* () {
               ? direct.deliveries
               : undefined;
           const nextAttention = direct.status === "waiting" ? direct.pendingAttention : undefined;
+          const nextAutonomy =
+            direct.autonomy !== undefined && direct.autonomy !== "approval-required"
+              ? direct.autonomy
+              : row.autonomy;
+          if (direct.status !== "waiting") {
+            setTaskPendingRequest(id, undefined);
+          }
           const isRoutineSilent = row.routine === true;
           let updatedRow = row;
           if (
@@ -5717,6 +5882,7 @@ export const make = Effect.gen(function* () {
             row.status !== direct.status ||
             row.result !== direct.result ||
             row.pendingAttention !== nextAttention ||
+            row.autonomy !== nextAutonomy ||
             !samePavraTaskDeliveries(row.deliveries, nextDeliveries)
           ) {
             if (hasNewerLocalTurn) {
@@ -5740,6 +5906,9 @@ export const make = Effect.gen(function* () {
               ...rest,
               ...(keepSilentKey ? { silentReturnKey: row.silentReturnKey } : {}),
               status: direct.status,
+              ...(nextAutonomy !== undefined && nextAutonomy !== "approval-required"
+                ? { autonomy: nextAutonomy }
+                : {}),
               ...(hasNewerLocalTurn
                 ? { returned: isRoutineSilent && terminal(direct.status) }
                 : {}),
@@ -6017,6 +6186,15 @@ export const make = Effect.gen(function* () {
                 ? reply.deliveries
                 : undefined;
             const nextAttention = reply.status === "waiting" ? reply.pendingAttention : undefined;
+            const nextPendingRequest =
+              reply.status === "waiting" ? reply.pendingRequest : undefined;
+            const nextAutonomy =
+              reply.autonomy !== undefined && reply.autonomy !== "approval-required"
+                ? reply.autonomy
+                : current.autonomy;
+            const pendingRequestChanged = acceptReply
+              ? setTaskPendingRequest(id, nextPendingRequest)
+              : false;
             if (
               acceptReply &&
               (adoptedNewerGeneration ||
@@ -6024,6 +6202,7 @@ export const make = Effect.gen(function* () {
                 current.status !== reply.status ||
                 current.result !== reply.result ||
                 current.pendingAttention !== nextAttention ||
+                current.autonomy !== nextAutonomy ||
                 !samePavraTaskDeliveries(current.deliveries, nextDeliveries))
             ) {
               if (adoptedNewerGeneration) {
@@ -6072,6 +6251,9 @@ export const make = Effect.gen(function* () {
                 workerThreadId: reply.threadId,
                 workerProjectId: reply.projectId,
                 workerKind: reply.kind,
+                ...(nextAutonomy !== undefined && nextAutonomy !== "approval-required"
+                  ? { autonomy: nextAutonomy }
+                  : {}),
                 ...(bumpTurnSeq ? { turnSeq: (current.turnSeq ?? 0) + 1 } : {}),
                 ...(adoptedNewerGeneration
                   ? { returned: isRoutineSilent && terminal(reply.status) }
@@ -6101,6 +6283,9 @@ export const make = Effect.gen(function* () {
               }
               if (terminal(reply.status)) syncEpoch.delete(id);
               return;
+            }
+            if (pendingRequestChanged) {
+              yield* publish(data);
             }
             if (shouldClearUncommittedPendingSend) {
               const {
@@ -6409,6 +6594,7 @@ export const make = Effect.gen(function* () {
               }
               unreachableTasks.delete(row.id);
               syncEpoch.delete(row.id);
+              setTaskPendingRequest(row.id, undefined);
               if (row.pendingSendKey !== undefined) {
                 clearedPendingIds.push(row.id);
               }
@@ -7905,6 +8091,156 @@ export const make = Effect.gen(function* () {
     ),
   );
 
+  const decodeRespondInput = Schema.decodeUnknownEffect(PavraTaskRespondInput);
+
+  const respondTaskRequest = Effect.fn("PavraTaskEngine.respondTaskRequest")(function* (
+    rawInput: PavraTaskRespondInput,
+  ) {
+    if (network.role !== "coordinator") {
+      return yield* denied("Only the coordinator can respond to personal worker requests.");
+    }
+    const input = yield* decodeRespondInput(rawInput).pipe(
+      Effect.mapError(() => badRequest("Invalid worker response payload.")),
+    );
+    if (input.assistantThreadId !== undefined && input.assistantThreadId !== input.threadId) {
+      return yield* denied("Assistant thread mismatch for worker request response.");
+    }
+    const caller = yield* resolveCaller(input.threadId);
+    if (caller.role !== "personal") {
+      return yield* denied("Only personal assistant conversations can respond to worker requests.");
+    }
+    if (caller.archived) {
+      return yield* denied("Restore this conversation before responding to worker requests.");
+    }
+    const ledger = yield* locked(load);
+    let task = ledger.outbox.find(
+      (row) => row.id === input.taskId && row.assistant === input.threadId,
+    );
+    if (!task && input.threadId === caller.binding.threadId) {
+      // Main Chat acting as hub may approve/answer live requests from active non-deleted side chats.
+      const { sideChats } = yield* resolveHubSideChats(caller.binding, ledger);
+      const candidate = ledger.outbox.find(
+        (row) => row.id === input.taskId && sideChats.has(row.assistant),
+      );
+      if (candidate) {
+        const liveOrigin = yield* assistant
+          .resolvePersonalConversation(candidate.assistant)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (
+          liveOrigin &&
+          !liveOrigin.archived &&
+          liveOrigin.binding.id === caller.binding.id &&
+          liveOrigin.binding.threadId === caller.binding.threadId
+        ) {
+          task = candidate;
+        }
+      }
+    }
+    if (!task) {
+      return yield* badRequest("Unknown personal task.");
+    }
+    if (task.direct !== true) {
+      return yield* denied("Only 2-tier direct workers support inline approval relay.");
+    }
+    if (terminal(task.status)) {
+      return yield* badRequest("This worker task has already settled.");
+    }
+
+    // Re-verify caller binding before dispatching externally.
+    const verifiedCaller = yield* resolveCaller(input.threadId);
+    if (
+      verifiedCaller.role !== "personal" ||
+      verifiedCaller.archived ||
+      verifiedCaller.binding.id !== caller.binding.id ||
+      verifiedCaller.binding.threadId !== caller.binding.threadId
+    ) {
+      return yield* denied("This personal assistant conversation is no longer active.");
+    }
+
+    let reply: Extract<DirectWorkerReply, { readonly ok: true }>;
+    if (task.machineId === network.id) {
+      reply = yield* localDirectRespond({
+        id: task.id,
+        requestId: input.requestId,
+        ...(input.decision !== undefined ? { decision: input.decision } : {}),
+        ...(input.answers !== undefined ? { answers: input.answers } : {}),
+      });
+    } else {
+      const remote = findRemoteMember(task.machineId);
+      if (!remote) {
+        return yield* failed("Target machine is offline or no longer linked.");
+      }
+      const probed = yield* probePeerCapabilities(remote, { requireCapabilitiesProbe: true });
+      if (!probed.reachable) {
+        contacts.recordFailure(input.threadId, remote.id);
+        return yield* failed("Target machine is offline or unreachable.");
+      }
+      if (!probed.capabilities.directRespond) {
+        return yield* denied(
+          "This member machine does not support inline worker approval relay yet. Update the member or respond directly in the worker thread.",
+        );
+      }
+      const outcome = yield* Effect.result(
+        sendPeerTyped(
+          remote,
+          {
+            action: "directRespond",
+            id: task.id,
+            requestId: input.requestId,
+            ...(input.decision !== undefined ? { decision: input.decision } : {}),
+            ...(input.answers !== undefined ? { answers: input.answers } : {}),
+          },
+          readDirectWorkerReply,
+        ),
+      );
+      if (Result.isFailure(outcome)) {
+        if (outcome.failure.code === "orchestration_error") {
+          contacts.recordFailure(input.threadId, remote.id);
+        }
+        return yield* outcome.failure;
+      }
+      contacts.recordSuccess(input.threadId, remote.id, yield* nowIso);
+      reply = outcome.success;
+    }
+
+    // Reconcile outbox & in-memory pendingRequest immediately so UI cards clear/update at once.
+    yield* locked(
+      Effect.gen(function* () {
+        const currentLedger = yield* load;
+        const current = currentLedger.outbox.find((row) => row.id === task.id);
+        if (!current) return;
+        const nextAttention = reply.status === "waiting" ? reply.pendingAttention : undefined;
+        const nextPending = reply.status === "waiting" ? reply.pendingRequest : undefined;
+        const nextAutonomy: PavraWorkerAutonomy | undefined =
+          reply.autonomy !== undefined && reply.autonomy !== "approval-required"
+            ? reply.autonomy
+            : current.autonomy;
+        const pendingChanged = setTaskPendingRequest(task.id, nextPending);
+        if (
+          current.status === reply.status &&
+          current.pendingAttention === nextAttention &&
+          current.autonomy === nextAutonomy &&
+          current.result === reply.result
+        ) {
+          if (pendingChanged) {
+            yield* publish(currentLedger);
+          }
+          return;
+        }
+        const { pendingAttention: _oldAttention, ...rest } = current;
+        yield* putOutbox({
+          ...rest,
+          status: reply.status,
+          ...(nextAutonomy !== undefined && nextAutonomy !== "approval-required"
+            ? { autonomy: nextAutonomy }
+            : {}),
+          ...(nextAttention !== undefined ? { pendingAttention: nextAttention } : {}),
+          ...(reply.result !== undefined ? { result: reply.result } : {}),
+        });
+      }),
+    );
+  }, Effect.mapError(asFailure));
+
   // Reconcile any lingering crash-left `pendingDispatches` immediately on startup (best-effort;
   // also retried on `tick`, `sync`, and direct-worker RPCs).
   yield* reconcilePendingDispatches().pipe(Effect.ignore);
@@ -7928,6 +8264,7 @@ export const make = Effect.gen(function* () {
     overview,
     machineNotes,
     readDelivery,
+    respondTaskRequest,
     familyWorkerBridge,
   });
 });

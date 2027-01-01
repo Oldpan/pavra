@@ -256,11 +256,35 @@ const allowedOwnTool = Tool.make("send_to_user", {
   ],
 }).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const workerBrowserDeviceProbeNames = [
+  "preview_status",
+  "preview_open",
+  "preview_snapshot",
+  "device_list",
+  "device_open",
+  "device_screenshot",
+  "device_close",
+] as const;
+
+const workerBrowserDeviceProbeTools = workerBrowserDeviceProbeNames.map((name) =>
+  Tool.make(name, {
+    description: `Browser/device probe tool ${name}.`,
+    success: Schema.Struct({ ran: Schema.String }),
+    failure: OrchestratorMcpFailure,
+    failureMode: "return" as const,
+    dependencies: [
+      McpInvocationContext.McpInvocationContext,
+      ThreadManagement.ThreadManagementService,
+    ],
+  }).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+);
+
 const ProbeToolkit = Toolkit.make(
   ...blockedProbeTools,
   allowedReadTool,
   allowedWriteThreadTool,
   allowedOwnTool,
+  ...workerBrowserDeviceProbeTools,
 );
 
 const recordPeerCalls = (forwarded: Array<string>) =>
@@ -304,6 +328,14 @@ const makeProbeLayer = (executed: Array<string>, forwarded: Array<string>) => {
   for (const name of PAVRA_BLOCKED_ORCHESTRATION_TOOLS) {
     if (name === "t3_thread_organize") continue;
     handlers[name] = McpToolAccess.reads(() =>
+      Effect.sync(() => {
+        executed.push(name);
+        return { ran: name };
+      }),
+    );
+  }
+  for (const name of workerBrowserDeviceProbeNames) {
+    handlers[name] = McpToolAccess.actsAsCaller(() =>
       Effect.sync(() => {
         executed.push(name);
         return { ran: name };
@@ -594,9 +626,15 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       for (const blocked of PAVRA_BLOCKED_ORCHESTRATION_TOOLS) {
         expect(assistantNames).not.toContain(blocked);
       }
+      // Personal Assistant continues to hide and deny preview_* and device_* tools.
+      for (const workerOnlyTool of workerBrowserDeviceProbeNames) {
+        expect(assistantNames).not.toContain(workerOnlyTool);
+        expect(sideTools).not.toContain(workerOnlyTool);
+      }
 
       // Dedicated Worker MCP Policy: both prefix-based and metadata-tagged (`pavraWorker: true`) workers
-      // are restricted to PAVRA_WORKER_ALLOWED_TOOLS (zero orchestration, cross-project/thread, or pavra_* tools).
+      // allow session-scoped preview_* and device_* tools while still blocking ALL orchestration,
+      // cross-project/thread, t3_preview_list/close, and pavra_* tools.
       for (const workerCred of [workerPrefixCred, workerMetaCred]) {
         const worker = yield* openSession(workerCred.config.authorizationHeader);
         const workerDeferred = yield* openSession(
@@ -609,6 +647,9 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         );
         const workerNames = (yield* worker.listTools).map((tool) => tool.name);
         expect(workerNames).toContain("send_to_user");
+        for (const allowedWorkerTool of workerBrowserDeviceProbeNames) {
+          expect(workerNames).toContain(allowedWorkerTool);
+        }
         for (const name of workerNames) {
           expect(PAVRA_WORKER_ALLOWED_TOOLS.has(name), name).toBe(true);
         }
@@ -629,6 +670,21 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
           "tool_call",
           "tool_search",
         ]);
+        const previewSearch = (yield* workerProxy.call("tool_search", {
+          query: "preview_status device_open",
+        })).result?.structuredContent as {
+          readonly tools?: ReadonlyArray<{ readonly name: string }>;
+        };
+        expect(previewSearch?.tools?.map((t) => t.name)).toEqual(
+          expect.arrayContaining(["preview_status", "device_open"]),
+        );
+        expect((yield* worker.call("preview_status", {})).result?.structuredContent).toEqual({
+          ran: "preview_status",
+        });
+        expect(
+          (yield* workerProxy.call("tool_call", { name: "device_open", arguments: {} })).result
+            ?.structuredContent,
+        ).toEqual({ ran: "device_open" });
         expect(
           (yield* workerProxy.call("tool_search", { query: "delegate_task project thread pavra" }))
             .result?.structuredContent,
@@ -641,6 +697,8 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
           "t3_environment_links",
           "schedule_task",
           "t3_mcp_server_update",
+          "t3_preview_list",
+          "t3_preview_close",
         ]) {
           const directCall = yield* worker.call(denied, {});
           expect(directCall.result?.isError === true || directCall.error !== undefined).toBe(true);
@@ -671,6 +729,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       expect(properties).toEqual([
         "acceptance",
         "action",
+        "autonomy",
         "constraints",
         "content",
         "expectedRevision",
@@ -689,7 +748,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       expect(properties).not.toContain("fileNames");
       const routineTool = assistantTools.find((tool) => tool.name === PAVRA_ROUTINE_TOOL_NAME);
       expect(Object.keys(routineTool?.inputSchema?.properties ?? {})).toEqual(
-        expect.arrayContaining(["projectId", "workerName"]),
+        expect.arrayContaining(["autonomy", "projectId", "workerName"]),
       );
 
       expect((yield* assistantDeferred.listTools).map((t) => t.name).sort()).toEqual([
@@ -1140,7 +1199,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         code: "capability_denied",
       });
       expect(proxyBlocked.result?.content?.[0]?.text).not.toContain("Expected inputSchema:");
-      expect(executed).toEqual([]);
+      expect(executed).toEqual(["preview_status", "device_open", "preview_status", "device_open"]);
       expect(forwarded).toEqual([]);
     }),
   ).pipe(
@@ -1544,6 +1603,16 @@ it.effect(
         });
         expect(yield* callTool("send_to_user", workerScope, {})).toEqual({
           ran: "send_to_user",
+        });
+        for (const allowedWorkerTool of workerBrowserDeviceProbeNames) {
+          expect(yield* callTool(allowedWorkerTool, workerScope, {})).toEqual({
+            ran: allowedWorkerTool,
+          });
+        }
+      }
+      for (const workerOnlyTool of workerBrowserDeviceProbeNames) {
+        expect(yield* callTool(workerOnlyTool, threadScope(assistantThreadId), {})).toMatchObject({
+          code: "capability_denied",
         });
       }
 

@@ -20,6 +20,7 @@ import * as ThreadManagementService from "../../../orchestration-v2/ThreadManage
 import { threadWorkspaceRoot } from "../../../project/threadWorkspaceRoot.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { isPavraWorkerScope } from "../../pavraPolicy.ts";
 import { DeviceScreenshotToolkit, DeviceStandardToolkit, DeviceToolkit } from "./tools.ts";
 
 function agentDeviceTargetArgs(device: DeviceSummary): ReadonlyArray<string> {
@@ -250,6 +251,7 @@ const settleClaims = Effect.fn("handlers.settleClaims")(function* (opened: {
   readonly threadId: ThreadId;
   readonly hostId: DeviceHostId;
   readonly deviceId: DeviceId;
+  readonly redactHolders?: boolean;
 }) {
   const devices = yield* DeviceService.DeviceService;
   const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -262,7 +264,11 @@ const settleClaims = Effect.fn("handlers.settleClaims")(function* (opened: {
       Effect.option,
       Effect.map((shell) => {
         const thread = Option.getOrUndefined(shell);
-        holder = thread ? `'${slicePrefix(thread.title, 64)}' (${thread.id})` : claim.threadId;
+        holder = opened.redactHolders
+          ? "another session"
+          : thread
+            ? `'${slicePrefix(thread.title, 64)}' (${thread.id})`
+            : claim.threadId;
         return (
           Option.isSome(shell) &&
           (!thread ||
@@ -377,7 +383,8 @@ const handlers = {
         hostId: session.hostId,
         deviceId: session.deviceId,
       };
-      const holders = yield* settleClaims(opened);
+      const redactHolders = isPavraWorkerScope(scope);
+      const holders = yield* settleClaims({ ...opened, redactHolders });
       const agent = yield* devices.agentTarget(opened);
       const hostKind = after.hosts.find((host) => host.id === device.hostId)?.kind;
       const targetArgs = [
@@ -400,9 +407,11 @@ const handlers = {
         quickStart: [
           ...(holders.length > 0
             ? [
-                holders.length === 1
-                  ? `Thread ${holders[0]} also has this device open and may be driving it. If a command fails with DEVICE_IN_USE, open another device from device_list or wait for that thread.`
-                  : `Threads ${holders.join(", ")} also have this device open and may be driving it. If a command fails with DEVICE_IN_USE, open another device from device_list or wait for those threads.`,
+                redactHolders
+                  ? "Another session also has this device open and may be driving it. If a command fails with DEVICE_IN_USE, open another device from device_list or wait."
+                  : holders.length === 1
+                    ? `Thread ${holders[0]} also has this device open and may be driving it. If a command fails with DEVICE_IN_USE, open another device from device_list or wait for that thread.`
+                    : `Threads ${holders.join(", ")} also have this device open and may be driving it. If a command fails with DEVICE_IN_USE, open another device from device_list or wait for those threads.`,
               ]
             : []),
           agentDeviceQuickStart(

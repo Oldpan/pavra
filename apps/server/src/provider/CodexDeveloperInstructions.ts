@@ -18,7 +18,7 @@ export interface T3CodeToolAvailability {
   readonly homeWidgets?: boolean;
   /** Pavra Personal Assistant / supervisor threads omit T3 coding-agent orchestration instructions. */
   readonly pavraAgent?: boolean;
-  /** Pavra-dispatched worker threads omit T3 orchestration/browser/device instructions denied by their allowlist. */
+  /** Pavra-dispatched worker threads omit T3 orchestration instructions while keeping allowed browser/device guidance. */
   readonly pavraWorker?: boolean;
 }
 
@@ -50,6 +50,7 @@ export function buildCodexAdditionalContext(
 ): Record<string, V2AdditionalContextEntry> {
   const availability = normalizeAvailability(toolsAvailable);
   if (availability.pavraAgent === true || availability.pavraWorker === true) {
+    const workerTools = availability.pavraWorker === true ? toolInstructions(availability) : "";
     return {
       t3_code_runtime: {
         kind: "application",
@@ -60,6 +61,7 @@ export function buildCodexAdditionalContext(
           pullRequestLinking: false,
         }),
       },
+      ...(workerTools ? { t3_code_tools: { kind: "application", value: workerTools } } : {}),
     };
   }
   const tools = toolInstructions(availability);

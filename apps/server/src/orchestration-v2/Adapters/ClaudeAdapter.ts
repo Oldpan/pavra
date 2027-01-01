@@ -3249,29 +3249,31 @@ export function makeClaudeQueryOptions(input: {
           CLAUDE_BACKGROUND_MOVE_INSTRUCTIONS +
           (input.mcpServers?.[CLAUDE_T3_MCP_SERVER] === undefined
             ? ""
-            : input.pavraAgent === true || input.pavraWorker === true
+            : input.pavraAgent === true
               ? CLAUDE_SEND_TO_USER_INSTRUCTIONS
-              : t3CodeOrchestrationInstructions({
-                  widgetRouting: input.homeWidgetsAvailable === true,
-                }) +
-                CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
-                CLAUDE_SEND_TO_USER_INSTRUCTIONS +
-                (browserInstructions ? `\n${CLAUDE_BROWSER_INSTRUCTIONS}\n` : "") +
-                (deviceInstructions
-                  ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
-                  : "")),
+              : input.pavraWorker === true
+                ? CLAUDE_SEND_TO_USER_INSTRUCTIONS +
+                  (browserInstructions ? `\n${CLAUDE_BROWSER_INSTRUCTIONS}\n` : "") +
+                  (deviceInstructions
+                    ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
+                    : "")
+                : t3CodeOrchestrationInstructions({
+                    widgetRouting: input.homeWidgetsAvailable === true,
+                  }) +
+                  CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
+                  CLAUDE_SEND_TO_USER_INSTRUCTIONS +
+                  (browserInstructions ? `\n${CLAUDE_BROWSER_INSTRUCTIONS}\n` : "") +
+                  (deviceInstructions
+                    ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
+                    : "")),
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
-    ...((input.pavraAgent !== true &&
-      input.pavraWorker !== true &&
-      (deviceInstructions || browserInstructions)) ||
+    ...((input.pavraAgent !== true && (deviceInstructions || browserInstructions)) ||
     input.onStop !== undefined
       ? {
           hooks: {
-            ...(input.pavraAgent !== true &&
-            input.pavraWorker !== true &&
-            (deviceInstructions || browserInstructions)
+            ...(input.pavraAgent !== true && (deviceInstructions || browserInstructions)
               ? {
                   SubagentStart: [
                     {

@@ -14,6 +14,7 @@ import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/base
 import { managedRuntimeModeDenial } from "@t3tools/contracts/managedPolicy";
 import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { resolvePersonalThreadModelSelection } from "@t3tools/shared/pavra/assistantModel";
 import { isPavraPersonalThread } from "@t3tools/contracts/pavraAssistant";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
@@ -148,7 +149,12 @@ export function useThreadPicks(ref: ThreadRef | null) {
   );
   const selection: ModelSelection | null =
     ref && isPavraPersonalThread(ref.threadId)
-      ? (config?.settings.pavraAssistantModel ?? null)
+      ? config?.pavraPersonalProviderSwitch === true
+        ? (settings.modelSelection ??
+          (shell
+            ? resolvePersonalThreadModelSelection(config, shell.modelSelection, projectId)
+            : (config.settings.pavraAssistantModel ?? null)))
+        : (config?.settings.pavraAssistantModel ?? null)
       : (settings.modelSelection ??
         (shell
           ? resolveUnstartedThreadModelSelection(shell, config?.providers ?? [], () =>
@@ -1179,7 +1185,8 @@ function presentModelSheet(target: PickerTarget): void {
 
 /** Opens the native model sheet for `ref`. Its React root is created once and reused. */
 export function openModelPicker(ref: ThreadRef): void {
-  if (isPavraPersonalThread(ref.threadId)) return;
+  const config = appAtomRegistry.get(serverEnvironment.configValueAtom(ref.environmentId));
+  if (isPavraPersonalThread(ref.threadId) && config?.pavraPersonalProviderSwitch !== true) return;
   presentModelSheet(ref);
 }
 

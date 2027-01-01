@@ -393,6 +393,65 @@ describe("mobile model options", () => {
       }
     });
 
+    it("supports per-thread model switching when server advertises pavraPersonalProviderSwitch", () => {
+      const saved = { instanceId, model: "model-a" };
+      const altInstanceId = ProviderInstanceId.make("claudeAgent");
+      const altSelection = { instanceId: altInstanceId, model: "claude-opus-4" };
+      const config = {
+        providers: [
+          {
+            instanceId,
+            driver: "codex",
+            displayName: "Codex Work",
+            enabled: true,
+            installed: true,
+            status: "ready",
+            auth: { status: "authenticated" },
+            models: [{ slug: "model-a", name: "Model A", isCustom: false, capabilities: null }],
+          },
+          {
+            instanceId: altInstanceId,
+            driver: "claudeAgent",
+            displayName: "Claude",
+            enabled: true,
+            installed: true,
+            status: "ready",
+            auth: { status: "authenticated" },
+            models: [
+              { slug: "claude-opus-4", name: "Claude Opus 4", isCustom: false, capabilities: null },
+            ],
+          },
+        ],
+        pavraPersonalProviderSwitch: true,
+        pavraAssistantModelSettings: { projectId },
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          pavraAssistantModel: saved,
+          providerInstances: {
+            [instanceId]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+            [altInstanceId]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true },
+          },
+        },
+      } as unknown as ServerConfig;
+      const thread = {
+        id: "pavra-assistant-test",
+        projectId,
+        modelSelection: altSelection,
+        itemCount: 0,
+        latestRun: null,
+        runtime: null,
+      };
+      // Respects explicit draft / switched thread selection instead of overwriting with default.
+      expect(resolveThreadModelSelection(config, thread, altSelection)).toEqual(altSelection);
+      expect(resolveThreadModelSelection(config, thread, null)).toEqual(altSelection);
+      // Falls back to global default when thread's selection is unavailable.
+      const unavailableThread = {
+        ...thread,
+        modelSelection: { instanceId: ProviderInstanceId.make("gone"), model: "missing" },
+      };
+      expect(resolveThreadModelSelection(config, unavailableThread, null)).toEqual(saved);
+    });
+
     it("refuses to send a non-Antigravity model the project turned off", () => {
       const settings: ServerSettings = {
         ...DEFAULT_SERVER_SETTINGS,

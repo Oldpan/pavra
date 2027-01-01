@@ -751,7 +751,7 @@ const AutomationMessage = memo(function AutomationMessage(props: {
           ) : null}
         </View>
         <DeliveryBadge message={message} continuesSteer={props.continuesSteer} note />
-        {modelSwitch && !isPavraPersonalThread(threadRef.threadId) ? (
+        {modelSwitch ? (
           <ThreadModelSwitchNote
             environmentId={threadRef.environmentId}
             modelSwitch={modelSwitch}
@@ -804,7 +804,7 @@ const UserMessage = memo(function UserMessage(props: {
           fromEnvironmentId={message.linkedSender?.environmentId}
           toEnvironmentId={threadRef.environmentId}
         />
-        {modelSwitch && !isPavraPersonalThread(threadRef.threadId) ? (
+        {modelSwitch ? (
           <View layout={MOVED_NOTE_LAYOUT}>
             <ThreadModelSwitchNote
               environmentId={threadRef.environmentId}
@@ -945,7 +945,7 @@ const UserMessage = memo(function UserMessage(props: {
             />
           </View>
         ) : null}
-        {modelSwitch && !isPavraPersonalThread(threadRef.threadId) ? (
+        {modelSwitch ? (
           <ThreadModelSwitchNote
             environmentId={threadRef.environmentId}
             modelSwitch={modelSwitch}
@@ -2064,7 +2064,6 @@ const ActivityGroup = memo(function ActivityGroup(props: {
   const expanded = new Set(props.row.expandedRowIds);
   const item = first.projectedItem.item;
   if (isContextHandoffActivityGroup(entry)) {
-    if (isPavraPersonalThread(threadRef.threadId)) return null;
     return (
       <ThreadHandoffRow
         environmentId={threadRef.environmentId}

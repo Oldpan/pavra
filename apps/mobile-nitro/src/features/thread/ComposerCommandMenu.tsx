@@ -103,7 +103,7 @@ import { peerLinkEnvironment } from "../../state/peerLinks.ts";
 import { projectEnvironment } from "../../state/projects.ts";
 import { providerWorkspaceSnapshotRefresh } from "../../state/providerWorkspace.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
-import { useEnvironmentScope } from "../../state/server.ts";
+import { serverEnvironment, useEnvironmentScope } from "../../state/server.ts";
 import {
   environmentProjects,
   environmentThreadDetails,
@@ -850,7 +850,9 @@ function MenuPopover(props: {
       link.label,
     ]),
   );
+  const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const personal = isPavraPersonalThread(props.threadRef.threadId);
+  const personalLocked = personal && serverConfig?.pavraPersonalProviderSwitch !== true;
   const results: CommandItem[] =
     trigger.kind === "slash-command"
       ? slashItems({
@@ -862,7 +864,10 @@ function MenuPopover(props: {
           local: props.local,
           offersSecret: props.onAddSecret !== null,
           resolve: m,
-        }).filter((item) => !personal || (item.label !== "/model" && item.label !== "/usage"))
+        }).filter(
+          (item) =>
+            (!personal || item.label !== "/usage") && (!personalLocked || item.label !== "/model"),
+        )
       : trigger.kind === "skill"
         ? skillItems(trigger, props.provider, props.cwd, props.expandsSkillText)
         : trigger.kind === "pull-request"

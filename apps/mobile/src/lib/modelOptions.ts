@@ -16,7 +16,11 @@ import { isProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ServerConfig as T3ServerConfig } from "@t3tools/contracts/server";
 import { resolveReportedProviderEnabled } from "@t3tools/contracts/settings";
-import { needsAssistantSetup, resolveAssistantModel } from "@t3tools/shared/pavra/assistantModel";
+import {
+  needsAssistantSetup,
+  resolveAssistantModel,
+  resolvePersonalThreadModelSelection,
+} from "@t3tools/shared/pavra/assistantModel";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { normalizeSelectionOptions } from "@t3tools/shared/model";
 import { withStoredModelOptions } from "@t3tools/client-runtime/model-option-memory";
@@ -321,7 +325,8 @@ export function needsMobileAssistantSetup(
   config: T3ServerConfig | null | undefined,
   platform: string,
 ): boolean {
-  if (!config || !needsAssistantSetup(thread.id, config, thread.projectId)) return false;
+  if (!config || !needsAssistantSetup(thread.id, config, thread.projectId, thread.modelSelection))
+    return false;
   // A 2.5 host cannot save a global choice. Resume only an established main chat
   // with the account and model already on that thread. Never use an unstarted seed.
   const canResume =
@@ -350,6 +355,10 @@ export function resolveThreadModelSelection(
   draft?: ModelSelection | null,
 ): ModelSelection {
   if (thread.id && isPavraPersonalThread(thread.id)) {
+    if (config?.pavraPersonalProviderSwitch === true) {
+      if (draft) return draft;
+      return resolvePersonalThreadModelSelection(config, thread.modelSelection, thread.projectId);
+    }
     return config?.settings.pavraAssistantModel ?? thread.modelSelection;
   }
   if (draft) return draft;

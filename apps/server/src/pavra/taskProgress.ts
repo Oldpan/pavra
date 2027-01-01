@@ -6,6 +6,7 @@ import {
   type PavraTaskDelivery,
   type PavraTaskDetails,
   type PavraTaskHistoryEntry,
+  PavraTaskPendingRequest,
   PavraTaskSummary,
   type PavraWorkerHandoffMode,
 } from "@t3tools/contracts/pavraAssistant";
@@ -114,6 +115,7 @@ export function projectPersonalSummary(
   unreachable: ReadonlySet<string>,
   handoffMode?: PavraWorkerHandoffMode,
   originChat?: { readonly id: ThreadId; readonly title: string },
+  pendingRequest?: PavraTaskPendingRequest,
 ): PavraTaskSummary {
   const history = projectTaskHistory(row.history);
   const deliveryCount = row.deliveries?.length;
@@ -133,9 +135,13 @@ export function projectPersonalSummary(
     ...(row.workerName !== undefined ? { workerName: row.workerName } : {}),
     ...(row.workerThreadId !== undefined ? { workerThreadId: row.workerThreadId } : {}),
     ...(row.workerKind !== undefined ? { workerKind: row.workerKind } : {}),
+    ...(row.autonomy !== undefined && row.autonomy !== "approval-required"
+      ? { autonomy: row.autonomy }
+      : {}),
     ...(row.pendingAttention !== undefined && row.status === "waiting"
       ? { pendingAttention: row.pendingAttention }
       : {}),
+    ...(pendingRequest !== undefined && row.status === "waiting" ? { pendingRequest } : {}),
     ...(handoffMode !== undefined ? { handoffMode } : {}),
     ...(originChat !== undefined
       ? {
@@ -156,6 +162,7 @@ export function projectPersonalSummaries(
     readonly perTask?: ReadonlyMap<string, PavraWorkerHandoffMode>;
   },
   sideChatTitles?: ReadonlyMap<ThreadId, string>,
+  pendingRequests?: ReadonlyMap<string, PavraTaskPendingRequest>,
 ): readonly PavraTaskSummary[] {
   const extraOwners =
     sideChatTitles && sideChatTitles.size > 0 ? new Set(sideChatTitles.keys()) : undefined;
@@ -177,6 +184,7 @@ export function projectPersonalSummaries(
       row.assistant !== caller
         ? { id: row.assistant, title: originTitle ?? "Side chat" }
         : undefined,
+      pendingRequests?.get(row.id),
     );
     if (
       row.assistant !== caller ||
@@ -229,6 +237,7 @@ export function projectPersonalDetails(
   machineNames: ReadonlyMap<string, string>,
   localMachineId?: string,
   originChat?: { readonly id: ThreadId; readonly title: string },
+  pendingRequest?: PavraTaskPendingRequest,
 ): PavraTaskDetails {
   const history = projectTaskHistory(task.history);
   const deliveries = projectTaskDeliveries(task.deliveries);
@@ -261,9 +270,13 @@ export function projectPersonalDetails(
     ...(task.workerThreadId !== undefined ? { workerThreadId: task.workerThreadId } : {}),
     ...(task.workerProjectId !== undefined ? { workerProjectId: task.workerProjectId } : {}),
     ...(task.workerKind !== undefined ? { workerKind: task.workerKind } : {}),
+    ...(task.autonomy !== undefined && task.autonomy !== "approval-required"
+      ? { autonomy: task.autonomy }
+      : {}),
     ...(task.pendingAttention !== undefined && task.status === "waiting"
       ? { pendingAttention: task.pendingAttention }
       : {}),
+    ...(pendingRequest !== undefined && task.status === "waiting" ? { pendingRequest } : {}),
     ...(originChat !== undefined
       ? {
           originChatId: originChat.id,
@@ -294,6 +307,7 @@ export function projectSupervisorDetails(
 }
 
 export const sameTaskSummaries = Schema.toEquivalence(Schema.Array(PavraTaskSummary));
+export const samePendingRequest = Schema.toEquivalence(Schema.UndefinedOr(PavraTaskPendingRequest));
 
 export function resolveSupervisorIdleStatus(
   task: Pick<Inbox, "status" | "workers">,

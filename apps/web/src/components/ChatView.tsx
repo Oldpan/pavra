@@ -142,7 +142,10 @@ import { isPavraAgentThread, isPavraPersonalThread } from "@t3tools/contracts/pa
 import { isPavraSideChat } from "@t3tools/contracts/pavraWorkspace";
 import { isPavraTaskProgressSupported } from "@t3tools/client-runtime/pavra/taskProgress";
 import { supportsAssistantWorkspace } from "@t3tools/client-runtime/pavra/workspace";
-import { needsAssistantSetup } from "@t3tools/shared/pavra/assistantModel";
+import {
+  needsAssistantSetup,
+  resolvePersonalThreadModelSelection,
+} from "@t3tools/shared/pavra/assistantModel";
 import { PavraTaskProgress } from "~/pavra/PavraTaskProgress";
 import { AssistantWorkspace, AssistantChatBody } from "~/pavra/AssistantWorkspace";
 import { Button } from "./ui/button";
@@ -1126,9 +1129,19 @@ export default function ChatView(props: ChatViewProps) {
   const serverThreadProviders = serverThread
     ? (providersByEnvironment.get(serverThread.environmentId) ?? [])
     : [];
+  const serverThreadConfig = serverThread
+    ? (environmentById.get(serverThread.environmentId)?.serverConfig ?? null)
+    : null;
+  const personalProviderSwitch =
+    personal && serverThreadConfig?.pavraPersonalProviderSwitch === true;
+  const personalLocked = personal && !personalProviderSwitch;
   const serverThreadModelSelection = serverThread
     ? personal
-      ? (settings.pavraAssistantModel ?? serverThread.modelSelection)
+      ? resolvePersonalThreadModelSelection(
+          serverThreadConfig ? { ...serverThreadConfig, providers: serverThreadProviders } : null,
+          serverThread.modelSelection,
+          serverThread.projectId,
+        )
       : resolveUnstartedThreadModelSelection(serverThread, serverThreadProviders, () =>
           resolveProjectDefaultProviderModelSelection(
             serverThreadProviders.filter((provider) => provider.installed),
@@ -1567,6 +1580,7 @@ export default function ChatView(props: ChatViewProps) {
       routeThreadRef.threadId,
       serverConfig ? { ...serverConfig, providers: serverThreadProviders } : null,
       activeThread?.projectId ?? null,
+      serverThread?.modelSelection ?? null,
     );
   const providerEnvironmentId = (activeThread ? activeEnvironment : primaryEnvironment)
     ?.environmentId;
@@ -1583,20 +1597,20 @@ export default function ChatView(props: ChatViewProps) {
     gitCwd,
   );
   const composerModelSelectionApplies =
-    !personal &&
+    !personalLocked &&
     draftModelSelectionApplies(
       { modelSelectionExplicit: composerModelSelectionExplicit },
       threadHasStarted(activeThread),
     );
-  const selectedProviderByThreadId = personal
+  const selectedProviderByThreadId = personalLocked
     ? (settings.pavraAssistantModel?.instanceId ?? null)
     : composerModelSelectionApplies
       ? composerActiveProvider
       : null;
-  // Only project threads follow a handoff in the detail projection. Assistant
-  // chats share the coordinator's saved selection, even after a previous run.
+  // Older hosts lock assistant chats to Settings; hosts with pavraPersonalProviderSwitch follow
+  // each chat's own selection and cross-provider handoffs.
   const composerThreadModelSelection =
-    !personal &&
+    !personalLocked &&
     serverProjection &&
     serverProjection.thread.modelSelection.instanceId !== activeThread?.modelSelection.instanceId &&
     serverLatestRun?.requestedAt &&
@@ -1607,7 +1621,7 @@ export default function ChatView(props: ChatViewProps) {
     composerThreadModelSelection?.instanceId ??
     activeProjectDefaultModelSelection?.instanceId ??
     null;
-  const lockedProvider = personal
+  const lockedProvider = personalLocked
     ? null
     : deriveLockedProvider({
         thread: activeThread,
@@ -1702,7 +1716,7 @@ export default function ChatView(props: ChatViewProps) {
   const activeThreadModelInstanceId = activeThread?.modelSelection.instanceId;
   const { selectedProviderEntry, requestedDriverKind } = resolveComposerProviderSelection({
     entries: providerInstanceEntries,
-    candidateInstanceIds: personal
+    candidateInstanceIds: personalLocked
       ? [selectedProviderByThreadId]
       : [
           selectedProviderByThreadId,
@@ -1711,7 +1725,7 @@ export default function ChatView(props: ChatViewProps) {
           activeProjectDefaultModelSelection?.instanceId,
         ],
     lockedProvider,
-    lockedInstanceId: personal
+    lockedInstanceId: personalLocked
       ? selectedProviderByThreadId
       : (activeRuntime?.providerInstanceId ?? activeThreadModelInstanceId),
   });
@@ -3155,7 +3169,7 @@ export default function ChatView(props: ChatViewProps) {
     pendingHandoffSelectionUsable ? pendingHandoffSelection : null,
     freshSessionPending,
   );
-  const pendingHandoff = personal ? null : pendingHandoffRow;
+  const pendingHandoff = personalLocked ? null : pendingHandoffRow;
   // A send in flight is already taking the merged context along.
   const mergeBackPending =
     !isSendBusy &&
@@ -4773,6 +4787,7 @@ export default function ChatView(props: ChatViewProps) {
                                 runtimeMode={runtimeMode}
                                 defaultRuntimeMode={defaultRuntimeMode}
                                 lockedProvider={modelPickerLockedProvider}
+                                personalProviderSwitch={personalProviderSwitch}
                                 providerStatuses={providerStatuses as ServerProvider[]}
                                 providerCatalogKnown={serverConfig !== null}
                                 activeProjectDefaultModelSelection={

@@ -12,6 +12,8 @@ import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2PendingRuntimeRequestSummary,
   OrchestrationV2Run,
+  OrchestrationV2RuntimeRequest,
+  OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
@@ -19,8 +21,19 @@ import {
   isPavraInternalProject,
   type PavraTaskDelivery,
   type PavraTaskPendingAttention,
+  type PavraTaskPendingQuestion,
+  type PavraTaskPendingRequest,
+  type PavraTaskPendingRequestKind,
+  type PavraTaskRespondAnswers,
+  type PavraTaskRespondDecision,
+  type PavraWorkerAutonomy,
 } from "@t3tools/contracts/pavraAssistant";
 import type { Project } from "@t3tools/contracts/project";
+import {
+  isRuntimeModeAbove,
+  type ProviderApprovalDecision,
+  type RuntimeMode,
+} from "@t3tools/contracts/providerPolicy";
 import { isProviderAvailable } from "@t3tools/contracts/server";
 import { resolveProjectProviderInstanceEnabled } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -47,6 +60,7 @@ import {
   type AgentRole,
 } from "./assistantHome.ts";
 import { collectMachineProbe } from "./machineProbe.ts";
+import { redactMemorySecrets } from "./memoryRedaction.ts";
 import {
   isTaskDeliveryError,
   listWorkerDeliverableFileNames,
@@ -96,6 +110,260 @@ const APPROVAL_REQUEST_KINDS: ReadonlySet<string> = new Set([
   "mcp-elicitation",
   "permission",
 ]);
+
+const WORKER_AUTONOMY_ORDER: readonly RuntimeMode[] = [
+  "approval-required",
+  "auto-accept-edits",
+  "auto",
+  "full-access",
+];
+
+const WORKER_AUTONOMY_RANK: Record<RuntimeMode, number> = {
+  "approval-required": 0,
+  "auto-accept-edits": 1,
+  auto: 2,
+  "full-access": 3,
+};
+
+export function clampWorkerAutonomy(
+  requested: PavraWorkerAutonomy | undefined,
+  maxRuntimeMode: RuntimeMode | undefined,
+  supportedRuntimeModes?: ReadonlyArray<RuntimeMode>,
+): RuntimeMode {
+  let effective: RuntimeMode = requested ?? "approval-required";
+  if (
+    maxRuntimeMode !== undefined &&
+    WORKER_AUTONOMY_RANK[effective] > WORKER_AUTONOMY_RANK[maxRuntimeMode]
+  ) {
+    effective = maxRuntimeMode;
+  }
+  if (supportedRuntimeModes && supportedRuntimeModes.length > 0) {
+    if (supportedRuntimeModes.includes(effective)) return effective;
+    const cap = WORKER_AUTONOMY_RANK[effective];
+    for (let rank = cap - 1; rank >= 0; rank -= 1) {
+      const candidate = WORKER_AUTONOMY_ORDER[rank]!;
+      if (supportedRuntimeModes.includes(candidate)) return candidate;
+    }
+    return supportedRuntimeModes[0]!;
+  }
+  return effective;
+}
+
+const MAX_PENDING_REQUEST_WIRE_BYTES = 8_192;
+
+function sanitizeBoundedText(raw: string, maxUnits: number, multiline = false): string {
+  const redacted = redactMemorySecrets(raw).text;
+  const cleaned = multiline
+    ? redacted.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").trim()
+    : redacted
+        .replace(/[\u0000-\u001F\u007F]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+  if (cleaned.length <= maxUnits) return cleaned;
+  let end = Math.max(0, maxUnits - 1);
+  if (end > 0) {
+    const code = cleaned.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return end > 0 ? `${cleaned.slice(0, end).trimEnd()}…` : "";
+}
+
+function mapPendingRequestKind(
+  kind: OrchestrationV2RuntimeRequest["kind"],
+): PavraTaskPendingRequestKind {
+  switch (kind) {
+    case "command":
+      return "command";
+    case "file-read":
+      return "file-read";
+    case "file-change":
+      return "file-change";
+    case "user_input":
+      return "user-input";
+    case "mcp-elicitation":
+      return "mcp-elicitation";
+    default:
+      return "other";
+  }
+}
+
+function extractFilePathsFromApproval(
+  item: Extract<OrchestrationV2TurnItem, { readonly type: "approval_request" }> | undefined,
+): readonly string[] | undefined {
+  if (!item) return undefined;
+  const candidates = new Set<string>();
+  if (item.pushHooks?.files) {
+    for (const file of item.pushHooks.files) {
+      const cleaned = sanitizeBoundedText(file, 260);
+      if (cleaned) candidates.add(cleaned);
+    }
+  }
+  const source = item.prompt ?? "";
+  if (item.requestKind === "file-read" || item.requestKind === "file-change") {
+    for (const line of source.split(/\r?\n/)) {
+      const trimmed = line.replace(/^[-*•]\s*/, "").trim();
+      if (!trimmed || trimmed.length > 260) continue;
+      if (/(?:^\/|^\.\/|^\.\.\/|[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+)/.test(trimmed)) {
+        const cleaned = sanitizeBoundedText(trimmed, 260);
+        if (cleaned) candidates.add(cleaned);
+      }
+      if (candidates.size >= 16) break;
+    }
+  }
+  return candidates.size > 0 ? [...candidates].slice(0, 16) : undefined;
+}
+
+export function sanitizeWorkerPendingRequest(
+  request: OrchestrationV2RuntimeRequest,
+  turnItem?: OrchestrationV2TurnItem | undefined,
+): PavraTaskPendingRequest | undefined {
+  const kindStr = request.kind as string;
+  const userOnly =
+    "userOnly" in request && (request as { readonly userOnly?: unknown }).userOnly === true;
+  if (
+    request.status !== "pending" ||
+    kindStr === "secret_request" ||
+    kindStr === "link_request" ||
+    userOnly ||
+    request.kind === "dynamic_tool_call" ||
+    request.kind === "auth_refresh" ||
+    request.responseCapability?.type === "not_resumable"
+  ) {
+    return undefined;
+  }
+  const kind = mapPendingRequestKind(request.kind);
+  const attention: PavraTaskPendingAttention = APPROVAL_REQUEST_KINDS.has(request.kind)
+    ? "approval"
+    : "input";
+  const requestId = sanitizeBoundedText(request.id, 160);
+  if (!requestId) return undefined;
+
+  let title =
+    kind === "command"
+      ? "Run command"
+      : kind === "file-read"
+        ? "Read files"
+        : kind === "file-change"
+          ? "Edit files"
+          : kind === "mcp-elicitation"
+            ? "MCP input"
+            : kind === "user-input"
+              ? "Input needed"
+              : "Approval needed";
+  let summary = "";
+  let commandText: string | undefined;
+  let filePaths: readonly string[] | undefined;
+  let questions: readonly PavraTaskPendingQuestion[] | undefined;
+
+  if (turnItem?.type === "approval_request") {
+    if (turnItem.appName?.trim()) {
+      const app = sanitizeBoundedText(turnItem.appName, 80);
+      if (app) title = sanitizeBoundedText(`${title} · ${app}`, 160) || title;
+    }
+    const prompt = turnItem.prompt ? sanitizeBoundedText(turnItem.prompt, 1_200, true) : "";
+    const reason = turnItem.reason ? sanitizeBoundedText(turnItem.reason, 1_500, true) : "";
+    if (kind === "command") {
+      if (prompt) commandText = prompt;
+      else if (turnItem.pushHooks?.commands.length) {
+        commandText = sanitizeBoundedText(
+          turnItem.pushHooks.commands.map((c) => c.command).join("\n"),
+          1_200,
+          true,
+        );
+      }
+      summary =
+        reason ||
+        (commandText
+          ? sanitizeBoundedText(commandText, 400)
+          : "Command execution requires approval.");
+    } else {
+      filePaths = extractFilePathsFromApproval(turnItem);
+      summary = reason || prompt || "Worker requested approval to continue.";
+    }
+  } else if (turnItem?.type === "user_input_request") {
+    const mappedQuestions: PavraTaskPendingQuestion[] = [];
+    for (const q of turnItem.questions.slice(0, 8)) {
+      const id = sanitizeBoundedText(q.id, 120);
+      const question = sanitizeBoundedText(q.question, 600, true);
+      if (!id || !question) continue;
+      const header = q.header ? sanitizeBoundedText(q.header, 120) : undefined;
+      const options = q.options
+        ?.slice(0, 12)
+        .map((opt) => {
+          const label = sanitizeBoundedText(opt.label, 120);
+          const description = opt.description
+            ? sanitizeBoundedText(opt.description, 240)
+            : undefined;
+          return label
+            ? {
+                label,
+                ...(description ? { description } : {}),
+              }
+            : null;
+        })
+        .filter((opt): opt is NonNullable<typeof opt> => opt !== null);
+      mappedQuestions.push({
+        id,
+        ...(header ? { header } : {}),
+        question,
+        ...(options && options.length > 0 ? { options } : {}),
+        ...(q.multiSelect === true ? { multiSelect: true } : {}),
+      });
+    }
+    if (mappedQuestions.length > 0) {
+      questions = mappedQuestions;
+      const first = mappedQuestions[0]!;
+      if (first.header) title = first.header;
+      summary = sanitizeBoundedText(first.question, 600, true);
+    } else {
+      summary = "Worker is waiting for your input.";
+    }
+  } else {
+    summary =
+      attention === "approval"
+        ? "Worker requested approval to continue."
+        : "Worker is waiting for your input.";
+  }
+
+  let built: PavraTaskPendingRequest = {
+    requestId,
+    attention,
+    kind,
+    title: title || "Approval needed",
+    summary: sanitizeBoundedText(summary, 1_500, true),
+    ...(commandText ? { command: commandText } : {}),
+    ...(filePaths && filePaths.length > 0 ? { filePaths } : {}),
+    ...(questions && questions.length > 0 ? { questions } : {}),
+  };
+
+  // Enforce a strict UTF-8 wire budget so peer frames stay comfortably below 64 KiB.
+  if (Buffer.byteLength(JSON.stringify(built), "utf8") > MAX_PENDING_REQUEST_WIRE_BYTES) {
+    built = {
+      ...built,
+      summary: sanitizeBoundedText(built.summary, 400, true),
+      ...(built.command ? { command: sanitizeBoundedText(built.command, 400, true) } : {}),
+      ...(built.filePaths ? { filePaths: built.filePaths.slice(0, 6) } : {}),
+      ...(built.questions
+        ? {
+            questions: built.questions.slice(0, 4).map((q) => ({
+              id: q.id,
+              ...(q.header ? { header: sanitizeBoundedText(q.header, 80) } : {}),
+              question: sanitizeBoundedText(q.question, 240, true),
+              ...(q.options
+                ? {
+                    options: q.options
+                      .slice(0, 6)
+                      .map((opt) => ({ label: sanitizeBoundedText(opt.label, 80) })),
+                  }
+                : {}),
+              ...(q.multiSelect ? { multiSelect: true } : {}),
+            })),
+          }
+        : {}),
+    };
+  }
+  return built;
+}
 
 function blockingUserRuntimeRequest(
   request: OrchestrationV2PendingRuntimeRequestSummary | null,
@@ -511,6 +779,22 @@ export const makeNativeTasks = Effect.gen(function* () {
     return { project, modelSelection, createdSandbox };
   });
 
+  const resolveWorkerRuntimeMode = Effect.fn("Pavra.resolveWorkerRuntimeMode")(function* (
+    requested: PavraWorkerAutonomy | undefined,
+    providerInstanceId?: string,
+  ) {
+    const liveProviders = yield* providers.getProviders;
+    const provider =
+      providerInstanceId !== undefined
+        ? liveProviders.find((entry) => entry.instanceId === providerInstanceId)
+        : undefined;
+    return clampWorkerAutonomy(
+      requested,
+      settings.managedPolicy?.limits?.maxRuntimeMode,
+      provider?.supportedRuntimeModes,
+    );
+  });
+
   const startDirectWorker = Effect.fn("Pavra.startDirectWorker")(function* (
     record: DirectWorkerRecord,
     preValidated?: { readonly project: Project; readonly modelSelection: ModelSelection },
@@ -527,6 +811,7 @@ export const makeNativeTasks = Effect.gen(function* () {
           : {}),
         ...(record.requestedModel !== undefined ? { requestedModel: record.requestedModel } : {}),
       }));
+    const runtimeMode = yield* resolveWorkerRuntimeMode(record.autonomy, modelSelection.instanceId);
     const commandId = command(record.activeRequestKey);
     const existing = yield* threads.getThreadShell(record.threadId);
     if (existing || (yield* threads.hasReceipt(commandId))) {
@@ -558,7 +843,8 @@ export const makeNativeTasks = Effect.gen(function* () {
         title,
         titleRenamed: true,
         modelSelection,
-        ...modes,
+        runtimeMode,
+        interactionMode: modes.interactionMode,
         workspaceStrategy: { type: "root" },
         createdBy: "agent",
         creationSource: "server",
@@ -663,6 +949,26 @@ export const makeNativeTasks = Effect.gen(function* () {
       const prefix = `[Family member request in ${JSON.stringify(safeTitle)}]`;
       return text.startsWith(prefix) ? text : `${prefix}\n\n${text}`;
     })();
+    const effectiveMode = yield* resolveWorkerRuntimeMode(
+      record.autonomy ?? shell.runtimeMode,
+      shell.providerInstanceId,
+    );
+    if (isRuntimeModeAbove(effectiveMode, shell.runtimeMode)) {
+      yield* threads
+        .dispatch({
+          type: "thread.runtime-mode.set",
+          commandId: command("autonomy-sync-" + requestKey),
+          threadId: record.threadId,
+          runtimeMode: effectiveMode,
+        })
+        .pipe(Effect.ignore);
+    }
+    const followUpModeLimit = {
+      runtimeMode: isRuntimeModeAbove(shell.runtimeMode, effectiveMode)
+        ? clampWorkerAutonomy(shell.runtimeMode, settings.managedPolicy?.limits?.maxRuntimeMode)
+        : effectiveMode,
+      interactionMode: modes.interactionMode,
+    } as const;
     yield* threads
       .sendToThread({
         commandId,
@@ -675,7 +981,7 @@ export const makeNativeTasks = Effect.gen(function* () {
         createdBy: "agent",
         creationSource: "server",
       })
-      .pipe(Effect.provideService(DispatchModeLimit, modes));
+      .pipe(Effect.provideService(DispatchModeLimit, followUpModeLimit));
     return { settledBeforeSend: false as const };
   });
 
@@ -846,6 +1152,7 @@ export const makeNativeTasks = Effect.gen(function* () {
         done: true,
         summary: "Worker thread unavailable.",
         pendingAttention: undefined as PavraTaskPendingAttention | undefined,
+        pendingRequest: undefined as PavraTaskPendingRequest | undefined,
         deliverableFiles: [] as readonly string[],
       };
     }
@@ -857,6 +1164,7 @@ export const makeNativeTasks = Effect.gen(function* () {
         done: true,
         summary: "The worker run could not be confirmed.",
         pendingAttention: undefined as PavraTaskPendingAttention | undefined,
+        pendingRequest: undefined as PavraTaskPendingRequest | undefined,
         deliverableFiles: [] as readonly string[],
       };
     }
@@ -866,9 +1174,24 @@ export const makeNativeTasks = Effect.gen(function* () {
     const done = isSettled(run);
     const pendingReq = blockingUserRuntimeRequest(shell.pendingRuntimeRequest);
     let pendingAttention: PavraTaskPendingAttention | undefined;
+    let pendingRequest: PavraTaskPendingRequest | undefined;
     if (!done) {
       if (pendingReq !== null) {
         pendingAttention = APPROVAL_REQUEST_KINDS.has(pendingReq.kind) ? "approval" : "input";
+        // Never relay userOnly secret/link cards into approval banners; those stay on the worker thread.
+        if (pendingReq.userOnly !== true) {
+          const liveReq = (projection.runtimeRequests ?? []).find(
+            (candidate) => candidate.id === pendingReq.id && candidate.status === "pending",
+          );
+          if (liveReq) {
+            const turnItem = (projection.turnItems ?? []).findLast(
+              (item) =>
+                (item.type === "approval_request" || item.type === "user_input_request") &&
+                item.requestId === liveReq.id,
+            );
+            pendingRequest = sanitizeWorkerPendingRequest(liveReq, turnItem);
+          }
+        }
       } else if (run.status === "waiting") {
         pendingAttention = "input";
       }
@@ -908,8 +1231,157 @@ export const makeNativeTasks = Effect.gen(function* () {
       done,
       summary: summaryText,
       pendingAttention,
+      pendingRequest,
       deliverableFiles,
     };
+  });
+
+  const respondDirectWorker = Effect.fn("Pavra.respondDirectWorker")(function* (
+    record: DirectWorkerRecord,
+    input: {
+      readonly requestId: string;
+      readonly decision?: PavraTaskRespondDecision | undefined;
+      readonly answers?: PavraTaskRespondAnswers | undefined;
+    },
+  ) {
+    if (!network) return yield* denied("Bind this machine to a Pavra network first.");
+    const shell = yield* threads.getThreadShell(record.threadId);
+    if (
+      !shell ||
+      shell.deletedAt !== null ||
+      shell.projectId !== record.projectId ||
+      shell.worktreePath !== null
+    ) {
+      return yield* denied("Worker thread is no longer available.");
+    }
+    if (record.kind === "project") {
+      yield* requireProject(record.projectId);
+    } else {
+      const sandboxDir = yield* Effect.tryPromise({
+        try: () => workerHome(config.baseDir, record.id, false),
+        catch: () => denied("Isolated worker directory is unavailable."),
+      });
+      const project = yield* projects.getById(record.projectId);
+      if (
+        Option.isNone(project) ||
+        project.value.deletedAt !== null ||
+        project.value.archivedAt !== null ||
+        project.value.workspaceRoot !== sandboxDir
+      ) {
+        return yield* denied("Isolated worker directory is unavailable.");
+      }
+    }
+    if (
+      shell.pendingRuntimeRequest?.id === input.requestId &&
+      shell.pendingRuntimeRequest.userOnly === true
+    ) {
+      return yield* denied("This request must be answered directly inside the worker thread.");
+    }
+    const projection = yield* threads.getThreadProjection(record.threadId);
+    const liveReq = projection.runtimeRequests.find(
+      (candidate) => candidate.id === input.requestId && candidate.status === "pending",
+    );
+    if (
+      !liveReq ||
+      liveReq.kind === "dynamic_tool_call" ||
+      liveReq.kind === "auth_refresh" ||
+      liveReq.responseCapability.type === "not_resumable"
+    ) {
+      return yield* badRequest("This worker request is no longer pending or does not match.");
+    }
+
+    const turnItem = projection.turnItems.findLast(
+      (item) =>
+        (item.type === "approval_request" || item.type === "user_input_request") &&
+        item.requestId === liveReq.id,
+    );
+
+    if (liveReq.kind === "user_input") {
+      if (input.answers !== undefined) {
+        yield* threads.dispatch({
+          type: "runtime-request.respond",
+          commandId: command(taskKey("respond", record.id, input.requestId)),
+          threadId: record.threadId,
+          requestId: liveReq.id,
+          answers: input.answers,
+          createdBy: "user",
+          creationSource: "server",
+        });
+        return { upgradedAutonomy: undefined as PavraWorkerAutonomy | undefined };
+      }
+      if (input.decision === "deny") {
+        if (liveReq.responseCapability.type === "message") {
+          yield* threads.dispatch({
+            type: "thread.user-input.dismiss",
+            commandId: command(taskKey("dismiss", record.id, input.requestId)),
+            threadId: record.threadId,
+            requestId: liveReq.id,
+          });
+        } else {
+          yield* threads.dispatch({
+            type: "runtime-request.respond",
+            commandId: command(taskKey("respond", record.id, input.requestId)),
+            threadId: record.threadId,
+            requestId: liveReq.id,
+            decision: "cancel",
+            createdBy: "user",
+            creationSource: "server",
+          });
+        }
+        return { upgradedAutonomy: undefined as PavraWorkerAutonomy | undefined };
+      }
+      return yield* badRequest("Provide answers for this worker input request.");
+    }
+
+    if (input.decision === undefined) {
+      return yield* badRequest("Provide an approval decision for this worker request.");
+    }
+    const availableDecisions =
+      turnItem?.type === "approval_request" && turnItem.options?.length
+        ? new Set(turnItem.options.map((opt) => opt.decision))
+        : null;
+    const mappedDecision: ProviderApprovalDecision =
+      input.decision === "deny"
+        ? "decline"
+        : input.decision === "approve_for_task"
+          ? availableDecisions === null || availableDecisions.has("acceptForSession")
+            ? "acceptForSession"
+            : "accept"
+          : "accept";
+
+    yield* threads.dispatch({
+      type: "runtime-request.respond",
+      commandId: command(taskKey("respond", record.id, input.requestId)),
+      threadId: record.threadId,
+      requestId: liveReq.id,
+      decision: mappedDecision,
+      createdBy: "user",
+      creationSource: "server",
+    });
+
+    let upgradedAutonomy: PavraWorkerAutonomy | undefined;
+    if (input.decision === "approve_for_task") {
+      const targetMode = yield* resolveWorkerRuntimeMode("auto", shell.providerInstanceId);
+      const currentMode = yield* resolveWorkerRuntimeMode(
+        record.autonomy ?? shell.runtimeMode,
+        shell.providerInstanceId,
+      );
+      const nextMode = isRuntimeModeAbove(targetMode, currentMode) ? targetMode : currentMode;
+      upgradedAutonomy = nextMode;
+      if (isRuntimeModeAbove(nextMode, shell.runtimeMode)) {
+        // Apply immediately when the provider supports in-session runtime mode switches;
+        // otherwise keep the grant on DirectWorkerRecord so follow-ups inherit it.
+        yield* threads
+          .dispatch({
+            type: "thread.runtime-mode.set",
+            commandId: command(taskKey("autonomy", record.id, input.requestId)),
+            threadId: record.threadId,
+            runtimeMode: nextMode,
+          })
+          .pipe(Effect.ignore);
+      }
+    }
+    return { upgradedAutonomy };
   });
 
   const archiveSettledDirectWorker = Effect.fn("Pavra.archiveSettledDirectWorker")(function* (
@@ -1203,6 +1675,7 @@ export const makeNativeTasks = Effect.gen(function* () {
     startDirectWorker,
     sendDirectFollowUp,
     inspectDirectWorker,
+    respondDirectWorker,
     archiveSettledDirectWorker,
     cleanupSandboxWorker,
     hasThreadShell,

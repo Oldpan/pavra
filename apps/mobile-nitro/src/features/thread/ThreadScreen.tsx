@@ -1246,7 +1246,12 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
       : null;
 
   const isPersonalAssistant = isPavraPersonalThread(threadId);
-  const setupRequired = needsAssistantSetup(threadId, serverConfig, projectId);
+  const setupRequired = needsAssistantSetup(
+    threadId,
+    serverConfig,
+    projectId,
+    shell?.modelSelection ?? null,
+  );
   const showPersonalWelcome =
     isPersonalAssistant &&
     serverConfig !== null &&

@@ -6,10 +6,16 @@ import {
 import { pendingReviewsForChat, routineForReview } from "@t3tools/client-runtime/pavra/workspace";
 import { useChatRoutines } from "./useAssistantAttention";
 import {
+  buildPendingRequestAnswers,
   canCancelPavraTask,
   createTaskWorkerLinksAtom,
+  isPavraTaskApprovalsSupported,
   pavraTaskStatusTone,
   resolveTaskSnapshot,
+  selectPrimaryPavraTask,
+  setPendingQuestionText,
+  togglePendingQuestionOption,
+  type PavraPendingInputDraft,
   type PavraTaskTone,
   type PavraTaskWorkerLink,
 } from "@t3tools/client-runtime/pavra/taskProgress";
@@ -18,6 +24,8 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   isPavraTaskSettled as isSettledTask,
   type PavraTaskPendingAttention,
+  type PavraTaskPendingRequest,
+  type PavraTaskRespondDecision,
   type PavraTaskStatus,
   type PavraTaskSummary,
 } from "@t3tools/contracts/pavraAssistant";
@@ -36,12 +44,14 @@ import {
   ExternalLinkIcon,
   MonitorIcon,
   PaperclipIcon,
+  ShieldAlertIcon,
   WifiOffIcon,
 } from "lucide-react";
 import { useContext, useId, useState, type ReactNode } from "react";
 import { ComposerBanner } from "~/components/chat/ComposerBanner";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Button } from "~/components/ui/button";
+import { Input } from "~/components/ui/input";
 import {
   Dialog,
   DialogDescription,
@@ -222,18 +232,291 @@ export function PavraTaskMetadata({
   );
 }
 
+function usePavraTaskApprovalsEnabled(environmentId: EnvironmentId): boolean {
+  const canRespond = useAtomValue(
+    projectEnvironment.pavraRespondTaskRequest.permissionAtom(environmentId),
+  );
+  const presentations = useAtomValue(environmentPresentations.presentationsAtom);
+  if (!canRespond) return false;
+  return isPavraTaskApprovalsSupported(presentations.get(environmentId)?.serverConfig);
+}
+
+function PavraTaskPendingRequestCard({
+  threadRef,
+  taskId,
+  request,
+  inline = false,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly taskId: string;
+  readonly request: PavraTaskPendingRequest;
+  readonly inline?: boolean;
+}) {
+  const m = useMessages();
+  const copy = pavraTaskCopy(m);
+  const respond = useAtomCommand(projectEnvironment.pavraRespondTaskRequest, {
+    reportFailure: false,
+  });
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [draft, setDraft] = useState<PavraPendingInputDraft>({});
+  const [fallbackText, setFallbackText] = useState("");
+
+  const sendDecision = async (decision: PavraTaskRespondDecision) => {
+    if (submitting) return;
+    setSubmitting(true);
+    setErrorMessage(null);
+    const outcome = await respond({
+      environmentId: threadRef.environmentId,
+      input: {
+        threadId: threadRef.threadId,
+        taskId,
+        requestId: request.requestId,
+        decision,
+        assistantThreadId: threadRef.threadId,
+      },
+    });
+    setSubmitting(false);
+    if (outcome._tag === "Failure") {
+      setErrorMessage(copy.approvalFailed);
+    }
+  };
+
+  const answers =
+    request.attention === "input" ? buildPendingRequestAnswers(request, draft, fallbackText) : null;
+
+  const sendAnswers = async () => {
+    if (submitting || !answers) return;
+    setSubmitting(true);
+    setErrorMessage(null);
+    const outcome = await respond({
+      environmentId: threadRef.environmentId,
+      input: {
+        threadId: threadRef.threadId,
+        taskId,
+        requestId: request.requestId,
+        answers,
+        assistantThreadId: threadRef.threadId,
+      },
+    });
+    setSubmitting(false);
+    if (outcome._tag === "Failure") {
+      setErrorMessage(copy.inputFailed);
+    }
+  };
+
+  const isInput = request.attention === "input";
+  const allowForTask = !isInput && request.kind !== "mcp-elicitation";
+
+  return (
+    <div
+      data-pavra-pending-request={request.requestId}
+      className={cn(
+        "flex flex-col gap-2 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2.5 text-xs",
+        inline && "mx-2 mb-2",
+      )}
+    >
+      <div className="flex min-w-0 items-start gap-2">
+        <ShieldAlertIcon aria-hidden className="mt-0.5 size-3.5 shrink-0 text-warning-foreground" />
+        <div className="min-w-0 flex-1 space-y-1">
+          <p className="font-medium text-warning-foreground">
+            {isInput ? copy.inputNeeded : copy.approvalNeeded}
+          </p>
+          <p dir="auto" className="text-sm/5 font-medium text-foreground wrap-anywhere">
+            {request.title}
+          </p>
+          {request.summary && (
+            <p
+              dir="auto"
+              className="text-xs/4.5 text-muted-foreground whitespace-pre-wrap wrap-anywhere"
+            >
+              {request.summary}
+            </p>
+          )}
+        </div>
+      </div>
+      {request.command && (
+        <div className="space-y-0.5">
+          <p className="text-2xs font-medium text-muted-foreground">{copy.commandLabel}</p>
+          <pre
+            dir="ltr"
+            className="m-0 max-h-24 overflow-auto rounded-lg bg-background/80 px-2 py-1.5 font-mono text-2xs/4 text-foreground whitespace-pre-wrap break-all"
+          >
+            {request.command}
+          </pre>
+        </div>
+      )}
+      {request.filePaths && request.filePaths.length > 0 && (
+        <div className="space-y-0.5">
+          <p className="text-2xs font-medium text-muted-foreground">{copy.filesLabel}</p>
+          <ul className="m-0 flex list-none flex-col gap-0.5 p-0 font-mono text-2xs text-foreground/90">
+            {request.filePaths.map((filePath) => (
+              <li key={filePath} dir="ltr" className="truncate">
+                {filePath}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {isInput ? (
+        <div className="flex flex-col gap-2">
+          {request.questions && request.questions.length > 0 ? (
+            request.questions.map((question) => {
+              const selectedValues = draft[question.id] ?? [];
+              const multi = question.multiSelect === true;
+              const optionLabels = new Set((question.options ?? []).map((opt) => opt.label));
+              const customValue =
+                !multi && selectedValues.length === 1 && !optionLabels.has(selectedValues[0]!)
+                  ? selectedValues[0]!
+                  : "";
+              return (
+                <div key={question.id} className="space-y-1.5">
+                  {question.header && (
+                    <p dir="auto" className="text-2xs font-medium text-muted-foreground">
+                      {question.header}
+                    </p>
+                  )}
+                  <p dir="auto" className="text-xs/4.5 font-medium text-foreground wrap-anywhere">
+                    {question.question}
+                  </p>
+                  {question.options && question.options.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {question.options.map((option) => {
+                        const isSelected = selectedValues.includes(option.label);
+                        return (
+                          <Button
+                            key={option.label}
+                            size="xs"
+                            variant={isSelected ? "default" : "outline"}
+                            disabled={submitting}
+                            aria-pressed={isSelected}
+                            onClick={() =>
+                              setDraft((current) =>
+                                togglePendingQuestionOption(
+                                  current,
+                                  question.id,
+                                  option.label,
+                                  multi,
+                                ),
+                              )
+                            }
+                          >
+                            {option.label}
+                          </Button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {(!question.options || question.options.length === 0 || !multi) && (
+                    <Input
+                      size="compact"
+                      disabled={submitting}
+                      placeholder={copy.answerPlaceholder}
+                      value={
+                        question.options && question.options.length > 0
+                          ? customValue
+                          : (selectedValues[0] ?? "")
+                      }
+                      onChange={(event) =>
+                        setDraft((current) =>
+                          setPendingQuestionText(current, question.id, event.target.value),
+                        )
+                      }
+                    />
+                  )}
+                </div>
+              );
+            })
+          ) : (
+            <Input
+              size="compact"
+              disabled={submitting}
+              placeholder={copy.answerPlaceholder}
+              value={fallbackText}
+              onChange={(event) => setFallbackText(event.target.value)}
+            />
+          )}
+          {errorMessage && (
+            <p role="alert" className="text-xs text-destructive-foreground">
+              {errorMessage}
+            </p>
+          )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="xs"
+              variant="default"
+              disabled={submitting || !answers}
+              onClick={() => void sendAnswers()}
+            >
+              {submitting ? copy.sendingDecision : copy.submitAnswer}
+            </Button>
+            <Button
+              size="xs"
+              variant="ghost-destructive"
+              disabled={submitting}
+              onClick={() => void sendDecision("deny")}
+            >
+              {copy.deny}
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <>
+          {errorMessage && (
+            <p role="alert" className="text-xs text-destructive-foreground">
+              {errorMessage}
+            </p>
+          )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="xs"
+              variant="default"
+              disabled={submitting}
+              onClick={() => void sendDecision("approve")}
+            >
+              {submitting ? copy.sendingDecision : copy.approveOnce}
+            </Button>
+            {allowForTask && (
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={submitting}
+                onClick={() => void sendDecision("approve_for_task")}
+              >
+                {copy.allowForTask}
+              </Button>
+            )}
+            <Button
+              size="xs"
+              variant="ghost-destructive"
+              disabled={submitting}
+              onClick={() => void sendDecision("deny")}
+            >
+              {copy.deny}
+            </Button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 function TaskRow({
+  threadRef,
   task,
   timestampFormat,
   compact,
   showDeliveryCount,
+  showPendingRequest,
   onView,
   toggle,
 }: {
+  readonly threadRef: ScopedThreadRef;
   readonly task: PavraTaskSummary;
   readonly timestampFormat: TimestampFormat;
   readonly compact: boolean;
   readonly showDeliveryCount?: boolean;
+  readonly showPendingRequest?: boolean;
   readonly onView: () => void;
   readonly toggle?: ReactNode;
 }) {
@@ -242,52 +525,63 @@ function TaskRow({
   const wcopy = pavraWorkCopy(m);
   const deliveryCount = showDeliveryCount && task.deliveryCount ? task.deliveryCount : 0;
   return (
-    <li className="flex min-w-0 items-center gap-1 pe-1">
-      <button
-        type="button"
-        onClick={onView}
-        aria-label={
-          deliveryCount > 0
-            ? `${copy.view} · ${task.title} · ${wcopy.fileCount} ${deliveryCount}`
-            : copy.view + " · " + task.title
-        }
-        className="flex min-h-11 min-w-0 flex-1 cursor-pointer flex-col gap-0.5 rounded-xl px-2 py-1.5 text-start hover:bg-foreground/5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
-      >
-        <span className="flex w-full min-w-0 items-center gap-2">
-          <PavraTaskIcon unreachable={task.unreachable} />
-          <span
-            dir="auto"
-            className={cn(
-              "min-w-0 flex-1 text-sm/5 font-medium text-foreground",
-              compact ? "truncate" : "line-clamp-2 wrap-anywhere @min-[22rem]:line-clamp-1",
-            )}
-          >
-            {task.title}
-          </span>
-          <span className="flex max-w-[42%] items-center gap-0.5 text-xs text-muted-foreground">
-            <span className="hidden truncate @min-[22rem]:inline">{copy.view}</span>
-            <ChevronRightIcon aria-hidden className="size-3.5 shrink-0" />
-          </span>
-        </span>
-        <span className="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 ps-6 text-xs text-muted-foreground">
-          <PavraTaskMetadata
-            task={task}
-            timestampFormat={timestampFormat}
-            compact={compact}
-            className="w-auto"
-          />
-          {deliveryCount > 0 && (
-            <span aria-hidden className="inline-flex shrink-0 items-center gap-0.5 tabular-nums">
-              <PaperclipIcon className="size-3 shrink-0" />
-              <span>{deliveryCount}</span>
+    <li className="flex min-w-0 flex-col">
+      <div className="flex min-w-0 items-center gap-1 pe-1">
+        <button
+          type="button"
+          onClick={onView}
+          aria-label={
+            deliveryCount > 0
+              ? `${copy.view} · ${task.title} · ${wcopy.fileCount} ${deliveryCount}`
+              : copy.view + " · " + task.title
+          }
+          className="flex min-h-11 min-w-0 flex-1 cursor-pointer flex-col gap-0.5 rounded-xl px-2 py-1.5 text-start hover:bg-foreground/5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+        >
+          <span className="flex w-full min-w-0 items-center gap-2">
+            <PavraTaskIcon unreachable={task.unreachable} />
+            <span
+              dir="auto"
+              className={cn(
+                "min-w-0 flex-1 text-sm/5 font-medium text-foreground",
+                compact ? "truncate" : "line-clamp-2 wrap-anywhere @min-[22rem]:line-clamp-1",
+              )}
+            >
+              {task.title}
             </span>
+            <span className="flex max-w-[42%] items-center gap-0.5 text-xs text-muted-foreground">
+              <span className="hidden truncate @min-[22rem]:inline">{copy.view}</span>
+              <ChevronRightIcon aria-hidden className="size-3.5 shrink-0" />
+            </span>
+          </span>
+          <span className="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 ps-6 text-xs text-muted-foreground">
+            <PavraTaskMetadata
+              task={task}
+              timestampFormat={timestampFormat}
+              compact={compact}
+              className="w-auto"
+            />
+            {deliveryCount > 0 && (
+              <span aria-hidden className="inline-flex shrink-0 items-center gap-0.5 tabular-nums">
+                <PaperclipIcon className="size-3 shrink-0" />
+                <span>{deliveryCount}</span>
+              </span>
+            )}
+          </span>
+          {task.unreachable && (
+            <span className="ps-6 text-xs text-warning-foreground">{copy.unreachable}</span>
           )}
-        </span>
-        {task.unreachable && (
-          <span className="ps-6 text-xs text-warning-foreground">{copy.unreachable}</span>
-        )}
-      </button>
-      {toggle}
+        </button>
+        {toggle}
+      </div>
+      {showPendingRequest && task.status === "waiting" && task.pendingRequest && (
+        <PavraTaskPendingRequestCard
+          key={`${task.id}:${task.pendingRequest.requestId}`}
+          threadRef={threadRef}
+          taskId={task.id}
+          request={task.pendingRequest}
+          inline
+        />
+      )}
     </li>
   );
 }
@@ -420,6 +714,7 @@ export function PavraTaskBody({
   const canAuthorizeDelivery = useAtomValue(
     projectEnvironment.pavraAuthorizeDelivery.permissionAtom(threadRef.environmentId),
   );
+  const approvalsEnabled = usePavraTaskApprovalsEnabled(threadRef.environmentId);
   const registry = useContext(RegistryContext);
   const detailsAtom = projectEnvironment.pavraTaskDetailsAtom(threadRef, task);
   const workerLinksAtom = pavraTaskWorkerLinks(threadRef, task);
@@ -517,8 +812,16 @@ export function PavraTaskBody({
             )}
           </span>
         ))}
-      {typeof task === "string" && snapshot.waitingForMachine && (
+      {typeof task === "string" && snapshot.waitingForMachine && !snapshot.pendingRequest && (
         <p className="text-sm text-muted-foreground">{acopy.taskHint}</p>
+      )}
+      {approvalsEnabled && snapshot.waitingForMachine && snapshot.pendingRequest && (
+        <PavraTaskPendingRequestCard
+          key={`${taskId}:${snapshot.pendingRequest.requestId}`}
+          threadRef={threadRef}
+          taskId={taskId}
+          request={snapshot.pendingRequest}
+        />
       )}
       {originChatId && (
         <section className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 bg-muted/35 px-3 py-2">
@@ -775,6 +1078,7 @@ function ProgressList({ review, ...props }: Props & { readonly review: ReactNode
   const canAuthorizeDelivery = useAtomValue(
     projectEnvironment.pavraAuthorizeDelivery.permissionAtom(props.threadRef.environmentId),
   );
+  const approvalsEnabled = usePavraTaskApprovalsEnabled(props.threadRef.environmentId);
   const canReadDeliveries = canFetchDelivery && canAuthorizeDelivery;
   const [expanded, setExpanded] = useState(false);
   const [selection, select] = useState<Selection | null>(null);
@@ -797,7 +1101,7 @@ function ProgressList({ review, ...props }: Props & { readonly review: ReactNode
   const isExpanded = expanded && tasks.length > 1;
   const allSettled = tasks.every((task) => isSettledTask(task.status));
   const selected = selection && tasks.find((task) => task.id === selection.id);
-  const primary = tasks.find((task) => !isSettledTask(task.status)) ?? tasks[0]!;
+  const primary = selectPrimaryPavraTask(tasks)!;
   const toggleLabel = isExpanded ? copy.less : copy.more;
   const toggle =
     tasks.length > 1 ? (
@@ -852,6 +1156,7 @@ function ProgressList({ review, ...props }: Props & { readonly review: ReactNode
             (isExpanded ? tasks : [primary]).map((task, index) => (
               <TaskRow
                 key={task.id}
+                threadRef={props.threadRef}
                 task={task}
                 compact={!!review && !isExpanded}
                 timestampFormat={props.timestampFormat}
@@ -861,6 +1166,7 @@ function ProgressList({ review, ...props }: Props & { readonly review: ReactNode
                   hasPermission: canReadDeliveries,
                   deliveryCount: task.deliveryCount,
                 })}
+                showPendingRequest={approvalsEnabled}
                 onView={() => select({ id: task.id, confirm: false })}
                 toggle={index === 0 ? toggle : undefined}
               />

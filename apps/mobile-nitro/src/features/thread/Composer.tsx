@@ -725,11 +725,13 @@ export const Composer = memo(function Composer(props: {
   // Resolved once and shared, so the command menu and its hooks don't each subscribe again.
   const picks = useThreadPicks(props.threadRef);
   const personal = isPavraPersonalThread(props.threadRef.threadId);
+  const personalLocked = personal && picks.config?.pavraPersonalProviderSwitch !== true;
   const supervisor = isPavraMemberSupervisor(props.threadRef.threadId, picks.config);
   const setupRequired = needsAssistantSetup(
     props.threadRef.threadId,
     picks.config,
     picks.projectId,
+    picks.stored,
   );
   const local = useComposerLocalCommands(props.threadRef, props.run !== undefined, picks);
   const { project, cwd } = useComposerWorkspace(props.threadRef, props.run !== undefined, picks);
@@ -1849,7 +1851,7 @@ export const Composer = memo(function Composer(props: {
     <>
       {compactControl}
       {/* The expanded row spells out the model, as apps/mobile's expanded toolbar does. */}
-      {!personal ? <ModelChip threadRef={props.threadRef} compact={!expanded} /> : null}
+      {!personalLocked ? <ModelChip threadRef={props.threadRef} compact={!expanded} /> : null}
       {expanded ? <View layout={{ flex: 1 }} /> : null}
       {dictation.isAvailable || dictating ? (
         <RoundButton
@@ -2056,7 +2058,7 @@ export const Composer = memo(function Composer(props: {
           </Pressable>
         </View>
       )}
-      {!personal && advisory ? (
+      {!personalLocked && advisory ? (
         <Text
           fontSize={12}
           color={advisory.broken ? theme.danger : theme.foreground}
@@ -2065,7 +2067,7 @@ export const Composer = memo(function Composer(props: {
           {advisory.message}
         </Text>
       ) : null}
-      {!personal && modelUnavailable ? (
+      {!personalLocked && modelUnavailable ? (
         <Pressable
           onPress={() => openModelPicker(props.threadRef)}
           layout={{ paddingLeft: 16, paddingRight: 16, paddingTop: 4, paddingBottom: 4 }}

@@ -1417,6 +1417,7 @@ const PAVRA_WS_RPC_TAGS = [
   WS_METHODS.pavraWorkOverview,
   WS_METHODS.pavraMachineNotes,
   WS_METHODS.pavraCancelTask,
+  WS_METHODS.pavraRespondTaskRequest,
   WS_METHODS.pavraFamilyAdmin,
   WS_METHODS.pavraFamilyChatCommand,
   WS_METHODS.pavraFamilyChatSubscribe,
@@ -3876,6 +3877,10 @@ export const makeLayerPavraWsRpc = (options?: { readonly isLocalSession?: boolea
         [WS_METHODS.pavraCancelTask]: ({ threadId, taskId }) =>
           startup
             .enqueueCommand(pavraTasks.run(threadId, { action: "cancel", taskId }))
+            .pipe(Effect.asVoid, Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraRespondTaskRequest]: (input) =>
+          startup
+            .enqueueCommand(pavraTasks.respondTaskRequest(input))
             .pipe(Effect.asVoid, Effect.mapError(taskDispatchError)),
         [WS_METHODS.pavraFamilyAdmin]: (input) =>
           startup.enqueueCommand(pavraFamily.admin(input)).pipe(

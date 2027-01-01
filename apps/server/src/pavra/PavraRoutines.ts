@@ -31,6 +31,8 @@ import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraTaskEngine } from "./PavraTaskEngine.ts";
 import {
   applyRoutineChange,
+  autonomyForProposal,
+  autonomyForRoutine,
   boundMachinesOf,
   chatRevision,
   completeRoutineRun,
@@ -45,9 +47,11 @@ import {
   sameRoutinesSnapshot,
 } from "./routinesLogic.ts";
 import {
+  routineAutonomyStore,
   routineGoalLinksStore,
   routineManualRunsStore,
   routinesStore,
+  type StoredRoutineAutonomy,
   type StoredRoutineGoalLinks,
   type StoredRoutines,
 } from "./routinesStore.ts";
@@ -71,6 +75,7 @@ interface RoutinesBroadcast {
   readonly bindingId: string;
   readonly stored: StoredRoutines;
   readonly goalLinks: StoredRoutineGoalLinks;
+  readonly autonomy: StoredRoutineAutonomy;
 }
 
 const MAX_DUE_ROUTINES_PER_TICK = 32;
@@ -124,6 +129,7 @@ export const make = Effect.gen(function* () {
   const engine = yield* PavraTaskEngine;
   const store = routinesStore(stateDir);
   const goalLinks = routineGoalLinksStore(stateDir);
+  const autonomyStore = routineAutonomyStore(stateDir);
   const manualRuns = routineManualRunsStore(stateDir);
   const workspaceStore = assistantWorkspaceStore(stateDir);
   const serial = yield* Semaphore.make(1);
@@ -180,6 +186,9 @@ export const make = Effect.gen(function* () {
     yield* files(() => goalLinks.write(binding, pruned)).pipe(Effect.ignore);
     return pruned;
   });
+  const readAutonomy = (binding: Pick<Binding, "id">) => files(() => autonomyStore.read(binding));
+  const writeAutonomy = (binding: Pick<Binding, "id">, next: StoredRoutineAutonomy) =>
+    Effect.uninterruptible(files(() => autonomyStore.write(binding, next)));
   const writeGoalLinks = (binding: Pick<Binding, "id">, next: StoredRoutineGoalLinks) =>
     Effect.uninterruptible(files(() => goalLinks.write(binding, next)));
   const writeStoreOnly = (binding: Pick<Binding, "id">, next: StoredRoutines) =>
@@ -201,6 +210,7 @@ export const make = Effect.gen(function* () {
     binding: Pick<Binding, "id">,
     stored: StoredRoutines,
     links: StoredRoutineGoalLinks,
+    autonomy: StoredRoutineAutonomy,
     nowMs: number,
   ) {
     yield* dueHint.invalidate;
@@ -211,6 +221,7 @@ export const make = Effect.gen(function* () {
       bindingId: binding.id,
       stored,
       goalLinks: links,
+      autonomy,
     });
   });
 
@@ -220,6 +231,7 @@ export const make = Effect.gen(function* () {
     nowMs: number,
     linksOverride?: StoredRoutineGoalLinks,
     removedThreadIds?: readonly ThreadId[],
+    autonomyOverride?: StoredRoutineAutonomy,
   ) =>
     Effect.uninterruptible(
       Effect.gen(function* () {
@@ -243,8 +255,15 @@ export const make = Effect.gen(function* () {
         } else {
           yield* writeStoreOnly(binding, next);
         }
+        let effectiveAutonomy: StoredRoutineAutonomy;
+        if (autonomyOverride !== undefined) {
+          yield* writeAutonomy(binding, autonomyOverride);
+          effectiveAutonomy = autonomyOverride;
+        } else {
+          effectiveAutonomy = yield* readAutonomy(binding);
+        }
         const projectedLinks = yield* readGoalLinks(binding, next, { forProjection: true });
-        yield* publish(binding, next, projectedLinks, nowMs);
+        yield* publish(binding, next, projectedLinks, effectiveAutonomy, nowMs);
       }),
     );
 
@@ -362,6 +381,7 @@ export const make = Effect.gen(function* () {
             const { binding } = yield* resolve(validatedThreadId);
             const stored = yield* loadStore(binding);
             const links = yield* readGoalLinks(binding, stored, { forProjection: true });
+            const autonomy = yield* readAutonomy(binding);
             return {
               seq: broadcastSeq,
               snapshot: projectSnapshot(
@@ -369,6 +389,7 @@ export const make = Effect.gen(function* () {
                 validatedThreadId,
                 boundMachinesOf(assistant.network),
                 links,
+                autonomy,
               ),
             };
           }),
@@ -389,11 +410,14 @@ export const make = Effect.gen(function* () {
                     event.bindingId === binding.id
                       ? event.goalLinks
                       : yield* readGoalLinks(binding, stored, { forProjection: true });
+                  const autonomy =
+                    event.bindingId === binding.id ? event.autonomy : yield* readAutonomy(binding);
                   return projectSnapshot(
                     stored,
                     validatedThreadId,
                     boundMachinesOf(assistant.network),
                     links,
+                    autonomy,
                   );
                 }),
               );
@@ -529,6 +553,11 @@ export const make = Effect.gen(function* () {
       };
       yield* files(() => manualRuns.write(caller.binding, nextManualState));
 
+      const manualAutonomy = autonomyForRoutine(
+        yield* readAutonomy(caller.binding),
+        target.threadId,
+        target.id,
+      );
       const runResult = yield* engine
         .run(target.threadId, {
           action: "notify",
@@ -537,6 +566,9 @@ export const make = Effect.gen(function* () {
           text: target.text,
           ...(target.projectId !== undefined ? { projectId: target.projectId } : {}),
           ...(target.workerName !== undefined ? { workerName: target.workerName } : {}),
+          ...(manualAutonomy !== undefined && manualAutonomy !== "approval-required"
+            ? { autonomy: manualAutonomy }
+            : {}),
           routine: true,
         })
         .pipe(Effect.result);
@@ -592,7 +624,13 @@ export const make = Effect.gen(function* () {
       const projectedLinks = yield* readGoalLinks(caller.binding, updated, {
         forProjection: true,
       });
-      return projectSnapshot(updated, input.threadId, machines, projectedLinks);
+      return projectSnapshot(
+        updated,
+        input.threadId,
+        machines,
+        projectedLinks,
+        yield* readAutonomy(caller.binding),
+      );
     }
     if (
       input.change.action === "save" ||
@@ -620,6 +658,7 @@ export const make = Effect.gen(function* () {
     if (input.change.action === "save") {
       yield* validateGoalExists(caller.binding, input.change.goalId);
     }
+    const autonomy = yield* readAutonomy(caller.binding);
     const outcome = applyRoutineChange(
       stored,
       input.threadId,
@@ -628,12 +667,14 @@ export const make = Effect.gen(function* () {
       machines,
       nowIso,
       links,
+      autonomy,
     );
     if (!outcome.ok) {
       return yield* failed(outcome.message);
     }
     let next = outcome.next;
     let nextLinks = links;
+    let nextAutonomy = autonomy;
     if (outcome.changed) {
       const { change, threadId } = input;
       if (change.action === "save") {
@@ -650,36 +691,79 @@ export const make = Effect.gen(function* () {
                 : filtered,
           };
         }
+        if (change.autonomy !== undefined) {
+          const filteredAutonomy = autonomy.routines.filter(
+            (r) => !(r.threadId === threadId && r.id === change.id),
+          );
+          nextAutonomy = {
+            ...autonomy,
+            routines:
+              change.autonomy !== "approval-required"
+                ? [{ threadId, id: change.id, autonomy: change.autonomy }, ...filteredAutonomy]
+                : filteredAutonomy,
+          };
+        }
       } else if (change.action === "remove") {
         nextLinks = {
           ...links,
           routines: links.routines.filter((r) => !(r.threadId === threadId && r.id === change.id)),
         };
+        nextAutonomy = {
+          ...autonomy,
+          routines: autonomy.routines.filter(
+            (r) => !(r.threadId === threadId && r.id === change.id),
+          ),
+        };
       } else if (change.action === "decide") {
         const linkedGoalId = goalIdForProposal(links, threadId, change.id);
+        const proposalAutonomy = autonomyForProposal(autonomy, threadId, change.id);
         const remainingProposals = links.proposals.filter(
           (p) => !(p.threadId === threadId && p.id === change.id),
         );
+        const remainingAutonomyProposals = autonomy.proposals.filter(
+          (p) => !(p.threadId === threadId && p.id === change.id),
+        );
         let nextRoutineLinks = links.routines;
-        if (change.decision === "accept" && linkedGoalId) {
-          const ws = yield* files(() => workspaceStore.read(caller.binding)).pipe(
-            Effect.orElseSucceed(() => null),
-          );
+        let nextRoutineAutonomy = autonomy.routines;
+        if (change.decision === "accept") {
           const createdRoutine = next.routines[0];
+          if (linkedGoalId) {
+            const ws = yield* files(() => workspaceStore.read(caller.binding)).pipe(
+              Effect.orElseSucceed(() => null),
+            );
+            if (
+              createdRoutine &&
+              createdRoutine.threadId === threadId &&
+              ws?.goals.some((g) => g.id === linkedGoalId)
+            ) {
+              nextRoutineLinks = [
+                { threadId, id: createdRoutine.id, goalId: linkedGoalId },
+                ...links.routines.filter(
+                  (r) => !(r.threadId === threadId && r.id === createdRoutine.id),
+                ),
+              ];
+            }
+          }
           if (
+            proposalAutonomy !== undefined &&
+            proposalAutonomy !== "approval-required" &&
             createdRoutine &&
-            createdRoutine.threadId === threadId &&
-            ws?.goals.some((g) => g.id === linkedGoalId)
+            createdRoutine.threadId === threadId
           ) {
-            nextRoutineLinks = [
-              { threadId, id: createdRoutine.id, goalId: linkedGoalId },
-              ...links.routines.filter(
+            nextRoutineAutonomy = [
+              { threadId, id: createdRoutine.id, autonomy: proposalAutonomy },
+              ...autonomy.routines.filter(
                 (r) => !(r.threadId === threadId && r.id === createdRoutine.id),
               ),
             ];
           }
         }
         nextLinks = { ...links, routines: nextRoutineLinks, proposals: remainingProposals };
+        nextAutonomy = {
+          ...autonomy,
+          routines: nextRoutineAutonomy,
+          proposals: remainingAutonomyProposals,
+        };
       }
       if (change.action === "save" || change.action === "pause") {
         // An edit can win the startup race after the task ledger committed
@@ -705,7 +789,14 @@ export const make = Effect.gen(function* () {
           }
         }
       }
-      yield* commitStore(caller.binding, next, nowMs, nextLinks !== links ? nextLinks : undefined);
+      yield* commitStore(
+        caller.binding,
+        next,
+        nowMs,
+        nextLinks !== links ? nextLinks : undefined,
+        undefined,
+        nextAutonomy !== autonomy ? nextAutonomy : undefined,
+      );
       // Explicitly retire any orphaned pending manual run intent when a routine is removed!
       if (change.action === "remove") {
         const curManual = yield* files(() => manualRuns.read(caller.binding)).pipe(
@@ -724,7 +815,8 @@ export const make = Effect.gen(function* () {
       }
     }
     const projectedLinks = yield* readGoalLinks(caller.binding, next, { forProjection: true });
-    return projectSnapshot(next, input.threadId, machines, projectedLinks);
+    const projectedAutonomy = yield* readAutonomy(caller.binding);
+    return projectSnapshot(next, input.threadId, machines, projectedLinks, projectedAutonomy);
   }, lock);
 
   const propose = Effect.fn("PavraRoutines.propose")(function* (
@@ -750,12 +842,14 @@ export const make = Effect.gen(function* () {
     const nowMs = DateTime.toEpochMillis(now);
     const stored = yield* loadStore(caller.binding, nowMs);
     const links = yield* readGoalLinks(caller.binding, stored);
+    const autonomy = yield* readAutonomy(caller.binding);
     const machines = boundMachinesOf(assistant.network);
     const outcome = proposeRoutine(stored, threadId, input, machines, nowIso);
     if (!outcome.ok) {
       return yield* failed(outcome.message);
     }
     let effectiveLinks = links;
+    let effectiveAutonomy = autonomy;
     if (outcome.changed) {
       const nextLinks: StoredRoutineGoalLinks =
         input.goalId !== undefined
@@ -769,11 +863,38 @@ export const make = Effect.gen(function* () {
               ],
             }
           : links;
+      const nextAutonomy: StoredRoutineAutonomy =
+        input.autonomy !== undefined && input.autonomy !== "approval-required"
+          ? {
+              ...autonomy,
+              proposals: [
+                { threadId, id: outcome.proposal.id, autonomy: input.autonomy },
+                ...autonomy.proposals.filter(
+                  (p) => !(p.threadId === threadId && p.id === outcome.proposal.id),
+                ),
+              ],
+            }
+          : autonomy;
       effectiveLinks = nextLinks;
-      yield* commitStore(caller.binding, outcome.next, nowMs, nextLinks);
+      effectiveAutonomy = nextAutonomy;
+      yield* commitStore(
+        caller.binding,
+        outcome.next,
+        nowMs,
+        nextLinks,
+        undefined,
+        nextAutonomy !== autonomy ? nextAutonomy : undefined,
+      );
     }
     const linkedGoalId = goalIdForProposal(effectiveLinks, threadId, outcome.proposal.id);
-    return linkedGoalId ? { ...outcome.proposal, goalId: linkedGoalId } : outcome.proposal;
+    const savedAutonomy = autonomyForProposal(effectiveAutonomy, threadId, outcome.proposal.id);
+    return {
+      ...outcome.proposal,
+      ...(linkedGoalId ? { goalId: linkedGoalId } : {}),
+      ...(savedAutonomy !== undefined && savedAutonomy !== "approval-required"
+        ? { autonomy: savedAutonomy }
+        : {}),
+    };
   }, lock);
 
   const runDueRoutines = Effect.gen(function* () {
@@ -1050,6 +1171,11 @@ export const make = Effect.gen(function* () {
             current = withPending;
           }
 
+          const scheduledAutonomy = autonomyForRoutine(
+            yield* readAutonomy(binding.value),
+            live.threadId,
+            live.id,
+          );
           const runResult = yield* engine
             .run(live.threadId, {
               action: "notify",
@@ -1058,6 +1184,9 @@ export const make = Effect.gen(function* () {
               text: intent.text,
               ...(intent.projectId !== undefined ? { projectId: intent.projectId } : {}),
               ...(intent.workerName !== undefined ? { workerName: intent.workerName } : {}),
+              ...(scheduledAutonomy !== undefined && scheduledAutonomy !== "approval-required"
+                ? { autonomy: scheduledAutonomy }
+                : {}),
               routine: true,
             })
             .pipe(Effect.result);

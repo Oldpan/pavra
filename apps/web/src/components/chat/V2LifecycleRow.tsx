@@ -47,7 +47,6 @@ import type {
   OrchestrationV2RemoteTaskChild,
   OrchestrationV2Subagent,
 } from "@t3tools/contracts/orchestrationV2";
-import { isPavraPersonalThread } from "@t3tools/contracts/pavraAssistant";
 import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
@@ -141,7 +140,6 @@ export function V2LifecycleRow(props: {
     );
   }
   if (item.type === "handoff") {
-    if (isPavraPersonalThread(item.threadId)) return null;
     return (
       <EnvironmentHandoffRow
         environmentId={props.environmentId}

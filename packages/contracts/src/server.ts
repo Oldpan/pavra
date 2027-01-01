@@ -1272,6 +1272,8 @@ export const ServerConfig = Schema.Struct({
   pavraAssistantModelSettings: Schema.optionalKey(
     Schema.Struct({ projectId: Schema.NullOr(ProjectId) }),
   ),
+  pavraPersonalProviderSwitch: Schema.optionalKey(Schema.Literal(true)),
+  pavraTaskApprovals: Schema.optionalKey(Schema.Literal(true)),
   // Hosts have no supervisor thread. Keep the legacy member record intact
   // so existing clients can still decode the rest of the configuration.
   // Public Noise identity only. Clients must recognize a paired but denied
@@ -1289,6 +1291,7 @@ export const ServerConfig = Schema.Struct({
       deliveries: Schema.optionalKey(Schema.Literal(true)),
       directWorkers: Schema.optionalKey(Schema.Literal(true)),
       machineNotes: Schema.optionalKey(Schema.Literal(true)),
+      taskApprovals: Schema.optionalKey(Schema.Literal(true)),
     }),
   ),
   // 2-tier supervisor-less execution member identity. Separate from legacy `pavraMachine`
@@ -1302,6 +1305,7 @@ export const ServerConfig = Schema.Struct({
       directDeliveries: Schema.optionalKey(Schema.Literal(true)),
       directWorkers: Schema.optionalKey(Schema.Literal(true)),
       machineNotes: Schema.optionalKey(Schema.Literal(true)),
+      taskApprovals: Schema.optionalKey(Schema.Literal(true)),
     }),
   ),
   pavraMachine: Schema.optionalKey(

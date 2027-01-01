@@ -142,6 +142,8 @@ export class PavraAssistant extends Context.Service<
       | "pavraProactive"
       | "pavraMuse"
       | "pavraAssistantModelSettings"
+      | "pavraPersonalProviderSwitch"
+      | "pavraTaskApprovals"
     >;
     readonly resolve: (
       role: AgentRole,
@@ -2353,9 +2355,11 @@ export const make = Effect.gen(function* () {
             pavraProactive: true as const,
             pavraMuse: true as const,
             pavraAssistantModelSettings: { projectId: personalProjectId },
+            pavraPersonalProviderSwitch: true as const,
           }),
       ...(network?.role === "coordinator"
         ? {
+            pavraTaskApprovals: true as const,
             pavraHost: {
               role: "coordinator" as const,
               id: network.id,
@@ -2367,6 +2371,7 @@ export const make = Effect.gen(function* () {
               deliveries: true as const,
               directWorkers: true as const,
               machineNotes: true as const,
+              taskApprovals: true as const,
             },
           }
         : network?.role === "member"
@@ -2379,6 +2384,7 @@ export const make = Effect.gen(function* () {
                 directDeliveries: true as const,
                 directWorkers: true as const,
                 machineNotes: true as const,
+                taskApprovals: true as const,
               },
             }
           : {}),

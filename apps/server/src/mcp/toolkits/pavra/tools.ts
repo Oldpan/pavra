@@ -1,6 +1,10 @@
 import { NonBlankString, ProjectId, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
-import { PAVRA_MEMORY_CHARS, PavraWorkerHandoffMode } from "@t3tools/contracts/pavraAssistant";
+import {
+  PAVRA_MEMORY_CHARS,
+  PavraWorkerAutonomy,
+  PavraWorkerHandoffMode,
+} from "@t3tools/contracts/pavraAssistant";
 import { PavraRoutineSchedule, PavraRoutineSpec } from "@t3tools/contracts/pavraRoutines";
 import * as McpSchema from "effect/ai/McpSchema";
 import * as Tool from "effect/ai/Tool";
@@ -86,46 +90,46 @@ const PavraTaskTool = Tool.make(PAVRA_TASK_TOOL_NAME, {
     ),
     workerName: Schema.optional(
       TrimmedNonEmptyString.check(Schema.isMaxLength(64)).annotate({
-        description: "Worker handle (1-48 safe chars, no path separators/control chars).",
+        description: "Worker handle (1-48 safe chars).",
       }),
     ),
     verbatimUserExcerpt: Schema.optional(
       NonBlankString.check(Schema.isMaxLength(8000)).annotate({
-        description: "Verbatim user request excerpt for `dispatch`.",
+        description: "Verbatim user excerpt (`dispatch`).",
       }),
     ),
     constraints: Schema.optional(
       Schema.Array(NonBlankString.check(Schema.isMaxLength(1000)))
         .check(Schema.isMaxLength(20))
         .annotate({
-          description: "Hard constraints for `dispatch`.",
+          description: "Hard constraints (`dispatch`).",
         }),
     ),
     acceptance: Schema.optional(
       Schema.Array(NonBlankString.check(Schema.isMaxLength(1000)))
         .check(Schema.isMaxLength(20))
         .annotate({
-          description: "Acceptance criteria for `dispatch`.",
+          description: "Acceptance criteria (`dispatch`).",
         }),
     ),
     providerInstanceId: Schema.optional(
       TrimmedNonEmptyString.check(Schema.isMaxLength(120)).annotate({
-        description: "Explicit provider id when user requested one.",
+        description: "Explicit provider id.",
       }),
     ),
     model: Schema.optional(
       TrimmedNonEmptyString.check(Schema.isMaxLength(160)).annotate({
-        description: "Explicit model slug when user requested one.",
+        description: "Explicit model slug.",
       }),
     ),
     content: Schema.optional(
       Schema.String.check(Schema.isMaxLength(PAVRA_MEMORY_CHARS)).annotate({
-        description: "Full replacement text for `writeNotes` (<=200 lines/16k chars; no secrets).",
+        description: "Full notes text for `writeNotes` (<=16k chars; no secrets).",
       }),
     ),
     expectedRevision: Schema.optional(
       PavraTaskIdField.annotate({
-        description: "SHA-256 revision from `readNotes` (required when updating non-empty notes).",
+        description: "SHA-256 revision from `readNotes`.",
       }),
     ),
     text: Schema.optional(
@@ -133,16 +137,9 @@ const PavraTaskTool = Tool.make(PAVRA_TASK_TOOL_NAME, {
         description: "Task brief (`dispatch`/`notify`) or follow-up (`send`).",
       }),
     ),
-    handoffMode: Schema.optional(
-      PavraWorkerHandoffMode.annotate({
-        description: "Optional completion handoff for `dispatch`: immediate, batch, or silent.",
-      }),
-    ),
-    scope: Schema.optional(
-      Schema.Literals(["all", "this_chat"]).annotate({
-        description: "`status` scope in main chat: `'all'` (default) or `'this_chat'`.",
-      }),
-    ),
+    handoffMode: Schema.optional(PavraWorkerHandoffMode),
+    autonomy: Schema.optional(PavraWorkerAutonomy),
+    scope: Schema.optional(Schema.Literals(["all", "this_chat"])),
   }),
   success: Schema.Struct({
     message: Schema.String,
@@ -263,21 +260,10 @@ const PavraRoutineTool = Tool.make(PAVRA_ROUTINE_TOOL_NAME, {
     requestId: PavraTaskIdField,
     machineId: PavraRoutineSpec.fields.machineId,
     text: PavraRoutineSpec.fields.text,
-    projectId: Schema.optional(
-      ProjectId.annotate({
-        description: "Optional authorized project id from `pavra_task projects`; omit for sandbox.",
-      }),
-    ),
-    workerName: Schema.optional(
-      TrimmedNonEmptyString.check(Schema.isMaxLength(64)).annotate({
-        description: "Optional worker handle for recurring runs (1-48 safe chars).",
-      }),
-    ),
-    goalId: Schema.optional(
-      Schema.String.check(Schema.isUUID()).annotate({
-        description: "Optional existing shared goal UUID to link this recurring routine to.",
-      }),
-    ),
+    projectId: Schema.optional(ProjectId),
+    workerName: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))),
+    goalId: Schema.optional(Schema.String.check(Schema.isUUID())),
+    autonomy: Schema.optional(PavraWorkerAutonomy),
     startAt: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
     timeZone: PavraRoutineSchedule.fields.timeZone,
     repeat: PavraRoutineSchedule.fields.repeat,

@@ -109,6 +109,7 @@ const handlers = {
           ? {}
           : { expectedRevision: input.expectedRevision }),
         ...(input.handoffMode === undefined ? {} : { handoffMode: input.handoffMode }),
+        ...(input.autonomy === undefined ? {} : { autonomy: input.autonomy }),
         ...(input.scope === undefined ? {} : { scope: input.scope }),
       });
     }),
@@ -148,6 +149,7 @@ const handlers = {
           ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
           ...(normalizedWorkerName !== undefined ? { workerName: normalizedWorkerName } : {}),
           ...(input.goalId !== undefined ? { goalId: input.goalId } : {}),
+          ...(input.autonomy !== undefined ? { autonomy: input.autonomy } : {}),
           schedule: { ...checked.schedule, repeat: input.repeat },
         })
         .pipe(

@@ -246,6 +246,7 @@ export const layerExecutor: Layer.Layer<
                 Effect.catch((cause) => failUnreleasedHandoff(effect.threadId, run, cause)),
               );
             }).pipe(
+              Effect.ensuring(providerTurnStart.invalidateAssistantContext(effect.threadId)),
               Effect.mapError(
                 (cause) =>
                   new OrchestrationEffectExecutionError({
@@ -524,6 +525,7 @@ export const layerExecutor: Layer.Layer<
                   threadId,
                   detail: "Provider thread handoff replaced this session binding.",
                 });
+                yield* providerTurnStart.invalidateAssistantContext(threadId);
               } else if (transition?.type === "replace") {
                 const handoff = transition.handoffProviderThread;
                 const released = yield* Effect.result(
@@ -534,6 +536,7 @@ export const layerExecutor: Layer.Layer<
                     ...(handoff === undefined ? {} : { handoffProviderThread: handoff }),
                   }),
                 );
+                yield* providerTurnStart.invalidateAssistantContext(threadId);
                 if (Result.isFailure(released)) {
                   if (handoff === undefined) return yield* released.failure;
                   const run = yield* projectionStore.getRun(threadId, request.runId);

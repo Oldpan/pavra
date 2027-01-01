@@ -12,6 +12,8 @@ import {
   PavraTaskDeliveryName,
   PavraTaskDetails,
   PavraTaskId,
+  PavraTaskPendingRequest,
+  PavraTaskRespondInput,
   PavraTaskStatus,
   PavraTaskSummary,
   PavraWorkOverview,
@@ -460,6 +462,75 @@ describe("Pavra task contracts", () => {
           machines: [],
           reports: [],
           nextBeforeTaskId: "not-a-task-id",
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it("validates PavraTaskPendingRequest and PavraTaskRespondInput bounds and optional summary/details fields", () => {
+    const decodePending = Schema.decodeUnknownExit(PavraTaskPendingRequest);
+    const decodeRespond = Schema.decodeUnknownExit(PavraTaskRespondInput);
+    const threadId = ThreadId.make("pavra-assistant-main");
+
+    const pendingApproval = {
+      requestId: "req-1",
+      attention: "approval",
+      kind: "command",
+      title: "Run tests",
+      summary: "Run vitest",
+      command: "vp test run",
+      filePaths: ["/repo/a.ts"],
+    };
+    expect(Exit.isSuccess(decodePending(pendingApproval))).toBe(true);
+    expect(
+      Exit.isSuccess(
+        decodeSummary({
+          id: taskId,
+          machineId,
+          machineName: "Mac",
+          title: "Verify build",
+          status: "waiting",
+          updatedAt: null,
+          unreachable: false,
+          autonomy: "auto-accept-edits",
+          pendingAttention: "approval",
+          pendingRequest: pendingApproval,
+        }),
+      ),
+    ).toBe(true);
+
+    // Reject oversized command or invalid decision/autonomy.
+    expect(Exit.isFailure(decodePending({ ...pendingApproval, command: "x".repeat(1201) }))).toBe(
+      true,
+    );
+    expect(
+      Exit.isSuccess(
+        decodeRespond({
+          threadId,
+          taskId,
+          requestId: "req-1",
+          decision: "approve_for_task",
+          assistantThreadId: threadId,
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isSuccess(
+        decodeRespond({
+          threadId,
+          taskId,
+          requestId: "req-2",
+          answers: { q1: "staging", q2: ["lint", "test"] },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isFailure(
+        decodeRespond({
+          threadId,
+          taskId,
+          requestId: "req-1",
+          decision: "grant_root",
         }),
       ),
     ).toBe(true);

@@ -37,6 +37,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.pavraWorkOverview]: AuthOrchestrationReadScope,
   [WS_METHODS.pavraMachineNotes]: AuthOrchestrationOperateScope,
   [WS_METHODS.pavraCancelTask]: AuthOrchestrationOperateScope,
+  [WS_METHODS.pavraRespondTaskRequest]: AuthOrchestrationOperateScope,
   [WS_METHODS.pavraFamilyAdmin]: AuthAccessWriteScope,
   [WS_METHODS.pavraFamilyChatCommand]: AuthAccessWriteScope,
   [WS_METHODS.pavraFamilyChatSubscribe]: AuthAccessWriteScope,
@@ -215,7 +216,8 @@ export function clientRpcRequiredScopes(
     method === WS_METHODS.pavraTaskDetails ||
     method === WS_METHODS.pavraWorkOverview ||
     method === WS_METHODS.pavraMachineNotes ||
-    method === WS_METHODS.pavraCancelTask
+    method === WS_METHODS.pavraCancelTask ||
+    method === WS_METHODS.pavraRespondTaskRequest
   ) {
     return [AuthOrchestrationReadScope, ...assistantScopes];
   }

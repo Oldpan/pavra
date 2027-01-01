@@ -583,6 +583,7 @@ export interface ChatComposerProps {
   defaultRuntimeMode?: RuntimeMode;
 
   lockedProvider: ProviderDriverKind | null;
+  personalProviderSwitch?: boolean;
   providerStatuses: ServerProvider[];
   providerCatalogKnown: boolean;
   activeProjectDefaultModelSelection: ModelSelection | null | undefined;
@@ -1323,14 +1324,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     lockedProvider,
     lockedInstanceId:
       activeThreadModelSelection?.instanceId ?? activeThread?.runtime?.providerInstanceId,
+    personalProviderSwitch: props.personalProviderSwitch === true,
   });
   const assistantActions = useAssistantActions();
   const personal = isPavraPersonalThread(routeThreadRef.threadId);
+  const personalLocked = personal && props.personalProviderSwitch !== true;
   const personalComposerChrome = assistantActions !== null && personal && routeKind === "server";
   const noProviderAvailable =
     selectedProviderEntry === undefined && multipleModelSelections === null;
   const providerCatalogPending = noProviderAvailable && !providerCatalogKnown;
-  const showProviderUnavailable = !personal && noProviderAvailable && !providerCatalogPending;
+  const showProviderUnavailable = !personalLocked && noProviderAvailable && !providerCatalogPending;
   const providerSetupInstanceId = noProviderAvailable
     ? (unavailableProviderInstanceId ??
       (lockedProvider === null
@@ -1620,6 +1623,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     showSkillsInSlashMenu: settings.showSkillsInSlashMenu,
     workspaceSkillsScanning,
     questionAttachmentTarget,
+    personalProviderSwitch: props.personalProviderSwitch === true,
     modelMentions: { instanceEntries: providerInstanceEntries, modelOptionsByInstance },
   });
 
@@ -2719,7 +2723,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }
     if (item.type === "slash-command") {
       if (item.command === "model") {
-        if (personal) return;
+        if (personalLocked) return;
         const applied = applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "", {
           expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
           focusEditorAfterReplace: false,
@@ -3561,6 +3565,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         activeThreadModelSelection={activeThreadModelSelection}
         selectedModelForPickerWithCustomFallback={selectedModelForPickerWithCustomFallback}
         lockedProvider={lockedProvider}
+        personalProviderSwitch={props.personalProviderSwitch === true}
         lockedContinuationGroupKey={lockedContinuationGroupKey}
         providerInstanceEntries={providerInstanceEntries}
         keybindings={keybindings}
@@ -4633,7 +4638,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   }, []);
 
   const openModelPicker = () => {
-    if (personal) return;
+    if (personalLocked) return;
     if (composerControlsHidden) {
       if (composerBlurFrameRef.current !== null) {
         window.cancelAnimationFrame(composerBlurFrameRef.current);
@@ -4746,7 +4751,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       openModelPicker: openModelPickerStable,
       stepReasoningEffort: (direction) => {
         if (
-          personal ||
+          personalLocked ||
           noProviderAvailable ||
           pendingUserInputs.length > 0 ||
           isEditingQueuedMessage
@@ -4790,7 +4795,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }
       },
       openControl: (command) => {
-        if (personal && command === "composer.effort") return;
+        if (personalLocked && command === "composer.effort") return;
         if (composerBlurFrameRef.current !== null) {
           window.cancelAnimationFrame(composerBlurFrameRef.current);
           composerBlurFrameRef.current = null;

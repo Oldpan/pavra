@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 import { IsoDateTime, ProjectId, ThreadId } from "./baseSchemas.ts";
+import { RuntimeMode } from "./providerPolicy.ts";
 
 // MEMORY.md is the short index. Longer notes stay in the assistant's private home.
 export const PAVRA_MEMORY_LINES = 200;
@@ -95,8 +96,94 @@ export type PavraWorkerName = typeof PavraWorkerName.Type;
 export const PavraWorkerKind = Schema.Literals(["project", "sandbox"]);
 export type PavraWorkerKind = typeof PavraWorkerKind.Type;
 
+export const PavraWorkerAutonomy = RuntimeMode;
+export type PavraWorkerAutonomy = typeof PavraWorkerAutonomy.Type;
+
 export const PavraTaskPendingAttention = Schema.Literals(["approval", "input"]);
 export type PavraTaskPendingAttention = typeof PavraTaskPendingAttention.Type;
+
+export const PavraTaskPendingRequestKind = Schema.Literals([
+  "command",
+  "file-read",
+  "file-change",
+  "user-input",
+  "mcp-elicitation",
+  "other",
+]);
+export type PavraTaskPendingRequestKind = typeof PavraTaskPendingRequestKind.Type;
+
+export const PavraTaskPendingQuestionOption = Schema.Struct({
+  label: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(120)),
+  description: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
+});
+export type PavraTaskPendingQuestionOption = typeof PavraTaskPendingQuestionOption.Type;
+
+export const PavraTaskPendingQuestion = Schema.Struct({
+  id: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(120)),
+  header: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(120))),
+  question: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(600)),
+  options: Schema.optionalKey(
+    Schema.Array(PavraTaskPendingQuestionOption).check(Schema.isMaxLength(12)),
+  ),
+  multiSelect: Schema.optionalKey(Schema.Boolean),
+});
+export type PavraTaskPendingQuestion = typeof PavraTaskPendingQuestion.Type;
+
+export const PavraTaskPendingRequest = Schema.Struct({
+  requestId: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(160)),
+  attention: PavraTaskPendingAttention,
+  kind: PavraTaskPendingRequestKind,
+  title: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(160)),
+  summary: Schema.String.check(Schema.isMaxLength(1_500)),
+  command: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(1_200))),
+  filePaths: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(260))).check(
+      Schema.isMaxLength(16),
+    ),
+  ),
+  questions: Schema.optionalKey(
+    Schema.Array(PavraTaskPendingQuestion).check(Schema.isMaxLength(8)),
+  ),
+});
+export type PavraTaskPendingRequest = typeof PavraTaskPendingRequest.Type;
+
+export const PavraTaskRespondDecision = Schema.Literals(["approve", "approve_for_task", "deny"]);
+export type PavraTaskRespondDecision = typeof PavraTaskRespondDecision.Type;
+
+export const PavraTaskRespondAnswerValue = Schema.Union([
+  Schema.String.check(Schema.isMaxLength(2_000)),
+  Schema.Array(Schema.String.check(Schema.isMaxLength(500))).check(Schema.isMaxLength(16)),
+]);
+export type PavraTaskRespondAnswerValue = typeof PavraTaskRespondAnswerValue.Type;
+
+export const PavraTaskRespondAnswers = Schema.Record(
+  Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(120)),
+  PavraTaskRespondAnswerValue,
+).check(
+  Schema.makeFilter((record) => {
+    const count = Object.keys(record).length;
+    return count >= 1 && count <= 16 ? undefined : "Provide between 1 and 16 answers.";
+  }),
+);
+export type PavraTaskRespondAnswers = typeof PavraTaskRespondAnswers.Type;
+
+export const PavraTaskRespondInput = Schema.Struct({
+  threadId: ThreadId,
+  taskId: PavraTaskId,
+  requestId: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(160)),
+  decision: Schema.optionalKey(PavraTaskRespondDecision),
+  answers: Schema.optionalKey(PavraTaskRespondAnswers),
+  assistantThreadId: Schema.optionalKey(ThreadId),
+}).check(
+  Schema.makeFilter((value) => {
+    const hasDecision = value.decision !== undefined;
+    const hasAnswers = value.answers !== undefined;
+    return hasDecision !== hasAnswers
+      ? undefined
+      : "Provide either decision or answers, but not both.";
+  }),
+);
+export type PavraTaskRespondInput = typeof PavraTaskRespondInput.Type;
 
 export const PavraWorkerHandoffMode = Schema.Literals(["immediate", "silent", "batch"]);
 export type PavraWorkerHandoffMode = typeof PavraWorkerHandoffMode.Type;
@@ -181,7 +268,9 @@ export const PavraTaskSummary = Schema.Struct({
   workerName: Schema.optionalKey(PavraWorkerName),
   workerThreadId: Schema.optionalKey(ThreadId),
   workerKind: Schema.optionalKey(PavraWorkerKind),
+  autonomy: Schema.optionalKey(PavraWorkerAutonomy),
   pendingAttention: Schema.optionalKey(PavraTaskPendingAttention),
+  pendingRequest: Schema.optionalKey(PavraTaskPendingRequest),
   handoffMode: Schema.optionalKey(PavraWorkerHandoffMode),
   // Populated when main chat views a task originated by an active side chat.
   originChatId: Schema.optionalKey(ThreadId),
@@ -207,7 +296,9 @@ export const PavraTaskDetails = Schema.Struct({
   workerThreadId: Schema.optionalKey(ThreadId),
   workerProjectId: Schema.optionalKey(ProjectId),
   workerKind: Schema.optionalKey(PavraWorkerKind),
+  autonomy: Schema.optionalKey(PavraWorkerAutonomy),
   pendingAttention: Schema.optionalKey(PavraTaskPendingAttention),
+  pendingRequest: Schema.optionalKey(PavraTaskPendingRequest),
   handoffMode: Schema.optionalKey(PavraWorkerHandoffMode),
   originChatId: Schema.optionalKey(ThreadId),
   originChatTitle: Schema.optionalKey(taskTitle),

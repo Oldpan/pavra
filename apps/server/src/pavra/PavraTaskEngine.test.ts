@@ -19,7 +19,9 @@ import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2PavraWorker,
   OrchestrationV2Run,
+  OrchestrationV2RuntimeRequest,
   OrchestrationV2ThreadShell,
+  OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
@@ -30,10 +32,12 @@ import {
   PavraWorkOverview,
   type PavraTaskDelivery,
   type PavraTaskStatus,
+  type PavraWorkerAutonomy,
 } from "@t3tools/contracts/pavraAssistant";
 import { PAVRA_SIDE_CHAT_PREFIX } from "@t3tools/contracts/pavraWorkspace";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
 import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
@@ -67,7 +71,12 @@ import * as PavraRoutines from "./PavraRoutines.ts";
 import * as PavraTaskEngine from "./PavraTaskEngine.ts";
 import type { AgentRole, Binding } from "./assistantHome.ts";
 import { directDelivery } from "./directDelivery.ts";
-import { formatDirectWorkerPrompt, makeNativeTasks } from "./nativeTasks.ts";
+import {
+  clampWorkerAutonomy,
+  formatDirectWorkerPrompt,
+  makeNativeTasks,
+  sanitizeWorkerPendingRequest,
+} from "./nativeTasks.ts";
 import { parseNetwork, type PavraNetwork } from "./network.ts";
 import { markPendingDispatch, routineDispatchRequestId } from "./routinesLogic.ts";
 import { routinesStore } from "./routinesStore.ts";
@@ -147,10 +156,13 @@ interface FakeThread {
   readonly id: ThreadId;
   projectId: ProjectId;
   title: string;
+  runtimeMode?: PavraWorkerAutonomy;
   worktreePath: string | null;
   archivedAt: DateTime.Utc | null;
   deletedAt: DateTime.Utc | null;
   pendingRuntimeRequest: OrchestrationV2ThreadShell["pendingRuntimeRequest"];
+  runtimeRequests?: OrchestrationV2RuntimeRequest[];
+  turnItems?: OrchestrationV2TurnItem[];
   pavraWorker?: OrchestrationV2PavraWorker | undefined;
   runs: OrchestrationV2Run[];
   messages: OrchestrationV2ConversationMessage[];
@@ -179,7 +191,7 @@ function makeFakeThreadShell(thread: FakeThread): OrchestrationV2ThreadShell {
     title: thread.title,
     providerInstanceId: ProviderInstanceId.make("codex"),
     modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
-    runtimeMode: "approval-required",
+    runtimeMode: thread.runtimeMode ?? "approval-required",
     interactionMode: "default",
     branch: null,
     worktreePath: thread.worktreePath,
@@ -246,6 +258,7 @@ interface HarnessOptions {
   readonly legacyCoordinatorSupervisorFeature?: boolean;
   readonly projects?: readonly FakeProject[];
   readonly providers?: readonly ServerProvider[];
+  readonly managedPolicy?: ManagedPolicySummary;
   readonly peerSender?: PavraTaskEngine.PavraPeerSender;
   readonly onSendToThread?: (input: {
     readonly threadId: ThreadId;
@@ -503,6 +516,7 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
 
   const deletedProjects: Array<ProjectId> = [];
   const interruptedRunIds: Array<RunId> = [];
+  const dispatchedCommands: Array<Record<string, unknown>> = [];
 
   const projectService: Pick<
     ProjectService["Service"],
@@ -584,16 +598,43 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
         return {
           runs: thread?.runs ?? [],
           messages: thread?.messages ?? [],
+          runtimeRequests: thread?.runtimeRequests ?? [],
+          turnItems: thread?.turnItems ?? [],
         };
       }),
-    dispatch: (command: { readonly type: string; readonly threadId: ThreadId }) =>
+    dispatch: (
+      command: Record<string, unknown> & { readonly type: string; readonly threadId: ThreadId },
+    ) =>
       Effect.sync(() => {
+        dispatchedCommands.push(command);
         const thread = threadMap.get(command.threadId);
         if (!thread) return;
         if (command.type === "thread.archive") {
           thread.archivedAt = DateTime.makeUnsafe("2026-12-20T00:00:00.000Z");
         } else if (command.type === "thread.unarchive") {
           thread.archivedAt = null;
+        } else if (command.type === "thread.runtime-mode.set") {
+          thread.runtimeMode = command.runtimeMode as PavraWorkerAutonomy;
+        } else if (command.type === "runtime-request.respond") {
+          const requestId = command.requestId as RuntimeRequestId;
+          if (thread.pendingRuntimeRequest?.id === requestId) {
+            thread.pendingRuntimeRequest = null;
+          }
+          if (thread.runtimeRequests) {
+            thread.runtimeRequests = thread.runtimeRequests.map((req) =>
+              req.id === requestId ? { ...req, status: "resolved" as const } : req,
+            );
+          }
+        } else if (command.type === "thread.user-input.dismiss") {
+          const requestId = command.requestId as RuntimeRequestId;
+          if (thread.pendingRuntimeRequest?.id === requestId) {
+            thread.pendingRuntimeRequest = null;
+          }
+          if (thread.runtimeRequests) {
+            thread.runtimeRequests = thread.runtimeRequests.map((req) =>
+              req.id === requestId ? { ...req, status: "resolved" as const } : req,
+            );
+          }
         }
       }),
     archiveThread: (input: { readonly threadId: ThreadId }) =>
@@ -683,6 +724,7 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
           initialMessageText: input.initialMessage?.text ?? "",
         });
         const thread = ensureThread(input.threadId, input.projectId, input.title);
+        thread.runtimeMode = input.runtimeMode as PavraWorkerAutonomy;
         if (input.pavraWorker) {
           thread.pavraWorker = input.pavraWorker;
         }
@@ -709,7 +751,7 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
 
   const dependencies = Layer.mergeAll(
     Layer.succeed(ServerConfig, serverConfig),
-    ServerSettingsService.layerTest(),
+    ServerSettingsService.layerTest(undefined, options.managedPolicy),
     Layer.succeed(ProjectService, projectService as ProjectService["Service"]),
     Layer.succeed(ThreadManagementService, threadService),
     Layer.succeed(ThreadLaunchService, launchService),
@@ -741,6 +783,7 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
     launchedWorkers,
     deletedProjects,
     interruptedRunIds,
+    dispatchedCommands,
     threads: threadMap,
     get personalBinding() {
       return personalBinding;
@@ -13999,6 +14042,400 @@ it.effect(
         );
         expect(t8MainIdx).toBeGreaterThanOrEqual(0);
         expect(t8Turn2Idx).toBeGreaterThan(t8MainIdx);
+      }),
+    ),
+);
+
+it("sanitizes pending worker requests with secret redaction, userOnly filtering, wire byte cap, and managedPolicy autonomy clamping", () => {
+  const now = DateTime.makeUnsafe("2026-12-26T00:00:00.000Z");
+  const baseReq = {
+    id: RuntimeRequestId.make("req-secret-1"),
+    threadId: ThreadId.make("pavra-worker-1"),
+    runId: RunId.make("run-1"),
+    attemptId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeRequestId: null,
+    kind: "command" as const,
+    status: "pending" as const,
+    responseCapability: { type: "resumable" as const },
+    payload: {},
+    response: null,
+    createdAt: now,
+    resolvedAt: null,
+  } as unknown as OrchestrationV2RuntimeRequest;
+  const cmdTurnItem = {
+    id: "item-cmd-1",
+    type: "approval_request" as const,
+    requestId: RuntimeRequestId.make("req-secret-1"),
+    requestKind: "command" as const,
+    appName: "Deploy sk-ant-api03-SECRETTOKEN1234567890abcdef",
+    reason: "Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature",
+    prompt:
+      "curl -H 'Authorization: Bearer ghp_1234567890abcdef1234567890abcdef1234' https://api.example",
+  } as unknown as OrchestrationV2TurnItem;
+
+  const sanitized = sanitizeWorkerPendingRequest(baseReq, cmdTurnItem);
+  expect(sanitized).toBeDefined();
+  expect(sanitized?.attention).toBe("approval");
+  expect(sanitized?.kind).toBe("command");
+  expect(sanitized?.title).not.toContain("sk-ant-api03-");
+  expect(sanitized?.summary).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+  expect(sanitized?.command).toBeDefined();
+  expect(sanitized?.command).not.toContain("ghp_1234567890abcdef");
+  expect(Buffer.byteLength(JSON.stringify(sanitized), "utf8")).toBeLessThanOrEqual(8_192);
+
+  // userOnly secret/link requests and non-pending requests are NEVER relayed.
+  expect(
+    sanitizeWorkerPendingRequest({
+      ...baseReq,
+      kind: "secret_request",
+      payload: { userOnly: true },
+    } as unknown as OrchestrationV2RuntimeRequest),
+  ).toBeUndefined();
+  expect(
+    sanitizeWorkerPendingRequest({
+      ...baseReq,
+      kind: "link_request",
+      payload: {},
+    } as unknown as OrchestrationV2RuntimeRequest),
+  ).toBeUndefined();
+  expect(
+    sanitizeWorkerPendingRequest({
+      ...baseReq,
+      status: "resolved",
+    } as unknown as OrchestrationV2RuntimeRequest),
+  ).toBeUndefined();
+
+  // Huge user-input payload is truncated to stay strictly within the 8 KiB wire budget.
+  const hugeInput = sanitizeWorkerPendingRequest(
+    {
+      ...baseReq,
+      id: RuntimeRequestId.make("req-huge-1"),
+      kind: "user_input",
+      payload: {},
+    } as unknown as OrchestrationV2RuntimeRequest,
+    {
+      id: "item-huge-1",
+      type: "user_input_request" as const,
+      requestId: RuntimeRequestId.make("req-huge-1"),
+      questions: Array.from({ length: 12 }, (_, i) => ({
+        id: `q-${i}`,
+        header: `Header ${i}`,
+        question: `Question ${i} ${"x".repeat(800)}`,
+        options: Array.from({ length: 12 }, (_, j) => ({
+          label: `Option ${j} ${"y".repeat(200)}`,
+          description: `Desc ${"z".repeat(400)}`,
+        })),
+      })),
+    } as unknown as OrchestrationV2TurnItem,
+  );
+  expect(hugeInput).toBeDefined();
+  expect(hugeInput?.attention).toBe("input");
+  expect(hugeInput?.questions?.length).toBeGreaterThan(0);
+  expect(Buffer.byteLength(JSON.stringify(hugeInput), "utf8")).toBeLessThanOrEqual(8_192);
+
+  // Autonomy clamping enforces managedPolicy.limits.maxRuntimeMode and provider capabilities.
+  expect(clampWorkerAutonomy("full-access", "auto-accept-edits")).toBe("auto-accept-edits");
+  expect(clampWorkerAutonomy("auto", undefined, ["approval-required", "auto-accept-edits"])).toBe(
+    "auto-accept-edits",
+  );
+  expect(clampWorkerAutonomy(undefined, undefined)).toBe("approval-required");
+});
+
+it.effect(
+  "relays redacted pendingRequest, handles coordinator-local and remote peer directRespond approvals/input, enforces stale requestId and ownership boundaries, and clamps approve_for_task autonomy",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkSecret = "41".repeat(32);
+        const macSecret = "42".repeat(32);
+        const sparkProj = ProjectId.make("proj-spark-approval");
+        const macProj = ProjectId.make("proj-mac-approval");
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
+          projects: [macProj],
+          coordinatorDigest: "44".repeat(32),
+        });
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          secretHex: sparkSecret,
+          projects: [sparkProj],
+          coordinatorGrantsV2: true,
+          members: [{ name: "Mac", secretHex: macSecret }],
+        });
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          supervisorBinding: null,
+          projects: [{ id: macProj, title: "Mac Repo", deletedAt: null, archivedAt: null }],
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [{ id: sparkProj, title: "Spark Repo", deletedAt: null, archivedAt: null }],
+          managedPolicy: {
+            organization: "Acme",
+            limits: { maxRuntimeMode: "auto-accept-edits" },
+          } as unknown as ManagedPolicySummary,
+          peerSender: (_peer, body) => member.engine.receive(body),
+        });
+        const personal = coordinator.personalBinding!;
+        const sideA = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`,
+        );
+        const sideB = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`,
+        );
+        coordinator.registerSideChat(sideA, ProjectId.make(`pavra-home-side-${personal.id}-aaaa`), {
+          title: "Side A",
+        });
+        coordinator.registerSideChat(sideB, ProjectId.make(`pavra-home-side-${personal.id}-bbbb`), {
+          title: "Side B",
+        });
+
+        // 1. Coordinator-local worker with requested full-access is clamped to managedPolicy ("auto-accept-edits")
+        //    and relays redacted approval request -> approve_for_task upgrades & clamps cleanly.
+        const localDispatched = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "spark-runner",
+            requestId: "req-local-approval-1",
+            text: "Run spark tests",
+            autonomy: "full-access",
+          })).message,
+        ) as { readonly taskId: string };
+        expect(coordinator.launchedWorkers[0]?.runtimeMode).toBe("auto-accept-edits");
+
+        const localWorkerThreadId = ThreadId.make("pavra-worker-" + localDispatched.taskId);
+        const localThread = coordinator.threads.get(localWorkerThreadId)!;
+        const reqId1 = RuntimeRequestId.make("req-cmd-1");
+        const now = DateTime.makeUnsafe("2026-12-26T00:00:00.000Z");
+        localThread.pendingRuntimeRequest = {
+          id: reqId1,
+          kind: "command",
+          createdAt: now,
+          userOnly: false,
+        };
+        localThread.runtimeRequests = [
+          {
+            id: reqId1,
+            threadId: localWorkerThreadId,
+            runId: localThread.runs[0]!.id,
+            attemptId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeRequestId: null,
+            kind: "command",
+            status: "pending",
+            responseCapability: { type: "resumable" as const },
+            payload: {},
+            response: null,
+            createdAt: now,
+            resolvedAt: null,
+          } as unknown as OrchestrationV2RuntimeRequest,
+        ];
+        localThread.turnItems = [
+          {
+            id: "item-local-cmd-1",
+            type: "approval_request" as const,
+            requestId: reqId1,
+            requestKind: "command" as const,
+            reason: "Uses token sk-ant-api03-SUPERSECRET1234567890abcdef",
+            prompt: "npm test --token=ghp_1234567890abcdef1234567890abcdef1234",
+          } as unknown as OrchestrationV2TurnItem,
+        ];
+        yield* coordinator.engine.tick;
+
+        const localDetails = yield* coordinator.engine.details(
+          personal.threadId,
+          localDispatched.taskId,
+        );
+        expect(localDetails.status).toBe("waiting");
+        expect(localDetails.pendingRequest?.requestId).toBe(reqId1);
+        expect(localDetails.pendingRequest?.summary).not.toContain("sk-ant-api03-");
+        expect(localDetails.pendingRequest?.command).not.toContain("ghp_1234567890abcdef");
+
+        // Stale / mismatched requestId MUST fail cleanly without dispatching.
+        const staleRes = yield* coordinator.engine
+          .respondTaskRequest({
+            threadId: personal.threadId,
+            taskId: localDispatched.taskId,
+            requestId: "wrong-request-id",
+            decision: "approve",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(staleRes)).toBe(true);
+        expect(
+          coordinator.dispatchedCommands.some((cmd) => cmd.type === "runtime-request.respond"),
+        ).toBe(false);
+
+        // approve_for_task dispatches acceptForSession and clamps runtimeMode upgrade to managedPolicy.
+        yield* coordinator.engine.respondTaskRequest({
+          threadId: personal.threadId,
+          taskId: localDispatched.taskId,
+          requestId: reqId1,
+          decision: "approve_for_task",
+        });
+        const localAfterApprove = yield* coordinator.engine.details(
+          personal.threadId,
+          localDispatched.taskId,
+        );
+        expect(localAfterApprove.status).toBe("working");
+        expect(localAfterApprove.pendingRequest).toBeUndefined();
+        expect(
+          coordinator.dispatchedCommands.some(
+            (cmd) =>
+              cmd.type === "runtime-request.respond" &&
+              cmd.requestId === reqId1 &&
+              cmd.decision === "acceptForSession",
+          ),
+        ).toBe(true);
+        expect(localThread.runtimeMode).toBe("auto-accept-edits");
+
+        // 2. Remote Mac member worker launched by Side A with user-input pendingRequest:
+        //    relayed over peer directStatus to Side A and Main Chat hub, blocked for Side B,
+        //    and answered from Main Chat hub via encrypted peer directRespond!
+        const remoteDispatched = decodeJson(
+          (yield* coordinator.engine.run(sideA, {
+            action: "dispatch",
+            machineId: memberNetwork.id,
+            projectId: macProj,
+            workerName: "mac-builder",
+            requestId: "req-remote-input-1",
+            text: "Build Mac artifact",
+            autonomy: "auto-accept-edits",
+          })).message,
+        ) as { readonly taskId: string };
+        expect(member.launchedWorkers[0]?.runtimeMode).toBe("auto-accept-edits");
+
+        const remoteWorkerThreadId = ThreadId.make("pavra-worker-" + remoteDispatched.taskId);
+        const remoteThread = member.threads.get(remoteWorkerThreadId)!;
+        const remoteReqId = RuntimeRequestId.make("req-remote-q-1");
+        remoteThread.pendingRuntimeRequest = {
+          id: remoteReqId,
+          kind: "user_input",
+          createdAt: now,
+          userOnly: false,
+        };
+        remoteThread.runtimeRequests = [
+          {
+            id: remoteReqId,
+            threadId: remoteWorkerThreadId,
+            runId: remoteThread.runs[0]!.id,
+            attemptId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeRequestId: null,
+            kind: "user_input",
+            status: "pending",
+            responseCapability: { type: "resumable" as const },
+            payload: {},
+            response: null,
+            createdAt: now,
+            resolvedAt: null,
+          } as unknown as OrchestrationV2RuntimeRequest,
+        ];
+        remoteThread.turnItems = [
+          {
+            id: "item-remote-q-1",
+            type: "user_input_request" as const,
+            requestId: remoteReqId,
+            questions: [
+              {
+                id: "target",
+                question: "Which target?",
+                options: [{ label: "arm64" }, { label: "x64" }],
+              },
+            ],
+          } as unknown as OrchestrationV2TurnItem,
+        ];
+        yield* coordinator.engine.tick;
+
+        // Both Side A and Main Chat hub observe the relayed pendingRequest from Mac.
+        const sideDetails = yield* coordinator.engine.details(sideA, remoteDispatched.taskId);
+        expect(sideDetails.pendingRequest?.requestId).toBe(remoteReqId);
+        expect(sideDetails.pendingRequest?.questions?.[0]?.id).toBe("target");
+        const mainDetails = yield* coordinator.engine.details(
+          personal.threadId,
+          remoteDispatched.taskId,
+        );
+        expect(mainDetails.pendingRequest?.requestId).toBe(remoteReqId);
+
+        // Sibling Side B MUST be denied from responding to Side A's worker!
+        const crossSideRes = yield* coordinator.engine
+          .respondTaskRequest({
+            threadId: sideB,
+            taskId: remoteDispatched.taskId,
+            requestId: remoteReqId,
+            answers: { target: "arm64" },
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(crossSideRes)).toBe(true);
+
+        // Main Chat hub answers Side A's remote Mac worker over peer directRespond!
+        yield* coordinator.engine.respondTaskRequest({
+          threadId: personal.threadId,
+          taskId: remoteDispatched.taskId,
+          requestId: remoteReqId,
+          answers: { target: "arm64" },
+        });
+        const remoteAfterAnswer = yield* coordinator.engine.details(
+          personal.threadId,
+          remoteDispatched.taskId,
+        );
+        expect(remoteAfterAnswer.status).toBe("working");
+        expect(remoteAfterAnswer.pendingRequest).toBeUndefined();
+        expect(
+          member.dispatchedCommands.some(
+            (cmd) =>
+              cmd.type === "runtime-request.respond" &&
+              cmd.requestId === remoteReqId &&
+              JSON.stringify(cmd.answers) === JSON.stringify({ target: "arm64" }),
+          ),
+        ).toBe(true);
+
+        // 3. userOnly secret request on worker is NOT relayed and refuses respondTaskRequest.
+        const secretReqId = RuntimeRequestId.make("req-secret-useronly");
+        remoteThread.pendingRuntimeRequest = {
+          id: secretReqId,
+          kind: "user_input",
+          createdAt: now,
+          userOnly: true,
+        };
+        remoteThread.runtimeRequests = [
+          {
+            id: secretReqId,
+            threadId: remoteWorkerThreadId,
+            runId: remoteThread.runs[0]!.id,
+            attemptId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeRequestId: null,
+            kind: "user_input",
+            status: "pending",
+            responseCapability: { type: "resumable" as const },
+            response: null,
+            createdAt: now,
+            resolvedAt: null,
+          } as unknown as OrchestrationV2RuntimeRequest,
+        ];
+        yield* coordinator.engine.tick;
+        const secretDetails = yield* coordinator.engine.details(sideA, remoteDispatched.taskId);
+        expect(secretDetails.status).toBe("waiting");
+        expect(secretDetails.pendingRequest).toBeUndefined();
+        const secretRespond = yield* coordinator.engine
+          .respondTaskRequest({
+            threadId: sideA,
+            taskId: remoteDispatched.taskId,
+            requestId: secretReqId,
+            decision: "approve",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(secretRespond)).toBe(true);
       }),
     ),
 );

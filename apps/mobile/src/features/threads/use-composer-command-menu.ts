@@ -335,6 +335,7 @@ export function useComposerCommandMenu({
   environments = EMPTY_ENVIRONMENTS,
   linkedEnvironments = NO_LINKED_ENVIRONMENTS,
   currentThreadId = null,
+  hideModelPicker,
   projectCwd,
   pullRequestProjectId = null,
   pullRequestRepository = null,
@@ -364,6 +365,7 @@ export function useComposerCommandMenu({
   /** The machines `environmentId` links to, by name, whose threads the picker also offers. */
   readonly linkedEnvironments?: ReadonlyMap<EnvironmentId, string>;
   readonly currentThreadId?: ThreadId | null;
+  readonly hideModelPicker?: boolean;
   readonly projectCwd: string | null;
   readonly pullRequestProjectId?: ProjectId | null;
   readonly pullRequestRepository?: string | null;
@@ -390,6 +392,8 @@ export function useComposerCommandMenu({
 }) {
   const gt = useGT();
   const messages = useMessages();
+  const modelPickerHidden =
+    hideModelPicker ?? (currentThreadId !== null && isPavraPersonalThread(currentThreadId));
   const [localSelection, setLocalSelection] = useState(() => ({
     ownerKey,
     ...composerSelectionAtEnd(draftMessage),
@@ -525,7 +529,7 @@ export function useComposerCommandMenu({
       const commandItems = buildComposerSlashCommandItems(
         {
           query: q,
-          hideModelPicker: currentThreadId !== null && isPavraPersonalThread(currentThreadId),
+          hideModelPicker: modelPickerHidden,
           atMessageStart: isTriggerAtPromptStart(draftMessage, trigger),
           hasThread,
           hasCompactableConversation,
@@ -932,7 +936,7 @@ export function useComposerCommandMenu({
       return true;
     };
     if (item.type === "slash-command" && item.command === "model") {
-      if (currentThreadId && isPavraPersonalThread(currentThreadId)) return;
+      if (modelPickerHidden) return;
       clearTrigger();
       onOpenModelPicker();
       return;

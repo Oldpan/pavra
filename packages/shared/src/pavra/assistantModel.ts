@@ -15,7 +15,11 @@ import {
 
 type AssistantConfig = Pick<
   ServerConfig,
-  "settings" | "providers" | "managedPolicy" | "pavraAssistantModelSettings"
+  | "settings"
+  | "providers"
+  | "managedPolicy"
+  | "pavraAssistantModelSettings"
+  | "pavraPersonalProviderSwitch"
 >;
 
 export const assistantModelScopes = requiredScopesForServerSettingsPatch({
@@ -26,13 +30,38 @@ export function needsAssistantSetup(
   threadId: string,
   config: AssistantConfig | null | undefined,
   projectId: ProjectId | null,
+  threadModelSelection?: ModelSelection | null,
 ) {
-  return (
-    isPavraPersonalThread(threadId) &&
-    config != null &&
-    (!config.pavraAssistantModelSettings ||
-      !resolveAssistantModel(config, config.settings.pavraAssistantModel, projectId))
-  );
+  if (!isPavraPersonalThread(threadId) || config == null) return false;
+  if (!config.pavraAssistantModelSettings) return true;
+  if (resolveAssistantModel(config, config.settings.pavraAssistantModel, projectId) !== null) {
+    return false;
+  }
+  // When per-thread provider switching is active and a saved default already exists (or this
+  // thread explicitly runs a healthy provider/model), keep the thread usable without setup.
+  if (
+    config.pavraPersonalProviderSwitch === true &&
+    config.settings.pavraAssistantModel !== null &&
+    threadModelSelection != null &&
+    resolveAssistantModel(config, threadModelSelection, projectId) !== null
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function resolvePersonalThreadModelSelection(
+  config: AssistantConfig | null | undefined,
+  threadModelSelection: ModelSelection,
+  projectId: ProjectId | null,
+): ModelSelection {
+  if (config?.pavraPersonalProviderSwitch === true) {
+    if (resolveAssistantModel(config, threadModelSelection, projectId) !== null) {
+      return threadModelSelection;
+    }
+    return config.settings.pavraAssistantModel ?? threadModelSelection;
+  }
+  return config?.settings.pavraAssistantModel ?? threadModelSelection;
 }
 
 function canUseAssistantProvider(

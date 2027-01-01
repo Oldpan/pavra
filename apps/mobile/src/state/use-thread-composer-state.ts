@@ -392,8 +392,9 @@ export function useThreadComposerState(input: {
     ? resolveThreadModelSelection(serverConfig, selectedThread, selectedDraft.modelSelection)
     : (selectedDraft.modelSelection ?? null);
   const isPersonalThread = selectedThread != null && isPavraPersonalThread(selectedThread.id);
+  const personalLocked = isPersonalThread && serverConfig?.pavraPersonalProviderSwitch !== true;
   const handoffSelection =
-    isPersonalThread ||
+    personalLocked ||
     isModelSelectionUnavailable(serverConfig, modelSelection, selectedThread?.projectId ?? null)
       ? null
       : modelSelection;
@@ -401,10 +402,10 @@ export function useThreadComposerState(input: {
   const freshContext = selectedDraft.freshContext === true;
   const selectPendingHandoff = useMemo(
     () => (structure: ThreadStructure | null) =>
-      isPersonalThread
+      personalLocked
         ? null
         : resolvePendingHandoff(structure, handoffSelection, providers ?? [], freshContext),
-    [isPersonalThread, handoffSelection, providers, freshContext],
+    [personalLocked, handoffSelection, providers, freshContext],
   );
   const pendingHandoff = useThreadStructureValue(selectedThreadDetailRef, selectPendingHandoff);
   const runtimeMode = threadDraftSettings.runtimeMode ?? selectedThread?.runtimeMode ?? null;

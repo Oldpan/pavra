@@ -47,5 +47,17 @@ export function pavraTaskCopy(resolve: M = mSource) {
       msg("Started in a side chat. Open that chat to cancel or follow up."),
     ),
     retry: resolve(msg("Try again")),
+    approveOnce: resolve(msg("Approve once")),
+    allowForTask: resolve(msg("Allow for this task")),
+    deny: resolve(msg("Deny")),
+    submitAnswer: resolve(msg("Send answer")),
+    answerPlaceholder: resolve(msg("Type your answer…")),
+    approvalFailed: resolve(msg("Could not send your decision.")),
+    inputFailed: resolve(msg("Could not send your answer.")),
+    approvalNeeded: resolve(msg("Approval needed")),
+    inputNeeded: resolve(msg("Input needed")),
+    commandLabel: resolve(msg("Command")),
+    filesLabel: resolve(msg("Files")),
+    sendingDecision: resolve(msg("Sending…")),
   };
 }

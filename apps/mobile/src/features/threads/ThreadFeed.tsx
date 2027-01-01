@@ -2893,7 +2893,6 @@ function renderFeedEntry(
   }
 
   if (entry.type === "activity-group" && isContextHandoffActivityGroup(entry)) {
-    if (isPavraPersonalThread(props.threadId)) return null;
     return (
       <ThreadHandoffRow
         environmentId={props.environmentId}
@@ -3002,10 +3001,9 @@ function renderFeedEntry(
       message.projectedItem?.item.type === "user_message"
         ? message.projectedItem.item.modelSwitch
         : undefined;
-    const modelSwitchNote =
-      modelSwitch && !isPavraPersonalThread(props.threadId) ? (
-        <ThreadModelSwitchNote environmentId={props.environmentId} modelSwitch={modelSwitch} />
-      ) : null;
+    const modelSwitchNote = modelSwitch ? (
+      <ThreadModelSwitchNote environmentId={props.environmentId} modelSwitch={modelSwitch} />
+    ) : null;
 
     if (isUser && props.workflowOpening?.messageId === message.id) {
       return (

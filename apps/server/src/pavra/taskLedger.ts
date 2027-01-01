@@ -14,7 +14,11 @@ import {
   PavraTaskHistoryEntry,
   PavraTaskId,
   PavraTaskPendingAttention,
+  PavraTaskPendingRequest,
+  PavraTaskRespondAnswers,
+  PavraTaskRespondDecision,
   PavraTaskStatus,
+  PavraWorkerAutonomy,
   PavraWorkerKind,
   PavraWorkerName,
   isPavraTaskSettled,
@@ -111,6 +115,7 @@ const DirectWorkerRecord = Schema.Struct({
   acceptance: Schema.optionalKey(briefItemList),
   requestedProviderInstanceId: Schema.optionalKey(providerIdText),
   requestedModel: Schema.optionalKey(modelSlugText),
+  autonomy: Schema.optionalKey(PavraWorkerAutonomy),
   origin: Schema.optionalKey(Schema.Literals(["user", "routine"])),
   routine: Schema.optionalKey(Schema.Literal(true)),
   status: PavraTaskStatus,
@@ -160,6 +165,7 @@ const Outbox = Schema.Struct({
   workerThreadId: Schema.optionalKey(ThreadId),
   workerProjectId: Schema.optionalKey(ProjectId),
   workerKind: Schema.optionalKey(PavraWorkerKind),
+  autonomy: Schema.optionalKey(PavraWorkerAutonomy),
   pendingAttention: Schema.optionalKey(PavraTaskPendingAttention),
   turnSeq: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
   activeGeneration: Schema.optionalKey(NonNegativeInt),
@@ -215,6 +221,7 @@ export const directDispatchRequestSchema = Schema.Struct({
   acceptance: Schema.optionalKey(briefItemList),
   providerInstanceId: Schema.optionalKey(providerIdText),
   model: Schema.optionalKey(modelSlugText),
+  autonomy: Schema.optionalKey(PavraWorkerAutonomy),
   routine: Schema.optionalKey(Schema.Literal(true)),
 });
 export type DirectDispatchRequest = typeof directDispatchRequestSchema.Type;
@@ -242,6 +249,23 @@ export const directCancelRequestSchema = Schema.Struct({
   expectedRequestKey: Schema.optionalKey(PavraTaskId),
 });
 export type DirectCancelRequest = typeof directCancelRequestSchema.Type;
+
+export const directRespondRequestSchema = Schema.Struct({
+  action: Schema.Literal("directRespond"),
+  id: PavraTaskId,
+  requestId: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(160)),
+  decision: Schema.optionalKey(PavraTaskRespondDecision),
+  answers: Schema.optionalKey(PavraTaskRespondAnswers),
+}).check(
+  Schema.makeFilter((value) => {
+    const hasDecision = value.decision !== undefined;
+    const hasAnswers = value.answers !== undefined;
+    return hasDecision !== hasAnswers
+      ? undefined
+      : "Provide either decision or answers, but not both.";
+  }),
+);
+export type DirectRespondRequest = typeof directRespondRequestSchema.Type;
 
 export const listProjectsRequestSchema = Schema.Struct({
   action: Schema.Literal("listProjects"),
@@ -272,6 +296,7 @@ export const requestSchema = Schema.Union([
     text: Schema.optionalKey(taskText),
     projectId: Schema.optionalKey(ProjectId),
     workerName: Schema.optionalKey(PavraWorkerName),
+    autonomy: Schema.optionalKey(PavraWorkerAutonomy),
     routine: Schema.optionalKey(Schema.Literal(true)),
   }),
   deliveryRequestSchema,
@@ -284,6 +309,7 @@ export const requestSchema = Schema.Union([
   directSendRequestSchema,
   directStatusRequestSchema,
   directCancelRequestSchema,
+  directRespondRequestSchema,
 ]);
 export type Request = typeof requestSchema.Type;
 
@@ -294,6 +320,8 @@ export const replySchema = Schema.Struct({
   deliveries: Schema.optionalKey(taskDeliveries),
   // Optional 2-tier direct worker metadata (omitted by older r11 supervisor members).
   pendingAttention: Schema.optionalKey(PavraTaskPendingAttention),
+  pendingRequest: Schema.optionalKey(PavraTaskPendingRequest),
+  autonomy: Schema.optionalKey(PavraWorkerAutonomy),
   workerName: Schema.optionalKey(PavraWorkerName),
   threadId: Schema.optionalKey(ThreadId),
   projectId: Schema.optionalKey(ProjectId),
@@ -323,6 +351,7 @@ export const peerCapabilitiesReplySchema = Schema.Union([
     roomWorkerPrompts: Schema.optionalKey(Schema.Boolean),
     directCancelFenced: Schema.optionalKey(Schema.Boolean),
     directSendGuarded: Schema.optionalKey(Schema.Boolean),
+    directRespond: Schema.optionalKey(Schema.Boolean),
   }),
   peerErrorReply,
 ]);
@@ -409,7 +438,9 @@ export const directWorkerReplySchema = Schema.Union([
     projectId: ProjectId,
     kind: PavraWorkerKind,
     status: PavraTaskStatus,
+    autonomy: Schema.optionalKey(PavraWorkerAutonomy),
     pendingAttention: Schema.optionalKey(PavraTaskPendingAttention),
+    pendingRequest: Schema.optionalKey(PavraTaskPendingRequest),
     runGeneration: Schema.optionalKey(NonNegativeInt),
     activeRequestKey: Schema.optionalKey(PavraTaskId),
     result: Schema.optionalKey(taskText),

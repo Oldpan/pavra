@@ -371,6 +371,7 @@ function makeHarness(options: {
     overview: () => Effect.die("unused in routine tests"),
     machineNotes: () => Effect.die("unused in routine tests"),
     readDelivery: () => Effect.die("unused in routine tests"),
+    respondTaskRequest: () => Effect.die("unused in routine tests"),
     familyWorkerBridge: {
       listAttachableWorkers: () => Effect.die("unused in routine tests"),
       getAttachableWorker: () => Effect.die("unused in routine tests"),
@@ -2389,6 +2390,58 @@ describe("PavraRoutines service", () => {
           projectId,
           workerName: "nightly-builder",
           text: "Run nightly checks in the repository",
+        });
+      }),
+  );
+
+  it.effect(
+    "persists optional routine autonomy in a rollback-safe sidecar without adding excess keys to routines/<bindingId>.json and forwards it to notify",
+    () =>
+      Effect.gen(function* () {
+        const stateDir = yield* Effect.promise(makeTempStateDir);
+        const h = makeHarness({ stateDir });
+        yield* TestClock.setTime(Date.parse("2026-12-10T00:00:00.000Z"));
+        const { service, registered } = yield* h.buildRoutinesWithManualScheduler();
+        const schedule: PavraRoutineSchedule = {
+          repeat: "daily",
+          timeZone: "UTC",
+          startAt: "2026-12-10T01:00:00.000Z",
+        };
+
+        const proposed = yield* service.propose(MAIN_THREAD, {
+          machineId: MAC_ID,
+          text: "Run auto-edit lint fix",
+          autonomy: "auto-accept-edits",
+          schedule,
+          requestId: "routine-with-autonomy-1",
+        });
+        expect(proposed.autonomy).toBe("auto-accept-edits");
+
+        const snapBefore = Option.getOrThrow(yield* firstSnapshot(service, MAIN_THREAD));
+        expect(snapBefore.proposals[0]?.autonomy).toBe("auto-accept-edits");
+
+        const confirmed = yield* service.update({
+          threadId: MAIN_THREAD,
+          revision: snapBefore.revision,
+          change: { action: "decide", id: proposed.id, decision: "accept" },
+        });
+        expect(confirmed.items[0]?.autonomy).toBe("auto-accept-edits");
+
+        // Primary routines/<bindingId>.json stays strictly backward-compatible with v2.18.1 (no `autonomy` key).
+        const rawPrimary = yield* Effect.promise(() =>
+          NodeFSP.readFile(routinesPaths(stateDir, BINDING_ID).file, "utf8"),
+        );
+        expect(rawPrimary).not.toContain("autonomy");
+
+        // Scheduled run forwards autonomy into engine.run notify.
+        yield* TestClock.setTime(Date.parse("2026-12-10T01:00:00.000Z"));
+        yield* registered[0]!.run;
+        expect(h.runCalls).toHaveLength(1);
+        expect(h.runCalls[0]?.input).toMatchObject({
+          action: "notify",
+          machineId: MAC_ID,
+          text: "Run auto-edit lint fix",
+          autonomy: "auto-accept-edits",
         });
       }),
   );

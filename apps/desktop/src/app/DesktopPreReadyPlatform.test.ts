@@ -5,6 +5,8 @@ import * as Layer from "effect/Layer";
 import { beforeEach, vi } from "vite-plus/test";
 
 const {
+  electronAppState,
+  getVersionMock,
   appendSwitchMock,
   getSwitchValueMock,
   hasSwitchMock,
@@ -18,6 +20,10 @@ const {
   symlinkSyncMock,
   readlinkSyncMock,
 } = vi.hoisted(() => ({
+  electronAppState: {
+    isPackaged: true,
+  },
+  getVersionMock: vi.fn(() => "2.19.0"),
   appendSwitchMock: vi.fn(),
   getSwitchValueMock: vi.fn(),
   hasSwitchMock: vi.fn(),
@@ -36,8 +42,10 @@ vi.mock("electron", () => ({
   app: {
     on: vi.fn(),
     setDesktopName: setDesktopNameMock,
-    getVersion: () => "0.0.37",
-    isPackaged: true,
+    getVersion: getVersionMock,
+    get isPackaged() {
+      return electronAppState.isPackaged;
+    },
     getAppPath: () => "/tmp/.mount_T3/resources/app.asar",
     commandLine: {
       appendSwitch: appendSwitchMock,
@@ -69,6 +77,8 @@ import * as DesktopPreReadyPlatform from "./DesktopPreReadyPlatform.ts";
 
 describe("DesktopPreReadyPlatform", () => {
   beforeEach(() => {
+    electronAppState.isPackaged = true;
+    getVersionMock.mockReset().mockReturnValue("2.19.0");
     appendSwitchMock.mockReset();
     getSwitchValueMock.mockReset();
     hasSwitchMock.mockReset();
@@ -226,4 +236,53 @@ describe("DesktopPreReadyPlatform", () => {
       ),
     );
   });
+
+  it.effect("uses packaged Nightly Electron version for Linux desktop entry display name", () => {
+    vi.stubEnv("PAVRA_RENDERER_URL", "");
+    vi.stubEnv("APP_VERSION", "");
+    electronAppState.isPackaged = true;
+    getVersionMock.mockReturnValue("2.19.0-nightly.20270102.1");
+    getSwitchValueMock.mockReturnValue("");
+
+    return Effect.scoped(
+      Effect.gen(function* () {
+        yield* Layer.build(
+          DesktopPreReadyPlatform.layer.pipe(
+            Layer.provide(Layer.succeed(HostProcess.Platform, "linux")),
+            Layer.provide(DesktopConfig.layerTest({ XDG_DATA_HOME: "/xdg" })),
+          ),
+        );
+        const entry = writeFileSyncMock.mock.calls.find(([path]) => path.endsWith(".desktop"))?.[1];
+        assert.include(String(entry), "Name=Pavra (Nightly)\n");
+      }),
+    ).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())));
+  });
+
+  it.effect(
+    "ignores unpackaged upstream Electron version when rendering Linux desktop entry",
+    () => {
+      vi.stubEnv("PAVRA_RENDERER_URL", "");
+      vi.stubEnv("APP_VERSION", "");
+      electronAppState.isPackaged = false;
+      getVersionMock.mockReturnValue("0.1.18-nightly.20270102.1");
+      getSwitchValueMock.mockReturnValue("");
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          yield* Layer.build(
+            DesktopPreReadyPlatform.layer.pipe(
+              Layer.provide(Layer.succeed(HostProcess.Platform, "linux")),
+              Layer.provide(DesktopConfig.layerTest({ XDG_DATA_HOME: "/xdg" })),
+            ),
+          );
+          const entry = writeFileSyncMock.mock.calls.find(([path]) =>
+            path.endsWith(".desktop"),
+          )?.[1];
+          assert.include(String(entry), "Name=Pavra\n");
+          assert.notInclude(String(entry), "Pavra (Nightly)");
+          assert.strictEqual(getVersionMock.mock.calls.length, 0);
+        }),
+      ).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())));
+    },
+  );
 });

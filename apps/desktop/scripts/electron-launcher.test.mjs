@@ -83,12 +83,21 @@ it("dev environment script carries the desktop user data override into link cold
 });
 
 it("writes Pavra display name, version, and build number into macOS bundle plist strings", () => {
-  const strings = resolveMacBundleInfoPlistStrings("Electron");
-  assert.equal(strings.CFBundleDisplayName, PAVRA.name);
-  assert.equal(strings.CFBundleName, PAVRA.name);
-  assert.equal(strings.CFBundleIdentifier, PAVRA.desktopId);
-  assert.equal(strings.CFBundleShortVersionString, PAVRA.version);
-  assert.equal(strings.CFBundleVersion, String(PAVRA.build));
+  const prodStrings = resolveMacBundleInfoPlistStrings("Electron", false);
+  assert.equal(prodStrings.CFBundleDisplayName, PAVRA.name);
+  assert.equal(prodStrings.CFBundleName, PAVRA.name);
+  assert.equal(prodStrings.CFBundleIdentifier, PAVRA.desktopId);
+  assert.equal(prodStrings.CFBundleShortVersionString, PAVRA.version);
+  assert.equal(prodStrings.CFBundleVersion, String(PAVRA.build));
+  assert.equal(prodStrings.CFBundleExecutable, "Electron");
+
+  const devStrings = resolveMacBundleInfoPlistStrings("Pavra (Dev) Launcher", true);
+  assert.equal(devStrings.CFBundleDisplayName, `${PAVRA.name} (Dev)`);
+  assert.equal(devStrings.CFBundleName, `${PAVRA.name} (Dev)`);
+  assert.isTrue(devStrings.CFBundleIdentifier.startsWith(`${PAVRA.desktopId}.dev.`));
+  assert.equal(devStrings.CFBundleShortVersionString, PAVRA.version);
+  assert.equal(devStrings.CFBundleVersion, String(PAVRA.build));
+  assert.equal(devStrings.CFBundleExecutable, "Pavra (Dev) Launcher");
 });
 
 it("cleans up stale Pavra (Beta).app only when building production Pavra.app", () => {

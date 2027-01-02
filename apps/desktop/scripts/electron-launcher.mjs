@@ -14,10 +14,16 @@ const repoRoot = NodePath.resolve(desktopDir, "..", "..");
 const devBundleIdSuffix = NodePath.basename(repoRoot)
   .toLowerCase()
   .replaceAll(/[^a-z0-9]+/g, "");
-const APP_DISPLAY_NAME = isDevelopment ? `${PAVRA.name} (Dev)` : PAVRA.name;
-const APP_BUNDLE_ID = isDevelopment
-  ? `${PAVRA.desktopId}.dev.${devBundleIdSuffix || "local"}`
-  : PAVRA.desktopId;
+function resolveAppDisplayName(development = isDevelopment) {
+  return development ? `${PAVRA.name} (Dev)` : PAVRA.name;
+}
+
+function resolveAppBundleId(development = isDevelopment) {
+  return development ? `${PAVRA.desktopId}.dev.${devBundleIdSuffix || "local"}` : PAVRA.desktopId;
+}
+
+const APP_DISPLAY_NAME = resolveAppDisplayName();
+const APP_BUNDLE_ID = resolveAppBundleId();
 const APP_PROTOCOL_SCHEMES = isDevelopment ? [`${PAVRA.scheme}-dev`] : [PAVRA.scheme];
 const LAUNCHER_VERSION = 24;
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher script has no Effect runtime.
@@ -256,11 +262,13 @@ function ensureMacIconIcns(runtimeDir) {
   }
 }
 
-export function resolveMacBundleInfoPlistStrings(executableName) {
+export function resolveMacBundleInfoPlistStrings(executableName, development = isDevelopment) {
+  const displayName = resolveAppDisplayName(development);
+  const bundleId = resolveAppBundleId(development);
   return {
-    CFBundleDisplayName: APP_DISPLAY_NAME,
-    CFBundleName: APP_DISPLAY_NAME,
-    CFBundleIdentifier: APP_BUNDLE_ID,
+    CFBundleDisplayName: displayName,
+    CFBundleName: displayName,
+    CFBundleIdentifier: bundleId,
     CFBundleShortVersionString: PAVRA.version,
     CFBundleVersion: String(PAVRA.build),
     CFBundleExecutable: executableName,

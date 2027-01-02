@@ -2,6 +2,7 @@ import "vite-plus/test/config";
 import * as NodeOS from "node:os";
 
 import type { DesktopBridge } from "@t3tools/contracts/ipc";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { defaultInclude, defineConfig } from "vite-plus";
 import { Rolldown } from "vite-plus/pack";
 
@@ -26,11 +27,13 @@ const devElectronCommand =
 const clerkPublishableKey = repoEnv.PAVRA_CLERK_PUBLISHABLE_KEY?.trim();
 const clerkJwtTemplate = repoEnv.PAVRA_CLERK_JWT_TEMPLATE?.trim();
 const relayUrl = repoEnv.PAVRA_RELAY_URL?.trim();
+const buildVersion = process.env.APP_VERSION?.trim() || PAVRA.version;
 const connectConfig: DesktopBridge["connectConfig"] =
   clerkPublishableKey && clerkJwtTemplate && relayUrl
     ? { clerkPublishableKey, clerkJwtTemplate, relayUrl }
     : null;
 const publicConfigDefine = {
+  __PAVRA_BUILD_VERSION__: JSON.stringify(buildVersion),
   __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(clerkPublishableKey ?? ""),
   __T3CODE_BUILD_CONNECT_CONFIG__: JSON.stringify(connectConfig),
 };

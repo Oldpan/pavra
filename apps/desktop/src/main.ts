@@ -24,9 +24,9 @@ import * as Electron from "electron";
 
 import * as NetService from "@t3tools/shared/Net";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { WindowsPathRegistry, makeWindowsPathReader } from "@t3tools/shared/shell";
 
+import { resolveRuntimeDesktopVersion } from "./desktopVersion.ts";
 import * as DesktopIpc from "./ipc/DesktopIpc.ts";
 import * as ElectronApp from "./electron/ElectronApp.ts";
 import * as ElectronDialog from "./electron/ElectronDialog.ts";
@@ -95,7 +95,7 @@ import * as DesktopWslServerTree from "./wsl/DesktopWslServerTree.ts";
 
 if (process.argv.includes("--version")) {
   try {
-    NodeFS.writeSync(process.stdout.fd, `${PAVRA.version}\n`);
+    NodeFS.writeSync(process.stdout.fd, `${resolveRuntimeDesktopVersion(Electron.app)}\n`);
   } catch (error) {
     if (!(error instanceof Error) || !("code" in error) || error.code !== "EPIPE") throw error;
   }

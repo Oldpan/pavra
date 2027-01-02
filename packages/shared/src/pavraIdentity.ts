@@ -1,6 +1,8 @@
 /** Keep OS and storage identities distinct from both upstream and the earlier Pavra app. */
 export const PAVRA = {
   name: "Pavra",
+  version: "2.19.0",
+  build: 19,
   slug: "pavra-next",
   home: ".pavra-next",
   desktopId: "com.oldpan.pavranext.desktop",

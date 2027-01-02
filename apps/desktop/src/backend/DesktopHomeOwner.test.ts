@@ -2,6 +2,8 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeSqlite from "node:sqlite";
 
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
+import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -184,12 +186,14 @@ describe("DesktopHomeOwner.awaitHomeAvailable", () => {
 
 describe("DesktopHomeOwner.homeOwnedMessage", () => {
   it("identifies the Pavra background service without recommending a T3 uninstall", () => {
+    assert.strictEqual(compareSemverVersions(PAVRA.version, PAVRA.version), 0);
     const message = DesktopHomeOwner.homeOwnedMessage(
-      Option.some({ pid: 24684, port: 3773, serviceManaged: true, serverVersion: "0.1.16" }),
+      Option.some({ pid: 24684, port: 3773, serviceManaged: true, serverVersion: PAVRA.version }),
       "C:\\Users\\me\\.pavra-next",
     );
     assert.include(message, "Pavra background service");
     assert.include(message, "24684");
+    assert.include(message, PAVRA.version);
     assert.include(message, "PAVRA_HOME");
     assert.notInclude(message, "t3 service");
   });

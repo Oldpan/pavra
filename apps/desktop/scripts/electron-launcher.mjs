@@ -14,12 +14,12 @@ const repoRoot = NodePath.resolve(desktopDir, "..", "..");
 const devBundleIdSuffix = NodePath.basename(repoRoot)
   .toLowerCase()
   .replaceAll(/[^a-z0-9]+/g, "");
-const APP_DISPLAY_NAME = isDevelopment ? `${PAVRA.name} (Dev)` : `${PAVRA.name} (Beta)`;
+const APP_DISPLAY_NAME = isDevelopment ? `${PAVRA.name} (Dev)` : PAVRA.name;
 const APP_BUNDLE_ID = isDevelopment
   ? `${PAVRA.desktopId}.dev.${devBundleIdSuffix || "local"}`
   : PAVRA.desktopId;
 const APP_PROTOCOL_SCHEMES = isDevelopment ? [`${PAVRA.scheme}-dev`] : [PAVRA.scheme];
-const LAUNCHER_VERSION = 23;
+const LAUNCHER_VERSION = 24;
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher script has no Effect runtime.
 const hostPlatform = NodeOS.platform();
 
@@ -256,11 +256,13 @@ function ensureMacIconIcns(runtimeDir) {
   }
 }
 
-function resolveMacBundleInfoPlistStrings(executableName) {
+export function resolveMacBundleInfoPlistStrings(executableName) {
   return {
     CFBundleDisplayName: APP_DISPLAY_NAME,
     CFBundleName: APP_DISPLAY_NAME,
     CFBundleIdentifier: APP_BUNDLE_ID,
+    CFBundleShortVersionString: PAVRA.version,
+    CFBundleVersion: String(PAVRA.build),
     CFBundleExecutable: executableName,
     CFBundleIconFile: "icon.icns",
     NSScreenCaptureUsageDescription: `${PAVRA.name} captures the active window when you use the snapshot shortcut.`,
@@ -336,6 +338,22 @@ function resolveMacLauncherPaths(appBundlePath, displayName = APP_DISPLAY_NAME) 
   };
 }
 
+export function cleanupLegacyMacBetaBundle(
+  runtimeDir,
+  targetAppBundlePath,
+  development = isDevelopment,
+) {
+  if (development) {
+    return false;
+  }
+  const legacyBetaBundlePath = NodePath.join(runtimeDir, `${PAVRA.name} (Beta).app`);
+  if (legacyBetaBundlePath === targetAppBundlePath || !NodeFS.existsSync(legacyBetaBundlePath)) {
+    return false;
+  }
+  NodeFS.rmSync(legacyBetaBundlePath, { recursive: true, force: true });
+  return true;
+}
+
 function buildMacLauncher(electronBinaryPath) {
   const sourceAppBundlePath = NodePath.resolve(NodePath.dirname(electronBinaryPath), "../..");
   const runtimeDir = NodePath.join(desktopDir, ".electron-runtime");
@@ -349,6 +367,7 @@ function buildMacLauncher(electronBinaryPath) {
   const metadataPath = NodePath.join(runtimeDir, "metadata.json");
 
   NodeFS.mkdirSync(runtimeDir, { recursive: true });
+  cleanupLegacyMacBetaBundle(runtimeDir, targetAppBundlePath);
 
   const expectedMetadata = {
     launcherVersion: LAUNCHER_VERSION,
@@ -357,6 +376,8 @@ function buildMacLauncher(electronBinaryPath) {
     iconMtimeMs: NodeFS.statSync(iconPath).mtimeMs,
     appBundleId: APP_BUNDLE_ID,
     appProtocolSchemes: APP_PROTOCOL_SCHEMES,
+    appVersion: PAVRA.version,
+    appBuild: String(PAVRA.build),
   };
 
   const currentMetadata = readJson(metadataPath);

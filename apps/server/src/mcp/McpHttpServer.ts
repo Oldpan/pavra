@@ -38,7 +38,7 @@ import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { PreviewAutomationError } from "@t3tools/contracts/previewAutomation";
 import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 
-import packageJson from "../../package.json" with { type: "json" };
+import { resolveServerVersion } from "../serverVersion.ts";
 import * as PendingUploadOwners from "../assets/PendingUploadOwners.ts";
 import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
@@ -1782,7 +1782,7 @@ export const layerInProcessMcpServer = McpServer.middleware<{
 export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE, RR>) =>
   McpServer.layerHttp({
     name: "T3 Code",
-    version: packageJson.version,
+    version: resolveServerVersion(),
     path: MCP_HTTP_PATH,
     protocols: mcpProtocols,
     allowSessionTermination: true,
@@ -1814,7 +1814,7 @@ export const layerTools = Layer.mergeAll(
 const enabledWhenFallbackClient = {
   protocolVersion: "2025-06-18",
   capabilities: {},
-  clientInfo: { name: "t3-code", version: packageJson.version },
+  clientInfo: { name: "t3-code", version: resolveServerVersion() },
 } as const;
 
 const isToolRegistrationEnabled = (

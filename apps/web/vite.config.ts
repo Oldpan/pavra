@@ -9,14 +9,12 @@ import { defineProject, type TestProjectInlineConfiguration } from "vite-plus/te
 import "vite-plus/test/config";
 import { defineConfig, type Connect, type Plugin } from "vite-plus";
 import * as Hash from "effect/Hash";
-import pkg from "./package.json" with { type: "json" };
 import pdfjsPkg from "pdfjs-dist/package.json" with { type: "json" };
 
 import { DEV_PROXIED_PATH_PREFIXES } from "@t3tools/shared/devProxy";
 
 import { cliTestFiles } from "../../scripts/lib/cli-test-files";
 import { loadRepoEnv } from "../../scripts/lib/public-config";
-import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version";
 import { testWorkerLimit } from "../../packages/shared/src/testing/workerLimit";
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
 import { desktopFrontendPlugin } from "./vite/desktopFrontend";
@@ -407,13 +405,7 @@ const configuredAllowedHosts = (process.env.PAVRA_DEV_ALLOWED_HOSTS ?? "")
 const allowedHosts = [".ts.net", ...configuredAllowedHosts];
 
 export default defineConfig(({ command, mode }) => {
-  // `vp dev` and `--built` dev pair this client with a server run from source, which reports the
-  // manifest version. Only a production build is paired with a packed server.
-  const configuredAppVersion =
-    process.env.APP_VERSION?.trim() ||
-    (command === "build" && !builtDev
-      ? resolveTaggedSourceVersion(`${import.meta.dirname}/../..`, pkg.version)
-      : pkg.version);
+  const configuredAppVersion = process.env.APP_VERSION?.trim() || PAVRA.version;
   return {
     run: {
       tasks: {

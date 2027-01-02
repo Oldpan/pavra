@@ -35,7 +35,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
-import packageJson from "../../package.json" with { type: "json" };
+import { resolveServerVersion } from "../serverVersion.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -268,7 +268,7 @@ export const make = Effect.gen(function* () {
     Option.flatMapNullishOr(telemetryConfig.wslDistroName, wslDistroFamily),
   );
   const releaseContext = {
-    appVersion: packageJson.version,
+    appVersion: resolveServerVersion(),
     channel: ServerConfig.telemetryChannel,
   };
   const hostContext = {

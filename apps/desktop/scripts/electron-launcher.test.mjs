@@ -1,11 +1,18 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
+import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { assert, it } from "vite-plus/test";
 
 import { devAppPattern } from "./dev-app-cleanup.ts";
-import { makeDevelopmentEnvironmentScript } from "./electron-launcher.mjs";
+import {
+  cleanupLegacyMacBetaBundle,
+  makeDevelopmentEnvironmentScript,
+  resolveMacBundleInfoPlistStrings,
+} from "./electron-launcher.mjs";
 
 it
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Native pgrep is unavailable on Windows.
@@ -73,4 +80,35 @@ it("dev environment script carries the desktop user data override into link cold
     script,
     `if [ -z "\${PAVRA_DESKTOP_USER_DATA_DIR:-}" ]; then export PAVRA_DESKTOP_USER_DATA_DIR='/tmp/side-by-side-profile'; fi`,
   );
+});
+
+it("writes Pavra display name, version, and build number into macOS bundle plist strings", () => {
+  const strings = resolveMacBundleInfoPlistStrings("Electron");
+  assert.equal(strings.CFBundleDisplayName, PAVRA.name);
+  assert.equal(strings.CFBundleName, PAVRA.name);
+  assert.equal(strings.CFBundleIdentifier, PAVRA.desktopId);
+  assert.equal(strings.CFBundleShortVersionString, PAVRA.version);
+  assert.equal(strings.CFBundleVersion, String(PAVRA.build));
+});
+
+it("cleans up stale Pavra (Beta).app only when building production Pavra.app", () => {
+  const runtimeDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "pavra-launcher-test-"));
+  try {
+    const legacyBetaBundle = NodePath.join(runtimeDir, `${PAVRA.name} (Beta).app`);
+    const targetBundle = NodePath.join(runtimeDir, `${PAVRA.name}.app`);
+    const otherFile = NodePath.join(runtimeDir, "keep.txt");
+    NodeFS.mkdirSync(legacyBetaBundle, { recursive: true });
+    NodeFS.mkdirSync(targetBundle, { recursive: true });
+    NodeFS.writeFileSync(otherFile, "keep");
+
+    assert.isFalse(cleanupLegacyMacBetaBundle(runtimeDir, targetBundle, true));
+    assert.isTrue(NodeFS.existsSync(legacyBetaBundle));
+
+    assert.isTrue(cleanupLegacyMacBetaBundle(runtimeDir, targetBundle, false));
+    assert.isFalse(NodeFS.existsSync(legacyBetaBundle));
+    assert.isTrue(NodeFS.existsSync(targetBundle));
+    assert.isTrue(NodeFS.existsSync(otherFile));
+  } finally {
+    NodeFS.rmSync(runtimeDir, { recursive: true, force: true });
+  }
 });

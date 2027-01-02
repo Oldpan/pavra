@@ -11,6 +11,7 @@ import * as Option from "effect/Option";
 
 import * as Electron from "electron";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 
 import * as DesktopEarlyElectronStartup from "./DesktopEarlyElectronStartup.ts";
 import type { DesktopWaylandOutputWorkerData } from "./DesktopWaylandOutputWorker.ts";
@@ -223,7 +224,7 @@ export const make = Effect.gen(function* () {
           renderUrlHandlerDesktopEntry({
             displayName: resolveDesktopAppBranding({
               isDevelopment: linux.isDevelopment,
-              appVersion: Electron.app.getVersion(),
+              appVersion: PAVRA.version,
             }).displayName,
             execTarget,
             scheme: ElectronProtocol.getDesktopScheme(linux.isDevelopment),

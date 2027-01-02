@@ -1,4 +1,5 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -108,14 +109,6 @@ export function toSystemLocaleTag(identifier: string, hourCycle?: "h12" | "h23")
 /** @public */
 export const make = ElectronApp.of({
   metadata: Effect.gen(function* () {
-    const appVersion = yield* Effect.try({
-      try: () => Electron.app.getVersion(),
-      catch: (cause) =>
-        new ElectronAppMetadataReadError({
-          property: "app-version",
-          cause,
-        }),
-    });
     const appPath = yield* Effect.try({
       try: () => Electron.app.getAppPath(),
       catch: (cause) =>
@@ -126,7 +119,7 @@ export const make = ElectronApp.of({
     });
 
     return {
-      appVersion,
+      appVersion: PAVRA.version,
       appPath,
       isPackaged: Electron.app.isPackaged,
       resourcesPath: process.resourcesPath,

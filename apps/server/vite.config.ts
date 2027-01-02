@@ -5,9 +5,10 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { defineConfig, mergeConfig } from "vite-plus";
 
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
+
 import baseConfig from "../../vite.config.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
-import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version.ts";
 import rootPackageJson from "../../package.json" with { type: "json" };
 import packageJson from "./package.json" with { type: "json" };
 import { WeightedShardSequencer } from "./src/testUtils/weightedShardSequencer.ts";
@@ -33,10 +34,7 @@ const serverAssets = Object.fromEntries(
 
 const repoEnv = loadRepoEnv();
 const serverManifestPath = NodePath.join(import.meta.dirname, "package.json");
-// The desktop packager passes APP_VERSION; it can equal the manifest at a commit tagged otherwise.
-const buildVersion =
-  process.env.APP_VERSION?.trim() ||
-  resolveTaggedSourceVersion(NodePath.join(import.meta.dirname, "../.."), packageJson.version);
+const buildVersion = process.env.APP_VERSION?.trim() || PAVRA.version;
 const cliBuildChannel = /^[^-+]+-(?:nightly|preview)\./.test(buildVersion) ? "nightly" : "latest";
 // Official release workflows set the telemetry channel; local builds and forks use "dev".
 const TELEMETRY_CHANNELS = ["stable", "nightly", "preview", "dev"];
@@ -201,6 +199,7 @@ export default mergeConfig(
             "utf8",
           ),
         ),
+        __PAVRA_BUILD_VERSION__: JSON.stringify(buildVersion),
         __T3CODE_BUILD_CHANNEL__: JSON.stringify(cliBuildChannel),
         __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify(telemetryChannel),
         __T3CODE_BUILD_RELAY_URL__: JSON.stringify(repoEnv.PAVRA_RELAY_URL?.trim() ?? ""),

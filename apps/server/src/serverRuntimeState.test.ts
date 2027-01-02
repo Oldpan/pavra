@@ -2,11 +2,11 @@ import { assert, describe, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as Runtime from "effect/Runtime";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { renderBootServicePlist, renderBootServiceUnit } from "./cloud/bootService.ts";
@@ -177,6 +177,13 @@ describe("server ownership", () => {
     }).pipe(Effect.provide(layerOwnership)),
   );
 
+  it.effect("records PAVRA.version in persisted server runtime state", () =>
+    Effect.gen(function* () {
+      const state = yield* makeState;
+      assert.equal(state.serverVersion, PAVRA.version);
+    }),
+  );
+
   it.effect("refuses a second owner without touching its record, then allows a restart", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -193,7 +200,10 @@ describe("server ownership", () => {
             Effect.flip,
           );
           assert.equal(refused._tag, "ServerAlreadyRunningError");
-          assert.include(refused.message, "do not delete it while a server is running");
+          assert.include(
+            refused.message,
+            "Leave the existing server and its server-owner.sqlite lock in place.",
+          );
           assert.equal(yield* fs.readFileString(statePath), before);
         }),
       );
@@ -227,70 +237,36 @@ describe("server ownership", () => {
   );
 
   describe("beside an installed boot service", () => {
-    it.effect.each([3, SERVICE_LAUNCHER_PROTOCOL] as const)(
-      "reserves the home between children during a protocol %i update",
-      (pendingUpdateProtocol) =>
-        Effect.gen(function* () {
-          const { result } = yield* startBesideBootService({
-            platform: "linux",
-            activeVersion: "0.1.14",
-            pendingUpdateProtocol,
-            outputs: { "systemctl is-active": { code: 0, stdout: "active\n" } },
-          });
-          assert.equal(result._tag, "Failure");
-          if (result._tag !== "Failure") return;
-          assert.equal(Runtime.getErrorExitCode(result.failure), 78);
-          assert.equal(result.failure._tag, "BootServiceUpdatingError");
-        }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-    );
-
-    it.effect("refuses an old active or scheduled service even without its runtime record", () =>
+    it.effect("ignores upstream system services while PAVRA.systemServices is disabled", () =>
       Effect.gen(function* () {
+        assert.isFalse(PAVRA.systemServices);
         for (const fixture of [
           {
-            platform: "darwin",
+            platform: "linux" as const,
+            activeVersion: "0.1.14",
+            pendingUpdateProtocol: 3 as const,
+            outputs: { "systemctl is-active": { code: 0, stdout: "active\n" } },
+          },
+          {
+            platform: "linux" as const,
+            activeVersion: "0.1.14",
+            pendingUpdateProtocol: SERVICE_LAUNCHER_PROTOCOL,
+            outputs: { "systemctl is-active": { code: 0, stdout: "active\n" } },
+          },
+          {
+            platform: "darwin" as const,
             outputs: { "launchctl print": { code: 0 } },
           },
           {
-            platform: "darwin",
-            outputs: {
-              "launchctl print": { code: 113 },
-              "launchctl print-disabled": {
-                code: 0,
-                stdout: '"com.t3tools.t3code.service" => false',
-              },
-            },
-          },
-          {
-            platform: "linux",
-            outputs: {
-              // Restart= keeps an otherwise disabled service alive during its restart delay.
-              "systemctl is-active": { code: 3, stdout: "activating\n" },
-              "systemctl is-enabled": { code: 1, stdout: "disabled\n" },
-            },
-          },
-          {
-            platform: "linux",
+            platform: "linux" as const,
             outputs: {
               "systemctl is-active": { code: 3, stdout: "inactive\n" },
               "systemctl is-enabled": { code: 0, stdout: "enabled\n" },
             },
           },
-          {
-            platform: "darwin",
-            outputs: { "launchctl print": { code: 0 } },
-            environment: { [SERVICE_LAUNCHER_CONTEXT_ENV]: "{}" },
-          },
-        ] as const) {
-          const { result, t3Home } = yield* startBesideBootService(fixture);
-          assert.equal(result._tag, "Failure");
-          if (result._tag !== "Failure") return;
-          assert.equal(result.failure._tag, "OlderBootServiceError");
-          assert.equal(Runtime.getErrorExitCode(result.failure), 78);
-          assert.include(result.failure.message, t3Home);
-          assert.include(result.failure.message, "t3 update");
-          assert.include(result.failure.message, "t3 service restart");
-          assert.include(result.failure.message, "No server was stopped");
+        ]) {
+          const { result } = yield* startBesideBootService(fixture);
+          assert.equal(result._tag, "Success");
         }
       }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
     );

@@ -35,8 +35,6 @@ import * as OtlpExporter from "effect/observability/OtlpExporter";
 import * as OtlpLogger from "effect/observability/OtlpLogger";
 import * as OtlpTracer from "effect/observability/OtlpTracer";
 
-import desktopPackageJson from "../../package.json" with { type: "json" };
-
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 
 const DESKTOP_LOG_FILE_MAX_BYTES = 10 * 1024 * 1024;
@@ -651,10 +649,7 @@ const layerTelemetry = Layer.unwrap(
   Effect.gen(function* () {
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const endpoints = yield* resolveOtlpEndpoints;
-    // Unpackaged runs launch a script, so Electron reports its own version.
-    const serviceVersion = environment.isPackaged
-      ? environment.appVersion
-      : desktopPackageJson.version;
+    const serviceVersion = environment.appVersion;
     const resource = {
       serviceName: `${PAVRA.slug}-desktop`,
       serviceVersion,

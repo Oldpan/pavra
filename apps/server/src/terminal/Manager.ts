@@ -76,7 +76,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
-import packageJson from "../../package.json" with { type: "json" };
+import { resolveServerVersion } from "../serverVersion.ts";
 import * as ServerConfig from "../config.ts";
 import { writeTerminalBrowserCommand } from "./browserCommand.ts";
 import {
@@ -2162,7 +2162,7 @@ function createTerminalSpawnEnv(
   // The server inherits its launcher's identity (e.g. Apple_Terminal); shells
   // and tools inside the integrated terminal should see T3 Code instead.
   spawnEnv.TERM_PROGRAM = "t3code";
-  spawnEnv.TERM_PROGRAM_VERSION = packageJson.version;
+  spawnEnv.TERM_PROGRAM_VERSION = resolveServerVersion();
   if (runtimeEnv) {
     for (const [key, value] of Object.entries(runtimeEnv)) {
       const existingKey =

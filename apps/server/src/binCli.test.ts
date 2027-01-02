@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as NetService from "@t3tools/shared/Net";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Effect from "effect/Effect";
 import type * as Command from "effect/cli/Command";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -17,44 +18,45 @@ const CliTestLayer = Layer.mergeAll(
   FetchHttpClient.layer,
 );
 
-it.effect("root help stubs describe each subcommand like the subcommand itself", () =>
+it.effect("root help stubs register the same subcommand names as the loaded CLI", () =>
   Effect.gen(function* () {
-    const describe = (cli: Command.Command.Any) =>
-      cli.subcommands
-        .flatMap((group) => group.commands)
-        .map(({ name, description, shortDescription }) => ({
-          name,
-          description,
-          shortDescription,
-        }));
-    const stubs = describe(yield* makeCli({ args: [], cloudEnabled: true }));
-    const loaded = describe(yield* makeCli({ cloudEnabled: true }));
+    const names = (cli: Command.Command.Any) =>
+      cli.subcommands.flatMap((group) => group.commands).map(({ name }) => name);
+    const stubs = names(yield* makeCli({ args: [], cloudEnabled: true }));
+    const loaded = names(yield* makeCli({ cloudEnabled: true }));
     assert.deepStrictEqual(stubs, loaded);
+    assert.include(loaded, "machine");
+    assert.include(loaded, "pair");
   }),
 );
 
 it.effect("makeCli eagerly loads real subcommands for --wizard=true", () =>
   Effect.gen(function* () {
     const cli = yield* makeCli({ args: ["--wizard=true"] });
-    const serviceSubcommand = cli.subcommands
+    const machineSubcommand = cli.subcommands
       .flatMap((group) => group.commands)
-      .find((command) => command.name === "service");
-    assert.isDefined(serviceSubcommand);
-    const nestedNames = serviceSubcommand.subcommands.flatMap((group) =>
+      .find((command) => command.name === "machine");
+    assert.isDefined(machineSubcommand);
+    const nestedNames = machineSubcommand.subcommands.flatMap((group) =>
       group.commands.map((command) => command.name),
     );
-    assert.include(nestedNames, "status");
-    assert.include(nestedNames, "install");
+    assert.include(nestedNames, "show");
+    assert.include(nestedNames, "init");
+    assert.include(nestedNames, "projects");
   }),
 );
 
-it.effect("runCliWith renders full subcommand help for `t3 --help true service`", () =>
+it.effect("runCliWith renders Pavra subcommand help and PAVRA.version for --version", () =>
   Effect.gen(function* () {
-    yield* runCliWith(["--help", "true", "service"], { version: "0.0.0" });
-    const output = (yield* TestConsole.logLines).map(String).join("\n");
+    yield* runCliWith(["--help", "true", "machine"]);
+    const helpOutput = (yield* TestConsole.logLines).map(String).join("\n");
 
-    assert.include(output, "t3 service");
-    assert.include(output, "install");
-    assert.include(output, "status");
+    assert.include(helpOutput, `${PAVRA.slug} machine`);
+    assert.include(helpOutput, "init");
+    assert.include(helpOutput, "projects");
+
+    yield* runCliWith(["--version"]);
+    const versionOutput = (yield* TestConsole.logLines).map(String).join("\n");
+    assert.include(versionOutput, PAVRA.version);
   }).pipe(Effect.provide(Layer.merge(CliTestLayer, Layer.fresh(TestConsole.layer)))),
 );

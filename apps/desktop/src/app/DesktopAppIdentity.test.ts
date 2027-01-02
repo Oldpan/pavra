@@ -6,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
 
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import type * as Electron from "electron";
 
 import * as ElectronApp from "../electron/ElectronApp.ts";
@@ -19,10 +20,10 @@ const defaultEnvironmentInput = {
   homeDirectory: "/Users/alice",
   platform: "darwin",
   processArch: "arm64",
-  appVersion: "1.2.3",
-  appPath: "/Applications/Pavra (Beta).app/Contents/Resources/app.asar",
+  appVersion: PAVRA.version,
+  appPath: "/Applications/Pavra.app/Contents/Resources/app.asar",
   isPackaged: true,
-  resourcesPath: "/Applications/Pavra (Beta).app/Contents/Resources",
+  resourcesPath: "/Applications/Pavra.app/Contents/Resources",
   runningUnderArm64Translation: false,
 } satisfies DesktopEnvironment.MakeDesktopEnvironmentInput;
 
@@ -147,15 +148,33 @@ describe("DesktopAppIdentity", () => {
   );
 
   it.effect.each([
-    { stage: "Beta", environment: { isPackaged: true } },
-    { stage: "Beta", environment: { isPackaged: false } },
+    {
+      stage: "Latest",
+      expectedName: "Pavra",
+      expectedDisplayName: "Pavra",
+      environment: { isPackaged: true },
+    },
+    {
+      stage: "Latest",
+      expectedName: "Pavra",
+      expectedDisplayName: "Pavra",
+      environment: { isPackaged: false },
+    },
     {
       stage: "Dev",
+      expectedName: "Pavra Dev",
+      expectedDisplayName: "Pavra (Dev)",
       environment: { isPackaged: false, env: { PAVRA_RENDERER_URL: "http://127.0.0.1:24874" } },
+    },
+    {
+      stage: "Nightly",
+      expectedName: "Pavra Nightly",
+      expectedDisplayName: "Pavra (Nightly)",
+      environment: { isPackaged: true, appVersion: "2.19.0-nightly.20270102.1" },
     },
   ])(
     "uses the Pavra name and Dock icon for $stage (packaged: $environment.isPackaged)",
-    ({ stage, environment }) => {
+    ({ expectedName, expectedDisplayName, environment }) => {
       const calls: ElectronAppCalls = {
         setAboutPanelOptions: [],
         setDockIcon: [],
@@ -169,9 +188,13 @@ describe("DesktopAppIdentity", () => {
 
           const runtimeName = calls.setName[0];
           assert.isDefined(runtimeName);
-          assert.equal(runtimeName, `Pavra ${stage}`);
+          assert.equal(runtimeName, expectedName);
           assert.match(runtimeName.replaceAll(" ", ""), /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
-          assert.equal(calls.setAboutPanelOptions[0]?.applicationName, `Pavra (${stage})`);
+          assert.equal(calls.setAboutPanelOptions[0]?.applicationName, expectedDisplayName);
+          assert.equal(
+            calls.setAboutPanelOptions[0]?.applicationVersion,
+            environment.appVersion ?? PAVRA.version,
+          );
           assert.deepEqual(
             calls.setDockIcon,
             environment.isPackaged ? [] : ["/repo/assets/pavra/icon-macos.png"],
@@ -181,4 +204,55 @@ describe("DesktopAppIdentity", () => {
       );
     },
   );
+
+  it.effect("uses PAVRA_COMMIT_HASH when set and falls back to PAVRA.build otherwise", () => {
+    const withCommitCalls: ElectronAppCalls = {
+      setAboutPanelOptions: [],
+      setDockIcon: [],
+      setName: [],
+    };
+    const withoutCommitCalls: ElectronAppCalls = {
+      setAboutPanelOptions: [],
+      setDockIcon: [],
+      setName: [],
+    };
+
+    return Effect.gen(function* () {
+      yield* withIdentity(
+        Effect.gen(function* () {
+          const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
+          yield* identity.configure;
+        }),
+        {
+          calls: withCommitCalls,
+          environment: {
+            isPackaged: false,
+            env: { PAVRA_COMMIT_HASH: "ABCDEF1234567890" },
+          },
+        },
+      );
+      assert.deepEqual(withCommitCalls.setAboutPanelOptions[0], {
+        applicationName: PAVRA.name,
+        applicationVersion: PAVRA.version,
+        version: "abcdef123456",
+      });
+
+      yield* withIdentity(
+        Effect.gen(function* () {
+          const identity = yield* DesktopAppIdentity.DesktopAppIdentity;
+          yield* identity.configure;
+        }),
+        {
+          calls: withoutCommitCalls,
+          environment: { isPackaged: false },
+          packageJson: "{}",
+        },
+      );
+      assert.deepEqual(withoutCommitCalls.setAboutPanelOptions[0], {
+        applicationName: PAVRA.name,
+        applicationVersion: PAVRA.version,
+        version: String(PAVRA.build),
+      });
+    });
+  });
 });

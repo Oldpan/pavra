@@ -62,7 +62,7 @@ import {
   type CodexResetCreditsSummary,
 } from "./codexUsageLimits.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import packageJson from "../../package.json" with { type: "json" };
+import { resolveServerVersion } from "../serverVersion.ts";
 const isCodexAppServerSpawnError = Schema.is(CodexErrors.CodexAppServerSpawnError);
 
 type CodexRateLimitsProbe =
@@ -675,7 +675,7 @@ export function buildCodexInitializeParams(): CodexSchema.InitializeParams {
     clientInfo: {
       name: CODEX_CLIENT_NAME,
       title: CODEX_CLIENT_NAME,
-      version: packageJson.version,
+      version: resolveServerVersion(),
     },
     capabilities: {
       experimentalApi: true,

@@ -1,7 +1,5 @@
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
-// A static JSON import: rolldown drops the manifest's named exports from the shared chunk when
-// binMain reads `.default` off a dynamic `import("../package.json")`, breaking the whole bundle.
-import packageJson from "../package.json" with { type: "json" };
+import { resolveServerVersion } from "./serverVersion.ts";
 
 /** Prints what Effect's `Command.run` prints for `--version`, without loading Effect's CLI. */
 export function printCliVersion(): void {
@@ -11,7 +9,7 @@ export function printCliVersion(): void {
     !NO_COLOR &&
     ((!!FORCE_COLOR && FORCE_COLOR !== "0" && FORCE_COLOR.toLowerCase() !== "false") ||
       process.stdout.isTTY === true);
-  const { version } = packageJson;
+  const version = resolveServerVersion();
   process.stdout.write(
     color
       ? `\x1b[1m${PAVRA.slug}\x1b[0m \x1b[2mv\x1b[0m\x1b[1m${version}\x1b[0m\n`

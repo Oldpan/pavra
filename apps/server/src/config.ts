@@ -20,7 +20,7 @@ import {
 } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import { type ReleaseChannel, releaseResourceAttributes } from "@t3tools/shared/releaseResource";
-import packageJson from "../package.json" with { type: "json" };
+import { resolveServerVersion } from "./serverVersion.ts";
 
 // Official release workflows set this telemetry channel; other builds report dev.
 // Unlike __T3CODE_BUILD_CHANNEL__, this is not the sign-in page's latest/nightly channel.
@@ -136,7 +136,7 @@ export const otlpResource = (
   hostName: string,
 ) => ({
   serviceName: PAVRA.service,
-  serviceVersion: packageJson.version,
+  serviceVersion: resolveServerVersion(),
   attributes: {
     "service.namespace": PAVRA.slug,
     "service.runtime": "t3-server",

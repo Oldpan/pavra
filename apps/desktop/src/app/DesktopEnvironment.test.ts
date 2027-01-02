@@ -70,11 +70,30 @@ describe("DesktopEnvironment", () => {
         { PAVRA_RENDERER_URL: "http://localhost:24874" },
       );
       const production = yield* makeEnvironment();
+      const nightly = yield* makeEnvironment({
+        appVersion: "2.19.0-nightly.20270102.1",
+      });
 
       assert.equal(development.stateDir, "/Users/alice/.pavra-next/dev");
       assert.equal(production.stateDir, "/Users/alice/.pavra-next/userdata");
+      assert.deepEqual(development.branding, {
+        baseName: "Pavra",
+        stageLabel: "Dev",
+        displayName: "Pavra (Dev)",
+      });
+      assert.deepEqual(production.branding, {
+        baseName: "Pavra",
+        stageLabel: "Latest",
+        displayName: "Pavra",
+      });
+      assert.deepEqual(nightly.branding, {
+        baseName: "Pavra",
+        stageLabel: "Nightly",
+        displayName: "Pavra (Nightly)",
+      });
       assert.equal(development.displayName, "Pavra (Dev)");
-      assert.equal(production.displayName, "Pavra (Beta)");
+      assert.equal(production.displayName, "Pavra");
+      assert.equal(nightly.displayName, "Pavra (Nightly)");
       assert.equal(development.appUserModelId, "com.oldpan.pavranext.desktop.dev");
       assert.equal(production.appUserModelId, "com.oldpan.pavranext.desktop");
     }),

@@ -6,7 +6,7 @@ import * as Schema from "effect/Schema";
 
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { formatHostForUrl, isWildcardHost } from "@t3tools/shared/hostClassification";
-import packageJson from "../package.json" with { type: "json" };
+import { resolveServerVersion } from "./serverVersion.ts";
 import type * as ServerConfig from "./config.ts";
 
 export const RuntimeConnectTunnel = Schema.Struct({
@@ -87,7 +87,7 @@ export const makePersistedServerRuntimeState = (input: {
     ...(input.config.devUrl ? { devUrl: input.config.devUrl.toString() } : {}),
     startedAt: DateTime.formatIso(now),
     ...(input.serviceManaged ? { serviceManaged: true } : {}),
-    serverVersion: packageJson.version,
+    serverVersion: resolveServerVersion(),
     ...(input.managedPolicy === undefined ? {} : { managedPolicy: input.managedPolicy }),
   }));
 

@@ -406,7 +406,7 @@ describe("DesktopClerk", () => {
     return Effect.gen(function* () {
       const clerk = yield* DesktopClerk.DesktopClerk;
       assert.deepEqual(requestSingleInstanceLockMock.mock.calls, [
-        [{ stageLabel: "Beta", execPath: "/opt/Pavra-Next.AppImage" }],
+        [{ stageLabel: "Latest", execPath: "/opt/Pavra-Next.AppImage" }],
       ]);
       yield* clerk.configure({ relaunch });
 
@@ -440,6 +440,9 @@ describe("DesktopClerk", () => {
       assert.equal(messages.length, 3);
       const [prompt, owner] = messages[0]!;
       assert.deepInclude(prompt, { defaultId: 1, cancelId: 1 });
+      assert.include(prompt.detail ?? "", "Pavra");
+      assert.notInclude(prompt.detail ?? "", "Pavra (Beta)");
+      assert.notInclude(prompt.detail ?? "", "Pavra (Latest)");
       assert.equal(owner, mainWindow);
     }).pipe(
       Effect.scoped,

@@ -139,7 +139,8 @@ describe("DesktopPreReadyPlatform", () => {
           "Exec=/xdg/com.oldpan.pavranext.desktop/open-url %U",
         );
         assert.include(identity.handler ?? "", "app='/Applications/current.AppImage'");
-        assert.include(identity.desktopEntry ?? "", "Name=Pavra (Beta)");
+        assert.include(identity.desktopEntry ?? "", "Name=Pavra\n");
+        assert.notInclude(identity.desktopEntry ?? "", "Pavra (Beta)");
         assert.include(identity.desktopEntry ?? "", "MimeType=x-scheme-handler/pavra-next;");
         assert.include(
           identity.desktopEntry ?? "",
